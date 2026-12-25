@@ -26,8 +26,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
     private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
-    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private var ipcServer: TunnelIPCServer?
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
@@ -59,60 +59,161 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
 
-        let settings = buildNetworkSettings(config: config, serverHost: endpoint.host)
+        // Load user custom rules (domain / suffix / keyword / cidr / directCIDRs).
+        if let customJSON = proto.providerConfiguration?["custom_rules"] as? String,
+           let customData = customJSON.data(using: .utf8),
+           let payload = try? decoder.decode(CustomRulePayload.self, from: customData) {
+            CustomRuleEngine.shared.apply(payload: payload)
+        } else {
+            CustomRuleEngine.shared.reset()
+        }
+        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count)")
+        if config.isRuleMode {
+            let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
+                DirectTCPEndpoint(addr: addr)
+            }
+            engine.setDirectDialer(directDialer, enforceCustomRules: true)
+        } else {
+            engine.setDirectDialer(nil, enforceCustomRules: false)
+        }
+
+        // Load selective HTTPS MitM & HTTP URL rewrite config.
+        if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
+           let mitmData = mitmJSON.data(using: .utf8),
+           let mitmCfg = try? decoder.decode(MitMConfig.self, from: mitmData) {
+            engine.setMitMConfig(mitmCfg)
+        } else {
+            engine.setMitMConfig(nil)
+        }
+        FlowTracker.shared.reset()
+        stoppingLock.withLock { $0 = false }
+
+        let peerHosts = (proto.providerConfiguration?["peer_hosts"] as? [String]) ?? []
+        let ipcToken = (proto.providerConfiguration?["ipc_token"] as? String) ?? ""
+        ipcServer?.stop()
+        if !ipcToken.isEmpty {
+            let srv = TunnelIPCServer(port: 19876, token: ipcToken, engine: engine)
+            srv.start()
+            ipcServer = srv
+        } else {
+            ipcServer = nil
+        }
+
+        engine.logExternal("tunnel: startTunnel server=\(config.server) tun=\(config.tunAddr) mode=\(config.routingPolicy)")
         logger.info("startTunnel server=\(config.server, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
-        setTunnelNetworkSettings(settings) { [weak self] error in
+        tunnelQueue.async { [weak self] in
             guard let self else { return }
-            if let error {
-                self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
-                completionHandler(error)
+            let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
+                let old = cur
+                cur = nil
+                return old
+            }
+            prevInt?.stop()
+
+            if config.isRuleMode {
+                let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
+                let remoteDNS = config.dns.first ?? "1.1.1.1"
+                let interceptor = PacketDNSInterceptor(
+                    virtualDNS: vdns,
+                    remoteDNS: remoteDNS,
+                    strictPrivacyDNS: config.strictPrivacyDNS,
+                    suppressHTTPSSVCB: true,
+                    sendToTunnel: { [weak self] pkt in
+                        self?.engine.pushPackets([pkt])
+                    },
+                    deliverToTUN: { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    }
+                )
+                self.dnsInterceptorLock.withLock { $0 = interceptor }
+            }
+
+            do {
+                try self.engine.start(config: config) { [weak self] packets in
+                    guard let self else { return }
+                    let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                    let delivered = interceptor?.interceptInbound(packets) ?? packets
+                    self.writePacketsToFlow(delivered)
+                }
+            } catch {
+                self.logger.error("engine.start failed: \(error.localizedDescription, privacy: .public)")
+                self.engine.logExternal("tunnel: engine.start failed: \(error.localizedDescription)")
+                completionHandler(self.makeErrorWithLogs(code: 1002, message: error.localizedDescription))
                 return
             }
+            self.engine.logExternal("tunnel: engine.start ok, applying network settings")
 
-            self.stoppingLock.withLock { $0 = false }
-
-            self.tunnelQueue.async {
-                do {
-                    let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
-                        let old = cur
-                        cur = nil
-                        return old
+            self.applyNetworkSettings(
+                config: config,
+                serverHost: endpoint.host,
+                peerHosts: peerHosts,
+                includeBypassCIDRs: config.isRuleMode,
+                remoteOverride: nil
+            ) { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.tunnelQueue.async {
+                        self.engine.stop()
                     }
-                    prevInt?.stop()
-
-                    if config.isRuleMode {
-                        let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
-                        let remoteDNS = config.dns.first ?? "1.1.1.1"
-                        let interceptor = PacketDNSInterceptor(
-                            virtualDNS: vdns,
-                            remoteDNS: remoteDNS,
-                            strictPrivacyDNS: config.strictPrivacyDNS,
-                            suppressHTTPSSVCB: true,
-                            sendToTunnel: { [weak self] pkt in
-                                self?.engine.pushPackets([pkt])
-                            },
-                            deliverToTUN: { [weak self] pkts in
-                                self?.writePacketsToFlow(pkts)
-                            }
-                        )
-                        self.dnsInterceptorLock.withLock { $0 = interceptor }
-                    }
-
-                    try self.engine.start(config: config) { [weak self] packets in
-                        guard let self else { return }
-                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
-                        let delivered = interceptor?.interceptInbound(packets) ?? packets
-                        self.writePacketsToFlow(delivered)
-                    }
-                    self.startObservingDefaultPath()
-                    self.startReadingPackets()
-                    completionHandler(nil)
-                } catch {
-                    self.logger.error("engine.start failed: \(error.localizedDescription, privacy: .public)")
-                    completionHandler(self.makeError(code: 1002, message: error.localizedDescription))
+                    self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
+                    self.engine.logExternal("tunnel: setTunnelNetworkSettings failed: \(error.localizedDescription)")
+                    completionHandler(self.makeErrorWithLogs(code: 1004, message: "setTunnelNetworkSettings: \(error.localizedDescription)"))
+                    return
                 }
+                self.engine.logExternal("tunnel: network settings applied")
+                self.startObservingDefaultPath()
+                self.startReadingPackets()
+                completionHandler(nil)
             }
+        }
+    }
+
+    private func applyNetworkSettings(
+        config: TunnelConfig,
+        serverHost: String,
+        peerHosts: [String],
+        includeBypassCIDRs: Bool,
+        remoteOverride: String?,
+        completion: @escaping (Error?) -> Void
+    ) {
+        let settings = buildNetworkSettings(
+            config: config,
+            serverHost: serverHost,
+            peerHosts: peerHosts,
+            includeBypassCIDRs: includeBypassCIDRs,
+            remoteOverride: remoteOverride
+        )
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else {
+                completion(error)
+                return
+            }
+            if let error, includeBypassCIDRs {
+                self.logger.error("setTunnelNetworkSettings with bypass CIDRs failed (\(error.localizedDescription, privacy: .public)), retrying with LAN/server routes only")
+                self.applyNetworkSettings(
+                    config: config,
+                    serverHost: serverHost,
+                    peerHosts: peerHosts,
+                    includeBypassCIDRs: false,
+                    remoteOverride: remoteOverride,
+                    completion: completion
+                )
+                return
+            }
+            if let error, self.isIPv6Literal(serverHost), remoteOverride == nil {
+                self.logger.error("setTunnelNetworkSettings rejected IPv6 tunnelRemoteAddress (\(error.localizedDescription, privacy: .public)), retrying with 10.9.0.1")
+                self.applyNetworkSettings(
+                    config: config,
+                    serverHost: serverHost,
+                    peerHosts: peerHosts,
+                    includeBypassCIDRs: includeBypassCIDRs,
+                    remoteOverride: "10.9.0.1",
+                    completion: completion
+                )
+                return
+            }
+            completion(error)
         }
     }
 
@@ -121,7 +222,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         logger.info("stopTunnel reason=\(reason.rawValue)")
+        engine.logExternal("tunnel: stopTunnel reason=\(reason.rawValue)")
         stoppingLock.withLock { $0 = true }
+        ipcServer?.stop()
+        ipcServer = nil
         let oldInt = dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
             let old = cur
             cur = nil
@@ -154,29 +258,46 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Split lightweight IPC:
+    /// Split lightweight IPC (never dispatched on `tunnelQueue` so engine work never stalls UI):
+    /// - `"ping"`: returns `"pong"`
     /// - `"status"` (or empty): compact `TelemetrySnapshot` JSON (~400 B, no log array)
-    /// - `"logs"`: `LogsSnapshot` JSON (fetched on-demand when Diagnostics Logs is opened)
+    /// - `"logs"`: `LogsSnapshot` JSON
+    /// - `"flows"`: `FlowsSnapshot` JSON
+    /// - `"names"`: `NamesSnapshot` JSON
+    /// - `"try:<domain>"`: `NameTryResult` JSON
     public override func handleAppMessage(
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
         guard let completionHandler else { return }
-        let cmd = String(data: messageData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? "status"
+        let raw = String(data: messageData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "status"
+        let cmd = raw.lowercased()
 
-        tunnelQueue.async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else {
-                completionHandler(nil)
+                completionHandler(Data("{\"ipc_encode_error\":\"provider deallocated\"}".utf8))
                 return
             }
-            if cmd == "logs" {
-                let data = try? self.encoder.encode(self.engine.logsSnapshot())
-                completionHandler(data)
-            } else {
-                let data = try? self.encoder.encode(self.engine.telemetrySnapshot())
-                completionHandler(data)
+            let enc = JSONEncoder()
+            do {
+                if cmd == "ping" {
+                    completionHandler(Data("pong".utf8))
+                } else if cmd == "logs" {
+                    completionHandler(try enc.encode(self.engine.logsSnapshot()))
+                } else if cmd == "flows" {
+                    completionHandler(try enc.encode(self.engine.flowsSnapshot()))
+                } else if cmd == "names" {
+                    completionHandler(try enc.encode(self.engine.namesSnapshot()))
+                } else if cmd.hasPrefix("try:") {
+                    let domain = String(raw.dropFirst(4))
+                    completionHandler(try enc.encode(self.engine.tryDomain(domain)))
+                } else {
+                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
+                }
+            } catch {
+                let escaped = error.localizedDescription.replacingOccurrences(of: "\"", with: "'")
+                completionHandler(Data("{\"ipc_encode_error\":\"\(escaped)\"}".utf8))
             }
         }
     }
@@ -294,7 +415,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Virtual Interface & Routing Settings
 
-    private func buildNetworkSettings(config: TunnelConfig, serverHost: String) -> NEPacketTunnelNetworkSettings {
+    private func buildNetworkSettings(
+        config: TunnelConfig,
+        serverHost: String,
+        peerHosts: [String] = [],
+        includeBypassCIDRs: Bool = true,
+        remoteOverride: String? = nil
+    ) -> NEPacketTunnelNetworkSettings {
         let parts = config.tunAddr.split(separator: "/")
         let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
@@ -303,7 +430,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
         let dnsServers = config.dns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : config.dns
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: serverHost)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteOverride ?? serverHost)
         settings.mtu = NSNumber(value: mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
@@ -330,31 +457,64 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
             }
         }
-        if isIPv4Literal(serverHost) {
+        var excludedV4Hosts = Set<String>()
+        if isIPv4Literal(serverHost), excludedV4Hosts.insert(serverHost).inserted {
             excluded.append(NEIPv4Route(destinationAddress: serverHost, subnetMask: "255.255.255.255"))
         }
+        for host in peerHosts {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIPv4Literal(trimmed), excludedV4Hosts.insert(trimmed).inserted {
+                excluded.append(NEIPv4Route(destinationAddress: trimmed, subnetMask: "255.255.255.255"))
+            }
+        }
         if config.isRuleMode {
-            // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
-            // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.
-            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
-            excluded.reserveCapacity(excluded.count + bypass.count)
-            for cidr in bypass {
-                excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+            if includeBypassCIDRs {
+                // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
+                // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.
+                let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
+                excluded.reserveCapacity(excluded.count + bypass.count)
+                for cidr in bypass {
+                    excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+                }
+                // Also exclude user-defined direct CIDRs & custom CIDR rules marked direct.
+                for cidr in CustomRuleEngine.shared.directCIDRs {
+                    excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+                }
+                for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
+                    excluded.append(NEIPv4Route(destinationAddress: item.cidr.addressString, subnetMask: item.cidr.maskString))
+                }
+            } else {
+                // Always keep domestic Smart-DNS servers outside utun even on route-count fallback.
+                for dnsIP in SplitRules.domesticDNSServers {
+                    excluded.append(NEIPv4Route(destinationAddress: dnsIP, subnetMask: "255.255.255.255"))
+                }
             }
         }
         ipv4.excludedRoutes = excluded
         settings.ipv4Settings = ipv4
 
         // Claim IPv6 default route into utun and answer with instant ICMPv6 Unreachable (<1 ms)
-        // so dual-stack Wi-Fi networks with blackholed/filtered IPv6 (e.g. CERNET `2001:da8::`)
-        // never leak or stall Happy Eyeballs — matching Shadowrocket/Surge IPv4-tunnel behavior.
+        // so dual-stack Wi-Fi networks with blackholed/filtered IPv6 never leak or stall Happy Eyeballs.
+        // CRITICAL: exclude the server's own IPv6 literal /128 so IPv6 nodes never loop back into utun!
         let ipv6 = NEIPv6Settings(addresses: ["fd00:10:9::2"], networkPrefixLengths: [64])
         ipv6.includedRoutes = [NEIPv6Route.default()]
-        ipv6.excludedRoutes = [
+        var excludedV6: [NEIPv6Route] = [
             NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
+            NEIPv6Route(destinationAddress: "64:ff9b::", networkPrefixLength: 96),
             NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
             NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
         ]
+        var excludedV6Hosts = Set<String>()
+        if isIPv6Literal(serverHost), excludedV6Hosts.insert(serverHost).inserted {
+            excludedV6.append(NEIPv6Route(destinationAddress: serverHost, networkPrefixLength: 128))
+        }
+        for host in peerHosts {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIPv6Literal(trimmed), excludedV6Hosts.insert(trimmed).inserted {
+                excludedV6.append(NEIPv6Route(destinationAddress: trimmed, networkPrefixLength: 128))
+            }
+        }
+        ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
         let activeDNS = config.isRuleMode
@@ -386,6 +546,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func isIPv4Literal(_ s: String) -> Bool {
         var addr = in_addr()
         return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    private func isIPv6Literal(_ s: String) -> Bool {
+        var addr = in6_addr()
+        return s.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
     }
 
     private func ipv4HostOrder(_ s: String) -> UInt32? {
@@ -424,5 +589,130 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func makeError(code: Int, message: String) -> NSError {
         NSError(domain: Self.extensionBundleID, code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func makeErrorWithLogs(code: Int, message: String) -> NSError {
+        let tail = engine.logsSnapshot().logs.suffix(10)
+        var full = message
+        if !tail.isEmpty {
+            full += "\n--- core log ---\n" + tail.joined(separator: "\n")
+        }
+        if full.count > 1000 {
+            full = String(full.suffix(1000))
+        }
+        return makeError(code: code, message: full)
+    }
+}
+
+/// Authenticated loopback HTTP fallback IPC server inside the Packet Tunnel extension.
+/// Ensures the Main App can still read telemetry/logs/flows even when XPC `sendProviderMessage`
+/// returns `nil` under certain re-signing environments.
+private final class TunnelIPCServer: @unchecked Sendable {
+    private let port: UInt16
+    private let token: String
+    private let engine: TsubasaEngine
+    private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
+    private var listener: NWListener?
+
+    init(port: UInt16, token: String, engine: TsubasaEngine) {
+        self.port = port
+        self.token = token
+        self.engine = engine
+    }
+
+    func start() {
+        stop()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+        do {
+            let l = try NWListener(using: params)
+            l.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.engine.logExternal("tunnel: loopback ipc ready on 127.0.0.1:\(self.port)")
+                case .failed(let err):
+                    self.engine.logExternal("tunnel: loopback ipc failed: \(err.localizedDescription)")
+                default:
+                    break
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handle(conn)
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            engine.logExternal("tunnel: loopback ipc init error: \(error.localizedDescription)")
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self, let data, let req = String(data: data, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            let lines = req.components(separatedBy: "\r\n")
+            guard let requestLine = lines.first else {
+                conn.cancel()
+                return
+            }
+            var suppliedToken = ""
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let colon = line.firstIndex(of: ":") {
+                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    if k == "x-ipc-token" {
+                        suppliedToken = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        break
+                    }
+                }
+            }
+            guard !self.token.isEmpty, suppliedToken == self.token else {
+                self.sendResponse(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("forbidden".utf8))
+                return
+            }
+            let parts = requestLine.split(separator: " ")
+            let target = parts.count >= 2 ? String(parts[1]) : "/status"
+            let enc = JSONEncoder()
+            do {
+                if target == "/ping" {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
+                } else if target.hasPrefix("/logs") {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
+                } else if target.hasPrefix("/flows") {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.flowsSnapshot()))
+                } else if target.hasPrefix("/names") {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.namesSnapshot()))
+                } else if target.hasPrefix("/try") {
+                    let comps = URLComponents(string: "http://127.0.0.1\(target)")
+                    let domain = comps?.queryItems?.first(where: { $0.name == "d" })?.value ?? ""
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.tryDomain(domain)))
+                } else {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
+                }
+            } catch {
+                self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
+            }
+        }
+    }
+
+    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data) {
+        var header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(body)
+        header = ""
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
     }
 }

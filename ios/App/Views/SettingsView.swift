@@ -113,8 +113,40 @@ struct SettingsView: View {
                     .padding(.vertical, 4)
                 }
 
+                // HTTPS MitM & URL Rewrite + Device Identity
+                Section("HTTPS 解密与设备身份") {
+                    NavigationLink {
+                        MitmRewriteView()
+                    } label: {
+                        HStack {
+                            Label("HTTPS 解密与 URL 重写", systemImage: "lock.rotation")
+                            Spacer()
+                            Text(vpn.config.mitm.enabled ? "已开启" : "未开启")
+                                .font(.caption)
+                                .foregroundStyle(vpn.config.mitm.enabled ? Color.green : Color.secondary)
+                        }
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = DeviceIdentity.deviceID
+                        vpn.showToast("已复制设备指纹 X-Device-Id")
+                    } label: {
+                        HStack {
+                            Text("设备指纹")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(String(DeviceIdentity.deviceID.prefix(16)) + "…")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 // Diagnostics Section (Logs fetched strictly on-demand!)
-                Section("运行诊断") {
+                Section {
                     NavigationLink {
                         DiagnosticsLogsView()
                     } label: {
@@ -128,6 +160,33 @@ struct SettingsView: View {
                             }
                         }
                     }
+
+                    TextField("错误日志上传 URL（可选）", text: Binding(
+                        get: { vpn.config.errorUploadURL },
+                        set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
+                    ))
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    SecureField("Authorization 请求头（可选）", text: Binding(
+                        get: { vpn.config.errorUploadAuth },
+                        set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
+                    ))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    Button {
+                        Task { await vpn.uploadErrorLogs() }
+                    } label: {
+                        HStack {
+                            if vpn.uploadingLogs { ProgressView() }
+                            Text(vpn.uploadingLogs ? "上传中…" : "立即上传脱敏诊断日志")
+                        }
+                    }
+                    .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("运行诊断与日志上传")
                 }
 
                 // Legal & Attribution Section

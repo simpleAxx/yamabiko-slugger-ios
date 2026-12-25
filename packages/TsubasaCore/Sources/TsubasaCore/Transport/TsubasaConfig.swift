@@ -186,10 +186,11 @@ public struct ServerEndpoint: Equatable, Sendable {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
         if s.hasPrefix("[") {
-            guard let closeIdx = s.firstIndex(of: "]") else { return nil }
-            let host = String(s[s.index(after: s.startIndex)..<closeIdx])
+            guard let closeIdx = s.lastIndex(of: "]") else { return nil }
+            let rawHost = String(s[s.index(after: s.startIndex)..<closeIdx])
+            let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             let rest = s[s.index(after: closeIdx)...]
-            guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else { return nil }
+            guard !host.isEmpty, rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else { return nil }
             return ServerEndpoint(host: host, port: port)
         }
         guard let colon = s.lastIndex(of: ":") else { return nil }
@@ -446,6 +447,18 @@ public final class RingLogger: @unchecked Sendable {
             }
             return LogsSnapshot(logs: out, logSeq: st.seq, logCap: capacity)
         }
+    }
+}
+
+public struct ServerProbeResult: Sendable, Equatable {
+    public let ok: Bool
+    public let rttMs: Int
+    public let message: String
+
+    public init(ok: Bool, rttMs: Int, message: String) {
+        self.ok = ok
+        self.rttMs = rttMs
+        self.message = message
     }
 }
 

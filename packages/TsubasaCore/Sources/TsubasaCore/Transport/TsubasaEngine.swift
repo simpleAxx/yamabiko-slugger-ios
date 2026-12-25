@@ -170,6 +170,15 @@ public final class TsubasaEngine: @unchecked Sendable {
         var dialer: FakeTCPDialer?
     }
 
+    private struct MitMBox: Sendable {
+        var engine: MitMEngine?
+    }
+
+    private struct DirectDialerBox: Sendable {
+        var dialer: DirectTCPDialer?
+        var enforceCustomRules: Bool = false
+    }
+
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
     private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
@@ -178,6 +187,8 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
     private let deliverLock = OSAllocatedUnfairLock(initialState: DeliverBox())
     private let fakeTCPDialerLock = OSAllocatedUnfairLock(initialState: FakeTCPDialerBox())
+    private let mitmLock = OSAllocatedUnfairLock(initialState: MitMBox())
+    private let directDialerLock = OSAllocatedUnfairLock(initialState: DirectDialerBox())
     private let fallbackStreamPath = PathEstimator()
 
     public init(fakeTCPDialer: FakeTCPDialer? = nil) {
@@ -186,6 +197,39 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     public func setFakeTCPDialer(_ dialer: FakeTCPDialer?) {
         fakeTCPDialerLock.withLock { $0.dialer = dialer }
+    }
+
+    public func setDirectDialer(_ dialer: DirectTCPDialer?, enforceCustomRules: Bool) {
+        directDialerLock.withLock {
+            $0.dialer = dialer
+            $0.enforceCustomRules = enforceCustomRules
+        }
+    }
+
+    public func setMitMConfig(_ config: MitMConfig?) {
+        guard let config, config.isActive else {
+            mitmLock.withLock { $0.engine = nil }
+            return
+        }
+        do {
+            let eng = try MitMEngine(config: config) { [weak self] msg in
+                self?.logger.log(msg)
+            }
+            mitmLock.withLock { $0.engine = eng }
+            if eng.mitmReady, let ca = eng.ca {
+                do {
+                    _ = try ca.identity(forHost: "mitm-selfcheck.local")
+                    logger.log("mitm ready (tls=true, cert=ok, rewrites=\(!eng.rewriter.isEmpty))")
+                } catch {
+                    logger.log("mitm ready (tls=true, cert=FAIL: \(error.localizedDescription), rewrites=\(!eng.rewriter.isEmpty))")
+                }
+            } else {
+                logger.log("mitm ready (tls=false, rewrites=\(!eng.rewriter.isEmpty))")
+            }
+        } catch {
+            mitmLock.withLock { $0.engine = nil }
+            logger.log("mitm init failed: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Public Lifecycle API
@@ -620,12 +664,27 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         // In UDP+Streams mode, intercept new & active TCP flows into `LocalTCPBridge` -> `TsubasaStream` (BBR + Tail-FEC),
         // while UDP/DNS/ICMP (and any pre-existing non-bridge TCP flows) continue over the 4-path GF(256) FEC tunnel.
-        let forward: [Data]
+        var forward: [Data]
         if let bridge {
             forward = bridge.interceptOutbound(packets, allowNewStreams: streamsAvail)
             if forward.isEmpty { return }
         } else {
             forward = packets
+        }
+
+        // When HTTPS MitM is active, block outbound IPv4 UDP:443 (QUIC / HTTP/3) so browsers
+        // fall back cleanly to TCP:443 where MitM and URL rewrite rules execute.
+        if mitmLock.withLock({ $0.engine?.mitmReady == true }) {
+            forward = forward.filter { pkt in
+                guard pkt.count >= 28 else { return true }
+                let b0 = pkt[pkt.startIndex]
+                guard (b0 >> 4) == 4, pkt[pkt.startIndex + 9] == 17 else { return true }
+                let ihl = Int(b0 & 0x0F) * 4
+                guard pkt.count >= ihl + 8 else { return true }
+                let dstPort = (UInt16(pkt[pkt.startIndex + ihl + 2]) << 8) | UInt16(pkt[pkt.startIndex + ihl + 3])
+                return dstPort != 443
+            }
+            if forward.isEmpty { return }
         }
 
         let now: ContinuousClock.Instant = .now
@@ -740,11 +799,24 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    private static func finite(_ v: Double) -> Double {
+        v.isFinite ? v : 0.0
+    }
+
+    static func singleHostCIDR(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let host = trimmed.split(separator: "/", omittingEmptySubsequences: false).first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        guard !host.isEmpty else { return "" }
+        return host.contains(":") ? "\(host)/128" : "\(host)/32"
+    }
+
     // MARK: - Split Telemetry & Logs Snapshots
 
     public func telemetrySnapshot() -> TelemetrySnapshot {
         let logMeta = logger.meta()
-        let headroom = currentProcessMemoryHeadroomMB()
+        let headroom = Self.finite(currentProcessMemoryHeadroomMB())
 
         let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?, Double) in
             let up = st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0
@@ -788,10 +860,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         let streamLossPct = (sStats?.lossRate ?? -1) >= 0 ? (sStats!.lossRate * 100.0) : 0.0
         let lossPct = linkLossPct > 0 ? linkLossPct : streamLossPct
         let stats = TunnelStatsSnapshot(
-            rttMs: rttMs,
-            minRttMs: minRttMs,
-            btlBwMbps: btlBwMbps,
-            lossPct: lossPct,
+            rttMs: Self.finite(rttMs),
+            minRttMs: Self.finite(minRttMs),
+            btlBwMbps: Self.finite(btlBwMbps),
+            lossPct: Self.finite(lossPct),
             maxWire: link.currentParams().maxWire,
             delivered: del,
             recovered: rec &+ (sStats?.tailRebuilt ?? 0),
@@ -818,6 +890,22 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     public func logsSnapshot() -> LogsSnapshot {
         logger.snapshot()
+    }
+
+    public func logExternal(_ message: String) {
+        logger.log(message)
+    }
+
+    public func flowsSnapshot() -> FlowsSnapshot {
+        FlowTracker.shared.snapshot()
+    }
+
+    public func namesSnapshot() -> NamesSnapshot {
+        CustomRuleEngine.shared.snapshot()
+    }
+
+    public func tryDomain(_ domain: String) -> NameTryResult {
+        CustomRuleEngine.shared.evaluate(domain: domain)
     }
 
     // MARK: - Connection Establishment (UDP, Fake-TCP & Stream)
@@ -940,13 +1028,20 @@ public final class TsubasaEngine: @unchecked Sendable {
                 if let existingBridge = st.tcpBridge {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
+                    let directCfg = directDialerLock.withLock { $0 }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
                         remoteDNSIP: remoteDNSIP,
+                        mitmEngine: mitmLock.withLock { $0.engine },
                         openStream: { [weak self] addr in
                             guard let self else { throw StreamError.closed }
                             return try self.openStream(addr: addr)
+                        },
+                        openDirect: directCfg.dialer,
+                        enforceCustomRules: directCfg.enforceCustomRules,
+                        logger: { [weak self] msg in
+                            self?.logger.log(msg)
                         },
                         deliverToTUN: { [weak self] pkts in
                             self?.deliverFromBridge(pkts)
@@ -971,8 +1066,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             link.inheritRate(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
         }
-        if !cfg.tunAddr.isEmpty {
-            _ = link.sayAddrs([cfg.tunAddr])
+        let hostCIDR = Self.singleHostCIDR(cfg.tunAddr)
+        if !hostCIDR.isEmpty {
+            _ = link.sayAddrs([hostCIDR])
         }
         oldCalib?.stop()
         streamToClose?.close()
@@ -1128,13 +1224,20 @@ public final class TsubasaEngine: @unchecked Sendable {
                 if let existingBridge = st.tcpBridge {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
+                    let directCfg = directDialerLock.withLock { $0 }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
                         remoteDNSIP: remoteDNSIP,
+                        mitmEngine: mitmLock.withLock { $0.engine },
                         openStream: { [weak self] addr in
                             guard let self else { throw StreamError.closed }
                             return try self.openStream(addr: addr)
+                        },
+                        openDirect: directCfg.dialer,
+                        enforceCustomRules: directCfg.enforceCustomRules,
+                        logger: { [weak self] msg in
+                            self?.logger.log(msg)
                         },
                         deliverToTUN: { [weak self] pkts in
                             self?.deliverFromBridge(pkts)
@@ -1159,8 +1262,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             link.inheritRate(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
         }
-        if !cfg.tunAddr.isEmpty {
-            _ = link.sayAddrs([cfg.tunAddr])
+        let hostCIDR = Self.singleHostCIDR(cfg.tunAddr)
+        if !hostCIDR.isEmpty {
+            _ = link.sayAddrs([hostCIDR])
         }
         oldCalib?.stop()
         streamToClose?.close()
@@ -1359,8 +1463,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         if let prevLink = oldPrevLink {
             _ = link.sayInPlaceOf(prevLink)
         }
-        if !cfg.tunAddr.isEmpty {
-            _ = link.sayAddrs([cfg.tunAddr])
+        let hostCIDR = Self.singleHostCIDR(cfg.tunAddr)
+        if !hostCIDR.isEmpty {
+            _ = link.sayAddrs([hostCIDR])
         }
         link.seedLateness(late: prevLate, answers: prevAnswers)
         oldBridge?.stop()
@@ -2352,6 +2457,45 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private func isStopped() -> Bool {
         stateLock.withLock { !$0.running }
+    }
+
+    /// Performs a real 1-RTT `tsubasa` UDP handshake latency probe (supports IPv4 & IPv6,
+    /// legacy obfuscation, Chrome 158 QUIC mimicry, and port hopping).
+    public static func probeServerRTT(
+        server: String,
+        pskHex: String,
+        obfsEnabled: Bool,
+        obfsPrefix: String,
+        look: String = "",
+        lookName: String = "",
+        portHop: String = "",
+        timeoutSeconds: Double = 2.5
+    ) -> ServerProbeResult {
+        guard let endpoint = ServerEndpoint.parse(server.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return ServerProbeResult(ok: false, rttMs: 0, message: "地址无效")
+        }
+        guard let psk = ConfigParsers.decodeHex(pskHex), psk.count == TsubasaCrypto.pskSize else {
+            return ServerProbeResult(ok: false, rttMs: 0, message: "密钥无效")
+        }
+        let hopRange = (try? ConfigParsers.parsePortRange(portHop)) ?? nil
+        let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shaper: (any WireShaper)?
+        if lookLower == "quic" {
+            shaper = nil
+        } else if obfsEnabled {
+            shaper = Obfuscator(psk: psk, mode: ObfsMode(fromWireName: obfsPrefix))
+        } else {
+            shaper = nil
+        }
+        return UDPMultiPath.probeHandshakeRTT(
+            endpoint: endpoint,
+            psk: psk,
+            shaper: shaper,
+            look: lookLower,
+            lookName: lookName,
+            hopRange: hopRange,
+            timeoutSeconds: timeoutSeconds
+        )
     }
 
     private func normalized(_ raw: TunnelConfig) -> TunnelConfig {

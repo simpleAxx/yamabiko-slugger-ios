@@ -1,9 +1,18 @@
 import Foundation
+import Network
 import NetworkExtension
 import Observation
+import os
 import SwiftUI
 import TsubasaCore
+import UIKit
 import YamabikoShared
+
+struct NodeProbeResult: Equatable, Sendable {
+    let ok: Bool
+    let rttMs: Int
+    let message: String
+}
 
 /// Main App state controller & cached `NETunnelProviderManager` coordinator.
 ///
@@ -21,8 +30,31 @@ final class VPNManager {
     /// telemetry travel via `NETunnelProviderProtocol.providerConfiguration` and
     /// `sendProviderMessage`, requiring no hardcoded App Group container).
     private static let mainBundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
-    private static let tunnelBundleID = "\(mainBundleID).tunnel"
     private static let tunnelDescription = "Yamabiko"
+
+    /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
+    /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
+    static func resolveProviderBundleIdentifier() -> String {
+        if let pluginsURL = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(at: pluginsURL, includingPropertiesForKeys: nil) {
+            for url in items where url.pathExtension == "appex" {
+                let plistURL = url.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: plistURL),
+                      let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let ext = dict["NSExtension"] as? [String: Any],
+                      let point = ext["NSExtensionPointIdentifier"] as? String,
+                      point == "com.apple.networkextension.packet-tunnel",
+                      let id = dict["CFBundleIdentifier"] as? String,
+                      !id.isEmpty else {
+                    continue
+                }
+                return id
+            }
+        }
+        return "\(mainBundleID).tunnel"
+    }
+
+    private static var tunnelBundleID: String { resolveProviderBundleIdentifier() }
 
     // Persisted configuration
     var config: AppConfig = AppConfig()
@@ -51,6 +83,19 @@ final class VPNManager {
     var ruleCount: Int = SplitRules.shared.cidrCount
     var isUpdatingRules: Bool = false
 
+    // Subscription, diagnostics, MitM & rule extensions
+    var refreshingSub: Bool = false
+    var probingNodes: Bool = false
+    var uploadingLogs: Bool = false
+    var problem: String?
+    var ipcError: String?
+    var lastDisconnectError: String?
+    var errorLogs: [String] = []
+    var probeResults: [String: NodeProbeResult] = [:]
+    var flows: [FlowRecord] = []
+    var recentNames: [NameDecision] = []
+    var namesStats: NamesSnapshot?
+
     // Internal caches
     @ObservationIgnored private var manager: NETunnelProviderManager?
     @ObservationIgnored private var pskCache: [String: String] = [:]
@@ -63,8 +108,17 @@ final class VPNManager {
     @ObservationIgnored private var lastSampleDate: Date?
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private var expectingTunnelStart: Bool = false
+    @ObservationIgnored private var userInitiatedDisconnect: Bool = false
+    @ObservationIgnored private var lastRecordedIPCError: String?
+    @ObservationIgnored private var currentIPCToken: String = ""
+    @ObservationIgnored private var ipcChannel: String = "none"
+    @ObservationIgnored private var ipcTransportNote: String = ""
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
+    @ObservationIgnored private let listCacheURL: URL
+    @ObservationIgnored private var cachedListRules: [String: [RulePackRule]] = [:]
+    @ObservationIgnored private let localCertServer = LocalCertServer()
+    @ObservationIgnored private var lastSubCheckAt: Date?
 
     private struct CachedRulePack: Codable {
         let version: String
@@ -79,13 +133,15 @@ final class VPNManager {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configURL = dir.appendingPathComponent("config.json")
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
+        self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
 
         loadConfigWithMigration()
         loadCachedRules()
-        observeVPNStatus()
+        loadCachedListRules()
         Task {
             await loadOrRefreshManager()
             await autoRefreshRulesIfNeeded()
+            await autoRefreshSubscriptionIfNeeded()
         }
     }
 
@@ -126,6 +182,7 @@ final class VPNManager {
         if isSceneActive {
             syncStatusFromCachedManager()
             startTelemetryLoopIfNeeded()
+            Task { await autoRefreshSubscriptionIfNeeded() }
         } else {
             telemetryTask?.cancel()
             telemetryTask = nil
@@ -173,15 +230,7 @@ final class VPNManager {
         }
 
         // Derive 64 MiB Argon2id PSK safely off the MainActor (never inside 50 MiB extension!)
-        let pskHex: String
-        if let cached = pskCache[password] {
-            pskHex = cached
-        } else {
-            pskHex = await Task.detached(priority: .userInitiated) {
-                Argon2id.derivePSKHex(password: password)
-            }.value
-            pskCache[password] = pskHex
-        }
+        let pskHex = await derivePSKHexCached(password: password)
 
         let tunnelCfg = node.toTunnelConfig(
             pskHex: pskHex,
@@ -209,29 +258,69 @@ final class VPNManager {
                 }
             }
 
-            let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.tunnelBundleID
-            proto.serverAddress = ServerEndpoint.parse(server)?.host ?? server
-            proto.providerConfiguration = [
+            let proto = NETunnelProviderProtocol()
+            let extID = Self.resolveProviderBundleIdentifier()
+            let ipcToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            currentIPCToken = ipcToken
+            proto.providerBundleIdentifier = extID
+            proto.serverAddress = "Yamabiko"
+            var provCfg: [String: Any] = [
                 "config": payloadJSON,
-                "rules_b64": SplitRules.shared.currentPackedBase64,
                 "rules_ver": SplitRules.shared.ruleVersion,
+                "ipc_token": ipcToken,
             ]
+            // Exclude all configured node IPs (IPv4 /32 & IPv6 /128) so direct latency probing
+            // works for every node even while the tunnel is active.
+            var peerHosts: [String] = []
+            var seenHosts = Set<String>()
+            for n in config.nodes {
+                guard let ep = ServerEndpoint.parse(n.server) else { continue }
+                let h = ep.host
+                if !h.isEmpty, seenHosts.insert(h).inserted {
+                    peerHosts.append(h)
+                    if peerHosts.count >= 64 { break }
+                }
+            }
+            if !peerHosts.isEmpty {
+                provCfg["peer_hosts"] = peerHosts
+            }
+            if SplitRules.shared.currentPackedBase64 != SplitRuleData.packedCIDRsBase64 {
+                provCfg["rules_b64"] = SplitRules.shared.currentPackedBase64
+            }
+            if let customJSON = buildCustomRulesJSON() {
+                provCfg["custom_rules"] = customJSON
+            }
+            let mitmCore = config.mitm.toCoreConfig()
+            if mitmCore.isActive, let mitmData = try? JSONEncoder().encode(mitmCore),
+               let mitmJSON = String(data: mitmData, encoding: .utf8) {
+                provCfg["mitm_config"] = mitmJSON
+            }
+            proto.providerConfiguration = provCfg
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = Self.tunnelDescription
             mgr.isEnabled = true
 
             try await mgr.saveToPreferences()
             try await mgr.loadFromPreferences()
+            self.manager = mgr
+            observeVPNStatus(for: mgr)
 
             resetMetricsBuffers()
+            problem = nil
+            ipcError = nil
+            lastRecordedIPCError = nil
+            ipcChannel = "none"
+            ipcTransportNote = ""
+            lastDisconnectError = nil
+            userInitiatedDisconnect = false
             expectingTunnelStart = true
             try mgr.connection.startVPNTunnel()
             syncStatusFromCachedManager()
-            startTelemetryLoopIfNeeded()
         } catch {
             expectingTunnelStart = false
-            showToast(Self.formatConnectionError(error.localizedDescription))
+            let msg = Self.formatConnectionError(error.localizedDescription)
+            recordError(msg)
+            showToast(msg)
         }
     }
 
@@ -240,7 +329,10 @@ final class VPNManager {
         isBusy = true
         defer { isBusy = false }
 
+        userInitiatedDisconnect = true
         expectingTunnelStart = false
+        ipcError = nil
+        lastRecordedIPCError = nil
         manager?.connection.stopVPNTunnel()
         syncStatusFromCachedManager()
         resetMetricsBuffers()
@@ -391,6 +483,579 @@ final class VPNManager {
         showToast("已删除「\(node.name)」")
     }
 
+    func reconnect() async {
+        guard let node = activeNode else { return }
+        await connect(node: node)
+    }
+
+    func saveConfigPublic() {
+        saveConfig()
+    }
+
+    func recordError(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        errorLogs.append("[\(ts)] \(trimmed)")
+        if errorLogs.count > 250 {
+            errorLogs.removeFirst(errorLogs.count - 250)
+        }
+        problem = trimmed
+    }
+
+    // MARK: - Subscription Sync (Panel Protocol + Layer 1 Device Binding + Layer 2 Rotation)
+
+    private func autoRefreshSubscriptionIfNeeded() async {
+        let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !urlStr.isEmpty else { return }
+        let interval = Double(max(1, min(168, config.checkIntervalHours))) * 3600.0
+        if let last = lastSubCheckAt, Date().timeIntervalSince(last) < interval {
+            return
+        }
+        await refreshSubscription(silent: true)
+    }
+
+    func refreshSubscription(silent: Bool = false) async {
+        let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: urlStr), url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else {
+            if !silent { problem = "订阅地址无效，请输入正确的 https://.../nodes.txt" }
+            return
+        }
+        guard !refreshingSub else { return }
+        refreshingSub = true
+        defer { refreshingSub = false }
+
+        do {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+            req.setValue("yamabiko-ios/\(appVer)", forHTTPHeaderField: "User-Agent")
+            req.setValue("310.34", forHTTPHeaderField: "X-Yamabiko-Version")
+            req.setValue("310", forHTTPHeaderField: "X-Yamabiko-Gen")
+            req.setValue("2.3-ios", forHTTPHeaderField: "X-Manager-Version")
+            req.setValue(DeviceIdentity.hostName, forHTTPHeaderField: "X-Client-Host")
+            req.setValue(DeviceIdentity.deviceID, forHTTPHeaderField: "X-Device-Id")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw NSError(domain: "YamabikoSub", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效响应"])
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw NSError(domain: "YamabikoSub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "订阅请求失败 (HTTP \(http.statusCode))"])
+            }
+            let body = String(decoding: data, as: UTF8.self)
+            let statusHeader = http.value(forHTTPHeaderField: "X-Tsubasa-Status") ?? ""
+            let parsed = SubscriptionParser.parse(body: body, statusHeader: statusHeader)
+            lastSubCheckAt = Date()
+
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            config.lastSubscriptionUpdate = fmt.string(from: Date())
+            config.checkIntervalHours = parsed.checkIntervalHours
+
+            if parsed.isDenied {
+                let reason = parsed.message.isEmpty ? "订阅已被面板拒绝 (\(parsed.status))" : parsed.message
+                config.nodes.removeAll { $0.source == .subscription }
+                if config.activeNode == nil { config.activeID = config.nodes.first?.id ?? "" }
+                saveConfig()
+                if isConnectedOrConnecting {
+                    await disconnect()
+                }
+                recordError(reason)
+                showToast(reason)
+                return
+            }
+
+            if !parsed.tunAddr.isEmpty {
+                config.deviceTunAddr = parsed.tunAddr
+            }
+
+            guard !parsed.nodes.isEmpty else {
+                throw NSError(domain: "YamabikoSub", code: 2, userInfo: [NSLocalizedDescriptionKey: "订阅未返回有效节点"])
+            }
+
+            let prevActive = activeNode
+            let manualNodes = config.nodes.filter { $0.source == .manual }
+            config.nodes = parsed.nodes + manualNodes
+
+            // Keep previously active node if still present; otherwise pick first (panel preferred_node).
+            var needReconnect = false
+            if let prev = prevActive, prev.source == .subscription {
+                if let match = parsed.nodes.first(where: { $0.name == prev.name }) ?? parsed.nodes.first(where: { $0.server == prev.server }) {
+                    config.activeID = match.id
+                    if match.password != prev.password || match.server != prev.server || match.portHop != prev.portHop {
+                        needReconnect = isConnectedOrConnecting
+                    }
+                } else if let first = parsed.nodes.first {
+                    config.activeID = first.id
+                    needReconnect = isConnectedOrConnecting
+                }
+            } else if prevActive == nil, let first = parsed.nodes.first {
+                config.activeID = first.id
+            }
+
+            saveConfig()
+            problem = nil
+            if !silent {
+                showToast("已更新 \(parsed.nodes.count) 个订阅节点")
+            }
+            if needReconnect, let nextNode = activeNode {
+                showToast("检测到密码或端口更新，正在无缝重连…")
+                await connect(node: nextNode)
+            }
+        } catch {
+            if !silent {
+                recordError("更新订阅失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func importLinks(from text: String) {
+        var added = 0
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.lowercased().hasPrefix("tsubasa://") else { continue }
+            if var node = try? NodeConfig.parseImport(line) {
+                node.source = .manual
+                config.nodes.append(node)
+                if config.activeID.isEmpty { config.activeID = node.id }
+                added += 1
+            }
+        }
+        if added > 0 {
+            saveConfig()
+            showToast("已导入 \(added) 个节点")
+        } else {
+            problem = "剪贴板未解析出有效的 tsubasa:// 节点"
+        }
+    }
+
+    // MARK: - Node Latency Probing
+
+    private func derivePSKHexCached(password: String) async -> String {
+        if let cached = pskCache[password] {
+            return cached
+        }
+        let derived = await Task.detached(priority: .userInitiated) {
+            Argon2id.derivePSKHex(password: password)
+        }.value
+        pskCache[password] = derived
+        return derived
+    }
+
+    func probeSingleNode(_ node: NodeConfig) async {
+        guard ServerEndpoint.parse(node.server) != nil else {
+            probeResults[node.id] = NodeProbeResult(ok: false, rttMs: 0, message: "地址无效")
+            return
+        }
+        let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = node.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let pskHex = (mode == "tcp" || mode == "tls" || password.isEmpty)
+            ? ""
+            : await derivePSKHexCached(password: password)
+        let res = await Self.probeNode(node, pskHex: pskHex)
+        probeResults[node.id] = res
+    }
+
+    func probeAllNodes() async {
+        guard !probingNodes else { return }
+        probingNodes = true
+        defer { probingNodes = false }
+        let nodes = config.nodes
+
+        // Warm Argon2id PSK cache sequentially per unique password to avoid memory spikes.
+        var derivedByPassword: [String: String] = [:]
+        var uniquePasswords = Set<String>()
+        for n in nodes {
+            let mode = n.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if mode == "tcp" || mode == "tls" { continue }
+            let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pw.isEmpty, uniquePasswords.insert(pw).inserted else { continue }
+            derivedByPassword[pw] = await derivePSKHexCached(password: pw)
+        }
+
+        await withTaskGroup(of: (String, NodeProbeResult).self) { group in
+            for n in nodes {
+                let nid = n.id
+                let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pskHex = derivedByPassword[pw] ?? ""
+                group.addTask {
+                    let res = await Self.probeNode(n, pskHex: pskHex)
+                    return (nid, res)
+                }
+            }
+            for await (nid, res) in group {
+                probeResults[nid] = res
+            }
+        }
+        showToast("已完成 \(nodes.count) 个节点真实握手测速")
+    }
+
+    private static func probeNode(_ node: NodeConfig, pskHex: String) async -> NodeProbeResult {
+        guard let ep = ServerEndpoint.parse(node.server) else {
+            return NodeProbeResult(ok: false, rttMs: 0, message: "地址无效")
+        }
+        let mode = node.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "tcp" || mode == "tls" {
+            return await probeTCPEndpoint(host: ep.host, port: ep.port)
+        }
+        guard !pskHex.isEmpty else {
+            return NodeProbeResult(ok: false, rttMs: 0, message: "缺少密钥")
+        }
+        let server = node.server
+        let obfsEnabled = node.obfsEnabled
+        let obfsPrefix = node.obfsPrefix
+        let look = node.look
+        let lookName = node.lookName
+        let portHop = node.portHop
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let r = TsubasaEngine.probeServerRTT(
+                    server: server,
+                    pskHex: pskHex,
+                    obfsEnabled: obfsEnabled,
+                    obfsPrefix: obfsPrefix,
+                    look: look,
+                    lookName: lookName,
+                    portHop: portHop,
+                    timeoutSeconds: 2.5
+                )
+                continuation.resume(returning: NodeProbeResult(ok: r.ok, rttMs: r.rttMs, message: r.message))
+            }
+        }
+    }
+
+    private static func probeTCPEndpoint(host: String, port: UInt16) async -> NodeProbeResult {
+        await withCheckedContinuation { continuation in
+            let start = ContinuousClock.now
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                continuation.resume(returning: NodeProbeResult(ok: false, rttMs: 0, message: "端口无效"))
+                return
+            }
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+            let q = DispatchQueue(label: "yamabiko.probe.tcp")
+            var finished = false
+            let finish: (NodeProbeResult) -> Void = { r in
+                guard !finished else { return }
+                finished = true
+                conn.cancel()
+                continuation.resume(returning: r)
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let dur = start.duration(to: .now)
+                    let ms = max(1, Int((Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15).rounded()))
+                    finish(NodeProbeResult(ok: true, rttMs: ms, message: "可达"))
+                case .failed(let err):
+                    finish(NodeProbeResult(ok: false, rttMs: 0, message: err.localizedDescription))
+                default:
+                    break
+                }
+            }
+            q.asyncAfter(deadline: .now() + 2.5) {
+                finish(NodeProbeResult(ok: false, rttMs: 0, message: "超时"))
+            }
+            conn.start(queue: q)
+        }
+    }
+
+    // MARK: - Custom Rule Pack & Remote Lists
+
+    func applyRulePack(_ pack: RulePack, replaceRules: Bool = true) {
+        if let cidrs = pack.directCIDRs, !cidrs.isEmpty {
+            config.directCIDRs = cidrs
+        }
+        if let incoming = pack.rules {
+            let mapped = incoming.compactMap { item -> RoutingRule? in
+                guard let kind = RuleKind(rawValue: item.kind.lowercased()) else { return nil }
+                return RoutingRule(enabled: item.enabled ?? true, kind: kind, value: item.value, action: item.action.lowercased())
+            }
+            if replaceRules {
+                config.customRules = mapped
+            } else {
+                config.customRules.append(contentsOf: mapped)
+            }
+        }
+        if let hosts = pack.mitmHostnames, !hosts.isEmpty {
+            for h in hosts where !config.mitm.hostnames.contains(h) {
+                config.mitm.hostnames.append(h)
+            }
+        }
+        if let rws = pack.rewrites, !rws.isEmpty {
+            config.mitm.rewrites.append(contentsOf: rws)
+        }
+        saveConfig()
+        showToast("已导入「\(pack.name ?? "规则集")」（\(config.customRules.count) 条规则）")
+
+        Task {
+            await refreshCustomRuleLists(silent: true)
+            if isConnectedOrConnecting, let node = activeNode {
+                await connect(node: node)
+            }
+        }
+    }
+
+    func importRulePackFromURL(_ rawURL: String) async {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else {
+            problem = "规则 URL 无效"
+            return
+        }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let text = String(decoding: data, as: UTF8.self)
+            guard let pack = RulePresetImporter.parse(text: text) else {
+                problem = "未能识别该 URL 内容为 JSON 规则集或 Clash YAML"
+                return
+            }
+            applyRulePack(pack, replaceRules: true)
+        } catch {
+            recordError("导入规则失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func loadCachedListRules() {
+        guard let data = try? Data(contentsOf: listCacheURL),
+              let map = try? JSONDecoder().decode([String: [RulePackRule]].self, from: data) else {
+            return
+        }
+        cachedListRules = map
+    }
+
+    func refreshCustomRuleLists(silent: Bool = false) async {
+        let listRules = config.customRules.filter { $0.enabled && $0.kind == .list }
+        guard !listRules.isEmpty else { return }
+        var nextCache = cachedListRules
+        var loaded = 0
+        for r in listRules {
+            guard let url = URL(string: r.value.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+            if let (data, resp) = try? await URLSession.shared.data(from: url),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let text = String(decoding: data, as: UTF8.self)
+                let parsed = RulePresetImporter.parseRemoteRuleList(text, action: r.action)
+                if !parsed.isEmpty {
+                    nextCache[r.value] = Array(parsed.prefix(4000))
+                    loaded += 1
+                }
+            }
+        }
+        cachedListRules = nextCache
+        if let raw = try? JSONEncoder().encode(nextCache) {
+            try? raw.write(to: listCacheURL, options: [.atomic])
+        }
+        if !silent {
+            if loaded > 0 && isConnectedOrConnecting {
+                showToast("已刷新 \(loaded)/\(listRules.count) 个远程规则列表，正在重连应用…")
+                await reconnect()
+            } else {
+                showToast("已刷新 \(loaded)/\(listRules.count) 个远程规则列表")
+            }
+        }
+    }
+
+    private func buildCustomRulesJSON() -> String? {
+        var entries: [CustomRuleEntry] = []
+        for r in config.customRules where r.enabled {
+            if r.kind == .list {
+                if let cached = cachedListRules[r.value] {
+                    for c in cached {
+                        entries.append(CustomRuleEntry(kind: c.kind, value: c.value, action: r.action))
+                    }
+                }
+            } else {
+                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action))
+            }
+        }
+        let payload = CustomRulePayload(
+            rules: entries,
+            directCIDRs: config.directCIDRs,
+            domesticDNS: [],
+            remoteDNS: [],
+            suppressHTTPS: true
+        )
+        guard let data = try? JSONEncoder().encode(payload) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    // MARK: - MitM Root CA & Safari One-Tap Install
+
+    func generateMitMCA() async {
+        do {
+            let generated = try await Task.detached(priority: .userInitiated) {
+                try MitMCertAuthority.generateRootCA()
+            }.value
+            config.mitm.caCertPEM = generated.certPEM
+            config.mitm.caKeyPEM = generated.keyPEM
+            config.mitm.caFingerprint = generated.fingerprintSHA256
+            saveConfig()
+            showToast("已生成新的 MitM 根证书")
+        } catch {
+            recordError("生成根证书失败：\(error.localizedDescription)")
+        }
+    }
+
+    func installMitMCAInSafari() async {
+        if !config.mitm.hasCA {
+            await generateMitMCA()
+        }
+        guard config.mitm.hasCA else { return }
+        let xml = MitMCertAuthority.buildMobileConfigXML(certPEM: config.mitm.caCertPEM)
+        do {
+            let url = try await localCertServer.start(mobileConfigXML: xml)
+            await UIApplication.shared.open(url)
+            showToast("请在 Safari 弹窗点击「允许」下载描述文件")
+        } catch {
+            recordError("启动证书安装服务失败：\(error.localizedDescription)")
+        }
+    }
+
+    func buildMitMMobileConfigURL() -> URL? {
+        guard config.mitm.hasCA else { return nil }
+        let xml = MitMCertAuthority.buildMobileConfigXML(certPEM: config.mitm.caCertPEM)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Yamabiko-MitM-CA.mobileconfig")
+        try? Data(xml.utf8).write(to: url, options: [.atomic])
+        return url
+    }
+
+    func buildMitMCertPEMURL() -> URL? {
+        guard config.mitm.hasCA else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Yamabiko-MitM-CA.pem")
+        try? Data(config.mitm.caCertPEM.utf8).write(to: url, options: [.atomic])
+        return url
+    }
+
+    // MARK: - Flows, Domain Decisions & Diagnostics
+
+    func refreshFlows() async {
+        guard vpnStatus == .connected else { return }
+        let res = await queryTunnelIPC(cmd: "flows")
+        guard let data = res.data else {
+            if let err = res.error { recordIPCErrorOnce(err) }
+            return
+        }
+        if let snap = try? JSONDecoder().decode(FlowsSnapshot.self, from: data) {
+            flows = snap.flows
+        }
+    }
+
+    func refreshNames() async {
+        guard vpnStatus == .connected else { return }
+        let res = await queryTunnelIPC(cmd: "names")
+        guard let data = res.data else {
+            if let err = res.error { recordIPCErrorOnce(err) }
+            return
+        }
+        if let snap = try? JSONDecoder().decode(NamesSnapshot.self, from: data) {
+            namesStats = snap
+            recentNames = snap.recent
+        }
+    }
+
+    func tryName(_ domain: String) async -> NameTryResult {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            return NameTryResult(name: "", verdict: "invalid", matchedBy: "请输入域名")
+        }
+        if vpnStatus == .connected {
+            let res = await queryTunnelIPC(cmd: "try:\(clean)")
+            if let data = res.data, let decoded = try? JSONDecoder().decode(NameTryResult.self, from: data) {
+                return decoded
+            }
+        }
+        // Offline local rule evaluation fallback
+        let engine = CustomRuleEngine()
+        let entries = config.customRules.filter { $0.enabled && $0.kind != .list }.map {
+            CustomRuleEntry(kind: $0.kind.rawValue, value: $0.value, action: $0.action)
+        }
+        engine.apply(payload: CustomRulePayload(rules: entries, directCIDRs: config.directCIDRs))
+        return engine.evaluate(domain: clean)
+    }
+
+    func buildDiagnosticReportText() -> String {
+        var lines: [String] = []
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+        lines.append("Yamabiko iOS Diagnostic Report")
+        lines.append("Time: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("Version: \(ver) (Swift TsubasaCore)")
+        lines.append("AppBundleID: \(Self.mainBundleID)")
+        lines.append("ResolvedExtBundleID: \(Self.resolveProviderBundleIdentifier())")
+        let configuredExt = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "-"
+        lines.append("ConfiguredProviderBundleID: \(configuredExt)")
+        lines.append("DeviceID: \(DeviceIdentity.deviceID)")
+        lines.append("Status: \(statusLabel) (VPNStatusRaw=\(vpnStatus.rawValue))")
+        lines.append("IPCChannel: \(ipcChannel)")
+        if !ipcTransportNote.isEmpty {
+            lines.append("IPCNote: \(ipcTransportNote)")
+        }
+        if let ipcErr = ipcError, !ipcErr.isEmpty {
+            lines.append("IPCError: \(ipcErr)")
+        }
+        lines.append("RoutingPolicy: \(config.routingPolicy.rawValue)")
+        lines.append("ActiveNode: \(activeNode?.name ?? "-") (\(activeNode?.server ?? "-"))")
+        lines.append("MitM: enabled=\(config.mitm.enabled) hosts=\(config.mitm.hostnames.count) rewrites=\(config.mitm.rewrites.count)")
+        lines.append("CustomRules: \(config.customRules.count)")
+        if let last = lastDisconnectError {
+            lines.append("LastDisconnectError: \(last)")
+        }
+        lines.append("\n--- Error Logs ---")
+        lines.append(contentsOf: errorLogs.suffix(120))
+        lines.append("\n--- Core Logs ---")
+        lines.append(contentsOf: logs.suffix(120))
+        return sanitizeText(lines.joined(separator: "\n"))
+    }
+
+    func buildDiagnosticReportURL() -> URL? {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("yamabiko-diagnostics.txt")
+        try? Data(buildDiagnosticReportText().utf8).write(to: url, options: [.atomic])
+        return url
+    }
+
+    func uploadErrorLogs() async {
+        let urlStr = config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: urlStr) else {
+            problem = "请先在设置中填写有效的日志上传 URL"
+            return
+        }
+        uploadingLogs = true
+        defer { uploadingLogs = false }
+        do {
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !auth.isEmpty {
+                req.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            let payload: [String: Any] = [
+                "device_id": DeviceIdentity.deviceID,
+                "host": DeviceIdentity.hostName,
+                "report": buildDiagnosticReportText(),
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) {
+                showToast("诊断日志已上传 (HTTP \(code))")
+            } else {
+                problem = "日志上传失败 (HTTP \(code))"
+            }
+        } catch {
+            problem = "日志上传失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func sanitizeText(_ text: String) -> String {
+        var out = text
+        for n in config.nodes where n.password.count >= 4 {
+            out = out.replacingOccurrences(of: n.password, with: "<redacted>")
+        }
+        if !config.mitm.caKeyPEM.isEmpty {
+            out = out.replacingOccurrences(of: config.mitm.caKeyPEM, with: "<redacted-key>")
+        }
+        return out
+    }
+
     func setShinkansenLine(_ id: Int) {
         config.look.line = id
         saveConfig()
@@ -415,36 +1080,62 @@ final class VPNManager {
     // MARK: - Split IPC (Status vs On-Demand Logs)
 
     func refreshLogs() async {
-        guard let session = manager?.connection as? NETunnelProviderSession,
-              vpnStatus != .disconnected && vpnStatus != .invalid else {
+        guard vpnStatus == .connected else {
             return
         }
         isLoadingLogs = true
         defer { isLoadingLogs = false }
 
-        if let data = await sendProviderMessage(session: session, payload: Data("logs".utf8)),
-           let snap = try? JSONDecoder().decode(LogsSnapshot.self, from: data) {
+        let res = await queryTunnelIPC(cmd: "logs")
+        guard let data = res.data else {
+            recordIPCErrorOnce(res.error ?? "扩展未返回日志（扩展ID: \(Self.resolveProviderBundleIdentifier())）")
+            return
+        }
+        do {
+            let snap = try JSONDecoder().decode(LogsSnapshot.self, from: data)
             logs = snap.logs
             logSeq = snap.logSeq
             logCap = snap.logCap
+            ipcError = nil
+            lastRecordedIPCError = nil
+        } catch {
+            recordIPCErrorOnce("解析日志失败：\(error.localizedDescription)")
         }
     }
 
     private func pollTelemetryOnce() async {
-        guard isSceneActive,
-              let session = manager?.connection as? NETunnelProviderSession,
-              vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting else {
+        guard isSceneActive, vpnStatus == .connected else {
             return
         }
-        guard let data = await sendProviderMessage(session: session, payload: Data("status".utf8)),
-              let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) else {
+        let res = await queryTunnelIPC(cmd: "status")
+        guard let data = res.data else {
+            recordIPCErrorOnce(res.error ?? "扩展未返回遥测状态（扩展ID: \(Self.resolveProviderBundleIdentifier())）")
             return
         }
-        telemetry = snap
-        logSeq = snap.logSeq
-        logCap = snap.logCap
-        if snap.running {
-            ingestTelemetrySample(snap)
+        do {
+            let snap = try JSONDecoder().decode(TelemetrySnapshot.self, from: data)
+            telemetry = snap
+            logSeq = snap.logSeq
+            logCap = snap.logCap
+            ipcError = nil
+            lastRecordedIPCError = nil
+            if snap.running {
+                ingestTelemetrySample(snap)
+            }
+        } catch {
+            recordIPCErrorOnce("解析遥测状态失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func recordIPCErrorOnce(_ message: String) {
+        ipcError = message
+        if lastRecordedIPCError != message {
+            lastRecordedIPCError = message
+            let ts = ISO8601DateFormatter().string(from: Date())
+            errorLogs.append("[\(ts)] \(message)")
+            if errorLogs.count > 250 {
+                errorLogs.removeFirst(errorLogs.count - 250)
+            }
         }
     }
 
@@ -502,7 +1193,8 @@ final class VPNManager {
 
     private func startTelemetryLoopIfNeeded() {
         telemetryTask?.cancel()
-        guard isSceneActive && isConnectedOrConnecting else { return }
+        telemetryTask = nil
+        guard isSceneActive && vpnStatus == .connected else { return }
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -514,10 +1206,14 @@ final class VPNManager {
 
     // MARK: - NETunnelProviderManager Helpers
 
-    private func observeVPNStatus() {
+    private func observeVPNStatus(for mgr: NETunnelProviderManager) {
+        if let old = statusObserver {
+            NotificationCenter.default.removeObserver(old)
+            statusObserver = nil
+        }
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
-            object: nil,
+            object: mgr.connection,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -526,16 +1222,19 @@ final class VPNManager {
                 self.syncStatusFromCachedManager()
                 if self.vpnStatus == .connected {
                     self.expectingTunnelStart = false
-                }
-                if self.isConnectedOrConnecting {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard self.vpnStatus == .connected else { return }
                     self.startTelemetryLoopIfNeeded()
+                    Task { await self.refreshLogs() }
                 } else {
                     self.telemetryTask?.cancel()
                     self.telemetryTask = nil
                     if self.vpnStatus == .disconnected {
                         self.resetMetricsBuffers()
-                        if self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .reasserting {
-                            self.expectingTunnelStart = false
+                        let unexpected = (self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting) && !self.userInitiatedDisconnect
+                        self.expectingTunnelStart = false
+                        self.userInitiatedDisconnect = false
+                        if unexpected {
                             await self.surfaceLastDisconnectErrorIfAny()
                         }
                     }
@@ -551,8 +1250,15 @@ final class VPNManager {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
             }) ?? managers.first {
                 self.manager = existing
+                if let tok = (existing.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["ipc_token"] as? String {
+                    self.currentIPCToken = tok
+                }
+                observeVPNStatus(for: existing)
                 syncStatusFromCachedManager()
-                startTelemetryLoopIfNeeded()
+                if vpnStatus == .connected {
+                    startTelemetryLoopIfNeeded()
+                    Task { await refreshLogs() }
+                }
             }
         } catch {
             // No profile installed yet — created on first Connect tap.
@@ -596,7 +1302,10 @@ final class VPNManager {
         guard let err else { return }
         let msg = err.localizedDescription
         guard !msg.isEmpty else { return }
-        showToast(Self.formatConnectionError(msg))
+        let formatted = Self.formatConnectionError(msg)
+        lastDisconnectError = formatted
+        recordError(formatted)
+        showToast(formatted)
     }
 
     private static func formatConnectionError(_ raw: String) -> String {
@@ -611,14 +1320,102 @@ final class VPNManager {
         return "连接失败：\(raw)"
     }
 
-    private func sendProviderMessage(session: NETunnelProviderSession, payload: Data) async -> Data? {
-        await withCheckedContinuation { continuation in
+    private func queryTunnelIPC(cmd: String) async -> (data: Data?, error: String?, via: String) {
+        var xpcErr = "session unavailable"
+        if let session = manager?.connection as? NETunnelProviderSession {
+            let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: 2.5)
+            if let data = xpc.data {
+                ipcChannel = "xpc"
+                ipcTransportNote = ""
+                return (data, nil, "xpc")
+            }
+            xpcErr = xpc.error ?? "nil"
+        }
+
+        if !currentIPCToken.isEmpty {
+            let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken)
+            if let data = lb.data {
+                ipcChannel = "loopback"
+                ipcTransportNote = "XPC failed (\(xpcErr)); using loopback IPC"
+                return (data, nil, "loopback")
+            }
+            ipcChannel = "none"
+            let lbErr = lb.error ?? "unknown"
+            return (nil, "XPC: \(xpcErr) | Loopback: \(lbErr)", "none")
+        }
+
+        ipcChannel = "none"
+        return (nil, "XPC: \(xpcErr) | Loopback: no token", "none")
+    }
+
+    private func fetchLoopbackIPC(cmd: String, token: String) async -> (data: Data?, error: String?) {
+        let url: URL?
+        if cmd == "logs" {
+            url = URL(string: "http://127.0.0.1:19876/logs")
+        } else if cmd == "flows" {
+            url = URL(string: "http://127.0.0.1:19876/flows")
+        } else if cmd == "names" {
+            url = URL(string: "http://127.0.0.1:19876/names")
+        } else if cmd.hasPrefix("try:") {
+            let domain = String(cmd.dropFirst(4))
+            var comps = URLComponents(string: "http://127.0.0.1:19876/try")
+            comps?.queryItems = [URLQueryItem(name: "d", value: domain)]
+            url = comps?.url
+        } else {
+            url = URL(string: "http://127.0.0.1:19876/status")
+        }
+        guard let url else { return (nil, "invalid url") }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 2.0
+        cfg.timeoutIntervalForResource = 2.0
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
+        req.setValue(token, forHTTPHeaderField: "X-IPC-Token")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                return (nil, "HTTP \(code)")
+            }
+            return (data, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    private func sendProviderMessage(session: NETunnelProviderSession, payload: Data, timeoutSeconds: Double = 3.0) async -> (data: Data?, error: String?) {
+        let extID = Self.resolveProviderBundleIdentifier()
+        return await withCheckedContinuation { continuation in
+            let done = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Data?, String?) -> Void = { data, err in
+                let shouldResume = done.withLock { flag -> Bool in
+                    if flag { return false }
+                    flag = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: (data, err))
+                }
+            }
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                finish(nil, "扩展通信超时或无响应（扩展ID: \(extID)）")
+            }
+
             do {
                 try session.sendProviderMessage(payload) { response in
-                    continuation.resume(returning: response)
+                    if let response {
+                        finish(response, nil)
+                    } else {
+                        finish(nil, "扩展返回空响应（扩展ID: \(extID)）")
+                    }
                 }
             } catch {
-                continuation.resume(returning: nil)
+                finish(nil, "扩展通信失败：\(error.localizedDescription)（扩展ID: \(extID)）")
             }
         }
     }
@@ -648,8 +1445,19 @@ final class VPNManager {
                 } else if loaded.activeNode == nil {
                     loaded.activeID = loaded.nodes[0].id
                 }
+                var healed = false
+                for i in loaded.nodes.indices {
+                    if let ep = ServerEndpoint.parse(loaded.nodes[i].server) {
+                        let cleanHost = ep.host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                        let normalized = cleanHost.contains(":") ? "[\(cleanHost)]:\(ep.port)" : "\(cleanHost):\(ep.port)"
+                        if loaded.nodes[i].server != normalized {
+                            loaded.nodes[i].server = normalized
+                            healed = true
+                        }
+                    }
+                }
                 self.config = loaded
-                if url != configURL {
+                if url != configURL || healed {
                     saveConfig()
                 }
                 return

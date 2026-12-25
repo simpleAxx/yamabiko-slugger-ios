@@ -1,0 +1,449 @@
+import SwiftUI
+import TsubasaCore
+import UIKit
+import YamabikoShared
+
+struct RulesView: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showingAddRule = false
+    @State private var editingRule: RoutingRule?
+    @State private var newDirectCIDR = ""
+    @State private var testDomain = ""
+    @State private var testResult: NameTryResult?
+    @State private var testingDomain = false
+    @State private var nameSearch = ""
+    @State private var showingRuleImportSheet = false
+    @State private var ruleImportURL = ""
+
+    private var accent: Color {
+        vpn.currentLine.accentColor(for: colorScheme)
+    }
+
+    private var filteredNames: [NameDecision] {
+        let q = nameSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return vpn.recentNames }
+        return vpn.recentNames.filter {
+            $0.name.lowercased().contains(q) || $0.by.lowercased().contains(q) || $0.verdict.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        @Bindable var vpn = vpn
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("分流策略", selection: Binding(
+                        get: { vpn.config.routingPolicy },
+                        set: { policy in Task { await vpn.setRoutingPolicy(policy) } }
+                    )) {
+                        ForEach(RoutingPolicy.allCases, id: \.self) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(vpn.isBusy)
+
+                    Text(vpn.config.routingPolicy.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("路由模式")
+                }
+
+                Section {
+                    Button {
+                        if let text = UIPasteboard.general.string, !text.isEmpty {
+                            if let pack = RulePresetImporter.parse(text: text) {
+                                vpn.applyRulePack(pack, replaceRules: true)
+                            } else {
+                                vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
+                                vpn.showToast(vpn.problem ?? "")
+                            }
+                        } else {
+                            vpn.showToast("剪贴板为空")
+                        }
+                    } label: {
+                        Label("从剪贴板导入 JSON / Clash 规则", systemImage: "doc.on.clipboard")
+                    }
+
+                    Button {
+                        showingRuleImportSheet = true
+                    } label: {
+                        Label("从 URL 导入规则文件", systemImage: "link")
+                    }
+
+                    Button {
+                        Task { await vpn.refreshCustomRuleLists(silent: false) }
+                    } label: {
+                        Label("刷新远程规则列表", systemImage: "arrow.clockwise")
+                    }
+
+                    NavigationLink {
+                        MitmRewriteView()
+                    } label: {
+                        HStack {
+                            Label("HTTPS 解密与 URL 重写", systemImage: "lock.rotation")
+                            Spacer()
+                            Text(vpn.config.mitm.enabled ? "已启用" : "未启用")
+                                .font(.caption)
+                                .foregroundStyle(vpn.config.mitm.enabled ? Color.green : Color.secondary)
+                        }
+                    }
+                } header: {
+                    Text("快捷导入与高级拦截")
+                } footer: {
+                    Text("规则集已去除所有节点与密钥；导入后若 VPN 已连接会自动重连生效。")
+                }
+
+                if vpn.config.routingPolicy == .rule {
+                    Section {
+                        ForEach($vpn.config.customRules) { $rule in
+                            HStack(spacing: 10) {
+                                Toggle("", isOn: Binding(
+                                    get: { rule.enabled },
+                                    set: { val in
+                                        rule.enabled = val
+                                        vpn.saveConfigPublic()
+                                    }
+                                ))
+                                .labelsHidden()
+                                .fixedSize()
+
+                                Button {
+                                    editingRule = rule
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rule.value)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(rule.enabled ? .primary : .secondary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(rule.kind.shortTitle)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color(uiColor: .tertiarySystemGroupedBackground))
+                                                .clipShape(Capsule())
+                                            Text("→ \(actionLabel(rule.action))")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(actionColor(rule.action))
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    let tid = rule.id
+                                    vpn.config.customRules.removeAll { $0.id == tid }
+                                    vpn.saveConfigPublic()
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+
+                        HStack {
+                            Button {
+                                showingAddRule = true
+                            } label: {
+                                Label("添加规则", systemImage: "plus.circle")
+                            }
+                            Spacer()
+                            Menu("快捷预设") {
+                                Button("常用国内直连") { applyDomesticPreset() }
+                                Button("常见广告拦截关键词") { applyAdBlockPreset() }
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    } header: {
+                        Text("自定义规则 (\(vpn.config.customRules.count))")
+                    }
+
+                    Section {
+                        ForEach(vpn.config.directCIDRs, id: \.self) { cidr in
+                            Text(cidr)
+                                .font(.subheadline.monospacedDigit())
+                                .swipeActions {
+                                    Button(role: .destructive) {
+                                        vpn.config.directCIDRs.removeAll { $0 == cidr }
+                                        vpn.saveConfigPublic()
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                        }
+                        HStack {
+                            TextField("新增直连网段，如 192.168.0.0/16", text: $newDirectCIDR)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .onSubmit { addDirectCIDR() }
+                            Button("添加") { addDirectCIDR() }
+                                .buttonStyle(.borderless)
+                                .disabled(newDirectCIDR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } header: {
+                        Text("直连网段 (direct)")
+                    }
+                }
+
+                Section {
+                    if vpn.isConnectedOrConnecting, let st = vpn.namesStats {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("引擎状态：已加载 \(st.rulesCount) 条生效规则")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                            Text("DNS 请求 \(st.questions) · 直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        TextField("输入域名测试规则匹配（如 google.com）", text: $testDomain)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .onSubmit { runDomainTest() }
+                        Button {
+                            runDomainTest()
+                        } label: {
+                            if testingDomain {
+                                ProgressView()
+                            } else {
+                                Text("测试").fontWeight(.semibold)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(testingDomain || testDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let res = testResult {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(res.name)
+                                    .font(.caption.monospaced().weight(.semibold))
+                                Spacer()
+                                Text(actionLabel(res.verdict))
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(actionColor(res.verdict).opacity(0.16))
+                                    .foregroundStyle(actionColor(res.verdict))
+                                    .clipShape(Capsule())
+                            }
+                            Text(res.matchedBy)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if vpn.isConnectedOrConnecting {
+                        Button {
+                            Task { await vpn.refreshNames() }
+                        } label: {
+                            Label("刷新最近域名决策", systemImage: "arrow.clockwise")
+                        }
+
+                        if !filteredNames.isEmpty {
+                            TextField("筛选域名", text: $nameSearch)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            ForEach(Array(filteredNames.prefix(40))) { item in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name)
+                                            .font(.caption.monospaced())
+                                            .lineLimit(1)
+                                        Text(item.by.isEmpty ? item.addrs.joined(separator: ", ") : item.by)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Menu {
+                                        Button("直连 (direct)") { addQuickRule(domain: item.name, action: "direct") }
+                                        Button("代理 (proxy)") { addQuickRule(domain: item.name, action: "proxy") }
+                                        Button("拦截 (block)") { addQuickRule(domain: item.name, action: "block") }
+                                    } label: {
+                                        Text(actionLabel(item.verdict))
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(actionColor(item.verdict).opacity(0.15))
+                                            .foregroundStyle(actionColor(item.verdict))
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("域名分流诊断")
+                }
+            }
+            .navigationTitle("规则")
+            .toolbar {
+                if vpn.isConnectedOrConnecting {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("应用并重连") {
+                            Task { await vpn.reconnect() }
+                        }
+                        .font(.subheadline)
+                    }
+                }
+            }
+            .sheet(isPresented: $showingAddRule) {
+                RuleEditorSheet(existing: nil) { rule in
+                    vpn.config.customRules.append(rule)
+                    vpn.saveConfigPublic()
+                }
+            }
+            .sheet(item: $editingRule) { rule in
+                RuleEditorSheet(existing: rule) { updated in
+                    if let idx = vpn.config.customRules.firstIndex(where: { $0.id == updated.id }) {
+                        vpn.config.customRules[idx] = updated
+                        vpn.saveConfigPublic()
+                    }
+                }
+            }
+            .alert("从 URL 导入规则集", isPresented: $showingRuleImportSheet) {
+                TextField("https://example.com/rules.json", text: $ruleImportURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("取消", role: .cancel) {}
+                Button("导入") {
+                    let target = ruleImportURL
+                    Task { await vpn.importRulePackFromURL(target) }
+                }
+            } message: {
+                Text("支持 Yamabiko JSON 规则文件或 Clash YAML 规则配置。")
+            }
+            .task(id: vpn.isConnectedOrConnecting) {
+                if vpn.isConnectedOrConnecting {
+                    await vpn.refreshNames()
+                }
+            }
+        }
+    }
+
+    private func runDomainTest() {
+        let target = testDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        testingDomain = true
+        Task {
+            testResult = await vpn.tryName(target)
+            testingDomain = false
+        }
+    }
+
+    private func addDirectCIDR() {
+        let c = newDirectCIDR.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty && !vpn.config.directCIDRs.contains(c) {
+            vpn.config.directCIDRs.append(c)
+            newDirectCIDR = ""
+            vpn.saveConfigPublic()
+        }
+    }
+
+    private func addQuickRule(domain: String, action: String) {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        vpn.config.customRules.append(RoutingRule(kind: .suffix, value: clean, action: action))
+        vpn.saveConfigPublic()
+        vpn.showToast("已添加：\(clean) → \(actionLabel(action))")
+    }
+
+    private func applyDomesticPreset() {
+        let defaults = ["apple.com", "icloud.com", "qq.com", "weixin.qq.com", "bilibili.com", "baidu.com"]
+        for d in defaults where !vpn.config.customRules.contains(where: { $0.kind == .suffix && $0.value == d }) {
+            vpn.config.customRules.append(RoutingRule(kind: .suffix, value: d, action: "direct"))
+        }
+        vpn.saveConfigPublic()
+        vpn.showToast("已添加常用国内直连规则")
+    }
+
+    private func applyAdBlockPreset() {
+        let defaults = ["doubleclick.net", "googlesyndication.com", "adservice.google.com"]
+        for d in defaults where !vpn.config.customRules.contains(where: { $0.kind == .suffix && $0.value == d }) {
+            vpn.config.customRules.append(RoutingRule(kind: .suffix, value: d, action: "block"))
+        }
+        vpn.saveConfigPublic()
+        vpn.showToast("已添加常见广告拦截规则")
+    }
+
+    private func actionLabel(_ action: String) -> String {
+        switch action.lowercased() {
+        case "direct", "domestic": return "直连"
+        case "proxy", "foreign": return "代理"
+        case "block", "reject": return "拦截"
+        case "auto": return "自动探测"
+        case "invalid": return "无效"
+        default: return action
+        }
+    }
+
+    private func actionColor(_ action: String) -> Color {
+        switch action.lowercased() {
+        case "direct", "domestic": return .green
+        case "proxy", "foreign": return accent
+        case "block", "reject", "invalid": return .red
+        default: return .orange
+        }
+    }
+}
+
+private struct RuleEditorSheet: View {
+    let existing: RoutingRule?
+    let onSave: (RoutingRule) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind: RuleKind = .suffix
+    @State private var value = ""
+    @State private var action = "direct"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("规则类型", selection: $kind) {
+                    ForEach(RuleKind.allCases) { k in
+                        Text(k.title).tag(k)
+                    }
+                }
+                TextField(kind.placeholder, text: $value)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Picker("动作", selection: $action) {
+                    Text("直连 (direct)").tag("direct")
+                    Text("代理 (proxy)").tag("proxy")
+                    Text("拦截 (block)").tag("block")
+                }
+            }
+            .navigationTitle(existing == nil ? "添加规则" : "编辑规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        onSave(RoutingRule(id: existing?.id ?? UUID(), enabled: existing?.enabled ?? true, kind: kind, value: clean, action: action))
+                        dismiss()
+                    }
+                    .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                if let existing {
+                    kind = existing.kind
+                    value = existing.value
+                    action = existing.action
+                }
+            }
+        }
+    }
+}

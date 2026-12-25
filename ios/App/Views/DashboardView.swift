@@ -20,6 +20,37 @@ struct DashboardView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     heroCard
+                    if let prob = (vpn.problem?.isEmpty == false ? vpn.problem : vpn.ipcError), !prob.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(prob)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Button {
+                                    if vpn.problem != nil {
+                                        vpn.problem = nil
+                                    } else {
+                                        vpn.ipcError = nil
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let url = vpn.buildDiagnosticReportURL() {
+                                ShareLink(item: url) {
+                                    Label("导出诊断报告 (.txt)", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.medium))
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(0.10)))
+                    }
                     routingPolicyCard
                     scorecardCard
                     throughputChartCard

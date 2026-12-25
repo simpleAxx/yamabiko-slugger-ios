@@ -4,6 +4,8 @@ import YamabikoShared
 enum AppTab: Hashable {
     case dashboard
     case nodes
+    case rules
+    case activity
     case settings
 }
 
@@ -30,6 +32,18 @@ struct ContentView: View {
                         Label("节点", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                     .tag(AppTab.nodes)
+
+                RulesView()
+                    .tabItem {
+                        Label("规则", systemImage: "arrow.triangle.branch")
+                    }
+                    .tag(AppTab.rules)
+
+                ActivityView()
+                    .tabItem {
+                        Label("连接", systemImage: "list.bullet.rectangle")
+                    }
+                    .tag(AppTab.activity)
 
                 SettingsView()
                     .tabItem {

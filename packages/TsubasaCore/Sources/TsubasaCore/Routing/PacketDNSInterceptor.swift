@@ -194,9 +194,59 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
+        // Evaluate user custom rules first (domain / suffix / keyword).
+        if let customHit = CustomRuleEngine.shared.matchDomain(question.qname) {
+            if customHit.action == "block" {
+                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "block", by: customHit.by)
+                if let nxResp = Self.buildNXDomainResponse(for: dns) {
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: nxResp
+                    )
+                    deliverToTUN([ipPkt])
+                }
+                return
+            } else if customHit.action == "proxy" {
+                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "proxy", by: customHit.by)
+                forwardInBandToRemote(
+                    srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                    qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                    waitForDomestic: false
+                )
+                return
+            } else if customHit.action == "direct" {
+                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "direct", by: customHit.by)
+                dnsQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                    if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) {
+                        let (_, ips) = Self.extractARecords(from: resp)
+                        if !ips.isEmpty {
+                            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "direct", by: customHit.by, ipv4s: ips)
+                        }
+                        self.cacheResponse(qname: question.qname, qtype: question.qtype, resp: resp)
+                        let ipPkt = Self.buildIPv4UDP(
+                            srcIP: self.virtualDNSIP, srcPort: 53,
+                            dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                            payload: resp
+                        )
+                        self.deliverToTUN([ipPkt])
+                    } else {
+                        self.forwardInBandToRemote(
+                            srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                            qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                            waitForDomestic: false
+                        )
+                    }
+                }
+                return
+            }
+        }
+
         // Fast-path curated overseas/proxy domains: route directly to encrypted tunnel DNS
         // with ZERO plaintext domestic DNS query and ZERO dual-race overhead.
         if SplitRules.shared.matchesProxyDomain(question.qname) {
+            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "proxy", by: "内置海外域名库")
             forwardInBandToRemote(
                 srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
                 qname: question.qname, qtype: question.qtype, dnsPayload: dns,
@@ -489,8 +539,12 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     private func cacheResponse(qname: String, qtype: UInt16, resp: Data) {
         // Never cache truncated UDP responses (TC=1, bit 1 of byte 2); clients retry over TCP:53.
         guard resp.count >= 12, (resp[resp.startIndex + 2] & 0x02) == 0 else { return }
-        let (rcode, _) = Self.extractARecords(from: resp)
+        let (rcode, ips) = Self.extractARecords(from: resp)
         guard rcode == 0 else { return }
+        if qtype == 1 && !ips.isEmpty {
+            let verdict = CustomRuleEngine.shared.evaluate(domain: qname)
+            CustomRuleEngine.shared.recordDecision(domain: qname, verdict: verdict.verdict == "block" ? "block" : (verdict.verdict == "direct" ? "direct" : "proxy"), by: verdict.matchedBy, ipv4s: ips)
+        }
         let ttl = max(30, min(300, Self.extractMinTTL(from: resp)))
         let key = CacheKey(qname: qname, qtype: qtype)
         let exp: ContinuousClock.Instant = .now + .seconds(ttl)
@@ -602,6 +656,25 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             if jumps > 128 { return nil }
         }
         return nil
+    }
+
+    /// Builds a valid RFC 1035 NXDOMAIN response (RCODE = 3) copying the request's question section.
+    public static func buildNXDomainResponse(for req: Data) -> Data? {
+        let b = [UInt8](req)
+        guard b.count >= 17 else { return nil }
+        guard let qEnd = skipDNSName(b, from: 12), qEnd + 4 <= b.count else { return nil }
+        let questionEnd = qEnd + 4
+        var resp = [UInt8](repeating: 0, count: questionEnd)
+        resp[0] = b[0]
+        resp[1] = b[1]
+        resp[2] = 0x81 // QR=1, RD=1
+        resp[3] = 0x83 // RA=1, RCODE=3 (NXDOMAIN)
+        resp[4] = 0x00
+        resp[5] = 0x01 // QDCOUNT=1
+        for i in 12..<questionEnd {
+            resp[i] = b[i]
+        }
+        return Data(resp)
     }
 
     /// Builds a valid RFC 1035 empty NOERROR response (ANCOUNT = 0) copying the request's question section.

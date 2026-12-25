@@ -435,6 +435,307 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
+    /// Real 1-RTT `tsubasa` UDP handshake latency probe (supports IPv4 & IPv6, optional obfs/look=quic/portHop).
+    /// Measures actual elapsed time from sending the ClientHello/Initial until verifying the server's reply.
+    static func probeHandshakeRTT(
+        endpoint: ServerEndpoint,
+        psk: Data,
+        shaper: (any WireShaper)?,
+        look: String = "",
+        lookName: String = "",
+        hopRange: (lo: UInt16, hi: UInt16)?,
+        timeoutSeconds: Double = 2.5
+    ) -> ServerProbeResult {
+        guard let baseAddr = try? ResolvedAddress.resolve(host: endpoint.host, port: endpoint.port) else {
+            return ServerProbeResult(ok: false, rttMs: 0, message: "解析失败")
+        }
+        let isIPv6 = (baseAddr.family == AF_INET6)
+
+        func mapErrno(_ e: Int32) -> ServerProbeResult {
+            switch e {
+            case ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL:
+                return ServerProbeResult(ok: false, rttMs: 0, message: isIPv6 ? "无IPv6网络" : "网络不可达")
+            case ECONNREFUSED:
+                return ServerProbeResult(ok: false, rttMs: 0, message: "端口拒绝")
+            default:
+                return ServerProbeResult(ok: false, rttMs: 0, message: "不可达(\(e))")
+            }
+        }
+
+        func dialForProbe(to addr: ResolvedAddress) -> (fd: Int32, err: Int32) {
+            let fd = Darwin.socket(addr.family, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return (-1, errno) }
+            var nosigpipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+            var storage = addr.storage
+            let rc = withUnsafePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, addr.length)
+                }
+            }
+            if rc != 0 {
+                let e = errno
+                Darwin.close(fd)
+                return (-1, e)
+            }
+            return (fd, 0)
+        }
+
+        func socketError(_ fd: Int32) -> Int32 {
+            var soErr: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 {
+                return soErr
+            }
+            return 0
+        }
+
+        let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+        let firstDial = dialForProbe(to: baseAddr.withPort(firstPort))
+        guard firstDial.fd >= 0 else {
+            return mapErrno(firstDial.err)
+        }
+        let firstFD = firstDial.fd
+
+        var sockets: [(fd: Int32, port: UInt16)] = [(firstFD, firstPort)]
+        defer {
+            for s in sockets { Darwin.close(s.fd) }
+        }
+
+        let clampedTimeout = max(0.3, min(10.0, timeoutSeconds))
+        let deadline = ContinuousClock.now + .milliseconds(Int((clampedTimeout * 1000.0).rounded()))
+        let retryScheduleMs = [700, 1400]
+        let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? endpoint.host
+            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let probeCaps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        var recvBuf = [UInt8](repeating: 0, count: 4096)
+
+        if lookLower == "quic" {
+            guard let (firstHS, firstFlight) = try? MimicClientHandshake.start(
+                psk: psk,
+                serverName: effectiveLookName,
+                caps: probeCaps
+            ) else {
+                return ServerProbeResult(ok: false, rttMs: 0, message: "初始化失败")
+            }
+            var mimicSockets: [(fd: Int32, port: UInt16, hs: MimicClientHandshake, sentAt: ContinuousClock.Instant)] = [
+                (firstFD, firstPort, firstHS, .now)
+            ]
+            var activeIdx = 0
+            var attemptIdx = 0
+
+            while ContinuousClock.now < deadline {
+                let flight: [Data]
+                if attemptIdx == 0 {
+                    flight = firstFlight
+                } else if attemptIdx == 1, let range = hopRange, range.hi > range.lo {
+                    let curPort = mimicSockets[activeIdx].port
+                    var freshPort = randomPort(lo: range.lo, hi: range.hi)
+                    if freshPort == curPort {
+                        freshPort = (curPort < range.hi) ? (curPort + 1) : range.lo
+                    }
+                    let freshDial = dialForProbe(to: baseAddr.withPort(freshPort))
+                    if freshDial.fd >= 0,
+                       let (freshHS, freshFlight) = try? MimicClientHandshake.start(
+                           psk: psk,
+                           serverName: effectiveLookName,
+                           caps: probeCaps
+                       ) {
+                        sockets.append((freshDial.fd, freshPort))
+                        mimicSockets.append((freshDial.fd, freshPort, freshHS, .now))
+                        activeIdx = mimicSockets.count - 1
+                        flight = freshFlight
+                    } else if let resent = try? mimicSockets[activeIdx].hs.resend() {
+                        if freshDial.fd >= 0 { Darwin.close(freshDial.fd) }
+                        flight = resent
+                    } else {
+                        if freshDial.fd >= 0 { Darwin.close(freshDial.fd) }
+                        break
+                    }
+                } else if let resent = try? mimicSockets[activeIdx].hs.resend() {
+                    flight = resent
+                } else {
+                    break
+                }
+
+                for d in flight {
+                    let rc = d.withUnsafeBytes { raw in
+                        Darwin.send(mimicSockets[activeIdx].fd, raw.baseAddress, raw.count, 0)
+                    }
+                    if rc < 0 {
+                        let e = errno
+                        if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
+                            return mapErrno(e)
+                        }
+                    }
+                }
+                let sentAt: ContinuousClock.Instant = .now
+                mimicSockets[activeIdx].sentAt = sentAt
+
+                let waitMs = retryScheduleMs[min(attemptIdx, retryScheduleMs.count - 1)]
+                attemptIdx += 1
+                let nextRetry = min(deadline, sentAt + .milliseconds(waitMs))
+
+                while ContinuousClock.now < nextRetry {
+                    let remMs = max(1, min(50, Int(durationSeconds(nextRetry - .now) * 1000.0)))
+                    var pfds = mimicSockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN | POLLERR), revents: 0) }
+                    let ready = Darwin.poll(&pfds, nfds_t(pfds.count), Int32(remMs))
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        return mapErrno(errno)
+                    }
+                    if ready == 0 { continue }
+
+                    for idx in 0..<pfds.count {
+                        let rev = pfds[idx].revents
+                        if (rev & Int16(POLLERR)) != 0 {
+                            let soErr = socketError(mimicSockets[idx].fd)
+                            if soErr == ECONNREFUSED || soErr == ENETUNREACH || soErr == EHOSTUNREACH {
+                                return mapErrno(soErr)
+                            }
+                        }
+                        if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
+                        let n = recvBuf.withUnsafeMutableBytes { raw in
+                            Darwin.recv(mimicSockets[idx].fd, raw.baseAddress, raw.count, 0)
+                        }
+                        if n < 0 {
+                            let e = errno
+                            if e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH {
+                                return mapErrno(e)
+                            }
+                            continue
+                        }
+                        if n == 0 { continue }
+                        let rawResp = Data(bytes: recvBuf, count: n)
+                        do {
+                            if let _ = try mimicSockets[idx].hs.receive(rawResp) {
+                                let rttMs = max(1, Int((durationSeconds(.now - mimicSockets[idx].sentAt) * 1000.0).rounded()))
+                                return ServerProbeResult(ok: true, rttMs: rttMs, message: "可达")
+                            }
+                        } catch let verErr as TsubasaCryptoError {
+                            if case .unsupportedVersion = verErr {
+                                return ServerProbeResult(ok: false, rttMs: 0, message: "版本不匹配")
+                            }
+                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
+                        } catch {
+                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
+                        }
+                    }
+                }
+            }
+            return ServerProbeResult(ok: false, rttMs: 0, message: "超时")
+        }
+
+        // Standard 1-RTT X25519 + PSK handshake probe
+        var activeSockIdx = 0
+        var attemptIdx = 0
+        var attempts: [(initiator: TsubasaInitiator, sentAt: ContinuousClock.Instant)] = []
+
+        while ContinuousClock.now < deadline {
+            if attemptIdx == 1, let range = hopRange, range.hi > range.lo {
+                let currentPort = sockets[activeSockIdx].port
+                var freshPort = randomPort(lo: range.lo, hi: range.hi)
+                if freshPort == currentPort {
+                    freshPort = (currentPort < range.hi) ? (currentPort + 1) : range.lo
+                }
+                let freshDial = dialForProbe(to: baseAddr.withPort(freshPort))
+                if freshDial.fd >= 0 {
+                    sockets.append((freshDial.fd, freshPort))
+                    activeSockIdx = sockets.count - 1
+                }
+            }
+
+            guard let initiator = try? TsubasaInitiator(psk: psk, caps: probeCaps),
+                  let hello = try? initiator.makeHello() else {
+                return ServerProbeResult(ok: false, rttMs: 0, message: "初始化失败")
+            }
+            let wireHello = shaper?.wrap(hello) ?? hello
+            let sendFD = sockets[activeSockIdx].fd
+            let sendRes = wireHello.withUnsafeBytes { raw in
+                Darwin.send(sendFD, raw.baseAddress, raw.count, 0)
+            }
+            if sendRes < 0 {
+                let e = errno
+                if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
+                    return mapErrno(e)
+                }
+            }
+            let sentAt: ContinuousClock.Instant = .now
+            attempts.append((initiator, sentAt))
+
+            let waitMs = retryScheduleMs[min(attemptIdx, retryScheduleMs.count - 1)]
+            attemptIdx += 1
+            let nextRetry = min(deadline, sentAt + .milliseconds(waitMs))
+
+            while ContinuousClock.now < nextRetry {
+                let remMs = max(1, min(50, Int(durationSeconds(nextRetry - .now) * 1000.0)))
+                var pfds = sockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN | POLLERR), revents: 0) }
+                let ready = Darwin.poll(&pfds, nfds_t(pfds.count), Int32(remMs))
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return mapErrno(errno)
+                }
+                if ready == 0 { continue }
+
+                for idx in 0..<pfds.count {
+                    let rev = pfds[idx].revents
+                    if (rev & Int16(POLLERR)) != 0 {
+                        let soErr = socketError(sockets[idx].fd)
+                        if soErr == ECONNREFUSED || soErr == ENETUNREACH || soErr == EHOSTUNREACH {
+                            return mapErrno(soErr)
+                        }
+                    }
+                    if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
+
+                    let n = recvBuf.withUnsafeMutableBytes { raw in
+                        Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0)
+                    }
+                    if n < 0 {
+                        let e = errno
+                        if e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH {
+                            return mapErrno(e)
+                        }
+                        continue
+                    }
+                    if n == 0 { continue }
+
+                    let rawResp = Data(bytes: recvBuf, count: n)
+                    let resp: Data
+                    if let shp = shaper {
+                        guard let unwrapped = try? shp.unwrap(rawResp) else { continue }
+                        resp = unwrapped
+                    } else {
+                        resp = rawResp
+                    }
+
+                    for attempt in attempts.reversed() {
+                        do {
+                            _ = try attempt.initiator.finish(response: resp)
+                            let rttMs = max(1, Int((durationSeconds(.now - attempt.sentAt) * 1000.0).rounded()))
+                            return ServerProbeResult(ok: true, rttMs: rttMs, message: "可达")
+                        } catch TsubasaCryptoError.authFailed, TsubasaCryptoError.shortPacket {
+                            continue
+                        } catch let verErr as TsubasaCryptoError {
+                            if case .unsupportedVersion = verErr {
+                                return ServerProbeResult(ok: false, rttMs: 0, message: "版本不匹配")
+                            }
+                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
+                        } catch {
+                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
+                        }
+                    }
+                }
+            }
+        }
+        return ServerProbeResult(ok: false, rttMs: 0, message: "超时")
+    }
+
     /// Lightweight one-shot UDP connectivity + post-handshake survival probe for TCP/TLS -> UDP auto-recovery.
     static func probeUDPConnectivity(
         endpoint: ServerEndpoint,

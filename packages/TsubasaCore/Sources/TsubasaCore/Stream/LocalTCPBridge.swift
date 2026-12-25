@@ -79,7 +79,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
     private final class TCPConn {
         let key: FlowKey
-        let stream: TsubasaStream
+        let flowID: UInt64
+        let stream: any TCPStreamEndpoint
         var state: TCPState = .synReceived
         var peerMSS: Int
         var effectiveMSS: Int
@@ -128,7 +129,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
         init(
             key: FlowKey,
-            stream: TsubasaStream,
+            flowID: UInt64,
+            stream: any TCPStreamEndpoint,
             iss: UInt32,
             clientISN: UInt32,
             peerMSS: Int,
@@ -141,6 +143,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
             initialPeerWnd: UInt32
         ) {
             self.key = key
+            self.flowID = flowID
             self.stream = stream
             self.peerMSS = peerMSS
             self.effectiveMSS = effectiveMSS
@@ -161,8 +164,12 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let virtualDNSIPLock: OSAllocatedUnfairLock<UInt32>
     private let remoteDNSIP: UInt32
     private let openStream: @Sendable (String) throws -> TsubasaStream
+    private let openDirect: DirectTCPDialer?
+    private let enforceCustomRules: Bool
+    private let logger: (@Sendable (String) -> Void)?
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let onByteCount: (@Sendable (UInt64, UInt64) -> Void)?
+    private let mitmEngine: MitMEngine?
     private let tsEpoch: ContinuousClock.Instant = .now
 
     private enum TimerMode {
@@ -190,7 +197,11 @@ public final class LocalTCPBridge: @unchecked Sendable {
         tunMTU: Int,
         virtualDNSIP: UInt32 = 0,
         remoteDNSIP: UInt32 = 0x0101_0101,
+        mitmEngine: MitMEngine? = nil,
         openStream: @escaping @Sendable (String) throws -> TsubasaStream,
+        openDirect: DirectTCPDialer? = nil,
+        enforceCustomRules: Bool = false,
+        logger: (@Sendable (String) -> Void)? = nil,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void,
         onByteCount: (@Sendable (UInt64, UInt64) -> Void)? = nil
     ) {
@@ -198,7 +209,11 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.ourMSS = max(536, self.tunMTU - 40)
         self.virtualDNSIPLock = OSAllocatedUnfairLock(initialState: virtualDNSIP)
         self.remoteDNSIP = remoteDNSIP
+        self.mitmEngine = mitmEngine
         self.openStream = openStream
+        self.openDirect = openDirect
+        self.enforceCustomRules = enforceCustomRules
+        self.logger = logger
         self.deliverToTUN = deliverToTUN
         self.onByteCount = onByteCount
 
@@ -354,10 +369,17 @@ public final class LocalTCPBridge: @unchecked Sendable {
             ? remoteDNSIP
             : key.dstIP
         let targetAddr = "\(Self.ipv4String(targetIP)):\(key.dstPort)"
-        let stream: TsubasaStream
-        do {
-            stream = try openStream(targetAddr)
-        } catch {
+        let resolvedHost = CustomRuleEngine.shared.lookupDomain(forIPv4: targetIP) ?? ""
+        let customHit: (action: String, by: String)? = enforceCustomRules
+            ? ((!resolvedHost.isEmpty ? CustomRuleEngine.shared.matchDomain(resolvedHost) : nil) ?? CustomRuleEngine.shared.matchIPv4(targetIP))
+            : nil
+        let wantsMitM = mitmEngine?.shouldMitM(sni: resolvedHost) == true
+
+        if customHit?.action == "block" {
+            let blockedID = FlowTracker.shared.open(addr: targetAddr, host: resolvedHost, action: "block")
+            FlowTracker.shared.updateMeta(id: blockedID, host: resolvedHost, action: "block", ruleTag: customHit?.by)
+            FlowTracker.shared.close(id: blockedID)
+            logger?("rule block tcp \(resolvedHost.isEmpty ? targetAddr : resolvedHost) (\(customHit?.by ?? ""))")
             activeKeysLock.withLock { _ = $0.remove(key) }
             out.append(buildRawRST(
                 srcIP: key.dstIP, srcPort: key.dstPort,
@@ -365,6 +387,52 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 seq: 0, ack: seg.seq &+ 1, ackFlag: true
             ))
             return
+        }
+
+        let flowID: UInt64
+        let stream: any TCPStreamEndpoint
+        if customHit?.action == "direct", !wantsMitM, let openDirect {
+            flowID = FlowTracker.shared.open(addr: targetAddr, host: resolvedHost, action: "direct")
+            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by)
+            logger?("rule direct tcp \(resolvedHost.isEmpty ? targetAddr : resolvedHost) (\(customHit?.by ?? ""))")
+            stream = openDirect(targetAddr)
+        } else {
+            let rawStream: TsubasaStream
+            do {
+                rawStream = try openStream(targetAddr)
+            } catch {
+                activeKeysLock.withLock { _ = $0.remove(key) }
+                out.append(buildRawRST(
+                    srcIP: key.dstIP, srcPort: key.dstPort,
+                    dstIP: key.srcIP, dstPort: key.srcPort,
+                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
+                ))
+                return
+            }
+            flowID = FlowTracker.shared.open(addr: targetAddr, host: resolvedHost, action: "proxy")
+            if let mitm = mitmEngine, mitm.isActive {
+                stream = mitm.wrap(
+                    stream: rawStream,
+                    dstAddr: targetAddr,
+                    flowID: flowID,
+                    openUpstream: openStream,
+                    openDirect: openDirect,
+                    enforceCustomRules: enforceCustomRules
+                )
+            } else if enforceCustomRules && CustomRuleEngine.shared.rulesCount > 0 {
+                stream = MitMStreamEndpoint(
+                    engine: nil,
+                    upstream: rawStream,
+                    dstAddr: targetAddr,
+                    flowID: flowID,
+                    openUpstream: openStream,
+                    openDirect: openDirect,
+                    enforceCustomRules: true,
+                    logger: logger
+                )
+            } else {
+                stream = rawStream
+            }
         }
 
         let peerMSS = min(max(seg.mss ?? ourMSS, 536), ourMSS)
@@ -379,6 +447,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
         let conn = TCPConn(
             key: key,
+            flowID: flowID,
             stream: stream,
             iss: iss,
             clientISN: seg.seq,
@@ -691,6 +760,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         guard !data.isEmpty else { return }
         conn.rcvNxt &+= UInt32(data.count)
         onByteCount?(UInt64(data.count), 0)
+        FlowTracker.shared.addBytes(id: conn.flowID, up: UInt64(data.count))
         if conn.pendingToStream.count == 0 {
             let written = conn.stream.writeNonBlocking(data)
             if written < 0 {
@@ -785,6 +855,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 guard !chunk.isEmpty else { continue }
                 conn.lastActivity = now
                 onByteCount?(0, UInt64(chunk.count))
+                FlowTracker.shared.addBytes(id: conn.flowID, down: UInt64(chunk.count))
                 let seq = conn.sndNxt
                 conn.sndNxt &+= UInt32(chunk.count)
                 let flags: UInt8 = (snap.remainingReadBytes == 0) ? (Self.flagACK | Self.flagPSH) : Self.flagACK
@@ -843,6 +914,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     }
 
     private func tearDown(conn: TCPConn, resetStream: Bool) {
+        FlowTracker.shared.close(id: conn.flowID)
         conn.stream.setEventObserver(nil)
         if resetStream {
             conn.stream.reset(code: 4)

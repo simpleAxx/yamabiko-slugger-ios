@@ -9,6 +9,23 @@ struct NodesView: View {
     @State private var showImportSheet = false
     @State private var editingNode: NodeConfig?
     @State private var showNewNodeSheet = false
+    @State private var searchText = ""
+
+    private var subNodes: [NodeConfig] {
+        filtered(vpn.config.nodes.filter { $0.source == .subscription })
+    }
+
+    private var manualNodes: [NodeConfig] {
+        filtered(vpn.config.nodes.filter { $0.source == .manual })
+    }
+
+    private func filtered(_ list: [NodeConfig]) -> [NodeConfig] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return list }
+        return list.filter {
+            $0.name.lowercased().contains(q) || $0.server.lowercased().contains(q)
+        }
+    }
 
     private var accent: Color {
         vpn.currentLine.accentColor(for: colorScheme)
@@ -16,18 +33,22 @@ struct NodesView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if vpn.config.nodes.isEmpty {
-                    emptyStateView
-                } else {
-                    nodeListView
-                }
-            }
+            nodeListView
             .navigationTitle("节点")
             .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, prompt: "搜索节点名或地址")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        Button {
+                            if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                                vpn.importLinks(from: clip)
+                            } else {
+                                vpn.showToast("剪贴板为空")
+                            }
+                        } label: {
+                            Label("从剪贴板批量导入", systemImage: "doc.on.clipboard")
+                        }
                         Button {
                             showImportSheet = true
                         } label: {
@@ -57,49 +78,86 @@ struct NodesView: View {
         }
     }
 
-    private var emptyStateView: some View {
-        ContentUnavailableView {
-            Label("还没有节点", systemImage: "point.3.connected.trianglepath.dotted")
-        } description: {
-            Text("粘贴服务端分享的 tsubasa:// 链接，或手动填写服务器地址与密钥。")
-        } actions: {
-            VStack(spacing: 10) {
-                Button {
-                    showImportSheet = true
-                } label: {
-                    Label("导入节点链接", systemImage: "link.badge.plus")
-                        .frame(minWidth: 180)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-
-                Button {
-                    showNewNodeSheet = true
-                } label: {
-                    Text("手动添加节点")
-                        .frame(minWidth: 180)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .background(Color(uiColor: .systemGroupedBackground))
-    }
-
     private var nodeListView: some View {
-        List {
+        @Bindable var vpn = vpn
+        return List {
             Section {
-                ForEach(vpn.config.nodes) { node in
-                    nodeRow(node)
+                TextField("https://.../nodes.txt", text: $vpn.config.subscriptionURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit { vpn.saveConfigPublic() }
+
+                HStack {
+                    Button {
+                        vpn.saveConfigPublic()
+                        Task { await vpn.refreshSubscription(silent: false) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if vpn.refreshingSub { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                            Text(vpn.refreshingSub ? "拉取中…" : "更新订阅")
+                        }
+                    }
+                    .disabled(vpn.refreshingSub || vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Spacer()
+
+                    Button {
+                        Task { await vpn.probeAllNodes() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if vpn.probingNodes { ProgressView() } else { Image(systemName: "speedometer") }
+                            Text(vpn.probingNodes ? "测速中…" : "全部测延迟")
+                        }
+                    }
+                    .disabled(vpn.probingNodes || vpn.config.nodes.isEmpty)
                 }
-                .onDelete { offsets in
-                    for idx in offsets {
-                        vpn.deleteNode(vpn.config.nodes[idx])
+                .buttonStyle(.borderless)
+            } header: {
+                Text("订阅（支持设备绑定与密码自动轮换）")
+            } footer: {
+                if !vpn.config.lastSubscriptionUpdate.isEmpty {
+                    Text("上次更新：\(vpn.config.lastSubscriptionUpdate) · 检查周期：每 \(vpn.config.checkIntervalHours) 小时")
+                } else {
+                    Text("填入专属订阅地址后自动上报本机 X-Device-Id 与版本信息；重新拉取保留手动节点。")
+                }
+            }
+
+            if !subNodes.isEmpty {
+                Section("订阅节点（\(subNodes.count)）") {
+                    ForEach(subNodes) { node in
+                        nodeRow(node)
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            vpn.deleteNode(subNodes[idx])
+                        }
                     }
                 }
-            } header: {
-                Text("已保存节点（\(vpn.config.nodes.count)）")
-            } footer: {
-                Text("轻点选择节点，左滑可删除，或点击操作按钮复制分享链接与编辑参数。")
+            }
+
+            if !manualNodes.isEmpty {
+                Section("手动节点（\(manualNodes.count)）") {
+                    ForEach(manualNodes) { node in
+                        nodeRow(node)
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            vpn.deleteNode(manualNodes[idx])
+                        }
+                    }
+                }
+            }
+
+            if subNodes.isEmpty && manualNodes.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("还没有节点", systemImage: "point.3.connected.trianglepath.dotted")
+                    } description: {
+                        Text("填写上方订阅地址拉取，或点击右上角 + 导入节点链接。")
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -107,6 +165,7 @@ struct NodesView: View {
 
     private func nodeRow(_ node: NodeConfig) -> some View {
         let isSelected = vpn.activeNode?.id == node.id
+        let probe = vpn.probeResults[node.id]
 
         return HStack(spacing: 12) {
             Button {
@@ -150,6 +209,18 @@ struct NodesView: View {
 
             Spacer(minLength: 4)
 
+            if let probe {
+                Button {
+                    Task { await vpn.probeSingleNode(node) }
+                } label: {
+                    Text(probe.ok ? "\(probe.rttMs)ms" : probe.message)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.green : Color.orange) : Color.red)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("重新测试延迟")
+            }
+
             Button {
                 UIPasteboard.general.string = node.shareURI
                 vpn.showToast("已复制「\(node.name)」链接")
@@ -157,7 +228,7 @@ struct NodesView: View {
                 Image(systemName: "doc.on.doc")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .padding(8)
+                    .padding(6)
             }
             .buttonStyle(.borderless)
             .accessibilityLabel("复制节点链接")
@@ -168,12 +239,25 @@ struct NodesView: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .padding(8)
+                    .padding(6)
             }
             .buttonStyle(.borderless)
             .accessibilityLabel("编辑节点")
         }
         .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                Task { await vpn.probeSingleNode(node) }
+            } label: {
+                Label("测试延迟", systemImage: "speedometer")
+            }
+            Button {
+                UIPasteboard.general.string = node.shareURI
+                vpn.showToast("已复制「\(node.name)」链接")
+            } label: {
+                Label("复制节点链接", systemImage: "doc.on.doc")
+            }
+        }
     }
 }
 

@@ -1,9 +1,195 @@
 import Foundation
 import TsubasaCore
 
+public enum NodeSource: String, Codable, Equatable, Sendable {
+    case subscription
+    case manual
+
+    public var title: String {
+        switch self {
+        case .subscription: return "订阅"
+        case .manual: return "手动"
+        }
+    }
+}
+
+public enum RewriteKind: String, CaseIterable, Codable, Identifiable, Sendable {
+    case reject
+    case reject200 = "reject-200"
+    case rejectImg = "reject-img"
+    case rejectDict = "reject-dict"
+    case rejectArray = "reject-array"
+    case redirect302 = "302"
+    case redirect307 = "307"
+    case url
+    case headerReplace = "header-replace"
+    case headerDel = "header-del"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .reject: return "拒绝 (403)"
+        case .reject200: return "空响应 (200)"
+        case .rejectImg: return "空白图 (1x1 GIF)"
+        case .rejectDict: return "空对象 ({})"
+        case .rejectArray: return "空数组 ([])"
+        case .redirect302: return "302 重定向"
+        case .redirect307: return "307 重定向"
+        case .url: return "URL 透明重写"
+        case .headerReplace: return "替换请求头"
+        case .headerDel: return "删除请求头"
+        }
+    }
+
+    public var replacementPlaceholder: String {
+        switch self {
+        case .redirect302, .redirect307, .url: return "https://example.com/$1"
+        case .headerReplace: return "User-Agent: CustomUA/1.0"
+        case .headerDel: return "X-Requested-With"
+        default: return "（无需填写）"
+        }
+    }
+
+    public var needsReplacement: Bool {
+        switch self {
+        case .redirect302, .redirect307, .url, .headerReplace, .headerDel: return true
+        default: return false
+        }
+    }
+}
+
+public struct RewriteRuleItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var enabled: Bool
+    public var pattern: String
+    public var replacement: String
+    public var kind: RewriteKind
+
+    public init(id: UUID = UUID(), enabled: Bool = true, pattern: String, replacement: String = "", kind: RewriteKind = .reject) {
+        self.id = id
+        self.enabled = enabled
+        self.pattern = pattern
+        self.replacement = replacement
+        self.kind = kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        pattern = try c.decode(String.self, forKey: .pattern)
+        replacement = try c.decodeIfPresent(String.self, forKey: .replacement) ?? ""
+        kind = try c.decodeIfPresent(RewriteKind.self, forKey: .kind) ?? .reject
+    }
+}
+
+public struct MitMSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool = false
+    public var skipVerify: Bool = false
+    public var caCertPEM: String = ""
+    public var caKeyPEM: String = ""
+    public var caFingerprint: String = ""
+    public var hostnames: [String] = []
+    public var rewrites: [RewriteRuleItem] = []
+
+    public var hasCA: Bool {
+        !caCertPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !caKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public init(
+        enabled: Bool = false,
+        skipVerify: Bool = false,
+        caCertPEM: String = "",
+        caKeyPEM: String = "",
+        caFingerprint: String = "",
+        hostnames: [String] = [],
+        rewrites: [RewriteRuleItem] = []
+    ) {
+        self.enabled = enabled
+        self.skipVerify = skipVerify
+        self.caCertPEM = caCertPEM
+        self.caKeyPEM = caKeyPEM
+        self.caFingerprint = caFingerprint
+        self.hostnames = hostnames
+        self.rewrites = rewrites
+    }
+
+    public func toCoreConfig() -> MitMConfig {
+        MitMConfig(
+            enabled: enabled && hasCA,
+            caCertPEM: caCertPEM,
+            caKeyPEM: caKeyPEM,
+            hostnames: hostnames,
+            skipVerify: skipVerify,
+            rewrites: rewrites.map {
+                RewriteRule(enabled: $0.enabled, pattern: $0.pattern, replacement: $0.replacement, kind: $0.kind.rawValue)
+            }
+        )
+    }
+}
+
+public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
+    case suffix
+    case domain
+    case keyword
+    case cidr
+    case list
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .suffix: return "域名后缀 (suffix)"
+        case .domain: return "精确域名 (domain)"
+        case .keyword: return "关键词 (keyword)"
+        case .cidr: return "IP 网段 (cidr)"
+        case .list: return "规则列表 (list)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .suffix: return "后缀"
+        case .domain: return "域名"
+        case .keyword: return "关键词"
+        case .cidr: return "CIDR"
+        case .list: return "列表"
+        }
+    }
+
+    public var placeholder: String {
+        switch self {
+        case .suffix: return "example.com"
+        case .domain: return "www.example.com"
+        case .keyword: return "tracker"
+        case .cidr: return "203.0.113.0/24"
+        case .list: return "https://.../rules.txt"
+        }
+    }
+}
+
+public struct RoutingRule: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var enabled: Bool
+    public var kind: RuleKind
+    public var value: String
+    public var action: String  // "direct" | "proxy" | "block"
+
+    public init(id: UUID = UUID(), enabled: Bool = true, kind: RuleKind, value: String, action: String) {
+        self.id = id
+        self.enabled = enabled
+        self.kind = kind
+        self.value = value
+        self.action = action
+    }
+}
+
 /// One user-configured exit node. Stored cleanly with zero pre-populated servers or secrets.
 public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var id: String
+    public var source: NodeSource
     public var name: String
     public var server: String
     public var password: String
@@ -31,7 +217,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var dns: [String]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, server, password
+        case id, source, name, server, password
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
         case transport
@@ -54,22 +240,23 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case reorder, keepalive, dns
     }
 
-    public static func emptyTemplate() -> NodeConfig {
+    public static func emptyTemplate(source: NodeSource = .manual) -> NodeConfig {
         NodeConfig(
-            id: "node-\(Int64(Date().timeIntervalSince1970 * 1_000_000))",
+            id: "node-\(Int64(Date().timeIntervalSince1970 * 1_000_000))-\(Int.random(in: 100...999))",
+            source: source,
             name: "",
             server: "",
             password: "",
             tunAddr: "",
             tunMTU: 1280,
-            transport: "auto",
+            transport: "udp",
             tcpSNI: "",
             tcpInsecure: false,
-            portHop: "15000-15999",
+            portHop: "",
             portHopInterval: "120s",
             paths: 4,
             obfsEnabled: true,
-            obfsPrefix: "quic",
+            obfsPrefix: "tls",
             look: "",
             lookName: "",
             pqEnabled: true,
@@ -87,19 +274,20 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         id: String,
+        source: NodeSource = .manual,
         name: String,
         server: String,
         password: String,
         tunAddr: String = "",
         tunMTU: Int = 1280,
-        transport: String = "auto",
+        transport: String = "udp",
         tcpSNI: String = "",
         tcpInsecure: Bool = false,
-        portHop: String = "15000-15999",
+        portHop: String = "",
         portHopInterval: String = "120s",
         paths: Int = 4,
         obfsEnabled: Bool = true,
-        obfsPrefix: String = "quic",
+        obfsPrefix: String = "tls",
         look: String = "",
         lookName: String = "",
         pqEnabled: Bool = true,
@@ -114,6 +302,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"]
     ) {
         self.id = id
+        self.source = source
         self.name = name
         self.server = server
         self.password = password
@@ -144,21 +333,22 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? "node-\(UUID().uuidString.prefix(8))"
+        source = try c.decodeIfPresent(NodeSource.self, forKey: .source) ?? .manual
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
         password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
         let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
         tunMTU = mtu > 0 ? mtu : 1280
-        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "auto"
+        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "udp"
         tcpSNI = try c.decodeIfPresent(String.self, forKey: .tcpSNI) ?? ""
         tcpInsecure = try c.decodeIfPresent(Bool.self, forKey: .tcpInsecure) ?? false
-        portHop = try c.decodeIfPresent(String.self, forKey: .portHop) ?? "15000-15999"
+        portHop = try c.decodeIfPresent(String.self, forKey: .portHop) ?? ""
         portHopInterval = try c.decodeIfPresent(String.self, forKey: .portHopInterval) ?? "120s"
         let p = try c.decodeIfPresent(Int.self, forKey: .paths) ?? 4
         paths = max(1, min(8, p))
         obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
-        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
+        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "tls"
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
@@ -207,15 +397,6 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var shareURI: String {
         var comps = URLComponents()
         comps.scheme = "tsubasa"
-        if let ep = ServerEndpoint.parse(server) {
-            comps.host = ep.host
-            comps.port = Int(ep.port)
-        } else {
-            comps.host = server
-        }
-        if !password.isEmpty {
-            comps.user = password
-        }
         var items: [URLQueryItem] = []
         let lookTrimmed = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lookNameTrimmed = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -244,11 +425,40 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         if !effectiveSNI.isEmpty {
             items.append(URLQueryItem(name: "sni", value: effectiveSNI))
         }
+        var queryPart = ""
         if !items.isEmpty {
             comps.queryItems = items
+            if let q = comps.percentEncodedQuery, !q.isEmpty {
+                queryPart = "?\(q)"
+            }
         }
+        var fragPart = ""
         if !name.isEmpty {
             comps.fragment = name
+            if let f = comps.percentEncodedFragment, !f.isEmpty {
+                fragPart = "#\(f)"
+            }
+        }
+        if let ep = ServerEndpoint.parse(server) {
+            let cleanHost = ep.host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            if cleanHost.contains(":") {
+                var userPart = ""
+                if !password.isEmpty {
+                    var uc = URLComponents()
+                    uc.user = password
+                    if let eu = uc.percentEncodedUser, !eu.isEmpty {
+                        userPart = "\(eu)@"
+                    }
+                }
+                return "tsubasa://\(userPart)[\(cleanHost)]:\(ep.port)\(queryPart)\(fragPart)"
+            }
+            comps.host = cleanHost
+            comps.port = Int(ep.port)
+        } else {
+            comps.host = server.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        }
+        if !password.isEmpty {
+            comps.user = password
         }
         return comps.string ?? "tsubasa://\(server)"
     }
@@ -269,7 +479,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                   let port = comps.port, port > 0 else {
                 throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的 tsubasa:// 链接，请检查主机与端口"])
             }
-            n.server = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+            let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            guard !cleanHost.isEmpty else {
+                throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的 tsubasa:// 链接，请检查主机与端口"])
+            }
+            n.server = cleanHost.contains(":") ? "[\(cleanHost)]:\(port)" : "\(cleanHost):\(port)"
             if let user = comps.user {
                 if let pw = comps.password {
                     n.password = "\(user):\(pw)"
@@ -294,8 +508,18 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         }
                     case "obfs":
                         if !v.isEmpty && !sawLook {
-                            n.obfsEnabled = true
-                            n.obfsPrefix = v.lowercased()
+                            let ov = v.lowercased()
+                            if ov == "off" || ov == "false" || ov == "0" {
+                                n.obfsEnabled = false
+                                n.obfsPrefix = "none"
+                            } else if ov == "quic" {
+                                // tsubasa-tun 310.34 accepts tls|none; normalize legacy quic to tls
+                                n.obfsEnabled = true
+                                n.obfsPrefix = "tls"
+                            } else {
+                                n.obfsEnabled = true
+                                n.obfsPrefix = ov
+                            }
                         }
                     case "transport":
                         let tv = v.lowercased()
@@ -349,7 +573,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             } else if let frag = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines), !frag.isEmpty {
                 n.name = frag
             } else {
-                n.name = host
+                n.name = cleanHost
             }
             return n
         }
@@ -486,7 +710,15 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
+    public var subscriptionURL: String = ""
+    public var lastSubscriptionUpdate: String = ""
+    public var checkIntervalHours: Int = 24
     public var nodes: [NodeConfig] = []
+    public var customRules: [RoutingRule] = []
+    public var directCIDRs: [String] = []
+    public var mitm: MitMSettings = MitMSettings()
+    public var errorUploadURL: String = ""
+    public var errorUploadAuth: String = ""
     public var look: LookTheme = LookTheme()
 
     enum CodingKeys: String, CodingKey {
@@ -494,7 +726,15 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case subscriptionURL = "subscription_url"
+        case lastSubscriptionUpdate = "last_subscription_update"
+        case checkIntervalHours = "check_interval_hours"
         case nodes
+        case customRules = "custom_rules"
+        case directCIDRs = "direct_cidrs"
+        case mitm
+        case errorUploadURL = "error_upload_url"
+        case errorUploadAuth = "error_upload_auth"
         case look
     }
 
@@ -503,14 +743,30 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        subscriptionURL: String = "",
+        lastSubscriptionUpdate: String = "",
+        checkIntervalHours: Int = 24,
         nodes: [NodeConfig] = [],
+        customRules: [RoutingRule] = [],
+        directCIDRs: [String] = [],
+        mitm: MitMSettings = MitMSettings(),
+        errorUploadURL: String = "",
+        errorUploadAuth: String = "",
         look: LookTheme = LookTheme()
     ) {
         self.activeID = activeID
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.subscriptionURL = subscriptionURL
+        self.lastSubscriptionUpdate = lastSubscriptionUpdate
+        self.checkIntervalHours = checkIntervalHours
         self.nodes = nodes
+        self.customRules = customRules
+        self.directCIDRs = directCIDRs
+        self.mitm = mitm
+        self.errorUploadURL = errorUploadURL
+        self.errorUploadAuth = errorUploadAuth
         self.look = look
     }
 
@@ -520,7 +776,15 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL) ?? ""
+        lastSubscriptionUpdate = try c.decodeIfPresent(String.self, forKey: .lastSubscriptionUpdate) ?? ""
+        checkIntervalHours = max(1, min(168, try c.decodeIfPresent(Int.self, forKey: .checkIntervalHours) ?? 24))
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
+        customRules = try c.decodeIfPresent([RoutingRule].self, forKey: .customRules) ?? []
+        directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
+        mitm = try c.decodeIfPresent(MitMSettings.self, forKey: .mitm) ?? MitMSettings()
+        errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
+        errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }
 

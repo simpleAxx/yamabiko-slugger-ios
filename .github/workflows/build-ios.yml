@@ -67,7 +67,11 @@ jobs:
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
           xcodegen --version
+          command -v ldid
 
       - name: Validate & resolve build configuration
         id: cfg
@@ -371,11 +375,9 @@ jobs:
               fi
               cp "$doc" "$WORK/Payload/Yamabiko.app/$doc"
             done
-            if [ -d "$WORK/Payload/Yamabiko.app/Frameworks" ]; then
-              find "$WORK/Payload/Yamabiko.app/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
-            fi
-            codesign --force --sign - --entitlements ios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex"
-            codesign --force --sign - --entitlements ios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app"
+            rm -rf "$WORK/Payload/Yamabiko.app/_CodeSignature" "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex/_CodeSignature"
+            ldid -Sios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex/PacketTunnel"
+            ldid -Sios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app/Yamabiko"
             (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-iOS-v${APP_VERSION}-unsigned-b${BUILD_NUM}.ipa")
           fi
 
@@ -405,9 +407,9 @@ jobs:
             for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
               test -s "$APP/$doc"
             done
-            codesign -d --entitlements - --xml "$APP" 2>&1 | grep -Fq "packet-tunnel-provider"
-            codesign -d --entitlements - --xml "$EXT" 2>&1 | grep -Fq "packet-tunnel-provider"
-            echo "Unsigned/ad-hoc IPA legal notices and packet-tunnel-provider entitlements verified."
+            ldid -e "$APP/Yamabiko" | grep -Fq "packet-tunnel-provider"
+            ldid -e "$EXT/PacketTunnel" | grep -Fq "packet-tunnel-provider"
+            echo "Unsigned/ad-hoc IPA legal notices and packet-tunnel-provider entitlements verified (ldid)."
           fi
           rm -rf "$TMP"
 
