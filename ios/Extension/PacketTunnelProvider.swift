@@ -146,24 +146,30 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if config.isRuleMode {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
+                let tsLookup: (@Sendable (String) -> UInt32?)?
+                if tsActive {
+                    tsLookup = { [weak self] (host: String) -> UInt32? in
+                        self?.tsBackend.lookupIPv4(host: host)
+                    }
+                } else {
+                    tsLookup = nil
+                }
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
                     strictPrivacyDNS: config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
-                    tailscaleLookup: tsActive ? { [weak self] host in
-                        self?.tsBackend.lookupIPv4(host: host)
-                    } : nil,
-                    sendToTunnel: { [weak self] pkt in
+                    tailscaleLookup: tsLookup,
+                    sendToTunnel: { [weak self] (pkt: Data) in
                         self?.engine.pushPackets([pkt])
                     },
-                    deliverToTUN: { [weak self] pkts in
+                    deliverToTUN: { [weak self] (pkts: [Data]) in
                         self?.writePacketsToFlow(pkts)
                     }
                 )
                 self.dnsInterceptorLock.withLock { $0 = interceptor }
-                self.engine.setDomesticDNSResolver { [weak interceptor] domain in
+                self.engine.setDomesticDNSResolver { [weak interceptor] (domain: String) -> UInt32? in
                     interceptor?.resolveDomesticIPv4(domain: domain)
                 }
             } else {
