@@ -53,6 +53,7 @@ type ybStartPayload struct {
 	TunAddr     string `json:"tun_addr"`
 	TunMTU      int    `json:"tun_mtu"`
 	Paths       int    `json:"paths"`
+	PortHop     string `json:"port_hop"`
 	ObfsEnabled bool   `json:"obfs_enabled"`
 	ObfsPrefix  string `json:"obfs_prefix"`
 	Look        string `json:"look"`
@@ -513,7 +514,10 @@ func buildYamabikoTunnelTOML(cfg ybStartPayload) string {
 	b.WriteString(fmt.Sprintf("paths = %d\n", paths))
 	b.WriteString("conn-window = \"8M\"\n")
 	b.WriteString(fmt.Sprintf("dns = [\"%s\"]\n", remoteDNS))
-	if cfg.MaxWire >= 1200 && cfg.MaxWire <= 1452 {
+	if hop := strings.TrimSpace(cfg.PortHop); hop != "" && !strings.EqualFold(hop, "none") && !strings.EqualFold(hop, "off") {
+		b.WriteString(fmt.Sprintf("hop = \"%s\"\n", sanitizeTOMLString(hop)))
+	}
+	if cfg.MaxWire > 1360 && cfg.MaxWire <= 1452 {
 		b.WriteString(fmt.Sprintf("mtu = %d\n", cfg.MaxWire))
 	}
 	if look == "quic" {

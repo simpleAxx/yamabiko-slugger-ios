@@ -297,6 +297,26 @@ public struct RoutingRule: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Selectable packet tunnel engine inside the iOS Network Extension.
+public enum TunnelEngineMode: String, CaseIterable, Codable, Sendable {
+    case swift
+    case go312
+
+    public var title: String {
+        switch self {
+        case .swift: return "Swift 原生极速"
+        case .go312: return "Go 312 内核"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .swift: return "默认推荐：零 Go GC、适配 Darwin utun 节流，轻松跑满高带宽（~8 MB 内存）"
+        case .go312: return "官方 Go yamabiko 312.25 内核（原生 UDP/QUIC 快路径，内存占用较高）"
+        }
+    }
+}
+
 /// Tailscale activation mode controlling extension memory footprint inside iOS's 50 MiB ceiling.
 public enum TailscaleMode: String, CaseIterable, Codable, Sendable {
     case off
@@ -883,7 +903,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         pskHex: String,
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        engineMode: TunnelEngineMode = .swift
     ) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
@@ -920,7 +941,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             dns: dns,
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
-            strictPrivacyDNS: strictPrivacyDNS
+            strictPrivacyDNS: strictPrivacyDNS,
+            engineMode: engineMode.rawValue
         )
     }
 }
@@ -996,6 +1018,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var activeID: String = ""
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
+    public var engineMode: TunnelEngineMode = .swift
     public var strictPrivacyDNS: Bool = false
     public var fakeIPEnabled: Bool = true
     public var fakeIPFilter: [String] = []
@@ -1022,6 +1045,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case activeID = "active_id"
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
+        case engineMode = "engine_mode"
         case strictPrivacyDNS = "strict_privacy_dns"
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
@@ -1049,6 +1073,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeID: String = "",
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
+        engineMode: TunnelEngineMode = .swift,
         strictPrivacyDNS: Bool = false,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
@@ -1074,6 +1099,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.activeID = activeID
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
+        self.engineMode = engineMode
         self.strictPrivacyDNS = strictPrivacyDNS
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
@@ -1102,6 +1128,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeID = try c.decodeIfPresent(String.self, forKey: .activeID) ?? ""
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
+        engineMode = try c.decodeIfPresent(TunnelEngineMode.self, forKey: .engineMode) ?? .swift
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []

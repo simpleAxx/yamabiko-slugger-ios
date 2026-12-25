@@ -134,6 +134,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             let tun_addr: String
             let tun_mtu: Int
             let paths: Int
+            let port_hop: String
             let obfs_enabled: Bool
             let obfs_prefix: String
             let look: String
@@ -151,6 +152,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             tun_addr: config.tunAddr.isEmpty ? "10.9.0.42/24" : config.tunAddr,
             tun_mtu: config.tunMTU,
             paths: config.paths,
+            port_hop: config.portHop,
             obfs_enabled: config.obfsEnabled,
             obfs_prefix: config.obfsPrefix,
             look: config.look,
@@ -269,7 +271,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             if !keepGoing { return }
 
             let totalBytes: Int32 = rawBuf.withUnsafeMutableBytes { raw in
-                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(bufCap), 64, 200)
+                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(bufCap), 24, 200)
             }
             if totalBytes < 0 { return }
             if totalBytes == 0 { continue }
@@ -277,7 +279,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             guard let deliver else { continue }
             let limit = Int(totalBytes)
             var batch: [Data] = []
-            batch.reserveCapacity(32)
+            batch.reserveCapacity(24)
             rawBuf.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 var off = 0
@@ -292,6 +294,9 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             if !batch.isEmpty {
                 autoreleasepool {
                     deliver(batch)
+                }
+                if batch.count >= 24 {
+                    sched_yield()
                 }
             }
         }

@@ -9,7 +9,7 @@ import TsubasaCore
 /// Zero Go runtime, zero CGO bridging overhead, ~6-10 MiB steady-state RSS
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private static let maxWriteBatch = 64
+    private static let maxWriteBatch = 32
     private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
     /// Derived dynamically from the extension's signed bundle ID (`<main>.tunnel`) so any
@@ -162,9 +162,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             prevInt?.stop()
 
-            let useSelectiveFastPath = (config.transport.lowercased() != "tcp")
+            let useGo312 = (config.engineMode.lowercased() == "go312")
+                && (config.transport.lowercased() != "tcp")
                 && (config.look.lowercased() != "tls")
-                && self.goYamabikoBackend.supportsRawIPFastPath
+            let useSelectiveFastPath = useGo312 && self.goYamabikoBackend.supportsRawIPFastPath
             if config.isRuleMode {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
@@ -215,7 +216,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             do {
-                self.engine.setProxyBackend(self.goYamabikoBackend)
+                self.engine.setProxyBackend(useGo312 ? self.goYamabikoBackend : nil)
                 try self.engine.start(config: config) { [weak self] packets in
                     guard let self else { return }
                     let interceptor = self.dnsInterceptorLock.withLock { $0 }

@@ -43,6 +43,27 @@ struct SettingsView: View {
                     Text(vpn.config.routingPolicy.subtitle)
                 }
 
+                // Tunnel Engine Mode
+                Section {
+                    Picker("传输内核", selection: Binding(
+                        get: { vpn.config.engineMode },
+                        set: { mode in
+                            themeHaptic += 1
+                            Task { await vpn.setEngineMode(mode) }
+                        }
+                    )) {
+                        ForEach(TunnelEngineMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(vpn.isBusy)
+                } header: {
+                    Text("传输内核")
+                } footer: {
+                    Text(vpn.config.engineMode.subtitle)
+                }
+
                 // Appearance & Shinkansen Theme
                 Section("外观与主题") {
                     Picker("显示模式", selection: Binding(

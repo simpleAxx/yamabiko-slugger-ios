@@ -235,7 +235,8 @@ final class VPNManager {
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
-            strictPrivacyDNS: config.strictPrivacyDNS
+            strictPrivacyDNS: config.strictPrivacyDNS,
+            engineMode: config.engineMode
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
@@ -344,6 +345,17 @@ final class VPNManager {
         config.routingPolicy = policy
         saveConfig()
         showToast("已切换为\(policy.title)")
+
+        if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    func setEngineMode(_ mode: TunnelEngineMode) async {
+        guard config.engineMode != mode else { return }
+        config.engineMode = mode
+        saveConfig()
+        showToast("已切换为\(mode.title)")
 
         if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)

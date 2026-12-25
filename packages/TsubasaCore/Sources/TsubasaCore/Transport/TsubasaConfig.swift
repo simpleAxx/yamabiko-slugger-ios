@@ -36,6 +36,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global"
     public var strictPrivacyDNS: Bool
+    public var engineMode: String       // "swift" | "go312"
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() != "global"
@@ -71,6 +72,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case engineMode = "engine_mode"
     }
 
     public init(
@@ -102,7 +104,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        engineMode: String = "swift"
     ) {
         self.name = name
         self.server = server
@@ -133,6 +136,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.engineMode = engineMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -166,6 +170,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        engineMode = try c.decodeIfPresent(String.self, forKey: .engineMode) ?? "swift"
     }
 }
 
@@ -174,7 +179,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), engineMode: \(engineMode))"
     }
 }
 

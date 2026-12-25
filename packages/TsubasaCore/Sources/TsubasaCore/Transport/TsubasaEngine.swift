@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.2.0-swift"
+    public static let engineVersion = "3.6.2-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -378,10 +378,9 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
 
-        // Prefer embedded official Go yamabiko@v1.312.25 engine when registered (Bit 15 short headers,
-        // multi-path lane striping, new rate control). When the backend supports raw-IP fast path,
-        // non-MitM proxy TCP + native UDP/QUIC bypass Swift LocalTCPBridge completely!
-        if mode != "tcp", lookLower != "tls", let goBackend = proxyBackendLock.withLock({ $0.backend }) {
+        // Only activate embedded Go yamabiko@v1.312.25 engine when explicitly selected (`engineMode == "go312"`).
+        // Default `swift` mode keeps Go heap at 0 MB and uses the Darwin-tuned Pure Swift engine.
+        if cfg.engineMode.lowercased() == "go312", mode != "tcp", lookLower != "tls", let goBackend = proxyBackendLock.withLock({ $0.backend }) {
             do {
                 let mitmEng = mitmLock.withLock { $0.engine }
                 let allowHTTP3 = !(mitmEng?.mitmReady == true)
@@ -1145,7 +1144,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 active: (goTel?.active.isEmpty == false) ? goTel!.active : proxySnap.2,
                 transport: isFast ? "udp+312f" : "udp+312",
                 uptimeSeconds: proxySnap.3,
-                engineVersion: isFast ? "3.6.1-go312-fast" : "3.5.0-go312",
+                engineVersion: isFast ? "3.6.2-go312-fast" : "3.5.0-go312",
                 memoryHeadroomMB: headroom,
                 stats: mergedStats,
                 paths: goTel?.paths ?? [],
