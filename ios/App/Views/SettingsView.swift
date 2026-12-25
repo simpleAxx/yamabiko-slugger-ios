@@ -30,25 +30,12 @@ struct SettingsView: View {
                     .pickerStyle(.segmented)
                     .disabled(vpn.isBusy)
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("规则库版本")
-                                .font(.subheadline)
-                            Text("\(vpn.ruleVersion) · \(vpn.ruleCount) 条网段（每 7 天自动更新）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            Task { await vpn.refreshRules(silent: false) }
-                        } label: {
-                            if vpn.isUpdatingRules {
-                                ProgressView()
-                            } else {
-                                Text("立即更新")
-                            }
-                        }
-                        .disabled(vpn.isUpdatingRules)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("外部规则状态")
+                            .font(.subheadline)
+                        Text("已导入 \(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP（已禁用内置规则）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 } header: {
                     Text("分流策略")

@@ -115,4 +115,9 @@ public protocol TailscaleBackend: AnyObject, Sendable {
     func dialTCP(addr: String) throws -> any TCPStreamEndpoint
     func lookupIPv4(host: String) -> UInt32?
     func statusSummary() -> String
+    func setDefaultInterface(name: String, index: UInt32)
+}
+
+public extension TailscaleBackend {
+    func setDefaultInterface(name: String, index: UInt32) {}
 }

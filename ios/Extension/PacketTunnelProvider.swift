@@ -36,6 +36,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var nwPathMonitor: NWPathMonitor?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
+    private var lastTSPhysIfName: String = ""
 
     public override func startTunnel(
         options: [String: NSObject]?,
@@ -54,13 +55,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        // Apply any cached/updated rule pack passed from the Main App before building routes.
-        if let rulesB64 = proto.providerConfiguration?["rules_b64"] as? String, !rulesB64.isEmpty {
-            let rulesVer = (proto.providerConfiguration?["rules_ver"] as? String) ?? ""
-            _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
-        }
-
-        // Load user custom rules (domain / suffix / keyword / cidr / geoip / match / directCIDRs / fakeIP).
+        // Load externally imported rules strictly (no built-in domain or China IP rule lists).
         var customPayload = CustomRulePayload()
         if let customJSON = proto.providerConfiguration?["custom_rules"] as? String,
            let customData = customJSON.data(using: .utf8),
@@ -73,7 +68,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let useFakeIP = config.isRuleMode && customPayload.fakeIPEnabled
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
-        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) fakeip=\(useFakeIP)")
+        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP)")
         if config.isRuleMode {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
@@ -94,6 +89,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             let tsDir = caches.appendingPathComponent("tsnet", isDirectory: true).path
+            lastTSPhysIfName = ""
+            syncTailscalePhysicalInterface(from: nil)
             do {
                 try tsBackend.start(config: tsCfg, stateDir: tsDir) { [weak self] msg in
                     self?.engine.logExternal(msg)
@@ -456,6 +453,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .filter { $0.type != .other && $0.type != .loopback }
                     .map { "\($0.name):\($0.type)" }
                     .joined(separator: ",")
+                if path.status == .satisfied {
+                    self.syncTailscalePhysicalInterface(from: path)
+                }
                 let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
@@ -483,6 +483,91 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard !prev.isEmpty, prev != sig, newPath.status == .satisfied else { return }
                 self.engine.handleNetworkPathChange()
             }
+        }
+    }
+
+    // MARK: - Physical Egress Interface Binding for Embedded Tailscale (`tsnet`)
+
+    private func isPhysicalInterfaceName(_ name: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !n.isEmpty else { return false }
+        for p in ["utun", "lo", "awdl", "llw", "anpi", "ipsec", "bridge", "ap"] {
+            if n.hasPrefix(p) { return false }
+        }
+        return true
+    }
+
+    private func detectPhysicalInterface(from path: NWPath? = nil) -> (name: String, index: UInt32)? {
+        if let path {
+            let candidates = path.availableInterfaces.filter {
+                ($0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet)
+                    && isPhysicalInterfaceName($0.name)
+            }
+            let preferred = candidates.first(where: { $0.type == .wiredEthernet })
+                ?? candidates.first(where: { $0.type == .wifi })
+                ?? candidates.first(where: { $0.type == .cellular })
+                ?? candidates.first
+            if let iface = preferred {
+                let idx = if_nametoindex(iface.name)
+                if idx > 0 {
+                    return (iface.name, idx)
+                }
+            }
+        }
+
+        // Synchronous POSIX fallback for initial startup before NWPathMonitor fires.
+        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrsPtr) == 0, let first = ifaddrsPtr else { return nil }
+        defer { freeifaddrs(first) }
+
+        var ranked: [(rank: Int, name: String, index: UInt32)] = []
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let addr = cur {
+            defer { cur = addr.pointee.ifa_next }
+            let flags = Int32(addr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let namePtr = addr.pointee.ifa_name,
+                  let sa = addr.pointee.ifa_addr else {
+                continue
+            }
+            let name = String(cString: namePtr)
+            guard isPhysicalInterfaceName(name) else { continue }
+            let family = Int32(sa.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            if family == AF_INET {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+                if (ip & 0xFFFF_0000) == 0xA9FE_0000 || ip == 0 { continue }
+            } else {
+                var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let b0 = withUnsafeBytes(of: &sin6.sin6_addr) { $0[0] }
+                let b1 = withUnsafeBytes(of: &sin6.sin6_addr) { $0[1] }
+                if b0 == 0xFE && (b1 & 0xC0) == 0x80 { continue } // skip fe80:: link-local
+            }
+            let idx = if_nametoindex(name)
+            guard idx > 0 else { continue }
+            let rank: Int
+            if name == "en0" { rank = 0 }
+            else if name.hasPrefix("en") { rank = 1 }
+            else if name == "pdp_ip0" { rank = 2 }
+            else if name.hasPrefix("pdp_ip") { rank = 3 }
+            else { rank = 4 }
+            ranked.append((rank, name, idx))
+        }
+        if let best = ranked.sorted(by: { $0.rank < $1.rank }).first {
+            return (best.name, best.index)
+        }
+        return nil
+    }
+
+    private func syncTailscalePhysicalInterface(from path: NWPath? = nil) {
+        guard let phys = detectPhysicalInterface(from: path) else { return }
+        if phys.name != lastTSPhysIfName {
+            lastTSPhysIfName = phys.name
+            tsBackend.setDefaultInterface(name: phys.name, index: phys.index)
+            engine.logExternal("tailscale: physical egress \(phys.name) (idx=\(phys.index))")
         }
     }
 
@@ -567,29 +652,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         if config.isRuleMode {
-            if includeBypassCIDRs {
-                // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
-                // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.
-                let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
-                excluded.reserveCapacity(excluded.count + bypass.count)
-                for cidr in bypass {
-                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
-                    excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+            var seenExcl = Set<String>()
+            for r in excluded {
+                seenExcl.insert("\(r.destinationAddress)/\(r.destinationSubnetMask)")
+            }
+            func appendExcluded(_ dest: String, _ mask: String) {
+                let key = "\(dest)/\(mask)"
+                if seenExcl.insert(key).inserted {
+                    excluded.append(NEIPv4Route(destinationAddress: dest, subnetMask: mask))
                 }
-                // Also exclude user-defined direct CIDRs & custom CIDR rules marked direct
-                // (never exclude any active Tailscale mesh CIDR or overlapping range).
-                for cidr in CustomRuleEngine.shared.directCIDRs {
+            }
+            // Always keep domestic Smart-DNS servers outside utun so DNS queries never loop.
+            for dnsIP in SplitRules.domesticDNSServers {
+                appendExcluded(dnsIP, "255.255.255.255")
+            }
+            if includeBypassCIDRs {
+                // Exclude strictly externally imported CN CIDRs (<= /18) and direct CIDRs; zero built-in lists.
+                for cidr in CustomRuleEngine.shared.geoipCNCIDRs where cidr.prefixLen <= 18 {
                     if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
-                    excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+                    appendExcluded(cidr.addressString, cidr.maskString)
+                }
+                for cidr in CustomRuleEngine.shared.directCIDRs {
+                    guard cidr.prefixLen >= 8 else { continue }
+                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
+                    appendExcluded(cidr.addressString, cidr.maskString)
                 }
                 for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
+                    guard item.cidr.prefixLen >= 8 else { continue }
                     if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, item.cidr) }) { continue }
-                    excluded.append(NEIPv4Route(destinationAddress: item.cidr.addressString, subnetMask: item.cidr.maskString))
-                }
-            } else {
-                // Always keep domestic Smart-DNS servers outside utun even on route-count fallback.
-                for dnsIP in SplitRules.domesticDNSServers {
-                    excluded.append(NEIPv4Route(destinationAddress: dnsIP, subnetMask: "255.255.255.255"))
+                    appendExcluded(item.cidr.addressString, item.cidr.maskString)
                 }
             }
         }

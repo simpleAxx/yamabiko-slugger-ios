@@ -96,9 +96,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             if let decision {
                 action = decision.action
                 tag = decision.by
-            } else if let realIP, SplitRules.shared.isDirectPublicIPv4(realIP) {
-                action = "direct"
-                tag = "geoip:cn"
             } else {
                 action = "proxy"
                 tag = "default-proxy"

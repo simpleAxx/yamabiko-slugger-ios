@@ -349,7 +349,36 @@ public final class SplitRules: @unchecked Sendable {
         "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
     }
 
-    private static func decodePackedBase64(_ b64: String) -> [IPv4CIDR] {
+    /// Parses raw CIDR text (`a.b.c.d/p` per line, ignoring comments and IPv6) for externally imported
+    /// China/direct IP lists, rejecting prefixes < 8 and reserved/private ranges, then packs into compact Base64.
+    public static func parseAndPackImportedCIDRs(_ text: String) -> (packedBase64: String, count: Int)? {
+        var cidrs: [IPv4CIDR] = []
+        cidrs.reserveCapacity(4500)
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.contains(":") { continue }
+            guard let slash = line.firstIndex(of: "/") else { continue }
+            let ipStr = String(line[..<slash])
+            let prefStr = String(line[line.index(after: slash)...])
+            guard let ip = parseIPv4HostOrder(ipStr), let pref = UInt8(prefStr), pref >= 8 && pref <= 32 else { continue }
+            let cidr = IPv4CIDR(network: ip, prefixLen: pref)
+            guard isValidPublicBypassCIDR(cidr) else { continue }
+            cidrs.append(cidr)
+        }
+        guard !cidrs.isEmpty && cidrs.count <= 30000 else { return nil }
+        cidrs.sort { $0.network < $1.network }
+        var bytes = Data(capacity: cidrs.count * 5)
+        for c in cidrs {
+            bytes.append(UInt8((c.network >> 24) & 0xFF))
+            bytes.append(UInt8((c.network >> 16) & 0xFF))
+            bytes.append(UInt8((c.network >> 8) & 0xFF))
+            bytes.append(UInt8(c.network & 0xFF))
+            bytes.append(c.prefixLen)
+        }
+        return (bytes.base64EncodedString(), cidrs.count)
+    }
+
+    public static func decodePackedBase64(_ b64: String) -> [IPv4CIDR] {
         guard let raw = Data(base64Encoded: b64) else { return [] }
         let count = raw.count / 5
         var decoded: [IPv4CIDR] = []

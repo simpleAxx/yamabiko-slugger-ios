@@ -78,9 +78,9 @@ final class VPNManager {
     var logCap: Int = RingLogger.defaultCapacity
     var isLoadingLogs: Bool = false
 
-    // Split rules status
-    var ruleVersion: String = SplitRules.shared.ruleVersion
-    var ruleCount: Int = SplitRules.shared.cidrCount
+    // External imported rule status (no built-in rules)
+    var ruleVersion: String = "未导入"
+    var ruleCount: Int = 0
     var isUpdatingRules: Bool = false
 
     // Subscription, diagnostics, MitM & rule extensions
@@ -136,11 +136,10 @@ final class VPNManager {
         self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
 
         loadConfigWithMigration()
-        loadCachedRules()
+        syncImportedRuleStatus()
         loadCachedListRules()
         Task {
             await loadOrRefreshManager()
-            await autoRefreshRulesIfNeeded()
             await autoRefreshSubscriptionIfNeeded()
         }
     }
@@ -266,7 +265,6 @@ final class VPNManager {
             proto.serverAddress = "Yamabiko"
             var provCfg: [String: Any] = [
                 "config": payloadJSON,
-                "rules_ver": SplitRules.shared.ruleVersion,
                 "ipc_token": ipcToken,
             ]
             // Exclude all configured node IPs (IPv4 /32 & IPv6 /128) so direct latency probing
@@ -283,9 +281,6 @@ final class VPNManager {
             }
             if !peerHosts.isEmpty {
                 provCfg["peer_hosts"] = peerHosts
-            }
-            if SplitRules.shared.currentPackedBase64 != SplitRuleData.packedCIDRsBase64 {
-                provCfg["rules_b64"] = SplitRules.shared.currentPackedBase64
             }
             if let customJSON = buildCustomRulesJSON() {
                 provCfg["custom_rules"] = customJSON
@@ -367,53 +362,28 @@ final class VPNManager {
         }
     }
 
-    // MARK: - Split Rules Cache & Weekly Auto-Refresh
+    // MARK: - External Rule Pack Status (Zero Built-in Rules)
 
-    private func loadCachedRules() {
-        guard let raw = try? Data(contentsOf: rulesCacheURL),
-              let pack = try? JSONDecoder().decode(CachedRulePack.self, from: raw),
-              let applied = SplitRules.shared.applyPackedBase64(pack.packedBase64, version: pack.version) else {
-            return
-        }
-        ruleVersion = SplitRules.shared.ruleVersion
-        ruleCount = applied
+    private func syncImportedRuleStatus() {
+        ruleVersion = config.rulePackName.isEmpty ? "外部规则" : config.rulePackName
+        ruleCount = config.customRules.count + config.directCIDRs.count + config.geoipCNCount
     }
 
-    private func autoRefreshRulesIfNeeded() async {
-        let weekSec: Double = 7 * 24 * 3600
-        var needs = true
-        if let raw = try? Data(contentsOf: rulesCacheURL),
-           let pack = try? JSONDecoder().decode(CachedRulePack.self, from: raw),
-           Date().timeIntervalSince1970 - pack.updatedAt < weekSec {
-            needs = false
-        }
-        if needs {
-            await refreshRules(silent: true)
-        }
-    }
-
-    func refreshRules(silent: Bool = false) async {
-        guard !isUpdatingRules else { return }
-        isUpdatingRules = true
-        defer { isUpdatingRules = false }
-        do {
-            let res = try await SplitRules.shared.refreshFromRemote()
-            let pack = CachedRulePack(version: res.version, updatedAt: Date().timeIntervalSince1970, packedBase64: res.packedBase64)
-            if let encoded = try? JSONEncoder().encode(pack) {
-                try? encoded.write(to: rulesCacheURL, options: [.atomic])
-            }
-            ruleVersion = res.version
-            ruleCount = res.count
-            if !silent {
-                showToast("规则库已更新至 \(res.version)（\(res.count) 条）")
-                if isConnectedOrConnecting && config.routingPolicy == .rule, let node = activeNode {
-                    await connect(node: node)
-                }
-            }
-        } catch {
-            if !silent {
-                showToast("规则更新失败：\(error.localizedDescription)")
-            }
+    func clearAllImportedRules() {
+        config.customRules = []
+        config.directCIDRs = []
+        config.fakeIPFilter = []
+        config.geoipCNPackedBase64 = ""
+        config.geoipCNCount = 0
+        config.rulePackName = ""
+        cachedListRules = [:]
+        try? FileManager.default.removeItem(at: listCacheURL)
+        try? FileManager.default.removeItem(at: rulesCacheURL)
+        syncImportedRuleStatus()
+        saveConfig()
+        showToast("已清空所有外部规则")
+        if isConnectedOrConnecting {
+            Task { await reconnect() }
         }
     }
 
@@ -779,15 +749,27 @@ final class VPNManager {
 
     // MARK: - Custom Rule Pack & Remote Lists
 
-    func applyRulePack(_ pack: RulePack, replaceRules: Bool = true) {
+    func applyRulePack(_ pack: RulePack, replaceRules: Bool = true, sourceURL: String? = nil) {
+        if let sourceURL, !sourceURL.isEmpty {
+            config.rulePackURL = sourceURL
+        }
+        if let name = pack.name, !name.isEmpty {
+            config.rulePackName = name
+        }
         if let fk = pack.fakeIPEnabled {
             config.fakeIPEnabled = fk
         }
-        if let ff = pack.fakeIPFilter, !ff.isEmpty {
+        if let ff = pack.fakeIPFilter {
             config.fakeIPFilter = ff
         }
-        if let cidrs = pack.directCIDRs, !cidrs.isEmpty {
+        if let cidrs = pack.directCIDRs {
             config.directCIDRs = cidrs
+        }
+        if let cnInline = pack.geoipCNCIDRs, !cnInline.isEmpty {
+            if let packed = SplitRules.parseAndPackImportedCIDRs(cnInline.joined(separator: "\n")) {
+                config.geoipCNPackedBase64 = packed.packedBase64
+                config.geoipCNCount = packed.count
+            }
         }
         if let incoming = pack.rules {
             let mapped = incoming.compactMap { item -> RoutingRule? in
@@ -824,12 +806,28 @@ final class VPNManager {
             }
         }
         if let rws = pack.rewrites, !rws.isEmpty {
-            config.mitm.rewrites.append(contentsOf: rws)
+            for rw in rws {
+                if !config.mitm.rewrites.contains(where: { $0.pattern == rw.pattern && $0.kind == rw.kind }) {
+                    config.mitm.rewrites.append(rw)
+                }
+            }
         }
+        syncImportedRuleStatus()
         saveConfig()
         showToast("已导入「\(pack.name ?? "规则集")」（\(config.customRules.count) 条规则）")
 
+        let cnURLString = pack.geoipCNURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         Task {
+            if !cnURLString.isEmpty, let cnURL = URL(string: cnURLString) {
+                if let (data, resp) = try? await URLSession.shared.data(from: cnURL),
+                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let packed = SplitRules.parseAndPackImportedCIDRs(String(decoding: data, as: UTF8.self)) {
+                    config.geoipCNPackedBase64 = packed.packedBase64
+                    config.geoipCNCount = packed.count
+                    syncImportedRuleStatus()
+                    saveConfig()
+                }
+            }
             await refreshCustomRuleLists(silent: true)
             if isConnectedOrConnecting, let node = activeNode {
                 await connect(node: node)
@@ -843,14 +841,22 @@ final class VPNManager {
             problem = "规则 URL 无效"
             return
         }
+        isUpdatingRules = true
+        defer { isUpdatingRules = false }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                recordError("导入规则失败：HTTP \(http.statusCode)")
+                return
+            }
             let text = String(decoding: data, as: UTF8.self)
             guard let pack = RulePresetImporter.parse(text: text) else {
                 problem = "未能识别该 URL 内容为 JSON 规则集或 Clash YAML"
                 return
             }
-            applyRulePack(pack, replaceRules: true)
+            applyRulePack(pack, replaceRules: true, sourceURL: trimmed)
         } catch {
             recordError("导入规则失败：\(error.localizedDescription)")
         }
@@ -932,7 +938,8 @@ final class VPNManager {
             suppressHTTPS: true,
             fakeIPEnabled: config.fakeIPEnabled,
             fakeIPFilter: config.fakeIPFilter,
-            tailscaleSuffixes: tsSuffixes
+            tailscaleSuffixes: tsSuffixes,
+            geoipCNPackedBase64: config.geoipCNPackedBase64
         )
         guard let data = try? JSONEncoder().encode(payload) else { return nil }
         return String(data: data, encoding: .utf8)

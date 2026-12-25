@@ -897,6 +897,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var activeTailscaleID: String = ""
     public var customRules: [RoutingRule] = []
     public var directCIDRs: [String] = []
+    public var rulePackURL: String = ""
+    public var rulePackName: String = ""
+    public var geoipCNPackedBase64: String = ""
+    public var geoipCNCount: Int = 0
     public var mitm: MitMSettings = MitMSettings()
     public var errorUploadURL: String = ""
     public var errorUploadAuth: String = ""
@@ -917,6 +921,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case activeTailscaleID = "active_tailscale_id"
         case customRules = "custom_rules"
         case directCIDRs = "direct_cidrs"
+        case rulePackURL = "rule_pack_url"
+        case rulePackName = "rule_pack_name"
+        case geoipCNPackedBase64 = "geoip_cn_b64"
+        case geoipCNCount = "geoip_cn_count"
         case mitm
         case errorUploadURL = "error_upload_url"
         case errorUploadAuth = "error_upload_auth"
@@ -938,6 +946,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeTailscaleID: String = "",
         customRules: [RoutingRule] = [],
         directCIDRs: [String] = [],
+        rulePackURL: String = "",
+        rulePackName: String = "",
+        geoipCNPackedBase64: String = "",
+        geoipCNCount: Int = 0,
         mitm: MitMSettings = MitMSettings(),
         errorUploadURL: String = "",
         errorUploadAuth: String = "",
@@ -957,6 +969,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.activeTailscaleID = activeTailscaleID
         self.customRules = customRules
         self.directCIDRs = directCIDRs
+        self.rulePackURL = rulePackURL
+        self.rulePackName = rulePackName
+        self.geoipCNPackedBase64 = geoipCNPackedBase64
+        self.geoipCNCount = geoipCNCount
         self.mitm = mitm
         self.errorUploadURL = errorUploadURL
         self.errorUploadAuth = errorUploadAuth
@@ -979,6 +995,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeTailscaleID = try c.decodeIfPresent(String.self, forKey: .activeTailscaleID) ?? ""
         customRules = try c.decodeIfPresent([RoutingRule].self, forKey: .customRules) ?? []
         directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
+        rulePackURL = try c.decodeIfPresent(String.self, forKey: .rulePackURL) ?? ""
+        rulePackName = try c.decodeIfPresent(String.self, forKey: .rulePackName) ?? ""
+        geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
+        geoipCNCount = try c.decodeIfPresent(Int.self, forKey: .geoipCNCount) ?? 0
         mitm = try c.decodeIfPresent(MitMSettings.self, forKey: .mitm) ?? MitMSettings()
         errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
         errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""

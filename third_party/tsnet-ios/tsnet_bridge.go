@@ -20,6 +20,8 @@ import (
 	"time"
 	"unsafe"
 
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/tsnet"
 )
 
@@ -27,6 +29,42 @@ func init() {
 	// Keep Go heap strictly bounded inside iOS PacketTunnel's 50 MiB Jetsam ceiling.
 	debug.SetMemoryLimit(18 << 20)
 	debug.SetGCPercent(20)
+	enforceDarwinInterfaceBinding()
+}
+
+func enforceDarwinInterfaceBinding() {
+	noopLog := func(string, ...any) {}
+	netns.SetEnabled(true)
+	netns.SetDisableBindConnToInterface(noopLog, false)
+	netns.SetDisableBindConnToInterfaceAppleExt(noopLog, false)
+	netns.SetBindToInterfaceByRoute(noopLog, false)
+}
+
+func isPhysicalIfName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	for _, p := range []string{"utun", "lo", "awdl", "llw", "anpi", "ipsec", "bridge", "ap"} {
+		if strings.HasPrefix(n, p) {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldLogTsnetLine(msg string) bool {
+	lo := strings.ToLower(msg)
+	for _, kw := range []string{
+		"netcheck", "endpoints changed", "magicsock: disco", "active", "derp",
+		"ipv6", "portmap", "defaultroute", "bindconn", "udp4", "udp6",
+		"stun", "relay", "direct",
+	} {
+		if strings.Contains(lo, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 type startPayload struct {
@@ -43,35 +81,48 @@ type startPayload struct {
 }
 
 var (
-	mu          sync.Mutex
-	srv         *tsnet.Server
-	cancelFn    context.CancelFunc
-	statusText  = "stopped"
-	selfIP      = ""
-	peerCount   = 0
-	logBuf      []string
-	nextConnID  atomic.Int64
-	conns       sync.Map // int64 -> net.Conn
-	peerIPCache sync.Map // lowercase host -> uint32 (host byte order)
-	lastPeerRef time.Time
+	mu               sync.Mutex
+	srv              *tsnet.Server
+	cancelFn         context.CancelFunc
+	statusText       = "stopped"
+	selfIP           = ""
+	selfRelay        = ""
+	peerCount        = 0
+	directPeerCount  = 0
+	relayPeerCount   = 0
+	sampleDirectAddr = ""
+	defaultIfName    = ""
+	defaultIfIndex   = 0
+	lastPeerMode     = make(map[string]string)
+	logBuf           []string
+	nextConnID       atomic.Int64
+	conns            sync.Map // int64 -> net.Conn
+	peerIPCache      sync.Map // lowercase host -> uint32 (host byte order)
+	lastPeerRef      time.Time
 )
 
 func appendLog(msg string) {
 	mu.Lock()
 	defer mu.Unlock()
-	if len(logBuf) >= 64 {
+	if len(logBuf) >= 128 {
 		logBuf = logBuf[1:]
 	}
 	logBuf = append(logBuf, msg)
 }
 
-func setStatus(s string, ip string, peers int) {
+func setStatus(s string, ip string, peers int, relay string, directCnt int, relayCnt int, sampleDirect string) {
 	mu.Lock()
 	statusText = s
 	if ip != "" {
 		selfIP = ip
 	}
 	peerCount = peers
+	if relay != "" {
+		selfRelay = relay
+	}
+	directPeerCount = directCnt
+	relayPeerCount = relayCnt
+	sampleDirectAddr = sampleDirect
 	mu.Unlock()
 }
 
@@ -95,13 +146,28 @@ func refreshPeersLocked(s *tsnet.Server) {
 		return
 	}
 	myIP := ""
+	myRelay := ""
 	for _, ip := range st.TailscaleIPs {
 		if ip.Is4() {
 			myIP = ip.String()
 			break
 		}
 	}
+	if st.Self != nil {
+		myRelay = strings.TrimSpace(st.Self.Relay)
+	}
+	mu.Lock()
+	prevRelay := selfRelay
+	prevSelfIP := selfIP
+	mu.Unlock()
+	if myRelay != "" && (myRelay != prevRelay || (myIP != "" && myIP != prevSelfIP)) {
+		appendLog(fmt.Sprintf("tailscale: self ip=%s home-derp=%s", myIP, myRelay))
+	}
+
 	cnt := 0
+	directCnt := 0
+	relayCnt := 0
+	sampleDirect := ""
 	for _, p := range st.Peer {
 		if p == nil {
 			continue
@@ -116,18 +182,88 @@ func refreshPeersLocked(s *tsnet.Server) {
 				break
 			}
 		}
-		if !hasIP4 {
-			continue
+		if hasIP4 {
+			if dn := strings.TrimSuffix(strings.ToLower(p.DNSName), "."); dn != "" {
+				peerIPCache.Store(dn, ip4)
+			}
+			if hn := strings.ToLower(strings.TrimSpace(p.HostName)); hn != "" {
+				peerIPCache.Store(hn, ip4)
+			}
 		}
-		if dn := strings.TrimSuffix(strings.ToLower(p.DNSName), "."); dn != "" {
-			peerIPCache.Store(dn, ip4)
+
+		peerLabel := strings.TrimSpace(p.HostName)
+		if peerLabel == "" {
+			peerLabel = strings.TrimSuffix(strings.TrimSpace(p.DNSName), ".")
 		}
-		if hn := strings.ToLower(strings.TrimSpace(p.HostName)); hn != "" {
-			peerIPCache.Store(hn, ip4)
+		if peerLabel == "" {
+			peerLabel = "peer"
+		}
+		curAddr := strings.TrimSpace(p.CurAddr)
+		relay := strings.TrimSpace(p.Relay)
+		mode := ""
+		if curAddr != "" {
+			directCnt++
+			if sampleDirect == "" || p.Active {
+				sampleDirect = curAddr
+			}
+			mode = "direct " + curAddr
+		} else if relay != "" {
+			relayCnt++
+			mode = "relay (" + relay + ")"
+		}
+		if mode != "" {
+			mu.Lock()
+			if lastPeerMode[peerLabel] != mode {
+				lastPeerMode[peerLabel] = mode
+				mu.Unlock()
+				appendLog(fmt.Sprintf("tailscale: peer %s -> %s", peerLabel, mode))
+			} else {
+				mu.Unlock()
+			}
 		}
 	}
-	setStatus("connected", myIP, cnt)
+	setStatus("connected", myIP, cnt, myRelay, directCnt, relayCnt, sampleDirect)
+	mu.Lock()
 	lastPeerRef = time.Now()
+	mu.Unlock()
+}
+
+//export tsnet_set_default_interface
+func tsnet_set_default_interface(ifNameC *C.char, ifIndex C.int) {
+	ifName := ""
+	if ifNameC != nil {
+		ifName = strings.TrimSpace(C.GoString(ifNameC))
+	}
+	idx := int(ifIndex)
+	if ifName == "" && idx > 0 {
+		if ifc, err := net.InterfaceByIndex(idx); err == nil && ifc != nil {
+			ifName = ifc.Name
+		}
+	}
+	if !isPhysicalIfName(ifName) {
+		return
+	}
+	if idx <= 0 {
+		if ifc, err := net.InterfaceByName(ifName); err == nil && ifc != nil {
+			idx = ifc.Index
+		}
+	}
+	enforceDarwinInterfaceBinding()
+	netmon.UpdateLastKnownDefaultRouteInterface(ifName)
+
+	mu.Lock()
+	changed := (ifName != defaultIfName || idx != defaultIfIndex)
+	defaultIfName = ifName
+	defaultIfIndex = idx
+	s := srv
+	mu.Unlock()
+
+	if changed {
+		appendLog(fmt.Sprintf("tailscale: bind physical if=%s idx=%d", ifName, idx))
+	}
+	if s != nil {
+		go refreshPeersLocked(s)
+	}
 }
 
 //export tsnet_start
@@ -141,6 +277,14 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 	}
 	tsnet_stop()
 
+	enforceDarwinInterfaceBinding()
+	mu.Lock()
+	ifName := defaultIfName
+	mu.Unlock()
+	if ifName != "" {
+		netmon.UpdateLastKnownDefaultRouteInterface(ifName)
+	}
+
 	hostname := strings.TrimSpace(cfg.Hostname)
 	if hostname == "" {
 		hostname = "yamabiko-ios"
@@ -151,7 +295,16 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 		ControlURL: strings.TrimSpace(cfg.ControlURL),
 		Dir:        strings.TrimSpace(cfg.StateDir),
 		Ephemeral:  cfg.Ephemeral,
-		Logf:       func(string, ...any) {},
+		Logf: func(format string, args ...any) {
+			msg := strings.TrimSpace(fmt.Sprintf(format, args...))
+			if msg == "" || !shouldLogTsnetLine(msg) {
+				return
+			}
+			if len(msg) > 220 {
+				msg = msg[:220]
+			}
+			appendLog("tsnet: " + msg)
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -160,10 +313,19 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 	cancelFn = cancel
 	statusText = "connecting"
 	selfIP = ""
+	selfRelay = ""
 	peerCount = 0
+	directPeerCount = 0
+	relayPeerCount = 0
+	sampleDirectAddr = ""
+	lastPeerMode = make(map[string]string)
 	mu.Unlock()
 
-	appendLog(fmt.Sprintf("tailscale: connecting (%s)", cfg.Name))
+	if ifName != "" {
+		appendLog(fmt.Sprintf("tailscale: connecting (%s, if=%s)", cfg.Name, ifName))
+	} else {
+		appendLog(fmt.Sprintf("tailscale: connecting (%s)", cfg.Name))
+	}
 
 	go func() {
 		upCtx, upCancel := context.WithTimeout(ctx, 45*time.Second)
@@ -173,7 +335,7 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 			if ctx.Err() != nil {
 				return
 			}
-			setStatus("error: "+err.Error(), "", 0)
+			setStatus("error: "+err.Error(), "", 0, "", 0, 0, "")
 			appendLog("tailscale: join failed: " + err.Error())
 			return
 		}
@@ -193,10 +355,24 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 			selfIP = ipStr
 		}
 		curIP := selfIP
+		curRelay := selfRelay
 		mu.Unlock()
-		appendLog(fmt.Sprintf("tailscale: joined ip=%s peers=%d", curIP, pc))
+		if curRelay != "" {
+			appendLog(fmt.Sprintf("tailscale: joined ip=%s peers=%d home-derp=%s", curIP, pc, curRelay))
+		} else {
+			appendLog(fmt.Sprintf("tailscale: joined ip=%s peers=%d", curIP, pc))
+		}
 
-		ticker := time.NewTicker(30 * time.Second)
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				refreshPeersLocked(s)
+			}
+		}()
+
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -220,7 +396,12 @@ func tsnet_stop() {
 	cancelFn = nil
 	statusText = "stopped"
 	selfIP = ""
+	selfRelay = ""
 	peerCount = 0
+	directPeerCount = 0
+	relayPeerCount = 0
+	sampleDirectAddr = ""
+	lastPeerMode = make(map[string]string)
 	mu.Unlock()
 
 	if c != nil {
@@ -247,13 +428,26 @@ func tsnet_status_summary() *C.char {
 	mu.Lock()
 	st := statusText
 	ip := selfIP
+	relay := selfRelay
 	pc := peerCount
+	dc := directPeerCount
+	sd := sampleDirectAddr
 	mu.Unlock()
 	if st == "connected" {
+		base := "已入网"
 		if ip != "" {
-			return C.CString(fmt.Sprintf("已入网 %s (%d 节点)", ip, pc))
+			base = "已入网 " + ip
 		}
-		return C.CString(fmt.Sprintf("已入网 (%d 节点)", pc))
+		if dc > 0 {
+			if sd != "" {
+				return C.CString(fmt.Sprintf("%s · 直连 %d (%s)", base, dc, sd))
+			}
+			return C.CString(fmt.Sprintf("%s · 直连 %d", base, dc))
+		}
+		if relay != "" {
+			return C.CString(fmt.Sprintf("%s · 中继 (%s) (%d 节点)", base, relay, pc))
+		}
+		return C.CString(fmt.Sprintf("%s (%d 节点)", base, pc))
 	}
 	if st == "connecting" {
 		return C.CString("正在入网…")

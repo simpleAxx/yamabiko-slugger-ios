@@ -328,46 +328,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
         }
 
-        // Fast-path curated overseas/proxy domains: route directly to encrypted tunnel DNS
-        // with ZERO plaintext domestic DNS query and ZERO dual-race overhead.
-        if SplitRules.shared.matchesProxyDomain(question.qname) {
-            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "proxy", by: "内置海外域名库")
-            forwardInBandToRemote(
-                srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
-                qname: question.qname, qtype: question.qtype, dnsPayload: dns,
-                waitForDomestic: false
-            )
-            return
-        }
-
-        let isKnownDirect = SplitRules.shared.isDirectDomain(question.qname)
         let key = PendingKey(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID)
 
-        if isKnownDirect {
-            // Fast-path direct domain: query domestic DNS directly; fall back to tunnel if unreachable.
-            dnsQueue.async { [weak self] in
-                guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
-                if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) {
-                    self.cacheResponse(qname: question.qname, qtype: question.qtype, resp: resp)
-                    let ipPkt = Self.buildIPv4UDP(
-                        srcIP: self.virtualDNSIP, srcPort: 53,
-                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                        payload: resp
-                    )
-                    self.deliverToTUN([ipPkt])
-                } else {
-                    self.forwardInBandToRemote(
-                        srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
-                        qname: question.qname, qtype: question.qtype, dnsPayload: dns,
-                        waitForDomestic: false
-                    )
-                }
-            }
-            return
-        }
-
-        // Strict Privacy DNS mode: ONLY directDomainSuffixes query domestic DNS;
-        // all unknown domains go exclusively through encrypted tunnel DNS.
+        // Strict Privacy DNS mode: all unmatched domains go exclusively through encrypted tunnel DNS.
         if strictPrivacyDNS {
             forwardInBandToRemote(
                 srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
@@ -378,7 +341,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
 
         if question.qtype == 1 {
-            // Unknown A query: concurrent Smart-DNS race (domestic direct vs in-band tunnel 1.1.1.1).
+            // Unknown A query: concurrent Smart-DNS race (domestic direct vs in-band tunnel 1.1.1.1),
+            // accepting domestic replies strictly against externally imported CN/direct IPv4 CIDRs.
             let pq = forwardInBandToRemote(
                 srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
                 qname: question.qname, qtype: question.qtype, dnsPayload: dns,
@@ -391,7 +355,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 if let domResp {
                     let (rcode, aRecords) = Self.extractARecords(from: domResp)
                     acceptDomestic = (rcode == 0) && !aRecords.isEmpty && aRecords.allSatisfy {
-                        SplitRules.shared.isDirectPublicIPv4($0)
+                        CustomRuleEngine.shared.isImportedDirectIPv4($0)
                     }
                 } else {
                     acceptDomestic = false

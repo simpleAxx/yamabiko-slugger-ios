@@ -599,6 +599,7 @@ final class CustomFeaturesTests: XCTestCase {
     }
 
     func testOrderedClashRulesNoResolveGeoIPAndMatch() {
+        let cnPacked = SplitRules.parseAndPackImportedCIDRs("223.5.5.0/24\n")!.packedBase64
         let engine = CustomRuleEngine()
         engine.apply(payload: CustomRulePayload(
             rules: [
@@ -609,7 +610,8 @@ final class CustomFeaturesTests: XCTestCase {
                 CustomRuleEntry(kind: "geoip", value: "GOOGLE", action: "proxy"),
                 CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
                 CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
-            ]
+            ],
+            geoipCNPackedBase64: cnPacked
         ))
 
         // First matching rule wins strictly in list order (`example.cn` beats later `override.example.cn`)
@@ -651,5 +653,27 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertTrue(TailscaleRouting.matchesHost("peer.ts.net", suffixes: []))
         XCTAssertTrue(TailscaleRouting.matchesHost("nas.internal.mesh", suffixes: ["+.internal.mesh"]))
         XCTAssertFalse(TailscaleRouting.matchesHost("example.com", suffixes: ["demo.ts.net"]))
+    }
+
+    func testExternalOnlyRulesWithoutBuiltins() {
+        let engine = CustomRuleEngine()
+        // Without imported rules, built-in domains/CN IPs must NOT auto-match.
+        XCTAssertEqual(engine.evaluate(domain: "taobao.com").verdict, "proxy")
+        XCTAssertEqual(engine.evaluate(domain: "taobao.com").matchedBy, "未导入规则（默认走代理）")
+        XCTAssertEqual(engine.evaluate(domain: "openai.com").verdict, "proxy")
+        XCTAssertEqual(engine.evaluate(domain: "openai.com").matchedBy, "未导入规则（默认走代理）")
+        XCTAssertFalse(engine.isImportedDirectIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
+        XCTAssertEqual(engine.geoipCNCount, 0)
+
+        let packed = SplitRules.parseAndPackImportedCIDRs("# test\n223.5.5.0/24\n10.0.0.0/8\n")!
+        XCTAssertEqual(packed.count, 1) // private 10.0.0.0/8 filtered out
+        engine.apply(payload: CustomRulePayload(
+            rules: [CustomRuleEntry(kind: "geoip", value: "CN", action: "direct")],
+            geoipCNPackedBase64: packed.packedBase64
+        ))
+        XCTAssertEqual(engine.geoipCNCount, 1)
+        XCTAssertTrue(engine.isImportedDirectIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
+        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("223.5.5.5")!)?.by, "geoip:cn")
+        XCTAssertNil(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("1.1.1.1")!))
     }
 }

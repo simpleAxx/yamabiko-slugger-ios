@@ -71,6 +71,25 @@ struct RulesView: View {
                 }
 
                 Section {
+                    TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit { vpn.saveConfigPublic() }
+
+                    Button {
+                        vpn.saveConfigPublic()
+                        let target = vpn.config.rulePackURL
+                        Task { await vpn.importRulePackFromURL(target) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if vpn.isUpdatingRules { ProgressView() } else { Image(systemName: "square.and.arrow.down") }
+                            Text(vpn.isUpdatingRules ? "正在同步规则…" : "一键导入 / 同步全部规则")
+                        }
+                    }
+                    .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
                     Button {
                         if let text = UIPasteboard.general.string, !text.isEmpty {
                             if let pack = RulePresetImporter.parse(text: text) {
@@ -87,15 +106,15 @@ struct RulesView: View {
                     }
 
                     Button {
-                        showingRuleImportSheet = true
-                    } label: {
-                        Label("从 URL 导入规则文件", systemImage: "link")
-                    }
-
-                    Button {
                         Task { await vpn.refreshCustomRuleLists(silent: false) }
                     } label: {
                         Label("刷新远程规则列表", systemImage: "arrow.clockwise")
+                    }
+
+                    Button(role: .destructive) {
+                        vpn.clearAllImportedRules()
+                    } label: {
+                        Label("清空所有外部规则", systemImage: "trash")
                     }
 
                     NavigationLink {
@@ -110,9 +129,9 @@ struct RulesView: View {
                         }
                     }
                 } header: {
-                    Text("快捷导入与高级拦截")
+                    Text("外部规则一键导入（无内置规则）")
                 } footer: {
-                    Text("规则集已去除所有节点与密钥；导入后若 VPN 已连接会自动重连生效。")
+                    Text("当前已导入：规则 \(vpn.config.customRules.count) 条 · 直连网段 \(vpn.config.directCIDRs.count) 个 · 中国 IP 库 \(vpn.config.geoipCNCount) 段。所有分流完全依赖外部导入的规则，不含任何内置域名或 IP 列表。")
                 }
 
                 if vpn.config.routingPolicy == .rule {
@@ -169,17 +188,10 @@ struct RulesView: View {
                             }
                         }
 
-                        HStack {
-                            Button {
-                                showingAddRule = true
-                            } label: {
-                                Label("添加规则", systemImage: "plus.circle")
-                            }
-                            Spacer()
-                            Menu("快捷预设") {
-                                Button("常用国内直连") { applyDomesticPreset() }
-                                Button("常见广告拦截关键词") { applyAdBlockPreset() }
-                            }
+                        Button {
+                            showingAddRule = true
+                        } label: {
+                            Label("添加规则", systemImage: "plus.circle")
                         }
                         .buttonStyle(.borderless)
                     } header: {
@@ -378,24 +390,6 @@ struct RulesView: View {
         vpn.config.customRules.append(RoutingRule(kind: .suffix, value: clean, action: action))
         vpn.saveConfigPublic()
         vpn.showToast("已添加：\(clean) → \(actionLabel(action))")
-    }
-
-    private func applyDomesticPreset() {
-        let defaults = ["apple.com", "icloud.com", "qq.com", "weixin.qq.com", "bilibili.com", "baidu.com"]
-        for d in defaults where !vpn.config.customRules.contains(where: { $0.kind == .suffix && $0.value == d }) {
-            vpn.config.customRules.append(RoutingRule(kind: .suffix, value: d, action: "direct"))
-        }
-        vpn.saveConfigPublic()
-        vpn.showToast("已添加常用国内直连规则")
-    }
-
-    private func applyAdBlockPreset() {
-        let defaults = ["doubleclick.net", "googlesyndication.com", "adservice.google.com"]
-        for d in defaults where !vpn.config.customRules.contains(where: { $0.kind == .suffix && $0.value == d }) {
-            vpn.config.customRules.append(RoutingRule(kind: .suffix, value: d, action: "block"))
-        }
-        vpn.saveConfigPublic()
-        vpn.showToast("已添加常见广告拦截规则")
     }
 
     private func actionLabel(_ action: String) -> String {

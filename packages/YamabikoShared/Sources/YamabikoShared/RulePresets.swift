@@ -29,6 +29,8 @@ public struct RulePack: Codable, Equatable, Sendable {
     public var fakeIPEnabled: Bool?
     public var fakeIPFilter: [String]?
     public var directCIDRs: [String]?
+    public var geoipCNURL: String?
+    public var geoipCNCIDRs: [String]?
     public var rules: [RulePackRule]?
     public var mitmHostnames: [String]?
     public var rewrites: [RewriteRuleItem]?
@@ -38,6 +40,8 @@ public struct RulePack: Codable, Equatable, Sendable {
         case name, domesticCountry, ipv6Mode, splitMode, directCIDRs, rules, mitmHostnames, rewrites
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
+        case geoipCNURL = "geoip_cn_url"
+        case geoipCNCIDRs = "geoip_cn_cidrs"
         case tailscaleNodes = "tailscale_nodes"
     }
 
@@ -49,6 +53,8 @@ public struct RulePack: Codable, Equatable, Sendable {
         fakeIPEnabled: Bool? = nil,
         fakeIPFilter: [String]? = nil,
         directCIDRs: [String]? = nil,
+        geoipCNURL: String? = nil,
+        geoipCNCIDRs: [String]? = nil,
         rules: [RulePackRule]? = nil,
         mitmHostnames: [String]? = nil,
         rewrites: [RewriteRuleItem]? = nil,
@@ -61,10 +67,54 @@ public struct RulePack: Codable, Equatable, Sendable {
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
         self.directCIDRs = directCIDRs
+        self.geoipCNURL = geoipCNURL
+        self.geoipCNCIDRs = geoipCNCIDRs
         self.rules = rules
         self.mitmHostnames = mitmHostnames
         self.rewrites = rewrites
         self.tailscaleNodes = tailscaleNodes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        domesticCountry = try c.decodeIfPresent(String.self, forKey: .domesticCountry)
+        ipv6Mode = try c.decodeIfPresent(String.self, forKey: .ipv6Mode)
+        splitMode = try c.decodeIfPresent(String.self, forKey: .splitMode)
+        fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled)
+        fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter)
+        let ac = try decoder.container(keyedBy: AltCodingKeys.self)
+        directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs)
+            ?? (try ac.decodeIfPresent([String].self, forKey: .directCIDRsSnake))
+        geoipCNURL = try c.decodeIfPresent(String.self, forKey: .geoipCNURL)
+        geoipCNCIDRs = try c.decodeIfPresent([String].self, forKey: .geoipCNCIDRs)
+        rules = try c.decodeIfPresent([RulePackRule].self, forKey: .rules)
+        mitmHostnames = try c.decodeIfPresent([String].self, forKey: .mitmHostnames)
+            ?? (try ac.decodeIfPresent([String].self, forKey: .mitmHostnamesSnake))
+        rewrites = try c.decodeIfPresent([RewriteRuleItem].self, forKey: .rewrites)
+        tailscaleNodes = try c.decodeIfPresent([TailscaleNodeConfig].self, forKey: .tailscaleNodes)
+    }
+
+    private enum AltCodingKeys: String, CodingKey {
+        case directCIDRsSnake = "direct_cidrs"
+        case mitmHostnamesSnake = "mitm_hostnames"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(domesticCountry, forKey: .domesticCountry)
+        try c.encodeIfPresent(ipv6Mode, forKey: .ipv6Mode)
+        try c.encodeIfPresent(splitMode, forKey: .splitMode)
+        try c.encodeIfPresent(fakeIPEnabled, forKey: .fakeIPEnabled)
+        try c.encodeIfPresent(fakeIPFilter, forKey: .fakeIPFilter)
+        try c.encodeIfPresent(directCIDRs, forKey: .directCIDRs)
+        try c.encodeIfPresent(geoipCNURL, forKey: .geoipCNURL)
+        try c.encodeIfPresent(geoipCNCIDRs, forKey: .geoipCNCIDRs)
+        try c.encodeIfPresent(rules, forKey: .rules)
+        try c.encodeIfPresent(mitmHostnames, forKey: .mitmHostnames)
+        try c.encodeIfPresent(rewrites, forKey: .rewrites)
+        try c.encodeIfPresent(tailscaleNodes, forKey: .tailscaleNodes)
     }
 }
 
@@ -94,7 +144,7 @@ public enum RulePresetImporter {
 
         if let data = trimmed.data(using: .utf8),
            let pack = try? JSONDecoder().decode(RulePack.self, from: data),
-           (pack.rules?.isEmpty == false || pack.directCIDRs?.isEmpty == false || pack.rewrites?.isEmpty == false || pack.fakeIPFilter?.isEmpty == false) {
+           (pack.rules?.isEmpty == false || pack.directCIDRs?.isEmpty == false || pack.rewrites?.isEmpty == false || pack.fakeIPFilter?.isEmpty == false || pack.geoipCNURL?.isEmpty == false || pack.geoipCNCIDRs?.isEmpty == false) {
             return pack
         }
         return parseClashYAML(trimmed)

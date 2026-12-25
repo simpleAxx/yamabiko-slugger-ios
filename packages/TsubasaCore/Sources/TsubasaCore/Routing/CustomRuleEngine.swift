@@ -38,12 +38,14 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     public var fakeIPEnabled: Bool
     public var fakeIPFilter: [String]
     public var tailscaleSuffixes: [String]
+    public var geoipCNPackedBase64: String
 
     enum CodingKeys: String, CodingKey {
         case rules, directCIDRs, domesticDNS, remoteDNS, suppressHTTPS
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
         case tailscaleSuffixes = "tailscale_suffixes"
+        case geoipCNPackedBase64 = "geoip_cn_b64"
     }
 
     public init(
@@ -54,7 +56,8 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         suppressHTTPS: Bool = true,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
-        tailscaleSuffixes: [String] = []
+        tailscaleSuffixes: [String] = [],
+        geoipCNPackedBase64: String = ""
     ) {
         self.rules = rules
         self.directCIDRs = directCIDRs
@@ -64,6 +67,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
         self.tailscaleSuffixes = tailscaleSuffixes
+        self.geoipCNPackedBase64 = geoipCNPackedBase64
     }
 
     public init(from decoder: Decoder) throws {
@@ -76,6 +80,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
         tailscaleSuffixes = try c.decodeIfPresent([String].self, forKey: .tailscaleSuffixes) ?? []
+        geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
     }
 }
 
@@ -161,6 +166,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var ipRules: [IPRule] = []
         var matchRule: DomainRuleHit?
         var directCIDRs: [IPv4CIDR] = []
+        var geoipCNCIDRs: [IPv4CIDR] = []
+        var geoipCNStarts: [UInt32] = []
+        var geoipCNEnds: [UInt32] = []
         var domesticDNS: [String] = []
         var remoteDNS: [String] = []
         var suppressHTTPS: Bool = true
@@ -212,6 +220,14 @@ public final class CustomRuleEngine: @unchecked Sendable {
             if let cidr = Self.parseCIDR(raw) {
                 snap.directCIDRs.append(cidr)
             }
+        }
+        if !payload.geoipCNPackedBase64.isEmpty {
+            let cn = SplitRules.decodePackedBase64(payload.geoipCNPackedBase64)
+                .filter { SplitRules.isValidPublicBypassCIDR($0) }
+                .sorted { $0.network < $1.network }
+            snap.geoipCNCIDRs = cn
+            snap.geoipCNStarts = cn.map(\.network)
+            snap.geoipCNEnds = cn.map(\.end)
         }
 
         var idx = 0
@@ -283,6 +299,31 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
     public var directCIDRs: [IPv4CIDR] {
         lock.withLock { $0.directCIDRs }
+    }
+
+    public var geoipCNCIDRs: [IPv4CIDR] {
+        lock.withLock { $0.geoipCNCIDRs }
+    }
+
+    public var geoipCNCount: Int {
+        lock.withLock { $0.geoipCNCIDRs.count }
+    }
+
+    /// Returns true iff `hostIP` matches an externally imported CN CIDR or public `directCIDRs` entry.
+    /// Never consults built-in `SplitRules.shared` tables.
+    public func isImportedDirectIPv4(_ hostIP: UInt32) -> Bool {
+        if SplitRules.isLocalOrPrivateIPv4(hostIP) { return false }
+        return lock.withLock { snap in
+            if Self.binarySearchIPv4(hostIP, starts: snap.geoipCNStarts, ends: snap.geoipCNEnds) {
+                return true
+            }
+            for c in snap.directCIDRs {
+                if hostIP >= c.network && hostIP <= c.end {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     public var customCIDRRules: [(cidr: IPv4CIDR, action: String)] {
@@ -362,7 +403,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 ipToCheck = cachedIP
             }
             guard let ip = ipToCheck else { continue }
-            if Self.matchesIPRule(rule, ip: ip) {
+            if Self.matchesIPRule(rule, ip: ip, snap: snap) {
                 return (rule.action, rule.by)
             }
         }
@@ -383,7 +424,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         return nil
     }
 
-    /// Evaluates a domain against ordered custom rules, `MATCH`, and built-in `SplitRules` for diagnostics UI.
+    /// Evaluates a domain strictly against imported custom rules and `MATCH` (zero built-in rule lists).
     public func evaluate(domain rawDomain: String) -> NameTryResult {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -394,22 +435,16 @@ public final class CustomRuleEngine: @unchecked Sendable {
         if let custom = matchDomain(host) {
             return NameTryResult(name: host, verdict: custom.action, matchedBy: custom.by)
         }
-        if SplitRules.shared.matchesProxyDomain(host) {
-            return NameTryResult(name: host, verdict: "proxy", matchedBy: "内置海外域名库")
-        }
-        if SplitRules.shared.isDirectDomain(host) {
-            return NameTryResult(name: host, verdict: "direct", matchedBy: "内置直连域名库")
-        }
         if let m = lock.withLock({ $0.matchRule }) {
             return NameTryResult(name: host, verdict: m.action, matchedBy: "match (兜底)")
         }
-        return NameTryResult(name: host, verdict: "auto", matchedBy: "未命中规则（DNS 竞速自动分流）")
+        return NameTryResult(name: host, verdict: "proxy", matchedBy: "未导入规则（默认走代理）")
     }
 
     public func matchIPv4(_ ip: UInt32) -> (action: String, by: String)? {
         lock.withLock { snap in
             for rule in snap.ipRules {
-                if Self.matchesIPRule(rule, ip: ip) {
+                if Self.matchesIPRule(rule, ip: ip, snap: snap) {
                     return (rule.action, rule.by)
                 }
             }
@@ -493,14 +528,34 @@ public final class CustomRuleEngine: @unchecked Sendable {
         return best
     }
 
-    private static func matchesIPRule(_ rule: IPRule, ip: UInt32) -> Bool {
+    private static func binarySearchIPv4(_ ip: UInt32, starts: [UInt32], ends: [UInt32]) -> Bool {
+        let n = starts.count
+        if n == 0 { return false }
+        var lo = 0
+        var hi = n - 1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            if ip < starts[mid] {
+                if mid == 0 { return false }
+                hi = mid - 1
+            } else if ip > ends[mid] {
+                lo = mid + 1
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesIPRule(_ rule: IPRule, ip: UInt32, snap: Snapshot) -> Bool {
         if let c = rule.cidr {
             return ip >= c.network && ip <= c.end
         }
         if let g = rule.geoip {
             switch g {
             case "CN":
-                return SplitRules.shared.isDirectPublicIPv4(ip)
+                if SplitRules.isLocalOrPrivateIPv4(ip) { return false }
+                return binarySearchIPv4(ip, starts: snap.geoipCNStarts, ends: snap.geoipCNEnds)
             case "GOOGLE":
                 return googleIPv4CIDRs.contains { ip >= $0.network && ip <= $0.end }
             case "PRIVATE", "LAN":

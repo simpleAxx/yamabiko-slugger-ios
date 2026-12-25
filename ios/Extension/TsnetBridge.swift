@@ -112,6 +112,14 @@ final class TsnetBackend: TailscaleBackend, @unchecked Sendable {
         return String(cString: ret)
     }
 
+    func setDefaultInterface(name: String, index: UInt32) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || index > 0 else { return }
+        trimmed.withCString { cStr in
+            tsnet_set_default_interface(UnsafeMutablePointer(mutating: cStr), Int32(index))
+        }
+    }
+
     fileprivate func drainLogs() {
         guard let ret = tsnet_pop_logs() else { return }
         defer { free(ret) }
