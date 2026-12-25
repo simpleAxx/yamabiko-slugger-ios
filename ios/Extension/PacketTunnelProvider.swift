@@ -119,11 +119,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let tsActive = tsStarted
 
-        // Load selective HTTPS MitM & HTTP URL rewrite config.
-        if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
-           let mitmData = mitmJSON.data(using: .utf8),
-           let mitmCfg = try? decoder.decode(MitMConfig.self, from: mitmData) {
+        // Load selective HTTPS MitM, URL/Body rewrites & JS scripts (prefer zlib-compressed `mitm_config_z`).
+        if let mitmZ = proto.providerConfiguration?["mitm_config_z"] as? String,
+           let mitmCfg = MitMConfig.decodeCompressed(mitmZ) {
             engine.setMitMConfig(mitmCfg)
+            engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count) body=\(mitmCfg.bodyRewrites.count) scripts=\(mitmCfg.scripts.count)")
+        } else if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
+                  let mitmData = mitmJSON.data(using: .utf8),
+                  let mitmCfg = try? decoder.decode(MitMConfig.self, from: mitmData) {
+            engine.setMitMConfig(mitmCfg)
+            engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count)")
         } else {
             engine.setMitMConfig(nil)
         }

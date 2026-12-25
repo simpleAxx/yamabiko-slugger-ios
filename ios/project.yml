@@ -18,8 +18,8 @@ configFiles:
 
 settings:
   base:
-    MARKETING_VERSION: "3.3.3"
-    CURRENT_PROJECT_VERSION: "41"
+    MARKETING_VERSION: "3.4.0"
+    CURRENT_PROJECT_VERSION: "42"
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -96,6 +96,7 @@ targets:
         product: TsubasaCore
       - sdk: NetworkExtension.framework
       - sdk: Security.framework
+      - sdk: JavaScriptCore.framework
 
 schemes:
   Yamabiko:

@@ -118,6 +118,19 @@ struct RulesView: View {
                     }
 
                     NavigationLink {
+                        ModulesView()
+                    } label: {
+                        HStack {
+                            Label("模块管理（去广告 / 脚本）", systemImage: "puzzlepiece.extension")
+                            Spacer()
+                            let en = vpn.config.modules.filter(\.enabled).count
+                            Text(vpn.config.modules.isEmpty ? "未安装" : "已启用 \(en)/\(vpn.config.modules.count)")
+                                .font(.caption)
+                                .foregroundStyle(en > 0 ? Color.purple : Color.secondary)
+                        }
+                    }
+
+                    NavigationLink {
                         MitmRewriteView()
                     } label: {
                         HStack {

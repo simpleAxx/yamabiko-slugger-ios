@@ -24,6 +24,7 @@ public enum RewriteKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case url
     case headerReplace = "header-replace"
     case headerDel = "header-del"
+    case mapLocal = "map-local"
 
     public var id: String { rawValue }
 
@@ -39,6 +40,7 @@ public enum RewriteKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .url: return "URL 透明重写"
         case .headerReplace: return "替换请求头"
         case .headerDel: return "删除请求头"
+        case .mapLocal: return "本地映射 (map-local)"
         }
     }
 
@@ -47,13 +49,14 @@ public enum RewriteKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .redirect302, .redirect307, .url: return "https://example.com/$1"
         case .headerReplace: return "User-Agent: CustomUA/1.0"
         case .headerDel: return "X-Requested-With"
+        case .mapLocal: return "{\"status\":200,\"body\":\"{}\"}"
         default: return "（无需填写）"
         }
     }
 
     public var needsReplacement: Bool {
         switch self {
-        case .redirect302, .redirect307, .url, .headerReplace, .headerDel: return true
+        case .redirect302, .redirect307, .url, .headerReplace, .headerDel, .mapLocal: return true
         default: return false
         }
     }
@@ -127,6 +130,89 @@ public struct MitMSettings: Codable, Equatable, Sendable {
                 RewriteRule(enabled: $0.enabled, pattern: $0.pattern, replacement: $0.replacement, kind: $0.kind.rawValue)
             }
         )
+    }
+}
+
+public struct ModuleScriptItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var enabled: Bool
+    public var name: String
+    public var type: String // "http-response" | "http-request"
+    public var pattern: String
+    public var requiresBody: Bool
+    public var maxSize: Int
+    public var scriptURL: String
+    public var scriptContent: String
+    public var argument: String
+
+    public init(
+        id: UUID = UUID(),
+        enabled: Bool = true,
+        name: String,
+        type: String = "http-response",
+        pattern: String,
+        requiresBody: Bool = true,
+        maxSize: Int = 524_288,
+        scriptURL: String = "",
+        scriptContent: String = "",
+        argument: String = ""
+    ) {
+        self.id = id
+        self.enabled = enabled
+        self.name = name
+        self.type = type
+        self.pattern = pattern
+        self.requiresBody = requiresBody
+        self.maxSize = maxSize > 0 ? maxSize : 524_288
+        self.scriptURL = scriptURL
+        self.scriptContent = scriptContent
+        self.argument = argument
+    }
+}
+
+public struct YamabikoModule: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var enabled: Bool
+    public var name: String
+    public var desc: String
+    public var author: String
+    public var sourceURL: String
+    public var rawContent: String
+    public var updatedAt: String
+    public var rules: [RoutingRule]
+    public var mitmHostnames: [String]
+    public var rewrites: [RewriteRuleItem]
+    public var bodyRewrites: [BodyRewriteRule]
+    public var scripts: [ModuleScriptItem]
+
+    public init(
+        id: String = "mod-\(UUID().uuidString.prefix(8).lowercased())",
+        enabled: Bool = true,
+        name: String,
+        desc: String = "",
+        author: String = "",
+        sourceURL: String = "",
+        rawContent: String = "",
+        updatedAt: String = "",
+        rules: [RoutingRule] = [],
+        mitmHostnames: [String] = [],
+        rewrites: [RewriteRuleItem] = [],
+        bodyRewrites: [BodyRewriteRule] = [],
+        scripts: [ModuleScriptItem] = []
+    ) {
+        self.id = id
+        self.enabled = enabled
+        self.name = name
+        self.desc = desc
+        self.author = author
+        self.sourceURL = sourceURL
+        self.rawContent = rawContent
+        self.updatedAt = updatedAt
+        self.rules = rules
+        self.mitmHostnames = mitmHostnames
+        self.rewrites = rewrites
+        self.bodyRewrites = bodyRewrites
+        self.scripts = scripts
     }
 }
 
@@ -902,6 +988,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var geoipCNPackedBase64: String = ""
     public var geoipCNCount: Int = 0
     public var mitm: MitMSettings = MitMSettings()
+    public var modules: [YamabikoModule] = []
     public var errorUploadURL: String = ""
     public var errorUploadAuth: String = ""
     public var look: LookTheme = LookTheme()
@@ -926,6 +1013,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case geoipCNPackedBase64 = "geoip_cn_b64"
         case geoipCNCount = "geoip_cn_count"
         case mitm
+        case modules
         case errorUploadURL = "error_upload_url"
         case errorUploadAuth = "error_upload_auth"
         case look
@@ -951,6 +1039,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         geoipCNPackedBase64: String = "",
         geoipCNCount: Int = 0,
         mitm: MitMSettings = MitMSettings(),
+        modules: [YamabikoModule] = [],
         errorUploadURL: String = "",
         errorUploadAuth: String = "",
         look: LookTheme = LookTheme()
@@ -974,6 +1063,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.geoipCNPackedBase64 = geoipCNPackedBase64
         self.geoipCNCount = geoipCNCount
         self.mitm = mitm
+        self.modules = modules
         self.errorUploadURL = errorUploadURL
         self.errorUploadAuth = errorUploadAuth
         self.look = look
@@ -1000,6 +1090,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
         geoipCNCount = try c.decodeIfPresent(Int.self, forKey: .geoipCNCount) ?? 0
         mitm = try c.decodeIfPresent(MitMSettings.self, forKey: .mitm) ?? MitMSettings()
+        modules = try c.decodeIfPresent([YamabikoModule].self, forKey: .modules) ?? []
         errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
         errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()

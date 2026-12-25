@@ -778,4 +778,101 @@ final class CustomFeaturesTests: XCTestCase {
         directEP.close()
         XCTAssertEqual(directDialed, "223.5.5.5:443")
     }
+
+    func testMitMConfigZlibCompressionAndBodyRewriteJsonDel() {
+        let cfg = MitMConfig(
+            enabled: true,
+            caCertPEM: "CERT",
+            caKeyPEM: "KEY",
+            hostnames: ["*.example.test"],
+            skipVerify: false,
+            rewrites: [RewriteRule(pattern: "^https://ads\\.example\\.test/", replacement: "{\"status\":200,\"body\":\"{\\\"ok\\\":true}\"}", kind: "map-local")],
+            bodyRewrites: [
+                BodyRewriteRule(urlPattern: "^https://api\\.example\\.test/feed", matchPattern: "data.ad_info,data.items.ad", mode: "json-del"),
+                BodyRewriteRule(urlPattern: "^https://api\\.example\\.test/text", matchPattern: "PROMO_[0-9]+", replacement: "", mode: "regex"),
+            ],
+            scripts: [
+                MitMScriptRule(name: "strip-ads", type: "http-response", pattern: "^https://api\\.example\\.test/", scriptContent: "var d = JSON.parse($response.body); delete d.ad; $done({body: JSON.stringify(d)});")
+            ]
+        )
+        let z = cfg.encodeCompressed()
+        XCTAssertNotNil(z)
+        let decoded = MitMConfig.decodeCompressed(z!)
+        XCTAssertEqual(decoded, cfg)
+
+        // Verify Map Local evaluation
+        let rwEngine = HTTPRewriteEngine(rules: cfg.rewrites)
+        let mapReq = Data("GET /banner HTTP/1.1\r\nHost: ads.example.test\r\n\r\n".utf8)
+        let mapOut = rwEngine.evaluate(rawRequest: mapReq, scheme: "https", fallbackHost: "ads.example.test")
+        XCTAssertNotNil(mapOut?.syntheticResponse)
+        let mapText = String(decoding: mapOut!.syntheticResponse!, as: UTF8.self)
+        XCTAssertTrue(mapText.contains("HTTP/1.1 200"))
+        XCTAssertTrue(mapText.contains("{\"ok\":true}"))
+
+        // Verify ResponseModifierEngine json-del + regex
+        let modEngine = ResponseModifierEngine(bodyRewrites: cfg.bodyRewrites, scripts: [])
+        let feedJSON = Data("{\"data\":{\"book\":\"ok\",\"ad_info\":{\"x\":1},\"items\":[{\"title\":\"a\",\"ad\":\"banner\"},{\"title\":\"b\"}]}}".utf8)
+        let feedMod = modEngine.modifyResponse(url: "https://api.example.test/feed", requestHeaders: [], statusCode: 200, responseHeaders: [("Content-Type", "application/json")], body: feedJSON)
+        XCTAssertTrue(feedMod.modified)
+        let feedStr = String(decoding: feedMod.body, as: UTF8.self)
+        XCTAssertTrue(feedStr.contains("\"book\":\"ok\""))
+        XCTAssertFalse(feedStr.contains("ad_info"))
+        XCTAssertFalse(feedStr.contains("\"banner\""))
+
+        let textMod = modEngine.modifyResponse(url: "https://api.example.test/text", requestHeaders: [], statusCode: 200, responseHeaders: [], body: Data("hello PROMO_123 world".utf8))
+        XCTAssertTrue(textMod.modified)
+        XCTAssertEqual(String(decoding: textMod.body, as: UTF8.self), "hello  world")
+    }
+
+    func testResponseModifierGzipChunkedAndJavaScriptCoreHooks() throws {
+        // Compress sample JSON payload with zlib/gzip framing via compression stream test + verify HTTPResponseCodec chunked
+        let sample = "{\"code\":0,\"book\":\"chapter1\",\"ad_info\":{\"banner\":\"promo\"},\"ads\":[{\"id\":1}]}"
+        let sampleData = Data(sample.utf8)
+        let chunked = Data(("\(String(sampleData.count, radix: 16))\r\n\(sample)\r\n0\r\n\r\n").utf8)
+        let rawHTTP = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".utf8) + chunked
+        XCTAssertTrue(HTTPResponseCodec.isComplete(raw: rawHTTP))
+        let parsed = HTTPResponseCodec.parse(raw: rawHTTP)!
+        let unchunked = HTTPResponseCodec.decodeChunked(parsed.rawBody)
+        XCTAssertEqual(unchunked, sampleData)
+
+        let engine = ResponseModifierEngine(
+            bodyRewrites: [],
+            scripts: [
+                MitMScriptRule(
+                    name: "req-block",
+                    type: "http-request",
+                    pattern: "^https://api\\.example\\.test/splash",
+                    scriptContent: "$done({response:{status:200,headers:{'Content-Type':'application/json'},body:'{\"blocked\":true}'}});"
+                ),
+                MitMScriptRule(
+                    name: "resp-strip",
+                    type: "http-response",
+                    pattern: "^https://api\\.example\\.test/book",
+                    scriptContent: "let obj = JSON.parse($response.body); delete obj.ad_info; obj.ads = []; $done({body: JSON.stringify(obj)});"
+                ),
+            ]
+        )
+
+        // Request script short-circuit
+        let reqSynth = engine.evaluateRequestScripts(method: "GET", url: "https://api.example.test/splash", headers: [], body: Data())
+        XCTAssertNotNil(reqSynth)
+        XCTAssertTrue(String(decoding: reqSynth!, as: UTF8.self).contains("{\"blocked\":true}"))
+
+        // Response script over chunked JSON
+        let mod = engine.modifyResponse(
+            url: "https://api.example.test/book",
+            requestHeaders: [("User-Agent", "Test")],
+            statusCode: 200,
+            responseHeaders: [("Content-Type", "application/json")],
+            body: unchunked
+        )
+        XCTAssertTrue(mod.modified)
+        let rebuilt = HTTPResponseCodec.rebuild(statusCode: mod.statusCode, statusLine: parsed.statusLine, headers: mod.headers, body: mod.body)
+        let outText = String(decoding: rebuilt, as: UTF8.self)
+        XCTAssertTrue(outText.contains("HTTP/1.1 200 OK"))
+        XCTAssertTrue(outText.contains("\"book\":\"chapter1\""))
+        XCTAssertFalse(outText.contains("ad_info"))
+        XCTAssertTrue(outText.contains("\"ads\":[]"))
+        XCTAssertFalse(outText.lowercased().contains("transfer-encoding:"))
+    }
 }

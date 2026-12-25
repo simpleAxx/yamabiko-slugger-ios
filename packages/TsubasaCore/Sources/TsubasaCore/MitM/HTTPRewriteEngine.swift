@@ -34,8 +34,9 @@ public struct HTTPRewriteOutcome: Sendable {
 /// `url`, `header-replace`, `header-del`.
 public final class HTTPRewriteEngine: @unchecked Sendable {
     private static let supportedKinds: Set<String> = [
-        "reject", "reject-200", "reject-img", "reject-dict", "reject-array",
-        "302", "307", "url", "header-replace", "header-del",
+        "reject", "reject-200", "reject-img", "reject-tinygif", "reject-dict", "reject-array",
+        "reject-no-drop", "reject-drop", "302", "307", "header", "url",
+        "header-replace", "header-del", "map-local",
     ]
 
     private static let transparentGIF = Data([
@@ -140,7 +141,7 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
             guard rule.regex.firstMatch(in: fullURL, range: nsRange) != nil else { continue }
 
             switch rule.kind {
-            case "reject":
+            case "reject", "reject-no-drop", "reject-drop":
                 return HTTPRewriteOutcome(
                     syntheticResponse: Self.synthResponse(code: 403, reason: "Forbidden", contentType: "text/plain; charset=utf-8", body: Data()),
                     ruleKind: rule.kind,
@@ -152,7 +153,7 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
                     ruleKind: rule.kind,
                     matchedURL: fullURL
                 )
-            case "reject-img":
+            case "reject-img", "reject-tinygif":
                 return HTTPRewriteOutcome(
                     syntheticResponse: Self.synthResponse(code: 200, reason: "OK", contentType: "image/gif", body: Self.transparentGIF),
                     ruleKind: rule.kind,
@@ -170,7 +171,30 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
                     ruleKind: rule.kind,
                     matchedURL: fullURL
                 )
-            case "302", "307":
+            case "map-local":
+                var status = 200
+                var ctype = "application/json; charset=utf-8"
+                var bodyStr = rule.replacement
+                if let d = rule.replacement.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                   (obj["body"] != nil || obj["status"] != nil || obj["contentType"] != nil) {
+                    if let s = obj["status"] as? Int, (100...599).contains(s) { status = s }
+                    if let ct = obj["contentType"] as? String, !ct.isEmpty { ctype = ct }
+                    if let b = obj["body"] as? String { bodyStr = b }
+                    else if obj["body"] == nil { bodyStr = "" }
+                }
+                let reason = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
+                return HTTPRewriteOutcome(
+                    syntheticResponse: Self.synthResponse(
+                        code: status,
+                        reason: reason.isEmpty ? "OK" : reason,
+                        contentType: ctype,
+                        body: Data(bodyStr.utf8)
+                    ),
+                    ruleKind: rule.kind,
+                    matchedURL: fullURL
+                )
+            case "302", "307", "header":
                 let code = rule.kind == "307" ? 307 : 302
                 let reason = code == 307 ? "Temporary Redirect" : "Found"
                 let loc = Self.applyReplacement(rule.regex, source: fullURL, template: rule.replacement)
@@ -281,6 +305,78 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
         var rebuilt = Data((outLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
         rebuilt.append(tailData)
         return rebuilt
+    }
+
+    /// Rewrites `Accept-Encoding` to `gzip, deflate` so response-buffered requests never receive `br` or `zstd`.
+    public static func stripUnsupportedEncodings(in rawRequest: Data) -> Data {
+        guard let sepRange = headerEndIndex(in: rawRequest) else { return rawRequest }
+        let headData = rawRequest[..<sepRange.lowerBound]
+        let tailData = Data(rawRequest[sepRange.upperBound...])
+        guard let headText = String(data: headData, encoding: .utf8) ?? String(data: headData, encoding: .isoLatin1) else {
+            return rawRequest
+        }
+        let lines = headText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return rawRequest }
+        var headers: [(String, String)] = []
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            headers.append((k, v))
+        }
+        setHeader(&headers, name: "Accept-Encoding", value: "gzip, deflate")
+        setHeader(&headers, name: "Connection", value: "close")
+        var outLines = [requestLine]
+        for (k, v) in headers {
+            outLines.append("\(k): \(v)")
+        }
+        var rebuilt = Data((outLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        rebuilt.append(tailData)
+        return rebuilt
+    }
+
+    public static func parseRequestMeta(
+        rawRequest: Data,
+        scheme: String,
+        fallbackHost: String
+    ) -> (method: String, fullURL: String, headers: [(String, String)], body: Data)? {
+        guard let sepRange = headerEndIndex(in: rawRequest) else { return nil }
+        let headData = rawRequest[..<sepRange.lowerBound]
+        let tailData = Data(rawRequest[sepRange.upperBound...])
+        guard let headText = String(data: headData, encoding: .utf8) ?? String(data: headData, encoding: .isoLatin1) else {
+            return nil
+        }
+        let lines = headText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let reqParts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard reqParts.count == 3 else { return nil }
+        let method = reqParts[0]
+        let target = reqParts[1]
+
+        var headers: [(String, String)] = []
+        var hostHeader = ""
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if k.lowercased() == "host" { hostHeader = v }
+            headers.append((k, v))
+        }
+        var effHost = hostHeader.isEmpty ? fallbackHost : hostHeader
+        let schemeLower = scheme.lowercased()
+        if schemeLower == "https", effHost.hasSuffix(":443") {
+            effHost = String(effHost.dropLast(4))
+        } else if schemeLower == "http", effHost.hasSuffix(":80") {
+            effHost = String(effHost.dropLast(3))
+        }
+        let fullURL: String
+        if target.lowercased().hasPrefix("http://") || target.lowercased().hasPrefix("https://") {
+            fullURL = target
+        } else {
+            let path = target.hasPrefix("/") ? target : "/\(target)"
+            fullURL = "\(schemeLower)://\(effHost)\(path)"
+        }
+        return (method, fullURL, headers, tailData)
     }
 
     private static func applyReplacement(_ regex: NSRegularExpression, source: String, template: String) -> String {

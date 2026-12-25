@@ -12,16 +12,22 @@ public final class MitMEngine: @unchecked Sendable {
     public let ca: MitMCertAuthority?
     public let matcher: HostnameMatcher
     public let rewriter: HTTPRewriteEngine
+    public let responseModifier: ResponseModifierEngine
     public let logger: (@Sendable (String) -> Void)?
 
     public var isActive: Bool {
-        mitmReady || !rewriter.isEmpty
+        mitmReady || !rewriter.isEmpty || responseModifier.hasResponseModifiers || responseModifier.hasRequestScripts
     }
 
     public init(config: MitMConfig, logger: (@Sendable (String) -> Void)? = nil) throws {
         self.skipVerify = config.skipVerify
         self.matcher = HostnameMatcher(patterns: config.hostnames)
         self.rewriter = HTTPRewriteEngine(rules: config.rewrites)
+        self.responseModifier = ResponseModifierEngine(
+            bodyRewrites: config.bodyRewrites,
+            scripts: config.scripts,
+            logger: logger
+        )
         self.logger = logger
         if config.enabled && config.hasCA {
             self.ca = try MitMCertAuthority(certPEM: config.caCertPEM, keyPEM: config.caKeyPEM)
@@ -512,6 +518,22 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             }
         }
 
+        let reqMeta = HTTPRewriteEngine.parseRequestMeta(rawRequest: buf, scheme: "http", fallbackHost: httpHost)
+        if let meta = reqMeta,
+           let scriptResp = engine?.responseModifier.evaluateRequestScripts(
+               method: meta.method, url: meta.fullURL, headers: meta.headers, body: meta.body
+           ) {
+            lock.lock()
+            mode = .synthetic
+            httpReqBuf.removeAll(keepingCapacity: false)
+            lock.unlock()
+            FlowTracker.shared.updateMeta(id: flowID, host: httpHost, action: "script", ruleTag: "http-request")
+            enqueueOut(scriptResp)
+            finishOutEOF()
+            upstream.close()
+            return
+        }
+
         let outcome = engine?.rewriter.evaluate(rawRequest: buf, scheme: "http", fallbackHost: httpHost)
 
         if let synth = outcome?.syntheticResponse {
@@ -527,7 +549,12 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             return
         }
 
-        let toSend = outcome?.rewrittenRequest ?? buf
+        let finalURL = outcome?.matchedURL.isEmpty == false ? (outcome?.matchedURL ?? "") : (reqMeta?.fullURL ?? "http://\(httpHost)/")
+        let needsRespMod = (engine?.responseModifier.needsResponseBuffering(url: finalURL) == true)
+        var toSend = outcome?.rewrittenRequest ?? buf
+        if needsRespMod {
+            toSend = HTTPRewriteEngine.stripUnsupportedEncodings(in: toSend)
+        }
         if let rk = outcome?.ruleKind {
             FlowTracker.shared.updateMeta(id: flowID, host: outcome?.targetHost ?? httpHost, action: "rewrite", ruleTag: rk)
             logger?("rewrite http \(outcome?.matchedURL ?? dstAddr) (\(rk))")
@@ -554,7 +581,16 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         lock.unlock()
 
         _ = targetStream.writeNonBlocking(toSend)
-        pumpStreamToOut(targetStream)
+        if needsRespMod, let modEngine = engine?.responseModifier {
+            pumpModifiedStreamToOut(
+                stream: targetStream,
+                modifier: modEngine,
+                url: finalURL,
+                requestHeaders: reqMeta?.headers ?? []
+            )
+        } else {
+            pumpStreamToOut(targetStream)
+        }
     }
 
     // MARK: - Loopback TLS MitM
@@ -732,6 +768,20 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     }
 
     private func dispatchMitMRequest(clientTLS: NWConnection, sni: String, rawReq: Data) {
+        let reqMeta = HTTPRewriteEngine.parseRequestMeta(rawRequest: rawReq, scheme: "https", fallbackHost: sni)
+        if let meta = reqMeta,
+           let scriptResp = engine?.responseModifier.evaluateRequestScripts(
+               method: meta.method, url: meta.fullURL, headers: meta.headers, body: meta.body
+           ) {
+            FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "script", ruleTag: "http-request")
+            clientTLS.send(content: scriptResp, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+            upstream.close()
+            queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.teardown(reset: false)
+            }
+            return
+        }
+
         let outcome = engine?.rewriter.evaluate(rawRequest: rawReq, scheme: "https", fallbackHost: sni)
         if let synth = outcome?.syntheticResponse {
             FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "rewrite", ruleTag: outcome?.ruleKind)
@@ -746,7 +796,12 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             return
         }
 
-        let toSend = outcome?.rewrittenRequest ?? HTTPRewriteEngine.forceConnectionClose(in: rawReq)
+        let finalURL = (outcome?.matchedURL.isEmpty == false) ? (outcome?.matchedURL ?? "") : (reqMeta?.fullURL ?? "https://\(sni)/")
+        let needsRespMod = (engine?.responseModifier.needsResponseBuffering(url: finalURL) == true)
+        var toSend = outcome?.rewrittenRequest ?? HTTPRewriteEngine.forceConnectionClose(in: rawReq)
+        if needsRespMod {
+            toSend = HTTPRewriteEngine.stripUnsupportedEncodings(in: toSend)
+        }
         let targetScheme = (outcome?.targetScheme ?? "https").lowercased()
         let targetHost = outcome?.targetHost ?? sni
         let origPort = Self.splitHostPort(dstAddr).port
@@ -781,7 +836,17 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
 
         if targetScheme == "http" {
             _ = targetStream.writeNonBlocking(toSend)
-            pumpStreamToNW(stream: targetStream, dest: clientTLS)
+            if needsRespMod, let modEngine = engine?.responseModifier {
+                pumpModifiedStreamToNW(
+                    stream: targetStream,
+                    dest: clientTLS,
+                    modifier: modEngine,
+                    url: finalURL,
+                    requestHeaders: reqMeta?.headers ?? []
+                )
+            } else {
+                pumpStreamToNW(stream: targetStream, dest: clientTLS)
+            }
             return
         }
 
@@ -790,7 +855,9 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             clientTLS: clientTLS,
             targetStream: targetStream,
             serverName: targetHost,
-            initialRequest: toSend
+            initialRequest: toSend,
+            modifyURL: needsRespMod ? finalURL : nil,
+            requestHeaders: reqMeta?.headers ?? []
         )
     }
 
@@ -798,7 +865,9 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         clientTLS: NWConnection,
         targetStream: any TCPStreamEndpoint,
         serverName: String,
-        initialRequest: Data
+        initialRequest: Data,
+        modifyURL: String? = nil,
+        requestHeaders: [(String, String)] = []
     ) {
         do {
             let lParams = NWParameters.tcp
@@ -844,7 +913,17 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     self.lock.unlock()
                     upConn.start(queue: self.queue)
                     upConn.send(content: initialRequest, completion: .contentProcessed { _ in })
-                    self.pumpNWToNW(from: upConn, to: clientTLS)
+                    if let modURL = modifyURL, let modEngine = self.engine?.responseModifier {
+                        self.pumpModifiedNWToNW(
+                            from: upConn,
+                            to: clientTLS,
+                            modifier: modEngine,
+                            url: modURL,
+                            requestHeaders: requestHeaders
+                        )
+                    } else {
+                        self.pumpNWToNW(from: upConn, to: clientTLS)
+                    }
                 case .failed:
                     let resp = HTTPRewriteEngine.synthResponse(
                         code: 502, reason: "Bad Gateway",
@@ -943,6 +1022,219 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 return
             }
             self.pumpNWToNW(from: from, to: to)
+        }
+    }
+
+    private func applyResponseModification(raw: Data, modifier: ResponseModifierEngine, url: String, requestHeaders: [(String, String)]) -> Data {
+        guard let parsed = HTTPResponseCodec.parse(raw: raw) else { return raw }
+        let unchunked = parsed.isChunked ? HTTPResponseCodec.decodeChunked(parsed.rawBody) : parsed.rawBody
+        let decoded = HTTPResponseCodec.decompressBody(unchunked, encoding: parsed.contentEncoding)
+        let mod = modifier.modifyResponse(
+            url: url,
+            requestHeaders: requestHeaders,
+            statusCode: parsed.statusCode,
+            responseHeaders: parsed.headers,
+            body: decoded
+        )
+        guard mod.modified else { return raw }
+        FlowTracker.shared.updateMeta(id: flowID, host: Self.splitHostPort(dstAddr).host, action: "script", ruleTag: "resp-mod")
+        logger?("mitm response modified \(url)")
+        return HTTPResponseCodec.rebuild(
+            statusCode: mod.statusCode,
+            statusLine: parsed.statusLine,
+            headers: mod.headers,
+            body: mod.body
+        )
+    }
+
+    private func pumpModifiedNWToNW(
+        from: NWConnection,
+        to: NWConnection,
+        modifier: ResponseModifierEngine,
+        url: String,
+        requestHeaders: [(String, String)]
+    ) {
+        let maxBuf = modifier.maxResponseBufferSize(for: url)
+        var buf = Data()
+        var streamingRaw = false
+        var done = false
+
+        func readNext() {
+            from.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, isComplete, error in
+                guard let self, !done else { return }
+                if streamingRaw {
+                    if let data, !data.isEmpty {
+                        to.send(content: data, completion: .contentProcessed { _ in })
+                    }
+                    if isComplete || error != nil {
+                        done = true
+                        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            to.cancel()
+                            self.finishOutEOF()
+                        })
+                        return
+                    }
+                    readNext()
+                    return
+                }
+                if let data, !data.isEmpty {
+                    buf.append(data)
+                }
+                if buf.count > maxBuf {
+                    streamingRaw = true
+                    let flush = buf
+                    buf.removeAll(keepingCapacity: false)
+                    to.send(content: flush, completion: .contentProcessed { _ in })
+                    if isComplete || error != nil {
+                        done = true
+                        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            to.cancel()
+                            self.finishOutEOF()
+                        })
+                        return
+                    }
+                    readNext()
+                    return
+                }
+                if isComplete || error != nil || HTTPResponseCodec.isComplete(raw: buf) {
+                    done = true
+                    let out = buf.isEmpty ? Data() : self.applyResponseModification(raw: buf, modifier: modifier, url: url, requestHeaders: requestHeaders)
+                    buf.removeAll(keepingCapacity: false)
+                    from.cancel()
+                    to.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        to.cancel()
+                        self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            self?.teardown(reset: false)
+                        }
+                    })
+                    return
+                }
+                readNext()
+            }
+        }
+        readNext()
+    }
+
+    private func pumpModifiedStreamToNW(
+        stream: any TCPStreamEndpoint,
+        dest: NWConnection,
+        modifier: ResponseModifierEngine,
+        url: String,
+        requestHeaders: [(String, String)]
+    ) {
+        let maxBuf = modifier.maxResponseBufferSize(for: url)
+        var buf = Data()
+        var streamingRaw = false
+        var done = false
+        stream.setEventObserver { [weak self, weak stream] in
+            guard let self, let stream else { return }
+            self.queue.async {
+                while !done {
+                    let res = stream.readChunkAndState(maxBytes: 32768).result
+                    switch res {
+                    case .data(let chunk):
+                        if chunk.isEmpty { continue }
+                        if streamingRaw {
+                            dest.send(content: chunk, completion: .contentProcessed { _ in })
+                            continue
+                        }
+                        buf.append(chunk)
+                        if buf.count > maxBuf {
+                            streamingRaw = true
+                            let flush = buf
+                            buf.removeAll(keepingCapacity: false)
+                            dest.send(content: flush, completion: .contentProcessed { _ in })
+                        } else if HTTPResponseCodec.isComplete(raw: buf) {
+                            done = true
+                            let out = self.applyResponseModification(raw: buf, modifier: modifier, url: url, requestHeaders: requestHeaders)
+                            buf.removeAll(keepingCapacity: false)
+                            dest.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                dest.cancel()
+                            })
+                            stream.close()
+                            return
+                        }
+                    case .eof:
+                        done = true
+                        if streamingRaw {
+                            dest.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                dest.cancel()
+                            })
+                        } else {
+                            let out = buf.isEmpty ? Data() : self.applyResponseModification(raw: buf, modifier: modifier, url: url, requestHeaders: requestHeaders)
+                            buf.removeAll(keepingCapacity: false)
+                            dest.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                dest.cancel()
+                            })
+                        }
+                        return
+                    case .error:
+                        done = true
+                        dest.cancel()
+                        return
+                    case .wouldBlock:
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func pumpModifiedStreamToOut(
+        stream: any TCPStreamEndpoint,
+        modifier: ResponseModifierEngine,
+        url: String,
+        requestHeaders: [(String, String)]
+    ) {
+        let maxBuf = modifier.maxResponseBufferSize(for: url)
+        var buf = Data()
+        var streamingRaw = false
+        var done = false
+        stream.setEventObserver { [weak self, weak stream] in
+            guard let self, let stream else { return }
+            self.queue.async {
+                while !done {
+                    let res = stream.readChunkAndState(maxBytes: 32768).result
+                    switch res {
+                    case .data(let chunk):
+                        if chunk.isEmpty { continue }
+                        if streamingRaw {
+                            self.enqueueOut(chunk)
+                            continue
+                        }
+                        buf.append(chunk)
+                        if buf.count > maxBuf {
+                            streamingRaw = true
+                            let flush = buf
+                            buf.removeAll(keepingCapacity: false)
+                            self.enqueueOut(flush)
+                        } else if HTTPResponseCodec.isComplete(raw: buf) {
+                            done = true
+                            let out = self.applyResponseModification(raw: buf, modifier: modifier, url: url, requestHeaders: requestHeaders)
+                            buf.removeAll(keepingCapacity: false)
+                            self.enqueueOut(out)
+                            self.finishOutEOF()
+                            stream.close()
+                            return
+                        }
+                    case .eof:
+                        done = true
+                        if !streamingRaw && !buf.isEmpty {
+                            let out = self.applyResponseModification(raw: buf, modifier: modifier, url: url, requestHeaders: requestHeaders)
+                            buf.removeAll(keepingCapacity: false)
+                            self.enqueueOut(out)
+                        }
+                        self.finishOutEOF()
+                        return
+                    case .error(let err):
+                        done = true
+                        self.finishOutError(err)
+                        return
+                    case .wouldBlock:
+                        return
+                    }
+                }
+            }
         }
     }
 

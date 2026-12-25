@@ -282,13 +282,12 @@ final class VPNManager {
             if !peerHosts.isEmpty {
                 provCfg["peer_hosts"] = peerHosts
             }
+            let mitmCore = buildMergedMitMConfig()
+            if mitmCore.isActive, let mitmZ = mitmCore.encodeCompressed() {
+                provCfg["mitm_config_z"] = mitmZ
+            }
             if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
                 provCfg["custom_rules_z"] = compressed
-            }
-            let mitmCore = config.mitm.toCoreConfig()
-            if mitmCore.isActive, let mitmData = try? JSONEncoder().encode(mitmCore),
-               let mitmJSON = String(data: mitmData, encoding: .utf8) {
-                provCfg["mitm_config"] = mitmJSON
             }
             if let tsNode = config.activeTailscaleNode, !tsNode.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let tsData = try? JSONEncoder().encode(tsNode.toCoreConfig()),
@@ -919,6 +918,11 @@ final class VPNManager {
                 }
             }
         }
+        for mod in config.modules where mod.enabled {
+            for r in mod.rules where r.enabled {
+                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
+            }
+        }
         var listExpandedCount = 0
         for r in config.customRules where r.enabled {
             if r.kind == .list {
@@ -968,6 +972,132 @@ final class VPNManager {
             }
         }
         return lastEncoded
+    }
+
+    // MARK: - Modules (.sgmodule / .module / .plugin / QX)
+
+    private func buildMergedMitMConfig() -> MitMConfig {
+        var hostnames = config.mitm.hostnames
+        var rewrites = config.mitm.rewrites.map {
+            RewriteRule(enabled: $0.enabled, pattern: $0.pattern, replacement: $0.replacement, kind: $0.kind.rawValue)
+        }
+        var bodyRewrites: [BodyRewriteRule] = []
+        var scripts: [MitMScriptRule] = []
+
+        for mod in config.modules where mod.enabled {
+            for h in mod.mitmHostnames where !hostnames.contains(h) {
+                hostnames.append(h)
+            }
+            for rw in mod.rewrites where rw.enabled {
+                rewrites.append(RewriteRule(enabled: true, pattern: rw.pattern, replacement: rw.replacement, kind: rw.kind.rawValue))
+            }
+            for br in mod.bodyRewrites where br.enabled {
+                bodyRewrites.append(br)
+            }
+            for sc in mod.scripts where sc.enabled && !sc.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                scripts.append(MitMScriptRule(
+                    enabled: true,
+                    name: sc.name,
+                    type: sc.type,
+                    pattern: sc.pattern,
+                    requiresBody: sc.requiresBody,
+                    maxSize: sc.maxSize,
+                    scriptContent: sc.scriptContent,
+                    argument: sc.argument
+                ))
+            }
+        }
+
+        return MitMConfig(
+            enabled: config.mitm.enabled && config.mitm.hasCA,
+            caCertPEM: config.mitm.caCertPEM,
+            caKeyPEM: config.mitm.caKeyPEM,
+            hostnames: hostnames,
+            skipVerify: config.mitm.skipVerify,
+            rewrites: rewrites,
+            bodyRewrites: bodyRewrites,
+            scripts: scripts
+        )
+    }
+
+    func importModuleFromURL(_ rawURL: String) async {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else {
+            showToast("模块 URL 无效")
+            return
+        }
+        do {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                recordError("下载模块失败：HTTP \(http.statusCode)")
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            await importModule(text: text, sourceURL: trimmed)
+        } catch {
+            recordError("下载模块失败：\(error.localizedDescription)")
+        }
+    }
+
+    func importModule(text: String, sourceURL: String = "") async {
+        guard var mod = ModuleParser.parse(text: text, sourceURL: sourceURL) else {
+            showToast("未能识别模块内容")
+            return
+        }
+        var scriptLoaded = 0
+        for i in mod.scripts.indices {
+            let sURLStr = mod.scripts[i].scriptURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if mod.scripts[i].scriptContent.isEmpty, !sURLStr.isEmpty, let sURL = URL(string: sURLStr) {
+                if let (sData, sResp) = try? await URLSession.shared.data(from: sURL),
+                   let http = sResp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    let js = String(decoding: sData, as: UTF8.self)
+                    if !js.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        mod.scripts[i].scriptContent = js
+                        scriptLoaded += 1
+                    }
+                }
+            } else if !mod.scripts[i].scriptContent.isEmpty {
+                scriptLoaded += 1
+            }
+        }
+        if !sourceURL.isEmpty, let idx = config.modules.firstIndex(where: { $0.sourceURL == sourceURL }) {
+            mod.id = config.modules[idx].id
+            mod.enabled = config.modules[idx].enabled
+            config.modules[idx] = mod
+        } else if let idx = config.modules.firstIndex(where: { $0.name == mod.name }) {
+            mod.id = config.modules[idx].id
+            mod.enabled = config.modules[idx].enabled
+            config.modules[idx] = mod
+        } else {
+            config.modules.append(mod)
+        }
+        saveConfig()
+        let scNote = mod.scripts.isEmpty ? "" : " · 脚本 \(scriptLoaded)/\(mod.scripts.count)"
+        showToast("已安装模块「\(mod.name)」\(scNote)")
+        if isConnectedOrConnecting {
+            await reconnect()
+        }
+    }
+
+    func refreshAllModules() async {
+        let remotes = config.modules.filter { !$0.sourceURL.isEmpty }
+        guard !remotes.isEmpty else { return }
+        for mod in remotes {
+            await importModuleFromURL(mod.sourceURL)
+        }
+    }
+
+    func toggleModule(id: String, enabled: Bool) {
+        guard let idx = config.modules.firstIndex(where: { $0.id == id }) else { return }
+        config.modules[idx].enabled = enabled
+        saveConfig()
+    }
+
+    func deleteModule(id: String) {
+        config.modules.removeAll { $0.id == id }
+        saveConfig()
     }
 
     // MARK: - MitM Root CA & Safari One-Tap Install

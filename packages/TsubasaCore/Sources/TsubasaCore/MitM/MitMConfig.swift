@@ -5,13 +5,82 @@ public struct RewriteRule: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var pattern: String
     public var replacement: String
-    public var kind: String  // reject | reject-200 | reject-img | reject-dict | reject-array | 302 | 307 | url | header-replace | header-del
+    public var kind: String  // reject | reject-200 | reject-img | reject-dict | reject-array | 302 | 307 | url | header-replace | header-del | map-local
 
     public init(enabled: Bool = true, pattern: String, replacement: String = "", kind: String = "reject") {
         self.enabled = enabled
         self.pattern = pattern
         self.replacement = replacement
         self.kind = kind
+    }
+}
+
+public struct BodyRewriteRule: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var urlPattern: String
+    public var matchPattern: String
+    public var replacement: String
+    public var mode: String  // "regex" | "json-del" | "replace"
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case urlPattern = "url_pattern"
+        case matchPattern = "match_pattern"
+        case replacement
+        case mode
+    }
+
+    public init(
+        enabled: Bool = true,
+        urlPattern: String,
+        matchPattern: String = "",
+        replacement: String = "",
+        mode: String = "regex"
+    ) {
+        self.enabled = enabled
+        self.urlPattern = urlPattern
+        self.matchPattern = matchPattern
+        self.replacement = replacement
+        self.mode = mode
+    }
+}
+
+public struct MitMScriptRule: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var name: String
+    public var type: String  // "http-response" | "http-request"
+    public var pattern: String
+    public var requiresBody: Bool
+    public var maxSize: Int
+    public var scriptContent: String
+    public var argument: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, name, type, pattern
+        case requiresBody = "requires_body"
+        case maxSize = "max_size"
+        case scriptContent = "script_content"
+        case argument
+    }
+
+    public init(
+        enabled: Bool = true,
+        name: String,
+        type: String = "http-response",
+        pattern: String,
+        requiresBody: Bool = true,
+        maxSize: Int = 524_288,
+        scriptContent: String,
+        argument: String = ""
+    ) {
+        self.enabled = enabled
+        self.name = name
+        self.type = type
+        self.pattern = pattern
+        self.requiresBody = requiresBody
+        self.maxSize = maxSize > 0 ? maxSize : 524_288
+        self.scriptContent = scriptContent
+        self.argument = argument
     }
 }
 
@@ -22,6 +91,8 @@ public struct MitMConfig: Codable, Equatable, Sendable {
     public var hostnames: [String]
     public var skipVerify: Bool
     public var rewrites: [RewriteRule]
+    public var bodyRewrites: [BodyRewriteRule]
+    public var scripts: [MitMScriptRule]
 
     enum CodingKeys: String, CodingKey {
         case enabled
@@ -30,6 +101,8 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         case hostnames
         case skipVerify = "skip_verify"
         case rewrites
+        case bodyRewrites = "body_rewrites"
+        case scripts
     }
 
     public init(
@@ -38,7 +111,9 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         caKeyPEM: String = "",
         hostnames: [String] = [],
         skipVerify: Bool = false,
-        rewrites: [RewriteRule] = []
+        rewrites: [RewriteRule] = [],
+        bodyRewrites: [BodyRewriteRule] = [],
+        scripts: [MitMScriptRule] = []
     ) {
         self.enabled = enabled
         self.caCertPEM = caCertPEM
@@ -46,6 +121,20 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         self.hostnames = hostnames
         self.skipVerify = skipVerify
         self.rewrites = rewrites
+        self.bodyRewrites = bodyRewrites
+        self.scripts = scripts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        caCertPEM = try c.decodeIfPresent(String.self, forKey: .caCertPEM) ?? ""
+        caKeyPEM = try c.decodeIfPresent(String.self, forKey: .caKeyPEM) ?? ""
+        hostnames = try c.decodeIfPresent([String].self, forKey: .hostnames) ?? []
+        skipVerify = try c.decodeIfPresent(Bool.self, forKey: .skipVerify) ?? false
+        rewrites = try c.decodeIfPresent([RewriteRule].self, forKey: .rewrites) ?? []
+        bodyRewrites = try c.decodeIfPresent([BodyRewriteRule].self, forKey: .bodyRewrites) ?? []
+        scripts = try c.decodeIfPresent([MitMScriptRule].self, forKey: .scripts) ?? []
     }
 
     public var hasCA: Bool {
@@ -57,7 +146,33 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         let hasActiveRewrites = rewrites.contains {
             $0.enabled && !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return (enabled && hasCA && !hostnames.isEmpty) || hasActiveRewrites
+        let hasActiveBody = bodyRewrites.contains {
+            $0.enabled && !$0.urlPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let hasActiveScripts = scripts.contains {
+            $0.enabled
+                && !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return (enabled && hasCA && !hostnames.isEmpty) || hasActiveRewrites || hasActiveBody || hasActiveScripts
+    }
+
+    /// Compresses `MitMConfig` (including scripts & body rewrites) with `zlib` + Base64
+    /// to keep `providerConfiguration` strictly under Apple's 512 KiB cap.
+    public func encodeCompressed() -> String? {
+        guard let raw = try? JSONEncoder().encode(self),
+              let compressed = try? (raw as NSData).compressed(using: .zlib) as Data else {
+            return nil
+        }
+        return compressed.base64EncodedString()
+    }
+
+    public static func decodeCompressed(_ b64: String) -> MitMConfig? {
+        guard let compressed = Data(base64Encoded: b64),
+              let raw = try? (compressed as NSData).decompressed(using: .zlib) as Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(MitMConfig.self, from: raw)
     }
 }
 
