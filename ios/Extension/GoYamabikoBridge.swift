@@ -227,7 +227,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
         guard totalSize > 0 else { return }
 
         txLock.lock()
-        defer txLock.unlock()
+        defer { txLock.unlock() }
         if txPackBuf.count < totalSize {
             txPackBuf = [UInt8](repeating: 0, count: max(totalSize, txPackBuf.count * 2))
         }
