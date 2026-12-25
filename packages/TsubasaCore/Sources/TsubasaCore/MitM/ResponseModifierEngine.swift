@@ -394,7 +394,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         for rule in bodyRules where rule.urlRegex.firstMatch(in: url, range: range) != nil {
             switch rule.mode {
             case "json-del":
-                let paths = rule.matchPattern
+                let paths = rule.matchLiteral
                     .split(separator: ",")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
