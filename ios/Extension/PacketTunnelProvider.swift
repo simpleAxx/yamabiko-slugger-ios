@@ -497,7 +497,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         return true
     }
 
-    private func detectPhysicalInterface(from path: NWPath? = nil) -> (name: String, index: UInt32)? {
+    private func detectPhysicalInterface(from path: Network.NWPath? = nil) -> (name: String, index: UInt32)? {
         if let path {
             let candidates = path.availableInterfaces.filter {
                 ($0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet)
@@ -562,7 +562,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    private func syncTailscalePhysicalInterface(from path: NWPath? = nil) {
+    private func syncTailscalePhysicalInterface(from path: Network.NWPath? = nil) {
         guard let phys = detectPhysicalInterface(from: path) else { return }
         if phys.name != lastTSPhysIfName {
             lastTSPhysIfName = phys.name
