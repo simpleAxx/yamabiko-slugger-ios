@@ -24,9 +24,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
     private static let ourWScale: UInt8 = 7 // 128x scale -> up to ~8 MiB window in 16-bit field
     #if os(iOS)
-    private static let maxConnections = 512
-    private static let localRecvWindow = 512 * 1024
-    private static let maxLocalInFlight = 512 * 1024
+    private static let maxConnections = 256
+    private static let localRecvWindow = 256 * 1024
+    private static let maxLocalInFlight = 256 * 1024
     #else
     private static let maxConnections = 1024
     private static let localRecvWindow = 1024 * 1024
@@ -170,6 +170,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let tailscaleSuffixes: [String]
     private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
     private let enforceCustomRules: Bool
+    private let hybridFastPath: Bool
+    private let hasPlainHTTPRewrites: Bool
     private let logger: (@Sendable (String) -> Void)?
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let onByteCount: (@Sendable (UInt64, UInt64) -> Void)?
@@ -209,6 +211,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         tailscaleSuffixes: [String] = [],
         resolveDomesticIPv4: (@Sendable (String) -> UInt32?)? = nil,
         enforceCustomRules: Bool = false,
+        hybridFastPath: Bool = false,
+        hasPlainHTTPRewrites: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void,
         onByteCount: (@Sendable (UInt64, UInt64) -> Void)? = nil
@@ -225,6 +229,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.tailscaleSuffixes = tailscaleSuffixes
         self.resolveDomesticIPv4 = resolveDomesticIPv4
         self.enforceCustomRules = enforceCustomRules
+        self.hybridFastPath = hybridFastPath
+        self.hasPlainHTTPRewrites = hasPlainHTTPRewrites
         self.logger = logger
         self.deliverToTUN = deliverToTUN
         self.onByteCount = onByteCount
@@ -269,6 +275,26 @@ public final class LocalTCPBridge: @unchecked Sendable {
     /// Returns packets that should continue through the classic FEC datagram tunnel
     /// (UDP/ICMP/non-intercepted TCP). Intercepted TCP packets are dispatched asynchronously
     /// to `bridgeQueue` without blocking the TUN read loop.
+    private func shouldInterceptNewFastPathSYN(dstIP: UInt32, dstPort: UInt16) -> Bool {
+        if FakeIPPool.isFakeIP(dstIP) {
+            return true
+        }
+        let vdns = virtualDNSIPLock.withLock { $0 }
+        if vdns != 0 && dstIP == vdns && dstPort == 53 {
+            return true
+        }
+        if openTailscale != nil && TailscaleRouting.matchesIP(dstIP, routes: tailscaleCIDRs) {
+            return true
+        }
+        if hasPlainHTTPRewrites && dstPort == 80 {
+            return true
+        }
+        if enforceCustomRules && CustomRuleEngine.shared.shouldInterceptIPv4InFastPath(dstIP) {
+            return true
+        }
+        return false
+    }
+
     public func interceptOutbound(_ packets: [Data], allowNewStreams: Bool) -> [Data] {
         var passthrough: [Data] = []
         passthrough.reserveCapacity(packets.count)
@@ -286,6 +312,10 @@ public final class LocalTCPBridge: @unchecked Sendable {
             if known {
                 captured.append(pkt)
             } else if isSynOnly && allowNewStreams {
+                if hybridFastPath && !shouldInterceptNewFastPathSYN(dstIP: hdr.dstIP, dstPort: hdr.dstPort) {
+                    passthrough.append(pkt)
+                    continue
+                }
                 let underCap = activeKeysLock.withLock { keys -> Bool in
                     guard keys.count < Self.maxConnections else { return false }
                     keys.insert(key)
@@ -457,10 +487,11 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 tailscaleCIDRs: tailscaleCIDRs,
                 logger: logger
             )
-        } else if customHit?.action == "direct", !wantsMitM, let openDirect {
+        } else if (customHit?.action == "direct" || (customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
+                  !wantsMitM, let openDirect {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
-            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by)
-            logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? ""))")
+            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by ?? "direct-ip")
+            logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? "direct-ip"))")
             stream = openDirect(effectiveAddr)
         } else {
             let rawStream: any TCPStreamEndpoint

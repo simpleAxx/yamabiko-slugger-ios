@@ -326,6 +326,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var blockCount: UInt64 = 0
         var recent: [NameDecision] = []
         var ipToDomain: [UInt32: String] = [:]
+        var directIPs: Set<UInt32> = []
     }
 
     /// Major Google public IPv4 blocks for `GEOIP,GOOGLE` matching.
@@ -618,8 +619,16 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 if st.ipToDomain.count > 2048 {
                     st.ipToDomain.removeAll(keepingCapacity: true)
                 }
+                if verdict == "direct" && st.directIPs.count > 4096 {
+                    st.directIPs.removeAll(keepingCapacity: true)
+                }
                 for ip in ipv4s {
                     st.ipToDomain[ip] = host
+                    if verdict == "direct" {
+                        st.directIPs.insert(ip)
+                    } else if verdict == "proxy" || verdict == "block" || verdict == "tailscale" {
+                        st.directIPs.remove(ip)
+                    }
                 }
             }
             st.recent.append(item)
@@ -631,6 +640,26 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
     public func lookupDomain(forIPv4 ip: UInt32) -> String? {
         tracker.withLock { $0.ipToDomain[ip] }
+    }
+
+    public func isKnownDirectIPv4(_ ip: UInt32) -> Bool {
+        if tracker.withLock({ $0.directIPs.contains(ip) }) {
+            return true
+        }
+        return isImportedDirectIPv4(ip)
+    }
+
+    /// Returns true if an outbound IPv4 TCP SYN in Tier 3 Hybrid Fast-Path must be
+    /// intercepted by Swift `LocalTCPBridge` (direct-rule, block, or tailscale IP).
+    /// Ordinary proxy flows return false and ride the Go Raw-IP Fast Path directly.
+    public func shouldInterceptIPv4InFastPath(_ ip: UInt32) -> Bool {
+        if tracker.withLock({ $0.directIPs.contains(ip) }) {
+            return true
+        }
+        if let hit = matchIPv4(ip) {
+            return hit.action == "direct" || hit.action == "block" || hit.action == "tailscale"
+        }
+        return false
     }
 
     public func snapshot() -> NamesSnapshot {

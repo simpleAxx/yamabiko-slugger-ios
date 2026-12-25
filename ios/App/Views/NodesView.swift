@@ -126,6 +126,19 @@ struct NodesView: View {
 
             if !vpn.config.tailscaleNodes.isEmpty {
                 Section {
+                    Picker("运行模式", selection: Binding(
+                        get: { vpn.config.tailscaleMode },
+                        set: { newMode in
+                            Task { await vpn.setTailscaleMode(newMode) }
+                        }
+                    )) {
+                        ForEach(TailscaleMode.allCases, id: \.self) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(vpn.isBusy)
+
                     ForEach($vpn.config.tailscaleNodes) { $ts in
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
@@ -153,10 +166,14 @@ struct NodesView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                if let live = vpn.telemetry?.tailscaleStatus, !live.isEmpty, vpn.config.activeTailscaleNode?.id == ts.id {
+                                if vpn.config.tailscaleMode == .off {
+                                    Text("已关闭（0 MB 内存）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else if let live = vpn.telemetry?.tailscaleStatus, !live.isEmpty, vpn.config.activeTailscaleNode?.id == ts.id {
                                     Text(live)
                                         .font(.caption2)
-                                        .foregroundStyle(live.hasPrefix("已入网") ? .green : .orange)
+                                        .foregroundStyle(live.hasPrefix("已入网") ? .green : (live.hasPrefix("待命") ? .secondary : .orange))
                                 }
                             }
                         }
@@ -173,7 +190,7 @@ struct NodesView: View {
                 } header: {
                     Text("Tailscale 组网（\(vpn.config.tailscaleNodes.count)）")
                 } footer: {
-                    Text("由面板自动下发或从 Clash YAML 导入；开启后连接 VPN 时将自动内置加入组网，重连生效。")
+                    Text(vpn.config.tailscaleMode.subtitle)
                 }
             }
 

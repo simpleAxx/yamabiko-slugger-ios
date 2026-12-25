@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"runtime/debug"
@@ -25,10 +26,15 @@ import (
 	"tailscale.com/tsnet"
 )
 
+const (
+	tsConnReadBufCap    = 64 * 1024
+	tsConnCompactThresh = 32 * 1024
+)
+
 func init() {
-	// Keep shared Go heap strictly bounded inside iOS PacketTunnel's 50 MiB Jetsam ceiling.
+	// Default shared Go heap cap; yamabiko_start refines dynamically via os_proc_available_memory().
 	debug.SetMemoryLimit(24 << 20)
-	debug.SetGCPercent(20)
+	debug.SetGCPercent(50)
 	enforceDarwinInterfaceBinding()
 }
 
@@ -80,8 +86,130 @@ type startPayload struct {
 	StateDir      string   `json:"state_dir"`
 }
 
+type tsStreamConn struct {
+	id     int64
+	conn   net.Conn
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	head   int
+	eof    bool
+	err    error
+	closed bool
+}
+
+func newTSStreamConn(id int64, conn net.Conn) *tsStreamConn {
+	c := &tsStreamConn{id: id, conn: conn}
+	c.cond = sync.NewCond(&c.mu)
+	go c.readLoop()
+	return c
+}
+
+func (c *tsStreamConn) unreadLenLocked() int {
+	return len(c.buf) - c.head
+}
+
+func (c *tsStreamConn) readLoop() {
+	tmp := make([]byte, 16384)
+	for {
+		c.mu.Lock()
+		for !c.closed && c.unreadLenLocked() >= tsConnReadBufCap {
+			c.cond.Wait()
+		}
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
+
+		n, err := c.conn.Read(tmp)
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		changed := false
+		if n > 0 {
+			if c.head == len(c.buf) {
+				c.buf = c.buf[:0]
+				c.head = 0
+			} else if c.head >= tsConnCompactThresh {
+				rem := copy(c.buf, c.buf[c.head:])
+				c.buf = c.buf[:rem]
+				c.head = 0
+			}
+			c.buf = append(c.buf, tmp[:n]...)
+			changed = true
+		}
+		if err != nil {
+			if err == io.EOF {
+				c.eof = true
+			} else if c.err == nil {
+				c.err = err
+			}
+			changed = true
+		}
+		c.mu.Unlock()
+		if changed {
+			tsNotifyEvent(c.id)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *tsStreamConn) readNB(out []byte) (rem int, code int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	avail := c.unreadLenLocked()
+	if avail > 0 {
+		take := len(out)
+		if take > avail {
+			take = avail
+		}
+		copy(out[:take], c.buf[c.head:c.head+take])
+		c.head += take
+		if c.head == len(c.buf) {
+			c.buf = c.buf[:0]
+			c.head = 0
+		} else if c.head >= tsConnCompactThresh {
+			r := copy(c.buf, c.buf[c.head:])
+			c.buf = c.buf[:r]
+			c.head = 0
+		}
+		rem = c.unreadLenLocked()
+		if rem < tsConnReadBufCap {
+			c.cond.Signal()
+		}
+		return rem, take
+	}
+	if c.eof {
+		return 0, -1
+	}
+	if c.err != nil || c.closed {
+		return 0, -2
+	}
+	return 0, 0
+}
+
+func (c *tsStreamConn) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.buf = nil
+	c.head = 0
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	_ = c.conn.Close()
+}
+
 var (
 	mu               sync.Mutex
+	readyCond        = sync.NewCond(&mu)
 	srv              *tsnet.Server
 	cancelFn         context.CancelFunc
 	statusText       = "stopped"
@@ -96,10 +224,30 @@ var (
 	lastPeerMode     = make(map[string]string)
 	logBuf           []string
 	nextConnID       atomic.Int64
-	conns            sync.Map // int64 -> net.Conn
+	conns            sync.Map // int64 -> *tsStreamConn
 	peerIPCache      sync.Map // lowercase host -> uint32 (host byte order)
 	lastPeerRef      time.Time
+
+	tsEvMu    sync.Mutex
+	tsEvCond  = sync.NewCond(&tsEvMu)
+	tsEvQueue []int64
+	tsEvSet   = make(map[int64]struct{})
+	tsEvStop  bool
 )
+
+func tsNotifyEvent(id int64) {
+	tsEvMu.Lock()
+	if tsEvStop {
+		tsEvMu.Unlock()
+		return
+	}
+	if _, exists := tsEvSet[id]; !exists {
+		tsEvSet[id] = struct{}{}
+		tsEvQueue = append(tsEvQueue, id)
+		tsEvCond.Signal()
+	}
+	tsEvMu.Unlock()
+}
 
 func appendLog(msg string) {
 	mu.Lock()
@@ -123,6 +271,7 @@ func setStatus(s string, ip string, peers int, relay string, directCnt int, rela
 	directPeerCount = directCnt
 	relayPeerCount = relayCnt
 	sampleDirectAddr = sampleDirect
+	readyCond.Broadcast()
 	mu.Unlock()
 }
 
@@ -277,6 +426,12 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 	}
 	tsnet_stop()
 
+	tsEvMu.Lock()
+	tsEvStop = false
+	tsEvQueue = tsEvQueue[:0]
+	clear(tsEvSet)
+	tsEvMu.Unlock()
+
 	enforceDarwinInterfaceBinding()
 	mu.Lock()
 	ifName := defaultIfName
@@ -319,6 +474,7 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 	relayPeerCount = 0
 	sampleDirectAddr = ""
 	lastPeerMode = make(map[string]string)
+	readyCond.Broadcast()
 	mu.Unlock()
 
 	if ifName != "" {
@@ -387,6 +543,34 @@ func tsnet_start(cfgJSON *C.char) *C.char {
 	return C.CString("")
 }
 
+//export tsnet_wait_ready
+func tsnet_wait_ready(timeoutMs C.int) C.int {
+	if timeoutMs <= 0 {
+		timeoutMs = 15000
+	}
+	timedOut := false
+	timer := time.AfterFunc(time.Duration(timeoutMs)*time.Millisecond, func() {
+		mu.Lock()
+		timedOut = true
+		readyCond.Broadcast()
+		mu.Unlock()
+	})
+	defer timer.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	for !timedOut {
+		if statusText == "connected" && srv != nil {
+			return 1
+		}
+		if statusText == "stopped" || strings.HasPrefix(statusText, "error:") {
+			return 0
+		}
+		readyCond.Wait()
+	}
+	return 0
+}
+
 //export tsnet_stop
 func tsnet_stop() {
 	mu.Lock()
@@ -402,14 +586,22 @@ func tsnet_stop() {
 	relayPeerCount = 0
 	sampleDirectAddr = ""
 	lastPeerMode = make(map[string]string)
+	readyCond.Broadcast()
 	mu.Unlock()
+
+	tsEvMu.Lock()
+	tsEvStop = true
+	tsEvQueue = tsEvQueue[:0]
+	clear(tsEvSet)
+	tsEvCond.Broadcast()
+	tsEvMu.Unlock()
 
 	if c != nil {
 		c()
 	}
 	conns.Range(func(k, v any) bool {
-		if nc, ok := v.(net.Conn); ok {
-			_ = nc.Close()
+		if sc, ok := v.(*tsStreamConn); ok {
+			sc.close()
 		}
 		conns.Delete(k)
 		return true
@@ -420,6 +612,7 @@ func tsnet_stop() {
 	})
 	if s != nil {
 		_ = s.Close()
+		debug.FreeOSMemory()
 	}
 }
 
@@ -522,44 +715,89 @@ func tsnet_dial_tcp(addrC *C.char, timeoutMs C.int) C.longlong {
 		return -1
 	}
 	id := nextConnID.Add(1)
-	conns.Store(id, conn)
+	sc := newTSStreamConn(id, conn)
+	conns.Store(id, sc)
 	return C.longlong(id)
 }
 
-//export tsnet_conn_read
-func tsnet_conn_read(id C.longlong, buf unsafe.Pointer, maxLen C.int) C.int {
+//export tsnet_conn_read_nb
+func tsnet_conn_read_nb(id C.longlong, buf unsafe.Pointer, maxLen C.int, outRem *C.int) C.int {
+	if buf == nil || maxLen <= 0 {
+		if outRem != nil {
+			*outRem = 0
+		}
+		return -2
+	}
 	v, ok := conns.Load(int64(id))
 	if !ok {
+		if outRem != nil {
+			*outRem = 0
+		}
 		return -2
 	}
-	conn := v.(net.Conn)
-	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	c := v.(*tsStreamConn)
 	out := unsafe.Slice((*byte)(buf), int(maxLen))
-	n, err := conn.Read(out)
-	if n > 0 {
-		return C.int(n)
+	rem, code := c.readNB(out)
+	if outRem != nil {
+		*outRem = C.int(rem)
 	}
-	if err != nil {
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			return 0 // wouldBlock
-		}
-		if err.Error() == "EOF" {
-			return -1
-		}
-		return -2
+	return C.int(code)
+}
+
+//export tsnet_wait_events
+func tsnet_wait_events(outIDs *C.longlong, maxIDs C.int, timeoutMs C.int) C.int {
+	if outIDs == nil || maxIDs <= 0 {
+		return -1
 	}
-	return 0
+	timedOut := false
+	var timer *time.Timer
+	tsEvMu.Lock()
+	if !tsEvStop && len(tsEvQueue) == 0 && timeoutMs > 0 {
+		timer = time.AfterFunc(time.Duration(timeoutMs)*time.Millisecond, func() {
+			tsEvMu.Lock()
+			timedOut = true
+			tsEvCond.Broadcast()
+			tsEvMu.Unlock()
+		})
+	}
+	for !tsEvStop && len(tsEvQueue) == 0 && !timedOut {
+		tsEvCond.Wait()
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	if tsEvStop && len(tsEvQueue) == 0 {
+		tsEvMu.Unlock()
+		return -1
+	}
+	n := len(tsEvQueue)
+	if n > int(maxIDs) {
+		n = int(maxIDs)
+	}
+	dst := unsafe.Slice(outIDs, int(maxIDs))
+	for i := 0; i < n; i++ {
+		id := tsEvQueue[i]
+		dst[i] = C.longlong(id)
+		delete(tsEvSet, id)
+	}
+	rem := copy(tsEvQueue, tsEvQueue[n:])
+	tsEvQueue = tsEvQueue[:rem]
+	tsEvMu.Unlock()
+	return C.int(n)
 }
 
 //export tsnet_conn_write
 func tsnet_conn_write(id C.longlong, buf unsafe.Pointer, length C.int) C.int {
+	if buf == nil || length <= 0 {
+		return 0
+	}
 	v, ok := conns.Load(int64(id))
 	if !ok {
 		return -1
 	}
-	conn := v.(net.Conn)
+	c := v.(*tsStreamConn)
 	data := unsafe.Slice((*byte)(buf), int(length))
-	n, err := conn.Write(data)
+	n, err := c.conn.Write(data)
 	if err != nil {
 		return -1
 	}
@@ -572,7 +810,8 @@ func tsnet_conn_close_write(id C.longlong) {
 	if !ok {
 		return
 	}
-	if tc, ok := v.(interface{ CloseWrite() error }); ok {
+	c := v.(*tsStreamConn)
+	if tc, ok := c.conn.(interface{ CloseWrite() error }); ok {
 		_ = tc.CloseWrite()
 	}
 }
@@ -583,8 +822,8 @@ func tsnet_conn_close(id C.longlong) {
 	if !ok {
 		return
 	}
-	if conn, ok := v.(net.Conn); ok {
-		_ = conn.Close()
+	if c, ok := v.(*tsStreamConn); ok {
+		c.close()
 	}
 }
 

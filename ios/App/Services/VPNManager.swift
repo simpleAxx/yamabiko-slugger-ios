@@ -289,8 +289,10 @@ final class VPNManager {
             if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
                 provCfg["custom_rules_z"] = compressed
             }
-            if let tsNode = config.activeTailscaleNode, !tsNode.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let tsData = try? JSONEncoder().encode(tsNode.toCoreConfig()),
+            if config.tailscaleMode != .off,
+               let tsNode = config.activeTailscaleNode,
+               !tsNode.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let tsData = try? JSONEncoder().encode(tsNode.toCoreConfig(mode: config.tailscaleMode)),
                let tsJSON = String(data: tsData, encoding: .utf8) {
                 provCfg["tailscale_config"] = tsJSON
             }
@@ -345,6 +347,31 @@ final class VPNManager {
 
         if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)
+        }
+    }
+
+    func setTailscaleMode(_ mode: TailscaleMode) async {
+        let prev = config.tailscaleMode
+        guard prev != mode else { return }
+        config.tailscaleMode = mode
+        saveConfig()
+        showToast("Tailscale 已设为\(mode.title)")
+
+        guard isConnectedOrConnecting else { return }
+        if prev == .off || mode == .off {
+            if let node = activeNode {
+                await connect(node: node)
+            }
+        } else if mode == .alwaysOn {
+            let res = await queryTunnelIPC(cmd: "ts:start")
+            if let data = res.data, let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) {
+                telemetry = snap
+            }
+        } else if mode == .onDemand {
+            let res = await queryTunnelIPC(cmd: "ts:stop")
+            if let data = res.data, let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) {
+                telemetry = snap
+            }
         }
     }
 

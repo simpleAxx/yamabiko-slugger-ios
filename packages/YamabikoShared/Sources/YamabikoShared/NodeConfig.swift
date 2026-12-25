@@ -297,6 +297,29 @@ public struct RoutingRule: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Tailscale activation mode controlling extension memory footprint inside iOS's 50 MiB ceiling.
+public enum TailscaleMode: String, CaseIterable, Codable, Sendable {
+    case off
+    case onDemand = "on_demand"
+    case alwaysOn = "always_on"
+
+    public var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .onDemand: return "按需启动"
+        case .alwaysOn: return "始终连接"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .off: return "完全关闭组网（0 MB 内存，不下发 100.64 路由）"
+        case .onDemand: return "默认推荐：平时 0 MB，访问组网 IP 或 *.ts.net 时自动唤醒，空闲 10 分钟休眠"
+        case .alwaysOn: return "连接 VPN 时立即加入 Tailscale（常驻约 12–15 MB）"
+        }
+    }
+}
+
 /// Tailscale / Headscale mesh node received from subscription (`tailscale://`) or added manually.
 public struct TailscaleNodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var id: String
@@ -352,7 +375,7 @@ public struct TailscaleNodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.acceptRoutes = acceptRoutes
     }
 
-    public func toCoreConfig() -> TailscaleConfig {
+    public func toCoreConfig(mode: TailscaleMode = .onDemand) -> TailscaleConfig {
         TailscaleConfig(
             name: name,
             authKey: authKey,
@@ -362,7 +385,8 @@ public struct TailscaleNodeConfig: Codable, Equatable, Identifiable, Sendable {
             routes: routes.isEmpty ? ["100.64.0.0/10"] : routes,
             exitNode: exitNode,
             ephemeral: ephemeral,
-            acceptRoutes: acceptRoutes
+            acceptRoutes: acceptRoutes,
+            mode: mode.rawValue
         )
     }
 
@@ -981,6 +1005,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var nodes: [NodeConfig] = []
     public var tailscaleNodes: [TailscaleNodeConfig] = []
     public var activeTailscaleID: String = ""
+    public var tailscaleMode: TailscaleMode = .onDemand
     public var customRules: [RoutingRule] = []
     public var directCIDRs: [String] = []
     public var rulePackURL: String = ""
@@ -1006,6 +1031,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case nodes
         case tailscaleNodes = "tailscale_nodes"
         case activeTailscaleID = "active_tailscale_id"
+        case tailscaleMode = "tailscale_mode"
         case customRules = "custom_rules"
         case directCIDRs = "direct_cidrs"
         case rulePackURL = "rule_pack_url"
@@ -1032,6 +1058,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         nodes: [NodeConfig] = [],
         tailscaleNodes: [TailscaleNodeConfig] = [],
         activeTailscaleID: String = "",
+        tailscaleMode: TailscaleMode = .onDemand,
         customRules: [RoutingRule] = [],
         directCIDRs: [String] = [],
         rulePackURL: String = "",
@@ -1056,6 +1083,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.nodes = nodes
         self.tailscaleNodes = tailscaleNodes
         self.activeTailscaleID = activeTailscaleID
+        self.tailscaleMode = tailscaleMode
         self.customRules = customRules
         self.directCIDRs = directCIDRs
         self.rulePackURL = rulePackURL
@@ -1083,6 +1111,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
         tailscaleNodes = try c.decodeIfPresent([TailscaleNodeConfig].self, forKey: .tailscaleNodes) ?? []
         activeTailscaleID = try c.decodeIfPresent(String.self, forKey: .activeTailscaleID) ?? ""
+        tailscaleMode = try c.decodeIfPresent(TailscaleMode.self, forKey: .tailscaleMode) ?? .onDemand
         customRules = try c.decodeIfPresent([RoutingRule].self, forKey: .customRules) ?? []
         directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
         rulePackURL = try c.decodeIfPresent(String.self, forKey: .rulePackURL) ?? ""

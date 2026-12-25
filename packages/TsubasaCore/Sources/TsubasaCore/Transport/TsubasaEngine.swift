@@ -256,6 +256,18 @@ public final class TsubasaEngine: @unchecked Sendable {
         proxyBackendLock.withLock { $0.backend = backend }
     }
 
+    public var isUsingFastPathProxyBackend: Bool {
+        let usingProxy = stateLock.withLock { $0.running && $0.usingProxyBackend }
+        guard usingProxy else { return false }
+        return proxyBackendLock.withLock { $0.backend?.supportsRawIPFastPath ?? false }
+    }
+
+    public func shouldFakeIPForMitM(host: String) -> Bool {
+        let eng = mitmLock.withLock { $0.engine }
+        guard let eng else { return false }
+        return eng.shouldMitM(sni: host)
+    }
+
     public func setMitMConfig(_ config: MitMConfig?) {
         guard let config, config.isActive else {
             mitmLock.withLock { $0.engine = nil }
@@ -367,12 +379,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
 
         // Prefer embedded official Go yamabiko@v1.312.25 engine when registered (Bit 15 short headers,
-        // multi-path lane striping, new rate control) while keeping Swift rules/FakeIP/MitM/Tailscale.
+        // multi-path lane striping, new rate control). When the backend supports raw-IP fast path,
+        // non-MitM proxy TCP + native UDP/QUIC bypass Swift LocalTCPBridge completely!
         if mode != "tcp", lookLower != "tls", let goBackend = proxyBackendLock.withLock({ $0.backend }) {
             do {
-                try goBackend.start(config: cfg) { [weak self] msg in
-                    self?.logger.log(msg)
-                }
+                let mitmEng = mitmLock.withLock { $0.engine }
+                let allowHTTP3 = !(mitmEng?.mitmReady == true)
+                try goBackend.start(
+                    config: cfg,
+                    allowHTTP3: allowHTTP3,
+                    deliverPackets: { [weak self] pkts in
+                        self?.deliverFromBridge(pkts)
+                    },
+                    logger: { [weak self] msg in
+                        self?.logger.log(msg)
+                    }
+                )
                 let vdnsIP = cfg.isRuleMode ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0) : 0
                 let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
                 let directCfg = directDialerLock.withLock { $0 }
@@ -383,11 +405,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                         try be.dialTCP(addr: addr)
                     }
                 }
+                let isFastPath = goBackend.supportsRawIPFastPath
                 let bridge = LocalTCPBridge(
                     tunMTU: cfg.tunMTU,
                     virtualDNSIP: vdnsIP,
                     remoteDNSIP: remoteDNSIP,
-                    mitmEngine: mitmLock.withLock { $0.engine },
+                    mitmEngine: mitmEng,
                     openStream: { [weak self] addr in
                         guard let self,
                               let be = self.proxyBackendLock.withLock({ $0.backend }) else {
@@ -401,6 +424,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                     tailscaleSuffixes: tsBox.suffixes,
                     resolveDomesticIPv4: dnsResolver,
                     enforceCustomRules: directCfg.enforceCustomRules,
+                    hybridFastPath: isFastPath,
+                    hasPlainHTTPRewrites: !(mitmEng?.rewriter.isEmpty ?? true),
                     logger: { [weak self] msg in
                         self?.logger.log(msg)
                     },
@@ -418,7 +443,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                     st.usingProxyBackend = true
                     st.tcpBridge = bridge
                 }
-                logger.log("--- connected \(cfg.server) (transport=udp+312 \(obfsDesc) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=\(goBackend.engineVersionString())) ---")
+                let trTag = isFastPath ? "udp+312-fast" : "udp+312"
+                logger.log("--- connected \(cfg.server) (transport=\(trTag) \(obfsDesc) paths=\(cfg.paths) mtu=\(cfg.tunMTU) h3=\(allowHTTP3 ? "on" : "off") engine=\(goBackend.engineVersionString())) ---")
                 return
             } catch {
                 goBackend.stop()
@@ -793,8 +819,29 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         if isProxy {
             if let goBackend = proxyBackendLock.withLock({ $0.backend }) {
-                for pkt in forward {
-                    self.handleProxyBackendUDPPacket(pkt, backend: goBackend)
+                if goBackend.supportsRawIPFastPath {
+                    // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams (also forces QUIC/UDP:443
+                    // fallback on MitM domains) and Tailscale mesh non-TCP datagrams before feeding Go.
+                    let tsDropRoutes = tailscaleLock.withLock { $0.backend != nil ? $0.routes : [] }
+                    let filtered = forward.filter { pkt in
+                        guard pkt.count >= 20 else { return true }
+                        let s = pkt.startIndex
+                        guard (pkt[s] >> 4) == 4 else { return true }
+                        let dstIP = (UInt32(pkt[s + 16]) << 24)
+                            | (UInt32(pkt[s + 17]) << 16)
+                            | (UInt32(pkt[s + 18]) << 8)
+                            | UInt32(pkt[s + 19])
+                        if FakeIPPool.isFakeIP(dstIP) { return false }
+                        if !tsDropRoutes.isEmpty && TailscaleRouting.matchesIP(dstIP, routes: tsDropRoutes) { return false }
+                        return true
+                    }
+                    if !filtered.isEmpty {
+                        goBackend.pushPackets(filtered)
+                    }
+                } else {
+                    for pkt in forward {
+                        self.handleProxyBackendUDPPacket(pkt, backend: goBackend)
+                    }
                 }
             }
             return
@@ -960,10 +1007,18 @@ public final class TsubasaEngine: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.25)
                 let stillNow = self.stateLock.withLock { $0.running && $0.usingProxyBackend }
                 guard stillNow else { return }
+                let allowHTTP3 = !(self.mitmLock.withLock { $0.engine?.mitmReady == true })
                 do {
-                    try goBackend.start(config: cfg) { [weak self] msg in
-                        self?.logger.log(msg)
-                    }
+                    try goBackend.start(
+                        config: cfg,
+                        allowHTTP3: allowHTTP3,
+                        deliverPackets: { [weak self] pkts in
+                            self?.deliverFromBridge(pkts)
+                        },
+                        logger: { [weak self] msg in
+                            self?.logger.log(msg)
+                        }
+                    )
                     self.logger.log("go312 backend restarted after path change")
                 } catch {
                     self.logger.log("go312 restart failed: \(error.localizedDescription)")
@@ -1084,12 +1139,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                 harqNacks: rawStats.harqNacks,
                 harqAnswered: rawStats.harqAnswered
             )
+            let isFast = proxyBackendLock.withLock { $0.backend?.supportsRawIPFastPath ?? false }
             return TelemetrySnapshot(
                 running: true,
                 active: (goTel?.active.isEmpty == false) ? goTel!.active : proxySnap.2,
-                transport: "udp+312",
+                transport: isFast ? "udp+312f" : "udp+312",
                 uptimeSeconds: proxySnap.3,
-                engineVersion: "3.5.0-go312",
+                engineVersion: isFast ? "3.6.0-go312-fast" : "3.5.0-go312",
                 memoryHeadroomMB: headroom,
                 stats: mergedStats,
                 paths: goTel?.paths ?? [],

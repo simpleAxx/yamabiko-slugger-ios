@@ -85,12 +85,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // Load optional Tailscale mesh node config pushed from panel or imported manually.
+        // Defaults to `on_demand` (0 MiB RAM at startup & during speedtests; wakes automatically on first access).
         var tsStarted = false
         var activeTailscaleCIDRs: [IPv4CIDR] = []
         var activeTailscaleSuffixes: [String] = []
         if let tsJSON = proto.providerConfiguration?["tailscale_config"] as? String,
            let tsData = tsJSON.data(using: .utf8),
            let tsCfg = try? decoder.decode(TailscaleConfig.self, from: tsData),
+           tsCfg.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "off",
            !tsCfg.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
@@ -98,7 +100,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             lastTSPhysIfName = ""
             syncTailscalePhysicalInterface(from: nil)
             do {
-                try tsBackend.start(config: tsCfg, stateDir: tsDir) { [weak self] msg in
+                try tsBackend.configure(config: tsCfg, stateDir: tsDir) { [weak self] msg in
                     self?.engine.logExternal(msg)
                 }
                 tsStarted = true
@@ -108,17 +110,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     activeTailscaleSuffixes.append(dom)
                 }
                 engine.setTailscaleBackend(tsBackend, routes: tsCfg.routes, suffixes: activeTailscaleSuffixes)
-                engine.logExternal("tailscale: auto-routes=\(activeTailscaleCIDRs.map(\.cidrString).joined(separator: ","))")
+                engine.logExternal("tailscale: mode=\(tsCfg.mode) auto-routes=\(activeTailscaleCIDRs.map(\.cidrString).joined(separator: ","))")
             } catch {
                 tsBackend.stop()
                 engine.setTailscaleBackend(nil)
-                engine.logExternal("tailscale: start error: \(error.localizedDescription)")
+                engine.logExternal("tailscale: configure error: \(error.localizedDescription)")
             }
         } else {
             tsBackend.stop()
             engine.setTailscaleBackend(nil)
         }
         let tsActive = tsStarted
+        let tsSuffixesSnapshot = activeTailscaleSuffixes
 
         // Load selective HTTPS MitM, URL/Body rewrites & JS scripts (prefer zlib-compressed `mitm_config_z`).
         if let mitmZ = proto.providerConfiguration?["mitm_config_z"] as? String,
@@ -159,16 +162,29 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             prevInt?.stop()
 
+            let useSelectiveFastPath = (config.transport.lowercased() != "tcp")
+                && (config.look.lowercased() != "tls")
+                && self.goYamabikoBackend.supportsRawIPFastPath
             if config.isRuleMode {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
                 let tsLookup: (@Sendable (String) -> UInt32?)?
+                let isTSHost: (@Sendable (String) -> Bool)?
+                let wakeTS: (@Sendable () -> Void)?
                 if tsActive {
                     tsLookup = { [weak self] (host: String) -> UInt32? in
                         self?.tsBackend.lookupIPv4(host: host)
                     }
+                    isTSHost = { (host: String) -> Bool in
+                        TailscaleRouting.matchesHost(host, suffixes: tsSuffixesSnapshot)
+                    }
+                    wakeTS = { [weak self] in
+                        self?.tsBackend.ensureStartedAsync()
+                    }
                 } else {
                     tsLookup = nil
+                    isTSHost = nil
+                    wakeTS = nil
                 }
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
@@ -176,6 +192,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     strictPrivacyDNS: config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
+                    selectiveFakeIPForFastPath: useSelectiveFastPath,
+                    shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
+                        self?.engine.shouldFakeIPForMitM(host: host) ?? false
+                    },
+                    isTailscaleHost: isTSHost,
+                    wakeTailscale: wakeTS,
                     tailscaleLookup: tsLookup,
                     sendToTunnel: { [weak self] (pkt: Data) in
                         self?.engine.pushPackets([pkt])
@@ -367,6 +389,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 if cmd == "ping" {
                     completionHandler(Data("pong".utf8))
+                } else if cmd == "ts:start" {
+                    _ = self.tsBackend.forceStartNow()
+                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
+                } else if cmd == "ts:stop" {
+                    _ = self.tsBackend.forceStopNow()
+                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
                 } else if cmd == "logs" {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {

@@ -28,10 +28,22 @@ public struct ProxyTunnelTelemetry: Sendable {
 /// Preserves the entire Swift routing/FakeIP/MitM/module/Tailscale layer while delegating the wire protocol
 /// to the official Go engine (Bit 15 short headers, multi-path lane striping, new BBR rate control).
 public protocol ProxyTunnelBackend: AnyObject, Sendable {
-    func start(config: TunnelConfig, logger: @escaping @Sendable (String) -> Void) throws
+    var supportsRawIPFastPath: Bool { get }
+    func start(
+        config: TunnelConfig,
+        allowHTTP3: Bool,
+        deliverPackets: @escaping @Sendable ([Data]) -> Void,
+        logger: @escaping @Sendable (String) -> Void
+    ) throws
+    func pushPackets(_ packets: [Data])
     func stop()
     func dialTCP(addr: String) throws -> any TCPStreamEndpoint
     func queryDNS(server: String, query: Data, timeoutMs: Int) -> Data?
     func telemetry() -> ProxyTunnelTelemetry?
     func engineVersionString() -> String
+}
+
+public extension ProxyTunnelBackend {
+    var supportsRawIPFastPath: Bool { false }
+    func pushPackets(_ packets: [Data]) {}
 }

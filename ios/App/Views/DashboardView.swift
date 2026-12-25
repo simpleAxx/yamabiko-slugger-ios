@@ -125,6 +125,19 @@ struct DashboardView: View {
                         if !node.tcpSNI.isEmpty {
                             capabilityChip("TLS 回落", highlighted: false)
                         }
+                        if vpn.telemetry?.transport == "udp+312f" {
+                            capabilityChip("312 快路径", highlighted: true)
+                        }
+                        if !vpn.config.tailscaleNodes.isEmpty {
+                            let tsLive = vpn.telemetry?.tailscaleStatus ?? ""
+                            let tsLabel: String = {
+                                if vpn.config.tailscaleMode == .off { return "TS 已关闭" }
+                                if tsLive.hasPrefix("已入网") { return "TS 已入网" }
+                                if tsLive.hasPrefix("正在") { return "TS 唤醒中" }
+                                return vpn.config.tailscaleMode == .onDemand ? "TS 按需待命" : "TS 待连接"
+                            }()
+                            capabilityChip(tsLabel, highlighted: tsLive.hasPrefix("已入网"))
+                        }
                     }
                 }
             }

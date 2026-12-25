@@ -12,6 +12,7 @@ public struct TailscaleConfig: Codable, Equatable, Sendable {
     public var exitNode: String
     public var ephemeral: Bool
     public var acceptRoutes: Bool
+    public var mode: String
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -23,6 +24,7 @@ public struct TailscaleConfig: Codable, Equatable, Sendable {
         case exitNode = "exit_node"
         case ephemeral
         case acceptRoutes = "accept_routes"
+        case mode
     }
 
     public init(
@@ -34,7 +36,8 @@ public struct TailscaleConfig: Codable, Equatable, Sendable {
         routes: [String] = ["100.64.0.0/10"],
         exitNode: String = "",
         ephemeral: Bool = true,
-        acceptRoutes: Bool = true
+        acceptRoutes: Bool = true,
+        mode: String = "on_demand"
     ) {
         self.name = name
         self.authKey = authKey
@@ -45,6 +48,21 @@ public struct TailscaleConfig: Codable, Equatable, Sendable {
         self.exitNode = exitNode
         self.ephemeral = ephemeral
         self.acceptRoutes = acceptRoutes
+        self.mode = mode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "tailscale"
+        authKey = try c.decodeIfPresent(String.self, forKey: .authKey) ?? ""
+        controlURL = try c.decodeIfPresent(String.self, forKey: .controlURL) ?? ""
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        tailnetDomain = try c.decodeIfPresent(String.self, forKey: .tailnetDomain) ?? ""
+        routes = try c.decodeIfPresent([String].self, forKey: .routes) ?? ["100.64.0.0/10"]
+        exitNode = try c.decodeIfPresent(String.self, forKey: .exitNode) ?? ""
+        ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? true
+        acceptRoutes = try c.decodeIfPresent(Bool.self, forKey: .acceptRoutes) ?? true
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "on_demand"
     }
 }
 
@@ -116,8 +134,10 @@ public protocol TailscaleBackend: AnyObject, Sendable {
     func lookupIPv4(host: String) -> UInt32?
     func statusSummary() -> String
     func setDefaultInterface(name: String, index: UInt32)
+    func ensureStartedAsync()
 }
 
 public extension TailscaleBackend {
     func setDefaultInterface(name: String, index: UInt32) {}
+    func ensureStartedAsync() {}
 }
