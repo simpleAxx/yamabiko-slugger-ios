@@ -310,6 +310,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var logCount: Int
     public var logCap: Int
     public var pqSecured: Bool = false
+    public var tailscaleStatus: String = ""
 
     enum CodingKeys: String, CodingKey {
         case running
@@ -324,6 +325,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case logCount = "log_count"
         case logCap = "log_cap"
         case pqSecured = "pq_secured"
+        case tailscaleStatus = "tailscale_status"
     }
 
     public init(
@@ -338,7 +340,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logSeq: UInt64,
         logCount: Int,
         logCap: Int,
-        pqSecured: Bool = false
+        pqSecured: Bool = false,
+        tailscaleStatus: String = ""
     ) {
         self.running = running
         self.active = active
@@ -352,6 +355,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.logCount = logCount
         self.logCap = logCap
         self.pqSecured = pqSecured
+        self.tailscaleStatus = tailscaleStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -368,6 +372,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCount = try c.decode(Int.self, forKey: .logCount)
         logCap = try c.decode(Int.self, forKey: .logCap)
         pqSecured = try c.decodeIfPresent(Bool.self, forKey: .pqSecured) ?? false
+        tailscaleStatus = try c.decodeIfPresent(String.self, forKey: .tailscaleStatus) ?? ""
     }
 }
 

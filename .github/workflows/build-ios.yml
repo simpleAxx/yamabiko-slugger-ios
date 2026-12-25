@@ -297,6 +297,25 @@ jobs:
               out.write(f"ext_uuid={meta['ext']}\n")
           PY
 
+      - name: Build minimal libtsnet.a (iOS arm64)
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC_BIN="$(xcrun --sdk iphoneos --find clang)"
+          OUT_DIR="$GITHUB_WORKSPACE/ios/Vendor/libtsnet"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          cd "$GITHUB_WORKSPACE/third_party/tsnet-ios"
+          go mod tidy
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+            CC="$CC_BIN" \
+            CGO_CFLAGS="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=17.0 -fembed-bitcode=no" \
+            CGO_LDFLAGS="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=17.0" \
+            go build -buildmode=c-archive -trimpath -ldflags="-s -w" \
+            -tags "ts_omit_aws,ts_omit_bird,ts_omit_tap,ts_omit_kube,ts_omit_ssh,ts_omit_webclient,ts_omit_taildrop,ts_omit_drive,ts_omit_capture,ts_omit_debug,ts_omit_portmapper,ts_omit_serve,ts_omit_tpm,ts_omit_systray,ts_omit_desktop_sessions,ts_omit_wakeonlan,ts_omit_completion,ts_omit_acme,ts_omit_logtail,ts_omit_tailnetlock,ts_omit_posture,ts_omit_relayserver" \
+            -o "$OUT_DIR/libtsnet.a" .
+          ls -lh "$OUT_DIR"
+
       - name: Generate Xcode project via XcodeGen
         run: |
           cd ios

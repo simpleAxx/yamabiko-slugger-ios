@@ -1,0 +1,6 @@
+#ifndef TSNET_BRIDGE_BRIDGING_HEADER_H
+#define TSNET_BRIDGE_BRIDGING_HEADER_H
+
+#include "libtsnet.h"
+
+#endif /* TSNET_BRIDGE_BRIDGING_HEADER_H */

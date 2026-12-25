@@ -124,6 +124,59 @@ struct NodesView: View {
                 }
             }
 
+            if !vpn.config.tailscaleNodes.isEmpty {
+                Section {
+                    ForEach($vpn.config.tailscaleNodes) { $ts in
+                        HStack(spacing: 10) {
+                            Toggle("", isOn: Binding(
+                                get: { ts.enabled },
+                                set: { val in
+                                    ts.enabled = val
+                                    if val { vpn.config.activeTailscaleID = ts.id }
+                                    vpn.saveConfigPublic()
+                                }
+                            ))
+                            .labelsHidden()
+                            .fixedSize()
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(ts.name)
+                                        .font(.body.weight(.semibold))
+                                    Text(ts.source.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.purple)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.purple.opacity(0.14)))
+                                }
+                                Text(ts.tailnetDomain.isEmpty ? ts.routes.joined(separator: ", ") : "\(ts.tailnetDomain) · \(ts.routes.joined(separator: ", "))")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                if let live = vpn.telemetry?.tailscaleStatus, !live.isEmpty, vpn.config.activeTailscaleNode?.id == ts.id {
+                                    Text(live)
+                                        .font(.caption2)
+                                        .foregroundStyle(live.hasPrefix("已入网") ? .green : .orange)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                let tid = ts.id
+                                vpn.config.tailscaleNodes.removeAll { $0.id == tid }
+                                vpn.saveConfigPublic()
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Tailscale 组网（\(vpn.config.tailscaleNodes.count)）")
+                } footer: {
+                    Text("由面板自动下发或从 Clash YAML 导入；开启后连接 VPN 时将自动内置加入组网，重连生效。")
+                }
+            }
+
             if !subNodes.isEmpty {
                 Section("订阅节点（\(subNodes.count)）") {
                     ForEach(subNodes) { node in

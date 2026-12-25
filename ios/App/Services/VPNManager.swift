@@ -295,6 +295,11 @@ final class VPNManager {
                let mitmJSON = String(data: mitmData, encoding: .utf8) {
                 provCfg["mitm_config"] = mitmJSON
             }
+            if let tsNode = config.activeTailscaleNode, !tsNode.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let tsData = try? JSONEncoder().encode(tsNode.toCoreConfig()),
+               let tsJSON = String(data: tsData, encoding: .utf8) {
+                provCfg["tailscale_config"] = tsJSON
+            }
             proto.providerConfiguration = provCfg
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = Self.tunnelDescription
@@ -574,12 +579,23 @@ final class VPNManager {
                 throw NSError(domain: "YamabikoSub", code: 2, userInfo: [NSLocalizedDescriptionKey: "订阅未返回有效节点"])
             }
 
+            // Sync pushed Tailscale mesh nodes alongside manual ones
+            var needReconnect = false
+            let prevTS = config.activeTailscaleNode
+            let manualTS = config.tailscaleNodes.filter { $0.source == .manual }
+            config.tailscaleNodes = parsed.tailscaleNodes + manualTS
+            if config.activeTailscaleNode == nil, let firstTS = config.tailscaleNodes.first(where: { $0.enabled }) {
+                config.activeTailscaleID = firstTS.id
+            }
+            if config.activeTailscaleNode != prevTS && isConnectedOrConnecting {
+                needReconnect = true
+            }
+
             let prevActive = activeNode
             let manualNodes = config.nodes.filter { $0.source == .manual }
             config.nodes = parsed.nodes + manualNodes
 
             // Keep previously active node if still present; otherwise pick first (panel preferred_node).
-            var needReconnect = false
             if let prev = prevActive, prev.source == .subscription {
                 if let match = parsed.nodes.first(where: { $0.name == prev.name }) ?? parsed.nodes.first(where: { $0.server == prev.server }) {
                     config.activeID = match.id
@@ -597,10 +613,11 @@ final class VPNManager {
             saveConfig()
             problem = nil
             if !silent {
-                showToast("已更新 \(parsed.nodes.count) 个订阅节点")
+                let tsNote = parsed.tailscaleNodes.isEmpty ? "" : "（含 \(parsed.tailscaleNodes.count) 个 Tailscale 节点）"
+                showToast("已更新 \(parsed.nodes.count) 个订阅节点\(tsNote)")
             }
             if needReconnect, let nextNode = activeNode {
-                showToast("检测到密码或端口更新，正在无缝重连…")
+                showToast("检测到订阅配置变更，正在无缝重连…")
                 await connect(node: nextNode)
             }
         } catch {
@@ -763,18 +780,42 @@ final class VPNManager {
     // MARK: - Custom Rule Pack & Remote Lists
 
     func applyRulePack(_ pack: RulePack, replaceRules: Bool = true) {
+        if let fk = pack.fakeIPEnabled {
+            config.fakeIPEnabled = fk
+        }
+        if let ff = pack.fakeIPFilter, !ff.isEmpty {
+            config.fakeIPFilter = ff
+        }
         if let cidrs = pack.directCIDRs, !cidrs.isEmpty {
             config.directCIDRs = cidrs
         }
         if let incoming = pack.rules {
             let mapped = incoming.compactMap { item -> RoutingRule? in
                 guard let kind = RuleKind(rawValue: item.kind.lowercased()) else { return nil }
-                return RoutingRule(enabled: item.enabled ?? true, kind: kind, value: item.value, action: item.action.lowercased())
+                return RoutingRule(
+                    enabled: item.enabled ?? true,
+                    kind: kind,
+                    value: item.value,
+                    action: item.action.lowercased(),
+                    noResolve: item.noResolve ?? false
+                )
             }
             if replaceRules {
                 config.customRules = mapped
             } else {
                 config.customRules.append(contentsOf: mapped)
+            }
+        }
+        if let tsIncoming = pack.tailscaleNodes, !tsIncoming.isEmpty {
+            for ts in tsIncoming {
+                if let idx = config.tailscaleNodes.firstIndex(where: { $0.name.lowercased() == ts.name.lowercased() }) {
+                    config.tailscaleNodes[idx] = ts
+                } else {
+                    config.tailscaleNodes.append(ts)
+                }
+            }
+            if config.activeTailscaleID.isEmpty, let first = config.tailscaleNodes.first {
+                config.activeTailscaleID = first.id
             }
         }
         if let hosts = pack.mitmHostnames, !hosts.isEmpty {
@@ -856,15 +897,30 @@ final class VPNManager {
 
     private func buildCustomRulesJSON() -> String? {
         var entries: [CustomRuleEntry] = []
+        // Automatically inject active Tailscale mesh routes & MagicDNS suffix first if not overridden.
+        var tsSuffixes: [String] = []
+        if let ts = config.activeTailscaleNode {
+            let dom = ts.tailnetDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !dom.isEmpty {
+                tsSuffixes.append(dom)
+                entries.append(CustomRuleEntry(kind: "suffix", value: dom, action: "tailscale"))
+            }
+            for r in ts.routes {
+                let cr = r.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cr.isEmpty {
+                    entries.append(CustomRuleEntry(kind: "cidr", value: cr, action: "tailscale", noResolve: true))
+                }
+            }
+        }
         for r in config.customRules where r.enabled {
             if r.kind == .list {
                 if let cached = cachedListRules[r.value] {
                     for c in cached {
-                        entries.append(CustomRuleEntry(kind: c.kind, value: c.value, action: r.action))
+                        entries.append(CustomRuleEntry(kind: c.kind, value: c.value, action: r.action, noResolve: c.noResolve ?? false))
                     }
                 }
             } else {
-                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action))
+                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
             }
         }
         let payload = CustomRulePayload(
@@ -872,7 +928,10 @@ final class VPNManager {
             directCIDRs: config.directCIDRs,
             domesticDNS: [],
             remoteDNS: [],
-            suppressHTTPS: true
+            suppressHTTPS: true,
+            fakeIPEnabled: config.fakeIPEnabled,
+            fakeIPFilter: config.fakeIPFilter,
+            tailscaleSuffixes: tsSuffixes
         )
         guard let data = try? JSONEncoder().encode(payload) else { return nil }
         return String(data: data, encoding: .utf8)

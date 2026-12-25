@@ -563,4 +563,74 @@ final class CustomFeaturesTests: XCTestCase {
         readResp()
         wait(for: [got302], timeout: 10.0)
     }
+
+    func testFakeIPPoolAndFilterWildcards() {
+        let pool = FakeIPPool()
+        pool.configure(enabled: true, filterPatterns: ["+.internal.test", "time.*.example", "stun.*.*"])
+
+        XCTAssertTrue(pool.matchesFilter("internal.test"))
+        XCTAssertTrue(pool.matchesFilter("a.b.internal.test"))
+        XCTAssertTrue(pool.matchesFilter("foo.local"))
+        XCTAssertTrue(pool.matchesFilter("time.asia.example"))
+        XCTAssertTrue(pool.matchesFilter("stun.l.google"))
+        XCTAssertTrue(pool.matchesFilter("mybox.tailnet.ts.net"))
+        XCTAssertFalse(pool.matchesFilter("www.example.com"))
+
+        let ip1 = pool.allocate(domain: "www.example.com")
+        let ip2 = pool.allocate(domain: "www.example.com")
+        let ip3 = pool.allocate(domain: "api.example.org")
+        XCTAssertTrue(FakeIPPool.isFakeIP(ip1))
+        XCTAssertEqual(ip1, ip2)
+        XCTAssertNotEqual(ip1, ip3)
+        XCTAssertEqual(pool.lookupDomain(forIPv4: ip1), "www.example.com")
+        XCTAssertEqual(pool.lookupDomain(forIPv4: ip3), "api.example.org")
+
+        // Verify DNS A record synthesis for FakeIP
+        let query = Data([
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x77, 0x77, 0x77, 0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x03, 0x63, 0x6F, 0x6D, 0x00,
+            0x00, 0x01, 0x00, 0x01,
+        ])
+        let resp = PacketDNSInterceptor.buildAResponse(for: query, ipv4HostOrder: ip1, ttl: 1)!
+        XCTAssertEqual(resp[0], 0x12)
+        XCTAssertEqual(resp[1], 0x34)
+        let (_, ips) = PacketDNSInterceptor.extractARecords(from: resp)
+        XCTAssertEqual(ips, [ip1])
+    }
+
+    func testOrderedClashRulesNoResolveGeoIPAndMatch() {
+        let engine = CustomRuleEngine()
+        engine.apply(payload: CustomRulePayload(
+            rules: [
+                CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true),
+                CustomRuleEntry(kind: "suffix", value: "example.cn", action: "direct"),
+                CustomRuleEntry(kind: "suffix", value: "cn", action: "direct"),
+                CustomRuleEntry(kind: "suffix", value: "override.example.cn", action: "proxy"),
+                CustomRuleEntry(kind: "geoip", value: "GOOGLE", action: "proxy"),
+                CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
+                CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+            ]
+        ))
+
+        // First matching rule wins strictly in list order (`example.cn` beats later `override.example.cn`)
+        XCTAssertEqual(engine.matchDomain("sub.example.cn")?.action, "direct")
+        XCTAssertEqual(engine.matchDomain("override.example.cn")?.action, "direct")
+        XCTAssertEqual(engine.matchDomain("foo.cn")?.action, "direct")
+
+        // `no-resolve` CIDR matches real IP without forcing DNS lookup on FakeIP domains
+        XCTAssertFalse(engine.needsIPResolution(forDomain: "sub.example.cn"))
+        XCTAssertTrue(engine.needsIPResolution(forDomain: "unknown.global.test"))
+
+        let tsIP = SplitRules.parseIPv4HostOrder("100.64.10.20")!
+        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: tsIP)?.action, "tailscale")
+
+        let googleIP = SplitRules.parseIPv4HostOrder("142.250.190.14")!
+        XCTAssertEqual(engine.matchOrdered(domain: "unknown.global.test", realIP: googleIP)?.by, "geoip:google")
+
+        let cnIP = SplitRules.parseIPv4HostOrder("223.5.5.5")!
+        XCTAssertEqual(engine.matchOrdered(domain: "unknown.cn-cdn.test", realIP: cnIP)?.action, "direct")
+
+        // Final MATCH fallback
+        XCTAssertEqual(engine.evaluate(domain: "completely-unlisted.example.org").verdict, "proxy")
+    }
 }

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+import Foundation
+import os
+
+/// Thread-safe FakeIP allocator (`198.18.0.10` .. `198.18.255.250`) with Clash-style `fake-ip-filter`
+/// wildcard matching (`+.domain`, `*.domain`, segment-level globs like `stun.*.*`, `time.*.com`).
+public final class FakeIPPool: @unchecked Sendable {
+    public static let shared = FakeIPPool()
+
+    private static let poolStart: UInt32 = 0xC612_000A // 198.18.0.10
+    private static let poolEnd: UInt32 = 0xC612_FFFA   // 198.18.255.250
+    private static let maxEntries = 16_384
+
+    public static let defaultFilterPatterns: [String] = [
+        "*.lan",
+        "*.local",
+        "+.lan",
+        "+.local",
+        "+.arpa",
+        "localhost.ptlogin2.qq.com",
+        "+.msftconnecttest.com",
+        "+.msftncsi.com",
+        "time.*.apple.com",
+        "time-ios.apple.com",
+        "+.ntp.org",
+        "+.pool.ntp.org",
+        "stun.*.*",
+        "*.stun.*.*",
+        "stun.*.*.*",
+        "*.stun.*.*.*",
+        "connectivitycheck.gstatic.com",
+        "connectivitycheck.android.com",
+        "clients3.google.com",
+        "*.googleapis.cn",
+        "mtalk.google.com",
+        "*.mtalk.google.com",
+        "+.ts.net",
+    ]
+
+    private struct State {
+        var enabled: Bool = false
+        var filterPatterns: [String] = FakeIPPool.defaultFilterPatterns
+        var domainToIP: [String: UInt32] = [:]
+        var ipToDomain: [UInt32: String] = [:]
+        var ring: [UInt32] = []
+        var nextIP: UInt32 = FakeIPPool.poolStart
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    public init() {}
+
+    public static func isFakeIP(_ ip: UInt32) -> Bool {
+        (ip & 0xFFFF_0000) == 0xC612_0000
+    }
+
+    public var isEnabled: Bool {
+        lock.withLock { $0.enabled }
+    }
+
+    public func configure(enabled: Bool, filterPatterns: [String] = []) {
+        var merged = Self.defaultFilterPatterns
+        var seen = Set(merged.map { $0.lowercased() })
+        for raw in filterPatterns {
+            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !p.isEmpty, seen.insert(p).inserted else { continue }
+            merged.append(p)
+        }
+        lock.withLock { st in
+            st.enabled = enabled
+            st.filterPatterns = merged
+        }
+    }
+
+    public func reset() {
+        lock.withLock { st in
+            st.domainToIP.removeAll(keepingCapacity: true)
+            st.ipToDomain.removeAll(keepingCapacity: true)
+            st.ring.removeAll(keepingCapacity: true)
+            st.nextIP = Self.poolStart
+        }
+    }
+
+    public func matchesFilter(_ rawDomain: String) -> Bool {
+        let host = Self.normalizeDomain(rawDomain)
+        guard !host.isEmpty else { return true }
+        let patterns = lock.withLock { $0.filterPatterns }
+        for pat in patterns where Self.matchPattern(host: host, pattern: pat) {
+            return true
+        }
+        return false
+    }
+
+    public func allocate(domain rawDomain: String) -> UInt32 {
+        let host = Self.normalizeDomain(rawDomain)
+        guard !host.isEmpty else { return Self.poolStart }
+        return lock.withLock { st in
+            if let existing = st.domainToIP[host] {
+                return existing
+            }
+            if st.ring.count >= Self.maxEntries {
+                let evictedIP = st.ring.removeFirst()
+                if let evictedDomain = st.ipToDomain.removeValue(forKey: evictedIP) {
+                    st.domainToIP.removeValue(forKey: evictedDomain)
+                }
+            }
+            var candidate = st.nextIP
+            var attempts = 0
+            while st.ipToDomain[candidate] != nil && attempts < 1024 {
+                candidate = (candidate >= Self.poolEnd) ? Self.poolStart : (candidate + 1)
+                attempts += 1
+            }
+            st.nextIP = (candidate >= Self.poolEnd) ? Self.poolStart : (candidate + 1)
+            st.domainToIP[host] = candidate
+            st.ipToDomain[candidate] = host
+            st.ring.append(candidate)
+            return candidate
+        }
+    }
+
+    public func lookupDomain(forIPv4 ip: UInt32) -> String? {
+        guard Self.isFakeIP(ip) else { return nil }
+        return lock.withLock { $0.ipToDomain[ip] }
+    }
+
+    private static func normalizeDomain(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    private static func matchPattern(host: String, pattern rawPattern: String) -> Bool {
+        let pat = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !pat.isEmpty else { return false }
+        if pat == "*" { return true }
+        if pat.hasPrefix("+.") {
+            let base = String(pat.dropFirst(2))
+            return host == base || host.hasSuffix(".\(base)")
+        }
+        if pat.hasPrefix(".") {
+            let base = String(pat.dropFirst())
+            return host == base || host.hasSuffix(pat)
+        }
+        if !pat.contains("*") {
+            return host == pat
+        }
+        // Segment-level wildcard matching supporting `*.foo.com`, `time.*.com`, `stun.*.*`, `*.stun.*.*`
+        let hParts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let pParts = pat.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        if pParts.first == "*" && pParts.count == 2 {
+            return hParts.count >= 2 && hParts.last == pParts[1]
+        }
+        guard hParts.count == pParts.count else { return false }
+        for (hp, pp) in zip(hParts, pParts) {
+            if pp == "*" { continue }
+            if hp != pp { return false }
+        }
+        return true
+    }
+}

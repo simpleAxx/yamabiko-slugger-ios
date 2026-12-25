@@ -18,8 +18,8 @@ configFiles:
 
 settings:
   base:
-    MARKETING_VERSION: "3.2.5"
-    CURRENT_PROJECT_VERSION: "37"
+    MARKETING_VERSION: "3.3.0"
+    CURRENT_PROJECT_VERSION: "38"
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -80,10 +80,22 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: $(EXT_PROFILE_SPECIFIER)
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Extension/TsnetBridge-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/Vendor/libtsnet
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/Vendor/libtsnet
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -ltsnet
+          - -lresolv
     dependencies:
       - package: TsubasaCore
         product: TsubasaCore
       - sdk: NetworkExtension.framework
+      - sdk: Security.framework
 
 schemes:
   Yamabiko:

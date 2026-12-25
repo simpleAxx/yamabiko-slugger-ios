@@ -179,6 +179,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         var enforceCustomRules: Bool = false
     }
 
+    private struct TailscaleBox: Sendable {
+        var backend: (any TailscaleBackend)?
+    }
+
+    private struct DNSResolverBox: Sendable {
+        var resolver: (@Sendable (String) -> UInt32?)?
+    }
+
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
     private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
@@ -189,6 +197,8 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let fakeTCPDialerLock = OSAllocatedUnfairLock(initialState: FakeTCPDialerBox())
     private let mitmLock = OSAllocatedUnfairLock(initialState: MitMBox())
     private let directDialerLock = OSAllocatedUnfairLock(initialState: DirectDialerBox())
+    private let tailscaleLock = OSAllocatedUnfairLock(initialState: TailscaleBox())
+    private let dnsResolverLock = OSAllocatedUnfairLock(initialState: DNSResolverBox())
     private let fallbackStreamPath = PathEstimator()
 
     public init(fakeTCPDialer: FakeTCPDialer? = nil) {
@@ -204,6 +214,14 @@ public final class TsubasaEngine: @unchecked Sendable {
             $0.dialer = dialer
             $0.enforceCustomRules = enforceCustomRules
         }
+    }
+
+    public func setTailscaleBackend(_ backend: (any TailscaleBackend)?) {
+        tailscaleLock.withLock { $0.backend = backend }
+    }
+
+    public func setDomesticDNSResolver(_ resolver: (@Sendable (String) -> UInt32?)?) {
+        dnsResolverLock.withLock { $0.resolver = resolver }
     }
 
     public func setMitMConfig(_ config: MitMConfig?) {
@@ -672,6 +690,19 @@ public final class TsubasaEngine: @unchecked Sendable {
             forward = packets
         }
 
+        // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams so they never leak into the remote tunnel.
+        forward = forward.filter { pkt in
+            guard pkt.count >= 20 else { return true }
+            let b0 = pkt[pkt.startIndex]
+            guard (b0 >> 4) == 4 else { return true }
+            let dstIP = (UInt32(pkt[pkt.startIndex + 16]) << 24)
+                | (UInt32(pkt[pkt.startIndex + 17]) << 16)
+                | (UInt32(pkt[pkt.startIndex + 18]) << 8)
+                | UInt32(pkt[pkt.startIndex + 19])
+            return !FakeIPPool.isFakeIP(dstIP)
+        }
+        if forward.isEmpty { return }
+
         // When HTTPS MitM is active, block outbound IPv4 UDP:443 (QUIC / HTTP/3) so browsers
         // fall back cleanly to TCP:443 where MitM and URL rewrite rules execute.
         if mitmLock.withLock({ $0.engine?.mitmReady == true }) {
@@ -830,6 +861,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.activeStream?.conn, st.streamRTTMs)
         }
+        let tsStatus = tailscaleLock.withLock { $0.backend?.statusSummary() ?? "" }
         guard snap.0, let link = snap.4 else {
             return TelemetrySnapshot(
                 running: false,
@@ -842,7 +874,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                 paths: [],
                 logSeq: logMeta.seq,
                 logCount: logMeta.count,
-                logCap: logMeta.cap
+                logCap: logMeta.cap,
+                tailscaleStatus: tsStatus
             )
         }
 
@@ -884,7 +917,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             logSeq: logMeta.seq,
             logCount: logMeta.count,
             logCap: logMeta.cap,
-            pqSecured: link.isSecured
+            pqSecured: link.isSecured,
+            tailscaleStatus: tsStatus
         )
     }
 
@@ -1029,6 +1063,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
+                    let tsBackend = tailscaleLock.withLock { $0.backend }
+                    let dnsResolver = dnsResolverLock.withLock { $0.resolver }
+                    let tsDialer: TailscaleTCPDialer? = tsBackend.map { be in
+                        { (addr: String) throws -> any TCPStreamEndpoint in
+                            try be.dialTCP(addr: addr)
+                        }
+                    }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
@@ -1039,6 +1080,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
+                        openTailscale: tsDialer,
+                        resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         logger: { [weak self] msg in
                             self?.logger.log(msg)
@@ -1225,6 +1268,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
+                    let tsBackend = tailscaleLock.withLock { $0.backend }
+                    let dnsResolver = dnsResolverLock.withLock { $0.resolver }
+                    let tsDialer: TailscaleTCPDialer? = tsBackend.map { be in
+                        { (addr: String) throws -> any TCPStreamEndpoint in
+                            try be.dialTCP(addr: addr)
+                        }
+                    }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
@@ -1235,6 +1285,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
+                        openTailscale: tsDialer,
+                        resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         logger: { [weak self] msg in
                             self?.logger.log(msg)

@@ -23,6 +23,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }()
 
     private let engine = TsubasaEngine()
+    private let tsBackend = TsnetBackend()
     private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
     private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
@@ -59,15 +60,20 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
 
-        // Load user custom rules (domain / suffix / keyword / cidr / directCIDRs).
+        // Load user custom rules (domain / suffix / keyword / cidr / geoip / match / directCIDRs / fakeIP).
+        var customPayload = CustomRulePayload()
         if let customJSON = proto.providerConfiguration?["custom_rules"] as? String,
            let customData = customJSON.data(using: .utf8),
            let payload = try? decoder.decode(CustomRulePayload.self, from: customData) {
+            customPayload = payload
             CustomRuleEngine.shared.apply(payload: payload)
         } else {
             CustomRuleEngine.shared.reset()
         }
-        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count)")
+        let useFakeIP = config.isRuleMode && customPayload.fakeIPEnabled
+        FakeIPPool.shared.reset()
+        FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
+        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) fakeip=\(useFakeIP)")
         if config.isRuleMode {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
@@ -76,6 +82,32 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             engine.setDirectDialer(nil, enforceCustomRules: false)
         }
+
+        // Load optional Tailscale mesh node config pushed from panel or imported manually.
+        var activeTailscaleRoutes: [String] = []
+        if let tsJSON = proto.providerConfiguration?["tailscale_config"] as? String,
+           let tsData = tsJSON.data(using: .utf8),
+           let tsCfg = try? decoder.decode(TailscaleConfig.self, from: tsData),
+           !tsCfg.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let tsDir = caches.appendingPathComponent("tsnet", isDirectory: true).path
+            activeTailscaleRoutes = tsCfg.routes
+            do {
+                try tsBackend.start(config: tsCfg, stateDir: tsDir) { [weak self] msg in
+                    self?.engine.logExternal(msg)
+                }
+                engine.setTailscaleBackend(tsBackend)
+            } catch {
+                tsBackend.stop()
+                engine.setTailscaleBackend(nil)
+                engine.logExternal("tailscale: start error: \(error.localizedDescription)")
+            }
+        } else {
+            tsBackend.stop()
+            engine.setTailscaleBackend(nil)
+        }
+        let tsActive = !activeTailscaleRoutes.isEmpty
 
         // Load selective HTTPS MitM & HTTP URL rewrite config.
         if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
@@ -119,6 +151,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     remoteDNS: remoteDNS,
                     strictPrivacyDNS: config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
+                    fakeIPEnabled: useFakeIP,
+                    tailscaleLookup: tsActive ? { [weak self] host in
+                        self?.tsBackend.lookupIPv4(host: host)
+                    } : nil,
                     sendToTunnel: { [weak self] pkt in
                         self?.engine.pushPackets([pkt])
                     },
@@ -127,6 +163,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 )
                 self.dnsInterceptorLock.withLock { $0 = interceptor }
+                self.engine.setDomesticDNSResolver { [weak interceptor] domain in
+                    interceptor?.resolveDomesticIPv4(domain: domain)
+                }
+            } else {
+                self.engine.setDomesticDNSResolver(nil)
             }
 
             do {
@@ -148,6 +189,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 config: config,
                 serverHost: endpoint.host,
                 peerHosts: peerHosts,
+                includeFakeIPRoute: useFakeIP,
+                tailscaleActive: tsActive,
                 includeBypassCIDRs: config.isRuleMode,
                 remoteOverride: nil
             ) { [weak self] error in
@@ -173,6 +216,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         config: TunnelConfig,
         serverHost: String,
         peerHosts: [String],
+        includeFakeIPRoute: Bool,
+        tailscaleActive: Bool,
         includeBypassCIDRs: Bool,
         remoteOverride: String?,
         completion: @escaping (Error?) -> Void
@@ -181,6 +226,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             config: config,
             serverHost: serverHost,
             peerHosts: peerHosts,
+            includeFakeIPRoute: includeFakeIPRoute,
+            tailscaleActive: tailscaleActive,
             includeBypassCIDRs: includeBypassCIDRs,
             remoteOverride: remoteOverride
         )
@@ -195,6 +242,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     config: config,
                     serverHost: serverHost,
                     peerHosts: peerHosts,
+                    includeFakeIPRoute: includeFakeIPRoute,
+                    tailscaleActive: tailscaleActive,
                     includeBypassCIDRs: false,
                     remoteOverride: remoteOverride,
                     completion: completion
@@ -207,6 +256,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     config: config,
                     serverHost: serverHost,
                     peerHosts: peerHosts,
+                    includeFakeIPRoute: includeFakeIPRoute,
+                    tailscaleActive: tailscaleActive,
                     includeBypassCIDRs: includeBypassCIDRs,
                     remoteOverride: "10.9.0.1",
                     completion: completion
@@ -232,6 +283,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return old
         }
         oldInt?.stop()
+        tsBackend.stop()
+        engine.setTailscaleBackend(nil)
+        engine.setDomesticDNSResolver(nil)
         pathObservation?.invalidate()
         pathObservation = nil
         nwPathMonitor?.cancel()
@@ -419,6 +473,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         config: TunnelConfig,
         serverHost: String,
         peerHosts: [String] = [],
+        includeFakeIPRoute: Bool = false,
+        tailscaleActive: Bool = false,
         includeBypassCIDRs: Bool = true,
         remoteOverride: String? = nil
     ) -> NEPacketTunnelNetworkSettings {
@@ -434,10 +490,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.mtu = NSNumber(value: mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
-        ipv4.includedRoutes = [
+        var includedV4: [NEIPv4Route] = [
             NEIPv4Route.default(),
             NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask),
         ]
+        if includeFakeIPRoute {
+            includedV4.append(NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.255.0.0"))
+        }
+        if tailscaleActive {
+            includedV4.append(NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"))
+        }
+        ipv4.includedRoutes = includedV4
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
         // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) cleanly out of any containing private block
@@ -476,11 +539,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 for cidr in bypass {
                     excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
                 }
-                // Also exclude user-defined direct CIDRs & custom CIDR rules marked direct.
+                // Also exclude user-defined direct CIDRs & custom CIDR rules marked direct
+                // (never exclude Tailscale's 100.64.0.0/10 when embedded Tailscale is active).
                 for cidr in CustomRuleEngine.shared.directCIDRs {
+                    if tailscaleActive && cidr.cidrString == "100.64.0.0/10" { continue }
                     excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
                 }
                 for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
+                    if tailscaleActive && item.cidr.cidrString == "100.64.0.0/10" { continue }
                     excluded.append(NEIPv4Route(destinationAddress: item.cidr.addressString, subnetMask: item.cidr.maskString))
                 }
             } else {

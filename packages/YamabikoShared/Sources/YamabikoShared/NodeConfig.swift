@@ -135,6 +135,8 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case domain
     case keyword
     case cidr
+    case geoip
+    case match
     case list
 
     public var id: String { rawValue }
@@ -145,6 +147,8 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "精确域名 (domain)"
         case .keyword: return "关键词 (keyword)"
         case .cidr: return "IP 网段 (cidr)"
+        case .geoip: return "GeoIP 国家/组 (geoip)"
+        case .match: return "兜底规则 (match)"
         case .list: return "规则列表 (list)"
         }
     }
@@ -155,6 +159,8 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "域名"
         case .keyword: return "关键词"
         case .cidr: return "CIDR"
+        case .geoip: return "GeoIP"
+        case .match: return "兜底"
         case .list: return "列表"
         }
     }
@@ -165,6 +171,8 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "www.example.com"
         case .keyword: return "tracker"
         case .cidr: return "203.0.113.0/24"
+        case .geoip: return "CN / GOOGLE / PRIVATE"
+        case .match: return "MATCH"
         case .list: return "https://.../rules.txt"
         }
     }
@@ -175,14 +183,183 @@ public struct RoutingRule: Identifiable, Codable, Equatable, Sendable {
     public var enabled: Bool
     public var kind: RuleKind
     public var value: String
-    public var action: String  // "direct" | "proxy" | "block"
+    public var action: String  // "direct" | "proxy" | "block" | "tailscale"
+    public var noResolve: Bool
 
-    public init(id: UUID = UUID(), enabled: Bool = true, kind: RuleKind, value: String, action: String) {
+    enum CodingKeys: String, CodingKey {
+        case id, enabled, kind, value, action
+        case noResolve = "no_resolve"
+    }
+
+    public init(id: UUID = UUID(), enabled: Bool = true, kind: RuleKind, value: String, action: String, noResolve: Bool = false) {
         self.id = id
         self.enabled = enabled
         self.kind = kind
         self.value = value
         self.action = action
+        self.noResolve = noResolve
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        kind = try c.decode(RuleKind.self, forKey: .kind)
+        value = try c.decode(String.self, forKey: .value)
+        action = try c.decode(String.self, forKey: .action)
+        noResolve = try c.decodeIfPresent(Bool.self, forKey: .noResolve) ?? false
+    }
+}
+
+/// Tailscale / Headscale mesh node received from subscription (`tailscale://`) or added manually.
+public struct TailscaleNodeConfig: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var source: NodeSource
+    public var enabled: Bool
+    public var name: String
+    public var authKey: String
+    public var controlURL: String
+    public var hostname: String
+    public var tailnetDomain: String
+    public var routes: [String]
+    public var exitNode: String
+    public var ephemeral: Bool
+    public var acceptRoutes: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, source, enabled, name
+        case authKey = "auth_key"
+        case controlURL = "control_url"
+        case hostname
+        case tailnetDomain = "tailnet_domain"
+        case routes
+        case exitNode = "exit_node"
+        case ephemeral
+        case acceptRoutes = "accept_routes"
+    }
+
+    public init(
+        id: String = "ts-\(UUID().uuidString.prefix(8).lowercased())",
+        source: NodeSource = .manual,
+        enabled: Bool = true,
+        name: String = "tailscale",
+        authKey: String = "",
+        controlURL: String = "",
+        hostname: String = "",
+        tailnetDomain: String = "",
+        routes: [String] = ["100.64.0.0/10"],
+        exitNode: String = "",
+        ephemeral: Bool = true,
+        acceptRoutes: Bool = true
+    ) {
+        self.id = id
+        self.source = source
+        self.enabled = enabled
+        self.name = name
+        self.authKey = authKey
+        self.controlURL = controlURL
+        self.hostname = hostname
+        self.tailnetDomain = tailnetDomain
+        self.routes = routes
+        self.exitNode = exitNode
+        self.ephemeral = ephemeral
+        self.acceptRoutes = acceptRoutes
+    }
+
+    public func toCoreConfig() -> TailscaleConfig {
+        TailscaleConfig(
+            name: name,
+            authKey: authKey,
+            controlURL: controlURL,
+            hostname: hostname,
+            tailnetDomain: tailnetDomain,
+            routes: routes.isEmpty ? ["100.64.0.0/10"] : routes,
+            exitNode: exitNode,
+            ephemeral: ephemeral,
+            acceptRoutes: acceptRoutes
+        )
+    }
+
+    public var maskedKey: String {
+        let k = authKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard k.count > 18 else { return k.isEmpty ? "-" : "***" }
+        return "\(k.prefix(12))…\(k.suffix(4))"
+    }
+
+    public var shareURI: String {
+        let ak = authKey.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? authKey
+        let host = !tailnetDomain.isEmpty ? tailnetDomain : (URL(string: controlURL)?.host ?? "tailscale")
+        var q: [URLQueryItem] = []
+        if !controlURL.isEmpty { q.append(URLQueryItem(name: "control", value: controlURL)) }
+        if !hostname.isEmpty { q.append(URLQueryItem(name: "hostname", value: hostname)) }
+        if !routes.isEmpty { q.append(URLQueryItem(name: "routes", value: routes.joined(separator: ","))) }
+        q.append(URLQueryItem(name: "ephemeral", value: ephemeral ? "1" : "0"))
+        q.append(URLQueryItem(name: "accept_routes", value: acceptRoutes ? "1" : "0"))
+        if !exitNode.isEmpty { q.append(URLQueryItem(name: "exit_node", value: exitNode)) }
+        var comps = URLComponents()
+        comps.queryItems = q
+        let query = comps.percentEncodedQuery ?? ""
+        let frag = name.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? name
+        return "tailscale://\(ak)@\(host)?\(query)#\(frag)"
+    }
+
+    public static func parseURI(_ raw: String, source: NodeSource = .subscription) -> TailscaleNodeConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("tailscale://"),
+              let comps = URLComponents(string: trimmed) else {
+            return nil
+        }
+        let authKey = (comps.user ?? "").removingPercentEncoding ?? (comps.user ?? "")
+        guard !authKey.isEmpty else { return nil }
+        let rawHost = (comps.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailnetDomain = (rawHost.lowercased() == "tailscale" || rawHost.isEmpty) ? "" : rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var controlURL = ""
+        var hostname = ""
+        var routes: [String] = []
+        var exitNode = ""
+        var ephemeral = true
+        var acceptRoutes = true
+
+        for item in comps.queryItems ?? [] {
+            let val = item.value ?? ""
+            switch item.name.lowercased() {
+            case "control", "control_url", "control-url":
+                controlURL = val
+            case "hostname":
+                hostname = val
+            case "domain", "tailnet_domain":
+                if !val.isEmpty { /* handled below */ }
+            case "routes", "route":
+                routes = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            case "exit_node", "exit-node":
+                exitNode = val
+            case "ephemeral":
+                ephemeral = (val == "1" || val.lowercased() == "true")
+            case "accept_routes", "accept-routes":
+                acceptRoutes = (val == "1" || val.lowercased() == "true")
+            default:
+                break
+            }
+        }
+        let domainOverride = comps.queryItems?.first(where: { $0.name.lowercased() == "domain" || $0.name.lowercased() == "tailnet_domain" })?.value ?? ""
+        let effDomain = domainOverride.isEmpty ? tailnetDomain : domainOverride.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let name = (comps.fragment?.removingPercentEncoding ?? comps.fragment ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = name.isEmpty ? "tailscale" : name
+        let detID = "ts-\(source.rawValue)-\(finalName.lowercased().replacingOccurrences(of: " ", with: "_"))"
+        return TailscaleNodeConfig(
+            id: detID,
+            source: source,
+            enabled: true,
+            name: finalName,
+            authKey: authKey,
+            controlURL: controlURL,
+            hostname: hostname,
+            tailnetDomain: effDomain,
+            routes: routes.isEmpty ? ["100.64.0.0/10"] : routes,
+            exitNode: exitNode,
+            ephemeral: ephemeral,
+            acceptRoutes: acceptRoutes
+        )
     }
 }
 
@@ -710,10 +887,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
+    public var fakeIPEnabled: Bool = true
+    public var fakeIPFilter: [String] = []
     public var subscriptionURL: String = ""
     public var lastSubscriptionUpdate: String = ""
     public var checkIntervalHours: Int = 24
     public var nodes: [NodeConfig] = []
+    public var tailscaleNodes: [TailscaleNodeConfig] = []
+    public var activeTailscaleID: String = ""
     public var customRules: [RoutingRule] = []
     public var directCIDRs: [String] = []
     public var mitm: MitMSettings = MitMSettings()
@@ -726,10 +907,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case fakeIPEnabled = "fake_ip_enabled"
+        case fakeIPFilter = "fake_ip_filter"
         case subscriptionURL = "subscription_url"
         case lastSubscriptionUpdate = "last_subscription_update"
         case checkIntervalHours = "check_interval_hours"
         case nodes
+        case tailscaleNodes = "tailscale_nodes"
+        case activeTailscaleID = "active_tailscale_id"
         case customRules = "custom_rules"
         case directCIDRs = "direct_cidrs"
         case mitm
@@ -743,10 +928,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        fakeIPEnabled: Bool = true,
+        fakeIPFilter: [String] = [],
         subscriptionURL: String = "",
         lastSubscriptionUpdate: String = "",
         checkIntervalHours: Int = 24,
         nodes: [NodeConfig] = [],
+        tailscaleNodes: [TailscaleNodeConfig] = [],
+        activeTailscaleID: String = "",
         customRules: [RoutingRule] = [],
         directCIDRs: [String] = [],
         mitm: MitMSettings = MitMSettings(),
@@ -758,10 +947,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.fakeIPEnabled = fakeIPEnabled
+        self.fakeIPFilter = fakeIPFilter
         self.subscriptionURL = subscriptionURL
         self.lastSubscriptionUpdate = lastSubscriptionUpdate
         self.checkIntervalHours = checkIntervalHours
         self.nodes = nodes
+        self.tailscaleNodes = tailscaleNodes
+        self.activeTailscaleID = activeTailscaleID
         self.customRules = customRules
         self.directCIDRs = directCIDRs
         self.mitm = mitm
@@ -776,16 +969,27 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
+        fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
         subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL) ?? ""
         lastSubscriptionUpdate = try c.decodeIfPresent(String.self, forKey: .lastSubscriptionUpdate) ?? ""
         checkIntervalHours = max(1, min(168, try c.decodeIfPresent(Int.self, forKey: .checkIntervalHours) ?? 24))
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
+        tailscaleNodes = try c.decodeIfPresent([TailscaleNodeConfig].self, forKey: .tailscaleNodes) ?? []
+        activeTailscaleID = try c.decodeIfPresent(String.self, forKey: .activeTailscaleID) ?? ""
         customRules = try c.decodeIfPresent([RoutingRule].self, forKey: .customRules) ?? []
         directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
         mitm = try c.decodeIfPresent(MitMSettings.self, forKey: .mitm) ?? MitMSettings()
         errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
         errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
+    }
+
+    public var activeTailscaleNode: TailscaleNodeConfig? {
+        if let found = tailscaleNodes.first(where: { $0.id == activeTailscaleID && $0.enabled }) {
+            return found
+        }
+        return tailscaleNodes.first(where: { $0.enabled })
     }
 
     /// Allocates a persistent per-device inner IP in 10.9.0.16–250/24 so multiple

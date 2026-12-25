@@ -2,6 +2,7 @@ import Foundation
 
 public struct SubscriptionResult: Equatable, Sendable {
     public var nodes: [NodeConfig]
+    public var tailscaleNodes: [TailscaleNodeConfig]
     public var tunAddr: String
     public var checkIntervalHours: Int
     public var autostart: Bool?
@@ -16,6 +17,7 @@ public struct SubscriptionResult: Equatable, Sendable {
 
     public init(
         nodes: [NodeConfig] = [],
+        tailscaleNodes: [TailscaleNodeConfig] = [],
         tunAddr: String = "",
         checkIntervalHours: Int = 24,
         autostart: Bool? = nil,
@@ -24,6 +26,7 @@ public struct SubscriptionResult: Equatable, Sendable {
         manifestURL: String = ""
     ) {
         self.nodes = nodes
+        self.tailscaleNodes = tailscaleNodes
         self.tunAddr = tunAddr
         self.checkIntervalHours = checkIntervalHours
         self.autostart = autostart
@@ -72,6 +75,12 @@ public enum SubscriptionParser {
                 continue
             }
 
+            if line.lowercased().hasPrefix("tailscale://"),
+               let ts = TailscaleNodeConfig.parseURI(line, source: .subscription) {
+                res.tailscaleNodes.append(ts)
+                continue
+            }
+
             if line.lowercased().hasPrefix("tsubasa://"), var node = try? NodeConfig.parseImport(line) {
                 node.source = .subscription
                 if !res.tunAddr.isEmpty && node.tunAddr.isEmpty {
@@ -81,7 +90,6 @@ public enum SubscriptionParser {
                 let count = seenNames[baseName, default: 0] + 1
                 seenNames[baseName] = count
                 node.name = count > 1 ? "\(baseName)-\(count)" : baseName
-                // Stable deterministic ID per server+name so reconnect/rotation detects the same node
                 node.id = "sub-\(node.name)-\(node.server.replacingOccurrences(of: ":", with: "_"))"
                 res.nodes.append(node)
             }

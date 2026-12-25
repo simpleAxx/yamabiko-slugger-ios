@@ -3,14 +3,29 @@ import Foundation
 import os
 
 public struct CustomRuleEntry: Codable, Equatable, Sendable {
-    public var kind: String    // "domain" | "suffix" | "keyword" | "cidr"
+    public var kind: String      // "domain" | "suffix" | "keyword" | "cidr" | "geoip" | "match"
     public var value: String
-    public var action: String  // "direct" | "proxy" | "block"
+    public var action: String    // "direct" | "proxy" | "block" | "tailscale"
+    public var noResolve: Bool
 
-    public init(kind: String, value: String, action: String) {
+    enum CodingKeys: String, CodingKey {
+        case kind, value, action
+        case noResolve = "no_resolve"
+    }
+
+    public init(kind: String, value: String, action: String, noResolve: Bool = false) {
         self.kind = kind
         self.value = value
         self.action = action
+        self.noResolve = noResolve
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        value = try c.decode(String.self, forKey: .value)
+        action = try c.decode(String.self, forKey: .action)
+        noResolve = try c.decodeIfPresent(Bool.self, forKey: .noResolve) ?? false
     }
 }
 
@@ -20,26 +35,54 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     public var domesticDNS: [String]
     public var remoteDNS: [String]
     public var suppressHTTPS: Bool
+    public var fakeIPEnabled: Bool
+    public var fakeIPFilter: [String]
+    public var tailscaleSuffixes: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case rules, directCIDRs, domesticDNS, remoteDNS, suppressHTTPS
+        case fakeIPEnabled = "fake_ip_enabled"
+        case fakeIPFilter = "fake_ip_filter"
+        case tailscaleSuffixes = "tailscale_suffixes"
+    }
 
     public init(
         rules: [CustomRuleEntry] = [],
         directCIDRs: [String] = [],
         domesticDNS: [String] = [],
         remoteDNS: [String] = [],
-        suppressHTTPS: Bool = true
+        suppressHTTPS: Bool = true,
+        fakeIPEnabled: Bool = true,
+        fakeIPFilter: [String] = [],
+        tailscaleSuffixes: [String] = []
     ) {
         self.rules = rules
         self.directCIDRs = directCIDRs
         self.domesticDNS = domesticDNS
         self.remoteDNS = remoteDNS
         self.suppressHTTPS = suppressHTTPS
+        self.fakeIPEnabled = fakeIPEnabled
+        self.fakeIPFilter = fakeIPFilter
+        self.tailscaleSuffixes = tailscaleSuffixes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rules = try c.decodeIfPresent([CustomRuleEntry].self, forKey: .rules) ?? []
+        directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
+        domesticDNS = try c.decodeIfPresent([String].self, forKey: .domesticDNS) ?? []
+        remoteDNS = try c.decodeIfPresent([String].self, forKey: .remoteDNS) ?? []
+        suppressHTTPS = try c.decodeIfPresent(Bool.self, forKey: .suppressHTTPS) ?? true
+        fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
+        fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
+        tailscaleSuffixes = try c.decodeIfPresent([String].self, forKey: .tailscaleSuffixes) ?? []
     }
 }
 
 public struct NameDecision: Codable, Equatable, Identifiable, Sendable {
     public var id: String { "\(name)|\(timestamp)" }
     public let name: String
-    public let verdict: String  // "direct" | "proxy" | "block"
+    public let verdict: String  // "direct" | "proxy" | "block" | "tailscale"
     public let by: String
     public let addrs: [String]
     public let timestamp: Double
@@ -90,20 +133,33 @@ public struct NamesSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// Thread-safe custom rule matcher + DNS decision & IP->domain reverse cache.
+/// Thread-safe strictly-ordered Clash rule matcher + DNS decision & IP->domain reverse cache.
+/// Evaluates `domain` / `suffix` / `keyword` / `cidr` (with `no-resolve`) / `geoip` / `match`
+/// strictly in rule-list order (lowest rule index wins).
 public final class CustomRuleEngine: @unchecked Sendable {
     public static let shared = CustomRuleEngine()
 
-    private struct CompiledCIDR {
-        let cidr: IPv4CIDR
+    private struct DomainRuleHit {
+        let priority: Int
         let action: String
+        let by: String
+    }
+
+    private struct IPRule {
+        let priority: Int
+        let cidr: IPv4CIDR?
+        let geoip: String?
+        let action: String
+        let by: String
+        let noResolve: Bool
     }
 
     private struct Snapshot {
-        var exactMap: [String: (action: String, by: String)] = [:]
-        var suffixMap: [String: (action: String, by: String)] = [:]
-        var keywords: [(kw: String, action: String, by: String)] = []
-        var cidrs: [CompiledCIDR] = []
+        var exactMap: [String: DomainRuleHit] = [:]
+        var suffixMap: [String: DomainRuleHit] = [:]
+        var keywords: [(priority: Int, kw: String, action: String, by: String)] = []
+        var ipRules: [IPRule] = []
+        var matchRule: DomainRuleHit?
         var directCIDRs: [IPv4CIDR] = []
         var domesticDNS: [String] = []
         var remoteDNS: [String] = []
@@ -119,6 +175,22 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var recent: [NameDecision] = []
         var ipToDomain: [UInt32: String] = [:]
     }
+
+    /// Major Google public IPv4 blocks for `GEOIP,GOOGLE` matching.
+    private static let googleIPv4CIDRs: [IPv4CIDR] = [
+        "8.8.4.0/24", "8.8.8.0/24", "34.0.0.0/9", "34.128.0.0/10",
+        "35.184.0.0/13", "35.192.0.0/14", "35.196.0.0/15", "35.198.0.0/16",
+        "35.199.0.0/17", "35.199.128.0/18", "35.200.0.0/13", "35.208.0.0/12",
+        "35.224.0.0/12", "35.240.0.0/13", "64.233.160.0/19", "66.102.0.0/20",
+        "66.249.64.0/19", "72.14.192.0/18", "74.125.0.0/16", "108.177.0.0/17",
+        "142.250.0.0/15", "172.217.0.0/16", "172.253.0.0/16", "173.194.0.0/16",
+        "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+    ].compactMap { CustomRuleEngine.parseCIDR($0) }
+
+    private static let privateIPv4CIDRs: [IPv4CIDR] = [
+        "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    ].compactMap { CustomRuleEngine.parseCIDR($0) }
 
     private let lock = OSAllocatedUnfairLock(initialState: Snapshot())
     private let tracker = OSAllocatedUnfairLock(initialState: TrackerState())
@@ -142,32 +214,62 @@ public final class CustomRuleEngine: @unchecked Sendable {
             }
         }
 
+        var idx = 0
         for r in payload.rules {
+            let priority = idx
+            idx += 1
             let kind = r.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let val = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let act = Self.normalizeAction(r.action)
-            guard !val.isEmpty, !act.isEmpty else { continue }
+            guard !act.isEmpty else { continue }
 
             switch kind {
             case "domain", "exact", "full":
+                guard !val.isEmpty else { continue }
                 if snap.exactMap[val] == nil {
-                    snap.exactMap[val] = (act, "domain:\(val)")
+                    snap.exactMap[val] = DomainRuleHit(priority: priority, action: act, by: "domain:\(val)")
                     snap.totalRules += 1
                 }
             case "suffix", "domain-suffix":
-                let clean = val.hasPrefix("*.") ? String(val.dropFirst(2)) : val
-                if !clean.isEmpty, snap.suffixMap[clean] == nil {
-                    snap.suffixMap[clean] = (act, "suffix:\(clean)")
+                let clean = val.hasPrefix("*.") ? String(val.dropFirst(2)) : (val.hasPrefix("+.") ? String(val.dropFirst(2)) : val)
+                guard !clean.isEmpty else { continue }
+                if snap.suffixMap[clean] == nil {
+                    snap.suffixMap[clean] = DomainRuleHit(priority: priority, action: act, by: "suffix:\(clean)")
                     snap.totalRules += 1
                 }
             case "keyword", "domain-keyword":
-                snap.keywords.append((val, act, "keyword:\(val)"))
+                guard !val.isEmpty else { continue }
+                snap.keywords.append((priority, val, act, "keyword:\(val)"))
                 snap.totalRules += 1
             case "cidr", "ip-cidr":
                 if let cidr = Self.parseCIDR(r.value) {
-                    snap.cidrs.append(CompiledCIDR(cidr: cidr, action: act))
+                    snap.ipRules.append(IPRule(
+                        priority: priority,
+                        cidr: cidr,
+                        geoip: nil,
+                        action: act,
+                        by: "cidr:\(cidr.cidrString)",
+                        noResolve: r.noResolve
+                    ))
+                    snap.totalRules += 1
+                }
+            case "geoip":
+                let code = val.uppercased()
+                guard !code.isEmpty else { continue }
+                snap.ipRules.append(IPRule(
+                    priority: priority,
+                    cidr: nil,
+                    geoip: code,
+                    action: act,
+                    by: "geoip:\(code.lowercased())",
+                    noResolve: r.noResolve
+                ))
+                snap.totalRules += 1
+            case "match", "final":
+                if snap.matchRule == nil {
+                    snap.matchRule = DomainRuleHit(priority: priority, action: act, by: "match")
                     snap.totalRules += 1
                 }
             default:
@@ -175,7 +277,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
             }
         }
 
-        lock.withLock { $0 = snap }
+        let finalSnap = snap
+        lock.withLock { $0 = finalSnap }
     }
 
     public var directCIDRs: [IPv4CIDR] {
@@ -183,7 +286,12 @@ public final class CustomRuleEngine: @unchecked Sendable {
     }
 
     public var customCIDRRules: [(cidr: IPv4CIDR, action: String)] {
-        lock.withLock { $0.cidrs.map { ($0.cidr, $0.action) } }
+        lock.withLock { snap in
+            snap.ipRules.compactMap { rule in
+                guard let c = rule.cidr else { return nil }
+                return (c, rule.action)
+            }
+        }
     }
 
     public var rulesCount: Int {
@@ -198,35 +306,84 @@ public final class CustomRuleEngine: @unchecked Sendable {
         lock.withLock { $0.suppressHTTPS }
     }
 
-    /// Evaluates custom rules in priority order: exact domain -> suffix (longest match) -> keyword.
+    /// Evaluates domain-only rules strictly by lowest rule index (first match in list wins).
     public func matchDomain(_ rawDomain: String) -> (action: String, by: String)? {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !host.isEmpty else { return nil }
-
         return lock.withLock { snap in
-            if let hit = snap.exactMap[host] {
-                return hit
-            }
-            var cur = host
-            while true {
-                if let hit = snap.suffixMap[cur] {
-                    return hit
-                }
-                guard let dot = cur.firstIndex(of: ".") else { break }
-                cur = String(cur[cur.index(after: dot)...])
-            }
-            for kw in snap.keywords {
-                if host.contains(kw.kw) {
-                    return (kw.action, kw.by)
-                }
-            }
-            return nil
+            guard let hit = Self.bestDomainHit(host: host, snap: snap) else { return nil }
+            return (hit.action, hit.by)
         }
     }
 
-    /// Evaluates a domain against both custom rules and built-in `SplitRules` for diagnostics UI.
+    /// Returns true if an IP-based rule (without `no-resolve`) appears strictly earlier than
+    /// the best domain rule match for `domain`.
+    public func needsIPResolution(forDomain rawDomain: String) -> Bool {
+        let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return lock.withLock { snap in
+            let domPrio = host.isEmpty ? Int.max : (Self.bestDomainHit(host: host, snap: snap)?.priority ?? Int.max)
+            for rule in snap.ipRules where rule.priority < domPrio && !rule.noResolve {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Full ordered Clash rule evaluation combining domain rules, CIDR rules (respecting `no-resolve`),
+    /// GEOIP rules (`CN`, `GOOGLE`, `PRIVATE`/`LAN`), and final `MATCH`.
+    public func matchOrdered(
+        domain rawDomain: String?,
+        realIP: UInt32?,
+        resolveIP: (() -> UInt32?)? = nil
+    ) -> (action: String, by: String)? {
+        let host = rawDomain?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let snap = lock.withLock { $0 }
+        let bestDom = host.isEmpty ? nil : Self.bestDomainHit(host: host, snap: snap)
+        let domPrio = bestDom?.priority ?? Int.max
+
+        var cachedIP: UInt32? = realIP
+        var didResolve = (realIP != nil)
+
+        for rule in snap.ipRules where rule.priority < domPrio {
+            let ipToCheck: UInt32?
+            if rule.noResolve {
+                ipToCheck = realIP
+            } else if didResolve {
+                ipToCheck = cachedIP
+            } else {
+                cachedIP = resolveIP?()
+                didResolve = true
+                ipToCheck = cachedIP
+            }
+            guard let ip = ipToCheck else { continue }
+            if Self.matchesIPRule(rule, ip: ip) {
+                return (rule.action, rule.by)
+            }
+        }
+
+        if let bestDom {
+            return (bestDom.action, bestDom.by)
+        }
+        if let ip = cachedIP {
+            for c in snap.directCIDRs {
+                if ip >= c.network && ip <= c.end {
+                    return ("direct", "direct-cidr:\(c.cidrString)")
+                }
+            }
+        }
+        if let m = snap.matchRule {
+            return (m.action, m.by)
+        }
+        return nil
+    }
+
+    /// Evaluates a domain against ordered custom rules, `MATCH`, and built-in `SplitRules` for diagnostics UI.
     public func evaluate(domain rawDomain: String) -> NameTryResult {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -243,14 +400,17 @@ public final class CustomRuleEngine: @unchecked Sendable {
         if SplitRules.shared.isDirectDomain(host) {
             return NameTryResult(name: host, verdict: "direct", matchedBy: "内置直连域名库")
         }
+        if let m = lock.withLock({ $0.matchRule }) {
+            return NameTryResult(name: host, verdict: m.action, matchedBy: "match (兜底)")
+        }
         return NameTryResult(name: host, verdict: "auto", matchedBy: "未命中规则（DNS 竞速自动分流）")
     }
 
     public func matchIPv4(_ ip: UInt32) -> (action: String, by: String)? {
         lock.withLock { snap in
-            for c in snap.cidrs {
-                if ip >= c.cidr.network && ip <= c.cidr.end {
-                    return (c.action, "cidr:\(c.cidr.cidrString)")
+            for rule in snap.ipRules {
+                if Self.matchesIPRule(rule, ip: ip) {
+                    return (rule.action, rule.by)
                 }
             }
             for c in snap.directCIDRs {
@@ -308,23 +468,72 @@ public final class CustomRuleEngine: @unchecked Sendable {
         }
     }
 
+    private static func bestDomainHit(host: String, snap: Snapshot) -> DomainRuleHit? {
+        var best: DomainRuleHit?
+        if let hit = snap.exactMap[host] {
+            best = hit
+        }
+        var cur = host
+        while true {
+            if let hit = snap.suffixMap[cur] {
+                if best == nil || hit.priority < best!.priority {
+                    best = hit
+                }
+            }
+            guard let dot = cur.firstIndex(of: ".") else { break }
+            cur = String(cur[cur.index(after: dot)...])
+        }
+        let bestPrio = best?.priority ?? Int.max
+        for kw in snap.keywords where kw.priority < bestPrio {
+            if host.contains(kw.kw) {
+                best = DomainRuleHit(priority: kw.priority, action: kw.action, by: kw.by)
+                break
+            }
+        }
+        return best
+    }
+
+    private static func matchesIPRule(_ rule: IPRule, ip: UInt32) -> Bool {
+        if let c = rule.cidr {
+            return ip >= c.network && ip <= c.end
+        }
+        if let g = rule.geoip {
+            switch g {
+            case "CN":
+                return SplitRules.shared.isDirectPublicIPv4(ip)
+            case "GOOGLE":
+                return googleIPv4CIDRs.contains { ip >= $0.network && ip <= $0.end }
+            case "PRIVATE", "LAN":
+                return privateIPv4CIDRs.contains { ip >= $0.network && ip <= $0.end }
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    public static func normalizeAction(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "direct", "allow", "pass", "bypass": return "direct"
+        case "proxy", "tun", "tunnel", "global": return "proxy"
+        case "block", "reject", "drop", "deny": return "block"
+        case "tailscale", "ts", "backhome": return "tailscale"
+        default: return ""
+        }
+    }
+
     public static func parseCIDR(_ raw: String) -> IPv4CIDR? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !s.contains(":") else { return nil }
-        let parts = s.split(separator: "/")
-        guard parts.count == 2,
-              let ip = SplitRules.parseIPv4HostOrder(String(parts[0])),
-              let p = UInt8(parts[1]),
-              p <= 32 else { return nil }
-        return IPv4CIDR(network: ip, prefixLen: p)
-    }
-
-    private static func normalizeAction(_ raw: String) -> String {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "direct", "domestic": return "direct"
-        case "block", "reject": return "block"
-        case "proxy", "foreign": return "proxy"
-        default: return "proxy"
+        if let slash = s.firstIndex(of: "/") {
+            let ipStr = String(s[..<slash])
+            let prefStr = String(s[s.index(after: slash)...])
+            guard let ip = SplitRules.parseIPv4HostOrder(ipStr), let pref = UInt8(prefStr), pref <= 32 else {
+                return nil
+            }
+            return IPv4CIDR(network: ip, prefixLen: pref)
         }
+        guard let ip = SplitRules.parseIPv4HostOrder(s) else { return nil }
+        return IPv4CIDR(network: ip, prefixLen: 32)
     }
 }

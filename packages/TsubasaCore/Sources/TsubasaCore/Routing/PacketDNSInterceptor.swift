@@ -53,6 +53,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         var stopped: Bool = false
         var cache: [CacheKey: CacheEntry] = [:]
         var pending: [PendingKey: PendingQuery] = [:]
+        var domesticIPCache: [String: (ip: UInt32, expiresAt: ContinuousClock.Instant)] = [:]
     }
 
     private let virtualDNSIP: UInt32
@@ -60,6 +61,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     private let domesticDNSIPs: [UInt32]
     public let strictPrivacyDNS: Bool
     public let suppressHTTPSSVCB: Bool
+    public let fakeIPEnabled: Bool
+    private let tailscaleLookup: (@Sendable (String) -> UInt32?)?
     private let sendToTunnel: @Sendable (Data) -> Void
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let bindDomesticSocket: (@Sendable (Int32) -> Void)?
@@ -73,6 +76,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         domesticDNS: [String] = SplitRules.domesticDNSServers,
         strictPrivacyDNS: Bool = false,
         suppressHTTPSSVCB: Bool = true,
+        fakeIPEnabled: Bool = false,
+        tailscaleLookup: (@Sendable (String) -> UInt32?)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void
@@ -83,6 +88,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.domesticDNSIPs = parsedDom.isEmpty ? [0xDF05_0505, 0x771D_1D1D] : parsedDom
         self.strictPrivacyDNS = strictPrivacyDNS
         self.suppressHTTPSSVCB = suppressHTTPSSVCB
+        self.fakeIPEnabled = fakeIPEnabled
+        self.tailscaleLookup = tailscaleLookup
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
@@ -194,7 +201,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
-        // Evaluate user custom rules first (domain / suffix / keyword).
+        // Evaluate ordered custom rules first (block / tailscale) before FakeIP allocation.
         if let customHit = CustomRuleEngine.shared.matchDomain(question.qname) {
             if customHit.action == "block" {
                 CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "block", by: customHit.by)
@@ -207,7 +214,85 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                     deliverToTUN([ipPkt])
                 }
                 return
-            } else if customHit.action == "proxy" {
+            }
+            if customHit.action == "tailscale", question.qtype == 1,
+               let tsIP = tailscaleLookup?(question.qname),
+               let tsResp = Self.buildAResponse(for: dns, ipv4HostOrder: tsIP, ttl: 30) {
+                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "tailscale", by: customHit.by, ipv4s: [tsIP])
+                let ipPkt = Self.buildIPv4UDP(
+                    srcIP: virtualDNSIP, srcPort: 53,
+                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                    payload: tsResp
+                )
+                deliverToTUN([ipPkt])
+                return
+            }
+        }
+
+        if question.qtype == 1, let tsIP = tailscaleLookup?(question.qname),
+           let tsResp = Self.buildAResponse(for: dns, ipv4HostOrder: tsIP, ttl: 30) {
+            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "tailscale", by: "tailscale-magicdns", ipv4s: [tsIP])
+            let ipPkt = Self.buildIPv4UDP(
+                srcIP: virtualDNSIP, srcPort: 53,
+                dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                payload: tsResp
+            )
+            deliverToTUN([ipPkt])
+            return
+        }
+
+        // FakeIP mode (198.18.0.0/16): instantly assign a synthetic IPv4 for every non-filtered A query
+        // so TCP connections retain exact domain names (enabling ordered Clash rules, MitM on direct domains, and GeoIP).
+        if fakeIPEnabled && question.qtype == 1 {
+            if !FakeIPPool.shared.matchesFilter(question.qname) {
+                let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
+                if let resp = Self.buildAResponse(for: dns, ipv4HostOrder: fakeIP, ttl: 1) {
+                    let preview = CustomRuleEngine.shared.evaluate(domain: question.qname)
+                    CustomRuleEngine.shared.recordDecision(
+                        domain: question.qname,
+                        verdict: preview.verdict == "auto" ? "proxy" : preview.verdict,
+                        by: "fakeip/\(preview.matchedBy)",
+                        ipv4s: [fakeIP]
+                    )
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: resp
+                    )
+                    deliverToTUN([ipPkt])
+                    return
+                }
+            } else {
+                // Matched `fake-ip-filter`: resolve real IP via domestic DNS directly (fallback to tunnel).
+                dnsQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                    if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) {
+                        let (_, ips) = Self.extractARecords(from: resp)
+                        if !ips.isEmpty {
+                            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "direct", by: "fake-ip-filter", ipv4s: ips)
+                        }
+                        self.cacheResponse(qname: question.qname, qtype: question.qtype, resp: resp)
+                        let ipPkt = Self.buildIPv4UDP(
+                            srcIP: self.virtualDNSIP, srcPort: 53,
+                            dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                            payload: resp
+                        )
+                        self.deliverToTUN([ipPkt])
+                    } else {
+                        self.forwardInBandToRemote(
+                            srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                            qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                            waitForDomestic: false
+                        )
+                    }
+                }
+                return
+            }
+        }
+
+        // Legacy non-FakeIP custom rule routing (proxy / direct).
+        if let customHit = CustomRuleEngine.shared.matchDomain(question.qname) {
+            if customHit.action == "proxy" {
                 CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "proxy", by: customHit.by)
                 forwardInBandToRemote(
                     srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
@@ -656,6 +741,82 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             if jumps > 128 { return nil }
         }
         return nil
+    }
+
+    /// Builds a valid RFC 1035 A record response pointing to `ipv4HostOrder`.
+    public static func buildAResponse(for req: Data, ipv4HostOrder: UInt32, ttl: UInt32 = 1) -> Data? {
+        let b = [UInt8](req)
+        guard b.count >= 17 else { return nil }
+        guard let qEnd = skipDNSName(b, from: 12), qEnd + 4 <= b.count else { return nil }
+        let questionEnd = qEnd + 4
+        var resp = [UInt8](repeating: 0, count: questionEnd + 16)
+        resp[0] = b[0]
+        resp[1] = b[1]
+        resp[2] = 0x81 // QR=1, RD=1
+        resp[3] = 0x80 // RA=1, RCODE=0 (NOERROR)
+        resp[4] = 0x00
+        resp[5] = 0x01 // QDCOUNT=1
+        resp[6] = 0x00
+        resp[7] = 0x01 // ANCOUNT=1
+        for i in 12..<questionEnd {
+            resp[i] = b[i]
+        }
+        var o = questionEnd
+        resp[o] = 0xC0; resp[o + 1] = 0x0C // pointer to QNAME at offset 12
+        resp[o + 2] = 0x00; resp[o + 3] = 0x01 // TYPE A
+        resp[o + 4] = 0x00; resp[o + 5] = 0x01 // CLASS IN
+        resp[o + 6] = UInt8((ttl >> 24) & 0xFF)
+        resp[o + 7] = UInt8((ttl >> 16) & 0xFF)
+        resp[o + 8] = UInt8((ttl >> 8) & 0xFF)
+        resp[o + 9] = UInt8(ttl & 0xFF)
+        resp[o + 10] = 0x00; resp[o + 11] = 0x04 // RDLENGTH = 4
+        resp[o + 12] = UInt8((ipv4HostOrder >> 24) & 0xFF)
+        resp[o + 13] = UInt8((ipv4HostOrder >> 16) & 0xFF)
+        resp[o + 14] = UInt8((ipv4HostOrder >> 8) & 0xFF)
+        resp[o + 15] = UInt8(ipv4HostOrder & 0xFF)
+        return Data(resp)
+    }
+
+    /// Resolves a domain's real IPv4 via domestic DNS with a 60s cache (used by FakeIP `GEOIP,CN` / `GEOIP,GOOGLE`).
+    public func resolveDomesticIPv4(domain rawDomain: String, timeoutMs: Int32 = 450) -> UInt32? {
+        let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty else { return nil }
+        let now: ContinuousClock.Instant = .now
+        if let hit = stateLock.withLock({ $0.domesticIPCache[host] }), hit.expiresAt > now {
+            return hit.ip
+        }
+        guard let query = Self.buildAQuery(domain: host),
+              let resp = queryDomesticDNS(query: query, timeoutMs: timeoutMs) else {
+            return nil
+        }
+        let (rcode, ips) = Self.extractARecords(from: resp)
+        guard rcode == 0, let first = ips.first else { return nil }
+        stateLock.withLock { st in
+            if st.domesticIPCache.count > 1024 { st.domesticIPCache.removeAll() }
+            st.domesticIPCache[host] = (first, now + .seconds(60))
+        }
+        return first
+    }
+
+    private static func buildAQuery(domain: String) -> Data? {
+        let tx = UInt16.random(in: 1...UInt16.max)
+        var q: [UInt8] = [
+            UInt8(tx >> 8), UInt8(tx & 0xFF),
+            0x01, 0x00, // RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+        for label in domain.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty, bytes.count <= 63 else { return nil }
+            q.append(UInt8(bytes.count))
+            q.append(contentsOf: bytes)
+        }
+        q.append(0x00)
+        q.append(contentsOf: [0x00, 0x01, 0x00, 0x01]) // TYPE A, CLASS IN
+        return Data(q)
     }
 
     /// Builds a valid RFC 1035 NXDOMAIN response (RCODE = 3) copying the request's question section.

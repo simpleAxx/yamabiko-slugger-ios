@@ -1,3 +1,6 @@
+# Vendored Go archives
+ios/Vendor/libtsnet/
+
 # Build outputs
 .build/
 packages/*/.build/

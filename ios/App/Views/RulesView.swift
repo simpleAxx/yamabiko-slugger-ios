@@ -52,6 +52,25 @@ struct RulesView: View {
                 }
 
                 Section {
+                    Toggle("启用 FakeIP 模式 (198.18.0.0/16)", isOn: $vpn.config.fakeIPEnabled)
+                        .onChange(of: vpn.config.fakeIPEnabled) { _, _ in vpn.saveConfigPublic() }
+                    if !vpn.config.fakeIPFilter.isEmpty {
+                        HStack {
+                            Text("fake-ip-filter 跳过列表")
+                                .font(.subheadline)
+                            Spacer()
+                            Text("\(vpn.config.fakeIPFilter.count) 项")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("DNS 与 FakeIP")
+                } footer: {
+                    Text("开启 FakeIP 后按 Clash 规则顺序精确分流，并支持在 google.cn 等直连规则下依然先触发 HTTPS 重写（如 302 跳转）。")
+                }
+
+                Section {
                     Button {
                         if let text = UIPasteboard.general.string, !text.isEmpty {
                             if let pack = RulePresetImporter.parse(text: text) {
@@ -128,6 +147,11 @@ struct RulesView: View {
                                             Text("→ \(actionLabel(rule.action))")
                                                 .font(.caption2.weight(.medium))
                                                 .foregroundStyle(actionColor(rule.action))
+                                            if rule.noResolve {
+                                                Text("no-resolve")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         }
                                     }
                                     Spacer()
@@ -379,6 +403,7 @@ struct RulesView: View {
         case "direct", "domestic": return "直连"
         case "proxy", "foreign": return "代理"
         case "block", "reject": return "拦截"
+        case "tailscale", "ts": return "Tailscale"
         case "auto": return "自动探测"
         case "invalid": return "无效"
         default: return action
@@ -389,6 +414,7 @@ struct RulesView: View {
         switch action.lowercased() {
         case "direct", "domestic": return .green
         case "proxy", "foreign": return accent
+        case "tailscale", "ts": return .purple
         case "block", "reject", "invalid": return .red
         default: return .orange
         }
@@ -403,6 +429,7 @@ private struct RuleEditorSheet: View {
     @State private var kind: RuleKind = .suffix
     @State private var value = ""
     @State private var action = "direct"
+    @State private var noResolve = false
 
     var body: some View {
         NavigationStack {
@@ -419,6 +446,10 @@ private struct RuleEditorSheet: View {
                     Text("直连 (direct)").tag("direct")
                     Text("代理 (proxy)").tag("proxy")
                     Text("拦截 (block)").tag("block")
+                    Text("Tailscale 组网").tag("tailscale")
+                }
+                if kind == .cidr || kind == .geoip {
+                    Toggle("no-resolve（不主动解析域名）", isOn: $noResolve)
                 }
             }
             .navigationTitle(existing == nil ? "添加规则" : "编辑规则")
@@ -431,7 +462,14 @@ private struct RuleEditorSheet: View {
                     Button("保存") {
                         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
-                        onSave(RoutingRule(id: existing?.id ?? UUID(), enabled: existing?.enabled ?? true, kind: kind, value: clean, action: action))
+                        onSave(RoutingRule(
+                            id: existing?.id ?? UUID(),
+                            enabled: existing?.enabled ?? true,
+                            kind: kind,
+                            value: clean,
+                            action: action,
+                            noResolve: (kind == .cidr || kind == .geoip) ? noResolve : false
+                        ))
                         dismiss()
                     }
                     .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -442,6 +480,7 @@ private struct RuleEditorSheet: View {
                     kind = existing.kind
                     value = existing.value
                     action = existing.action
+                    noResolve = existing.noResolve
                 }
             }
         }
