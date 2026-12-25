@@ -369,7 +369,11 @@ final class UDPMultiPath: @unchecked Sendable {
         guard link.isPQPending else { return }
 
         func sendAll(_ pkts: [Data]) throws {
-            for w in pkts {
+            for (idx, w) in pkts.enumerated() {
+                if idx > 0 {
+                    // Slight pacing reduces cellular 5G UDP burst tail-drop on single-port IPv4 servers.
+                    usleep(3_000)
+                }
                 let wire = shaper?.wrap(w) ?? w
                 let rc = wire.withUnsafeBytes { raw in
                     Darwin.send(fd, raw.baseAddress, raw.count, 0)

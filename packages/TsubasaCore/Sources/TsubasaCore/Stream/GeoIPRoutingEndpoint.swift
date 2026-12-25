@@ -83,12 +83,8 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 if doCloseWrite { ts.closeWrite() }
                 return
             }
-            let targetAddr: String
-            if let realIP {
-                targetAddr = "\(SplitRules.formatIPv4(realIP)):\(self.port)"
-            } else {
-                targetAddr = "\(self.domain):\(self.port)"
-            }
+            let directAddr = realIP.map { "\(SplitRules.formatIPv4($0)):\(self.port)" } ?? "\(self.domain):\(self.port)"
+            let proxyAddr = "\(self.domain):\(self.port)"
 
             let decision = CustomRuleEngine.shared.matchOrdered(domain: self.domain, realIP: realIP)
             let action: String
@@ -117,7 +113,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 return
             case "tailscale":
                 if let openTailscale = self.openTailscale,
-                   let ts = try? openTailscale("\(self.domain):\(self.port)") {
+                   let ts = try? openTailscale(proxyAddr) {
                     FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "tailscale", ruleTag: tag)
                     self.logger?("rule tailscale \(self.domain) (\(tag))")
                     endpoint = ts
@@ -129,13 +125,14 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             case "direct":
                 if let openDirect = self.openDirect {
                     FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "direct", ruleTag: tag)
-                    endpoint = openDirect(targetAddr)
+                    endpoint = openDirect(directAddr)
                 } else {
-                    endpoint = try? self.openStream(targetAddr)
+                    endpoint = try? self.openStream(proxyAddr)
                 }
             default:
+                // Always dial proxy by hostname so remote DNS resolves cleanly without domestic DNS poisoning.
                 FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "proxy", ruleTag: tag)
-                endpoint = try? self.openStream(targetAddr)
+                endpoint = try? self.openStream(proxyAddr)
             }
 
             guard let chosen = endpoint else {

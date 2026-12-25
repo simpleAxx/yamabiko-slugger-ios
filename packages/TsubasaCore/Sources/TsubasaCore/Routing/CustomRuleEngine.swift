@@ -82,6 +82,150 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         tailscaleSuffixes = try c.decodeIfPresent([String].self, forKey: .tailscaleSuffixes) ?? []
         geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
     }
+
+    private struct CompactMeta: Codable {
+        var directCIDRs: [String]
+        var domesticDNS: [String]
+        var remoteDNS: [String]
+        var suppressHTTPS: Bool
+        var fakeIPEnabled: Bool
+        var fakeIPFilter: [String]
+        var tailscaleSuffixes: [String]
+        var geoipCNPackedBase64: String
+    }
+
+    private static func kindCode(for kind: String) -> String? {
+        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "domain", "exact", "full": return "d"
+        case "suffix", "domain-suffix": return "s"
+        case "keyword", "domain-keyword": return "w"
+        case "cidr", "ip-cidr": return "c"
+        case "geoip": return "g"
+        case "match", "final": return "m"
+        default: return nil
+        }
+    }
+
+    private static func kindName(for code: String) -> String? {
+        switch code {
+        case "d": return "domain"
+        case "s": return "suffix"
+        case "w": return "keyword"
+        case "c": return "cidr"
+        case "g": return "geoip"
+        case "m": return "match"
+        default: return nil
+        }
+    }
+
+    private static func actionCode(for action: String) -> String? {
+        switch CustomRuleEngine.normalizeAction(action) {
+        case "direct": return "d"
+        case "proxy": return "p"
+        case "block": return "b"
+        case "tailscale": return "t"
+        default: return nil
+        }
+    }
+
+    private static func actionName(for code: String) -> String? {
+        switch code {
+        case "d": return "direct"
+        case "p": return "proxy"
+        case "b": return "block"
+        case "t": return "tailscale"
+        default: return nil
+        }
+    }
+
+    /// Encodes the rule payload using first-match-wins deduplication, compact line framing (`YMR1`),
+    /// and native `zlib` compression to stay well under Apple's 512 KiB `providerConfiguration` cap
+    /// without requiring App Group entitlements (enterprise re-sign safe).
+    public func encodeCompressed() -> String? {
+        let meta = CompactMeta(
+            directCIDRs: directCIDRs,
+            domesticDNS: domesticDNS,
+            remoteDNS: remoteDNS,
+            suppressHTTPS: suppressHTTPS,
+            fakeIPEnabled: fakeIPEnabled,
+            fakeIPFilter: fakeIPFilter,
+            tailscaleSuffixes: tailscaleSuffixes,
+            geoipCNPackedBase64: geoipCNPackedBase64
+        )
+        guard let metaData = try? JSONEncoder().encode(meta),
+              let metaJSON = String(data: metaData, encoding: .utf8) else {
+            return nil
+        }
+
+        var lines: [String] = []
+        lines.reserveCapacity(rules.count + 2)
+        lines.append("YMR1")
+        lines.append(metaJSON)
+
+        var seen = Set<String>()
+        var sawMatch = false
+        for r in rules {
+            guard let kc = Self.kindCode(for: r.kind),
+                  let ac = Self.actionCode(for: r.action) else { continue }
+            if kc == "m" {
+                if sawMatch { continue }
+                sawMatch = true
+                lines.append("m|\(ac)|0|MATCH")
+                continue
+            }
+            let rawVal = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawVal.isEmpty else { continue }
+            let normVal = (kc == "g") ? rawVal.uppercased() : rawVal.lowercased()
+            let key = "\(kc)|\(normVal)|\(r.noResolve ? "1" : "0")"
+            guard seen.insert(key).inserted else { continue }
+            lines.append("\(kc)|\(ac)|\(r.noResolve ? "1" : "0")|\(normVal)")
+        }
+
+        guard let raw = lines.joined(separator: "\n").data(using: .utf8),
+              let compressed = try? (raw as NSData).compressed(using: .zlib) as Data else {
+            return nil
+        }
+        return compressed.base64EncodedString()
+    }
+
+    public static func decodeCompressed(_ b64: String) -> CustomRulePayload? {
+        guard let compressed = Data(base64Encoded: b64),
+              let raw = try? (compressed as NSData).decompressed(using: .zlib) as Data,
+              let text = String(data: raw, encoding: .utf8) else {
+            return nil
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count >= 2, lines[0] == "YMR1",
+              let metaData = String(lines[1]).data(using: .utf8),
+              let meta = try? JSONDecoder().decode(CompactMeta.self, from: metaData) else {
+            return nil
+        }
+
+        var rules: [CustomRuleEntry] = []
+        rules.reserveCapacity(max(0, lines.count - 2))
+        for line in lines.dropFirst(2) {
+            if line.isEmpty { continue }
+            let parts = line.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
+            guard parts.count == 4,
+                  let kind = kindName(for: String(parts[0])),
+                  let action = actionName(for: String(parts[1])) else { continue }
+            let noRes = (parts[2] == "1")
+            let val = String(parts[3])
+            rules.append(CustomRuleEntry(kind: kind, value: val, action: action, noResolve: noRes))
+        }
+
+        return CustomRulePayload(
+            rules: rules,
+            directCIDRs: meta.directCIDRs,
+            domesticDNS: meta.domesticDNS,
+            remoteDNS: meta.remoteDNS,
+            suppressHTTPS: meta.suppressHTTPS,
+            fakeIPEnabled: meta.fakeIPEnabled,
+            fakeIPFilter: meta.fakeIPFilter,
+            tailscaleSuffixes: meta.tailscaleSuffixes,
+            geoipCNPackedBase64: meta.geoipCNPackedBase64
+        )
+    }
 }
 
 public struct NameDecision: Codable, Equatable, Identifiable, Sendable {

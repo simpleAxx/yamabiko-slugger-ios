@@ -56,10 +56,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // Load externally imported rules strictly (no built-in domain or China IP rule lists).
+        // Prefer zlib-compressed `custom_rules_z` (stays well below Apple's 512 KiB providerConfiguration limit).
         var customPayload = CustomRulePayload()
-        if let customJSON = proto.providerConfiguration?["custom_rules"] as? String,
-           let customData = customJSON.data(using: .utf8),
-           let payload = try? decoder.decode(CustomRulePayload.self, from: customData) {
+        if let customZ = proto.providerConfiguration?["custom_rules_z"] as? String,
+           let payload = CustomRulePayload.decodeCompressed(customZ) {
+            customPayload = payload
+            CustomRuleEngine.shared.apply(payload: payload)
+        } else if let customJSON = proto.providerConfiguration?["custom_rules"] as? String,
+                  let customData = customJSON.data(using: .utf8),
+                  let payload = try? decoder.decode(CustomRulePayload.self, from: customData) {
             customPayload = payload
             CustomRuleEngine.shared.apply(payload: payload)
         } else {

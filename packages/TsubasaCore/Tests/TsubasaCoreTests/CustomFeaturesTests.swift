@@ -676,4 +676,106 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("223.5.5.5")!)?.by, "geoip:cn")
         XCTAssertNil(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("1.1.1.1")!))
     }
+
+    func testCustomRulePayloadZlibCompressionAndSizeBudget() {
+        var rules: [CustomRuleEntry] = []
+        rules.reserveCapacity(5020)
+        rules.append(CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true))
+        for i in 0..<5000 {
+            rules.append(CustomRuleEntry(kind: "suffix", value: "rule-\(i % 4000).example.test", action: i % 3 == 0 ? "block" : (i % 2 == 0 ? "direct" : "proxy")))
+        }
+        rules.append(CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"))
+        rules.append(CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"))
+
+        let cidrLines = (0..<4000).map { i -> String in
+            let a = 1 + ((i >> 8) % 200)
+            let b = i & 0xFF
+            if a == 10 || a == 100 || a == 127 || a == 172 || a == 192 || a == 198 {
+                return "203.0.\(b).0/24"
+            }
+            return "\(a).\(b).0.0/16"
+        }.joined(separator: "\n")
+        let packedCN = SplitRules.parseAndPackImportedCIDRs(cidrLines)!.packedBase64
+
+        let payload = CustomRulePayload(
+            rules: rules,
+            directCIDRs: ["192.168.0.0/16", "10.0.0.0/8"],
+            suppressHTTPS: true,
+            fakeIPEnabled: true,
+            fakeIPFilter: ["+.local", "*.lan"],
+            tailscaleSuffixes: ["demo.ts.net"],
+            geoipCNPackedBase64: packedCN
+        )
+
+        let encoded = payload.encodeCompressed()
+        XCTAssertNotNil(encoded)
+        guard let encoded else { return }
+        XCTAssertLessThan(encoded.utf8.count, 150_000, "Compressed payload must stay far under Apple's 512 KiB cap")
+
+        let decoded = CustomRulePayload.decodeCompressed(encoded)
+        XCTAssertNotNil(decoded)
+        guard let decoded else { return }
+        XCTAssertEqual(decoded.rules.count, 4003) // 1 tailscale cidr + 4000 deduped suffix + geoip + match
+        XCTAssertEqual(decoded.directCIDRs, payload.directCIDRs)
+        XCTAssertEqual(decoded.fakeIPFilter, payload.fakeIPFilter)
+        XCTAssertEqual(decoded.tailscaleSuffixes, payload.tailscaleSuffixes)
+        XCTAssertEqual(decoded.geoipCNPackedBase64, payload.geoipCNPackedBase64)
+        XCTAssertEqual(decoded.rules.first?.action, "tailscale")
+        XCTAssertEqual(decoded.rules.last?.kind, "match")
+    }
+
+    func testGeoIPRoutingEndpointProxyUsesDomainNotPoisonedIP() {
+        defer { CustomRuleEngine.shared.reset() }
+        let cnPacked = SplitRules.parseAndPackImportedCIDRs("223.5.5.0/24\n")!.packedBase64
+        CustomRuleEngine.shared.apply(payload: CustomRulePayload(
+            rules: [
+                CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
+                CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+            ],
+            geoipCNPackedBase64: cnPacked
+        ))
+
+        let proxyDone = expectation(description: "proxy dial captured")
+        let lock = NSLock()
+        var proxyDialed = ""
+        let proxyEP = GeoIPRoutingEndpoint(
+            domain: "x.example.com",
+            port: 443,
+            fallbackAddr: "198.18.0.10:443",
+            flowID: 1,
+            resolveIPv4: { _ in SplitRules.parseIPv4HostOrder("198.51.100.99") },
+            openStream: { addr in
+                lock.lock(); proxyDialed = addr; lock.unlock()
+                proxyDone.fulfill()
+                throw StreamError.closed
+            },
+            openDirect: { _ in XCTFail("Should not dial direct for non-CN IP"); return DirectTCPEndpoint(addr: "127.0.0.1:1") },
+            openTailscale: nil,
+            logger: nil
+        )
+        wait(for: [proxyDone], timeout: 5.0)
+        proxyEP.close()
+        XCTAssertEqual(proxyDialed, "x.example.com:443")
+
+        let directDone = expectation(description: "direct dial captured")
+        var directDialed = ""
+        let directEP = GeoIPRoutingEndpoint(
+            domain: "cn.example.com",
+            port: 443,
+            fallbackAddr: "198.18.0.11:443",
+            flowID: 2,
+            resolveIPv4: { _ in SplitRules.parseIPv4HostOrder("223.5.5.5") },
+            openStream: { _ in XCTFail("Should not dial proxy for CN IP"); throw StreamError.closed },
+            openDirect: { addr in
+                lock.lock(); directDialed = addr; lock.unlock()
+                directDone.fulfill()
+                return DirectTCPEndpoint(addr: "127.0.0.1:1")
+            },
+            openTailscale: nil,
+            logger: nil
+        )
+        wait(for: [directDone], timeout: 5.0)
+        directEP.close()
+        XCTAssertEqual(directDialed, "223.5.5.5:443")
+    }
 }

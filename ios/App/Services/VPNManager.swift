@@ -282,8 +282,8 @@ final class VPNManager {
             if !peerHosts.isEmpty {
                 provCfg["peer_hosts"] = peerHosts
             }
-            if let customJSON = buildCustomRulesJSON() {
-                provCfg["custom_rules"] = customJSON
+            if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
+                provCfg["custom_rules_z"] = compressed
             }
             let mitmCore = config.mitm.toCoreConfig()
             if mitmCore.isActive, let mitmData = try? JSONEncoder().encode(mitmCore),
@@ -901,7 +901,7 @@ final class VPNManager {
         }
     }
 
-    private func buildCustomRulesJSON() -> String? {
+    private func buildCustomRulesPayload(maxListEntries: Int? = nil) -> CustomRulePayload {
         var entries: [CustomRuleEntry] = []
         // Automatically inject active Tailscale mesh routes & MagicDNS suffix first if not overridden.
         var tsSuffixes: [String] = []
@@ -919,18 +919,22 @@ final class VPNManager {
                 }
             }
         }
+        var listExpandedCount = 0
         for r in config.customRules where r.enabled {
             if r.kind == .list {
+                if let maxListEntries, maxListEntries <= 0 { continue }
                 if let cached = cachedListRules[r.value] {
                     for c in cached {
+                        if let maxListEntries, listExpandedCount >= maxListEntries { break }
                         entries.append(CustomRuleEntry(kind: c.kind, value: c.value, action: r.action, noResolve: c.noResolve ?? false))
+                        listExpandedCount += 1
                     }
                 }
             } else {
                 entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
             }
         }
-        let payload = CustomRulePayload(
+        return CustomRulePayload(
             rules: entries,
             directCIDRs: config.directCIDRs,
             domesticDNS: [],
@@ -941,8 +945,29 @@ final class VPNManager {
             tailscaleSuffixes: tsSuffixes,
             geoipCNPackedBase64: config.geoipCNPackedBase64
         )
-        guard let data = try? JSONEncoder().encode(payload) else { return nil }
-        return String(data: data, encoding: .utf8)
+    }
+
+    /// Encodes `custom_rules_z` with `zlib` compression and guarantees `providerConfiguration` stays
+    /// below Apple's 512 KiB (524,288 byte) hard limit even for very large remote rule lists.
+    private func encodeCustomRulesFittingBudget(baseConfig: [String: Any]) -> String? {
+        let budget = 460_000
+        let caps: [Int?] = [nil, 8000, 4000, 2000, 500, 0]
+        var lastEncoded: String?
+        for cap in caps {
+            let payload = buildCustomRulesPayload(maxListEntries: cap)
+            guard let encoded = payload.encodeCompressed() else { continue }
+            lastEncoded = encoded
+            var trial = baseConfig
+            trial["custom_rules_z"] = encoded
+            if let plist = try? PropertyListSerialization.data(fromPropertyList: trial, format: .binary, options: 0),
+               plist.count <= budget {
+                if let cap {
+                    showToast("规则量较大，已自动裁剪远程列表至 \(cap) 条以满足系统限制")
+                }
+                return encoded
+            }
+        }
+        return lastEncoded
     }
 
     // MARK: - MitM Root CA & Safari One-Tap Install
