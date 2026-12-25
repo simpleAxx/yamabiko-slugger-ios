@@ -10,8 +10,8 @@ final class CustomFeaturesTests: XCTestCase {
         let engine = CustomRuleEngine()
         engine.apply(payload: CustomRulePayload(
             rules: [
-                CustomRuleEntry(kind: "suffix", value: "example.com", action: "proxy"),
                 CustomRuleEntry(kind: "domain", value: "direct.example.com", action: "direct"),
+                CustomRuleEntry(kind: "suffix", value: "example.com", action: "proxy"),
                 CustomRuleEntry(kind: "keyword", value: "adservice", action: "block"),
                 CustomRuleEntry(kind: "cidr", value: "203.0.113.0/24", action: "direct"),
             ],
