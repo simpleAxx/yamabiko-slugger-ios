@@ -68,11 +68,26 @@ jobs:
 
       - name: Install XcodeGen
         run: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            TMP_XG="$(mktemp -d)"
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$TMP_XG/xcodegen.zip"
+            unzip -q "$TMP_XG/xcodegen.zip" -d "$TMP_XG"
+            sudo mkdir -p /usr/local/bin /usr/local/share/xcodegen
+            sudo cp "$TMP_XG/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+            sudo cp -R "$TMP_XG/xcodegen/share/xcodegen/." /usr/local/share/xcodegen/
+            sudo chmod +x /usr/local/bin/xcodegen
+            rm -rf "$TMP_XG"
           fi
           if ! command -v ldid >/dev/null 2>&1; then
-            brew install ldid
+            ARCH="$(uname -m)"
+            if [ "$ARCH" = "arm64" ]; then
+              LDID_ASSET="ldid_macosx_arm64"
+            else
+              LDID_ASSET="ldid_macosx_x86_64"
+            fi
+            sudo curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${LDID_ASSET}" -o /usr/local/bin/ldid
+            sudo chmod +x /usr/local/bin/ldid
           fi
           xcodegen --version
           command -v ldid
