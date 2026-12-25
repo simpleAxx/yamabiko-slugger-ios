@@ -106,6 +106,8 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
     var supportsRawIPFastPath: Bool { true }
 
     private let lock = NSLock()
+    private let txLock = NSLock()
+    private var txPackBuf = [UInt8](repeating: 0, count: 65536)
     private var active = false
     private var logCallback: (@Sendable (String) -> Void)?
     private var deliverCallback: (@Sendable ([Data]) -> Void)?
@@ -122,8 +124,8 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
         stop()
 
         let leftMB = Int(os_proc_available_memory() >> 20)
-        let memLimitMB = leftMB == 0 ? 22 : max(14, min(28, leftMB - 6))
-        logger("go312: mem_avail=\(leftMB)MiB -> GOMEMLIMIT=\(memLimitMB)MiB (GOGC=50)")
+        let memLimitMB = leftMB == 0 ? 30 : max(16, leftMB - 5)
+        logger("go312: mem_avail=\(leftMB)MiB -> GOMEMLIMIT=\(memLimitMB)MiB (GOGC=100)")
 
         struct Payload: Encodable {
             let name: String
@@ -224,18 +226,22 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
         }
         guard totalSize > 0 else { return }
 
-        var packed = [UInt8](repeating: 0, count: totalSize)
+        txLock.lock()
+        defer txLock.unlock()
+        if txPackBuf.count < totalSize {
+            txPackBuf = [UInt8](repeating: 0, count: max(totalSize, txPackBuf.count * 2))
+        }
         var off = 0
         for p in packets {
             let len = p.count
             guard len > 0, len <= 4096 else { continue }
-            packed[off] = UInt8((len >> 8) & 0xFF)
-            packed[off + 1] = UInt8(len & 0xFF)
+            txPackBuf[off] = UInt8((len >> 8) & 0xFF)
+            txPackBuf[off + 1] = UInt8(len & 0xFF)
             off += 2
-            p.copyBytes(to: &packed[off], count: len)
+            p.copyBytes(to: &txPackBuf[off], count: len)
             off += len
         }
-        _ = packed.withUnsafeBytes { raw in
+        _ = txPackBuf.withUnsafeBytes { raw in
             yamabiko_tunnel_write_batch(UnsafeMutableRawPointer(mutating: raw.baseAddress), Int32(off))
         }
     }
@@ -253,7 +259,7 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
     }
 
     private func readBatchLoop() {
-        let bufCap = 65536
+        let bufCap = 131072
         var rawBuf = [UInt8](repeating: 0, count: bufCap)
         while true {
             lock.lock()
@@ -263,25 +269,25 @@ final class GoYamabikoBackend: ProxyTunnelBackend, @unchecked Sendable {
             if !keepGoing { return }
 
             let totalBytes: Int32 = rawBuf.withUnsafeMutableBytes { raw in
-                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(bufCap), 32, 200)
+                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(bufCap), 64, 200)
             }
             if totalBytes < 0 { return }
             if totalBytes == 0 { continue }
 
             guard let deliver else { continue }
-            var batch: [Data] = []
-            batch.reserveCapacity(16)
-            var off = 0
             let limit = Int(totalBytes)
-            while off + 2 <= limit {
-                let len = (Int(rawBuf[off]) << 8) | Int(rawBuf[off + 1])
-                off += 2
-                guard len > 0, off + len <= limit else { break }
-                let pkt = rawBuf.withUnsafeBytes { raw in
-                    Data(bytes: raw.baseAddress!.advanced(by: off), count: len)
+            var batch: [Data] = []
+            batch.reserveCapacity(32)
+            rawBuf.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var off = 0
+                while off + 2 <= limit {
+                    let len = (Int(base[off]) << 8) | Int(base[off + 1])
+                    off += 2
+                    guard len > 0, off + len <= limit else { break }
+                    batch.append(Data(bytes: base.advanced(by: off), count: len))
+                    off += len
                 }
-                batch.append(pkt)
-                off += len
             }
             if !batch.isEmpty {
                 autoreleasepool {

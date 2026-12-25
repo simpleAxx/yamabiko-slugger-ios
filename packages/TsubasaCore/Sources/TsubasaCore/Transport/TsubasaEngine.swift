@@ -1145,7 +1145,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 active: (goTel?.active.isEmpty == false) ? goTel!.active : proxySnap.2,
                 transport: isFast ? "udp+312f" : "udp+312",
                 uptimeSeconds: proxySnap.3,
-                engineVersion: isFast ? "3.6.0-go312-fast" : "3.5.0-go312",
+                engineVersion: isFast ? "3.6.1-go312-fast" : "3.5.0-go312",
                 memoryHeadroomMB: headroom,
                 stats: mergedStats,
                 paths: goTel?.paths ?? [],

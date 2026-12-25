@@ -9,7 +9,7 @@ import TsubasaCore
 /// Zero Go runtime, zero CGO bridging overhead, ~6-10 MiB steady-state RSS
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private static let maxWriteBatch = 32
+    private static let maxWriteBatch = 64
     private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
     /// Derived dynamically from the extension's signed bundle ID (`<main>.tunnel`) so any

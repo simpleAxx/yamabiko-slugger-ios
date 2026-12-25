@@ -33,8 +33,8 @@ const (
 
 func init() {
 	// Default shared Go heap cap; yamabiko_start refines dynamically via os_proc_available_memory().
-	debug.SetMemoryLimit(24 << 20)
-	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(30 << 20)
+	debug.SetGCPercent(100)
 	enforceDarwinInterfaceBinding()
 }
 

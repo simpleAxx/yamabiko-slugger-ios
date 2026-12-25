@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	ybMaxOutQueue       = 512
+	ybMaxOutQueue       = 1024
 	ybMaxPktPoolBytes   = 2048
 	ybConnReadBufCap    = 64 * 1024
 	ybConnCompactThresh = 32 * 1024
@@ -511,7 +511,7 @@ func buildYamabikoTunnelTOML(cfg ybStartPayload) string {
 	b.WriteString(fmt.Sprintf("tun-mtu = %d\n", tunMTU))
 	b.WriteString("transport = \"udp\"\n")
 	b.WriteString(fmt.Sprintf("paths = %d\n", paths))
-	b.WriteString("conn-window = \"1536K\"\n")
+	b.WriteString("conn-window = \"8M\"\n")
 	b.WriteString(fmt.Sprintf("dns = [\"%s\"]\n", remoteDNS))
 	if cfg.MaxWire >= 1200 && cfg.MaxWire <= 1452 {
 		b.WriteString(fmt.Sprintf("mtu = %d\n", cfg.MaxWire))
@@ -572,9 +572,9 @@ func yamabiko_start(cfgJSON *C.char) *C.char {
 
 	memLimit := cfg.MemLimitMB
 	if memLimit <= 0 {
-		memLimit = 22
+		memLimit = 30
 	}
-	debug.SetGCPercent(50)
+	debug.SetGCPercent(100)
 	mobile.SetMemoryLimit(memLimit)
 
 	keysJSON, err := json.Marshal(map[string]string{
