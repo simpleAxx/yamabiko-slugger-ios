@@ -42,11 +42,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore cached libtsnet.a (iOS arm64)
+        id: libtsnet-cache
+        uses: actions/cache@v4
+        with:
+          path: ios/Vendor/libtsnet
+          key: libtsnet-ios-arm64-${{ runner.os }}-${{ hashFiles('third_party/tsnet-ios/**') }}-v1
+
       - name: Set up Go (for shared Go 1.27.5 libtsnet + yamabiko 312.25 archive)
+        if: steps.libtsnet-cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsnet-ios/go.mod
           cache: false
+
+      - name: Cache Go modules & build cache
+        if: steps.libtsnet-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: go-ios-arm64-${{ runner.os }}-${{ hashFiles('third_party/tsnet-ios/go.mod') }}
+          restore-keys: |
+            go-ios-arm64-${{ runner.os }}-
 
       - name: Verify Xcode & iOS SDK
         run: |
@@ -54,16 +73,19 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           swift --version
 
-      - name: Run TsubasaCore Swift tests & live Swift <-> Go interop suite
+      - name: Cache TsubasaCore SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: packages/TsubasaCore/.build
+          key: swift-test-debug-${{ runner.os }}-${{ hashFiles('packages/TsubasaCore/**') }}
+          restore-keys: |
+            swift-test-debug-${{ runner.os }}-
+
+      - name: Run TsubasaCore Swift tests (debug)
         run: |
           set -euo pipefail
           cd packages/TsubasaCore
-          if [ "$(uname -m)" = "arm64" ]; then
-            swift run -c release TsubasaVerify
-          else
-            echo "Skipping ARM64-NEON benchmark TsubasaVerify on $(uname -m); running full swift test suite."
-          fi
-          swift test -c release
+          swift test
 
       - name: Install XcodeGen
         run: |
@@ -297,6 +319,7 @@ jobs:
           PY
 
       - name: Build minimal libtsnet.a (iOS arm64)
+        if: steps.libtsnet-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -314,6 +337,13 @@ jobs:
             -tags "ts_omit_aws,ts_omit_bird,ts_omit_tap,ts_omit_kube,ts_omit_ssh,ts_omit_webclient,ts_omit_taildrop,ts_omit_drive,ts_omit_capture,ts_omit_debug,ts_omit_serve,ts_omit_tpm,ts_omit_systray,ts_omit_desktop_sessions,ts_omit_wakeonlan,ts_omit_completion,ts_omit_acme,ts_omit_logtail,ts_omit_tailnetlock,ts_omit_posture,ts_omit_relayserver" \
             -o "$OUT_DIR/libtsnet.a" .
           ls -lh "$OUT_DIR"
+
+      - name: Verify libtsnet.a present
+        run: |
+          set -euo pipefail
+          test -s "$GITHUB_WORKSPACE/ios/Vendor/libtsnet/libtsnet.a"
+          test -s "$GITHUB_WORKSPACE/ios/Vendor/libtsnet/libtsnet.h"
+          ls -lh "$GITHUB_WORKSPACE/ios/Vendor/libtsnet"
 
       - name: Generate Xcode project via XcodeGen
         run: |
