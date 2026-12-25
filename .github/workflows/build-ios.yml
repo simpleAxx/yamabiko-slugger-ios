@@ -59,7 +59,11 @@ jobs:
         run: |
           set -euo pipefail
           cd packages/TsubasaCore
-          swift run -c release TsubasaVerify
+          if [ "$(uname -m)" = "arm64" ]; then
+            swift run -c release TsubasaVerify
+          else
+            echo "Skipping ARM64-NEON benchmark TsubasaVerify on $(uname -m); running full swift test suite."
+          fi
           swift test -c release
 
       - name: Install XcodeGen
