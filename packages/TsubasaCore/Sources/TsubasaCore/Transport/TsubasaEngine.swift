@@ -181,6 +181,8 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private struct TailscaleBox: Sendable {
         var backend: (any TailscaleBackend)?
+        var routes: [IPv4CIDR] = []
+        var suffixes: [String] = []
     }
 
     private struct DNSResolverBox: Sendable {
@@ -216,8 +218,28 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    public func setTailscaleBackend(_ backend: (any TailscaleBackend)?) {
-        tailscaleLock.withLock { $0.backend = backend }
+    public func setTailscaleBackend(
+        _ backend: (any TailscaleBackend)?,
+        routes: [String] = ["100.64.0.0/10"],
+        suffixes: [String] = []
+    ) {
+        if let backend {
+            let parsedRoutes = TailscaleRouting.parseCIDRs(routes, alwaysIncludeCGNAT: true)
+            let normSuffixes = suffixes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+                .filter { !$0.isEmpty }
+            tailscaleLock.withLock {
+                $0.backend = backend
+                $0.routes = parsedRoutes
+                $0.suffixes = normSuffixes
+            }
+        } else {
+            tailscaleLock.withLock {
+                $0.backend = nil
+                $0.routes = []
+                $0.suffixes = []
+            }
+        }
     }
 
     public func setDomesticDNSResolver(_ resolver: (@Sendable (String) -> UInt32?)?) {
@@ -690,7 +712,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             forward = packets
         }
 
-        // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams so they never leak into the remote tunnel.
+        // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams and private Tailscale mesh non-TCP datagrams
+        // so they never leak into the remote tunnel.
+        let tsDropRoutes = tailscaleLock.withLock { $0.backend != nil ? $0.routes : [] }
         forward = forward.filter { pkt in
             guard pkt.count >= 20 else { return true }
             let b0 = pkt[pkt.startIndex]
@@ -699,7 +723,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                 | (UInt32(pkt[pkt.startIndex + 17]) << 16)
                 | (UInt32(pkt[pkt.startIndex + 18]) << 8)
                 | UInt32(pkt[pkt.startIndex + 19])
-            return !FakeIPPool.isFakeIP(dstIP)
+            if FakeIPPool.isFakeIP(dstIP) { return false }
+            if !tsDropRoutes.isEmpty && TailscaleRouting.matchesIP(dstIP, routes: tsDropRoutes) { return false }
+            return true
         }
         if forward.isEmpty { return }
 
@@ -1063,9 +1089,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
-                    let tsBackend = tailscaleLock.withLock { $0.backend }
+                    let tsBox = tailscaleLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
-                    let tsDialer: TailscaleTCPDialer? = tsBackend.map { be in
+                    let tsDialer: TailscaleTCPDialer? = tsBox.backend.map { be in
                         { (addr: String) throws -> any TCPStreamEndpoint in
                             try be.dialTCP(addr: addr)
                         }
@@ -1081,6 +1107,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                         },
                         openDirect: directCfg.dialer,
                         openTailscale: tsDialer,
+                        tailscaleCIDRs: tsBox.routes,
+                        tailscaleSuffixes: tsBox.suffixes,
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         logger: { [weak self] msg in
@@ -1268,9 +1296,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
-                    let tsBackend = tailscaleLock.withLock { $0.backend }
+                    let tsBox = tailscaleLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
-                    let tsDialer: TailscaleTCPDialer? = tsBackend.map { be in
+                    let tsDialer: TailscaleTCPDialer? = tsBox.backend.map { be in
                         { (addr: String) throws -> any TCPStreamEndpoint in
                             try be.dialTCP(addr: addr)
                         }
@@ -1286,6 +1314,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                         },
                         openDirect: directCfg.dialer,
                         openTailscale: tsDialer,
+                        tailscaleCIDRs: tsBox.routes,
+                        tailscaleSuffixes: tsBox.suffixes,
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         logger: { [weak self] msg in

@@ -14,6 +14,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let openStream: @Sendable (String) throws -> TsubasaStream
     private let openDirect: DirectTCPDialer?
     private let openTailscale: TailscaleTCPDialer?
+    private let tailscaleCIDRs: [IPv4CIDR]
     private let logger: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
@@ -34,6 +35,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         openStream: @escaping @Sendable (String) throws -> TsubasaStream,
         openDirect: DirectTCPDialer?,
         openTailscale: TailscaleTCPDialer?,
+        tailscaleCIDRs: [IPv4CIDR] = [],
         logger: (@Sendable (String) -> Void)?
     ) {
         self.domain = domain
@@ -44,6 +46,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.openStream = openStream
         self.openDirect = openDirect
         self.openTailscale = openTailscale
+        self.tailscaleCIDRs = tailscaleCIDRs
         self.logger = logger
         startResolution()
     }
@@ -52,6 +55,34 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             let realIP = self.resolveIPv4?(self.domain)
+            if let openTailscale = self.openTailscale,
+               let realIP,
+               TailscaleRouting.matchesIP(realIP, routes: self.tailscaleCIDRs) {
+                let tsAddr = "\(SplitRules.formatIPv4(realIP)):\(self.port)"
+                guard let ts = try? openTailscale(tsAddr) else {
+                    self.logger?("tailscale auto dial failed \(tsAddr)")
+                    self.fail()
+                    return
+                }
+                FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "tailscale", ruleTag: "tailscale-auto")
+                self.logger?("tailscale auto tcp \(tsAddr) (\(self.domain))")
+                self.lock.lock()
+                if self.closed {
+                    self.lock.unlock()
+                    ts.close()
+                    return
+                }
+                self.resolved = ts
+                let buf = self.pendingOut
+                self.pendingOut.removeAll(keepingCapacity: false)
+                let doCloseWrite = self.pendingCloseWrite
+                let obs = self.observer
+                self.lock.unlock()
+                ts.setEventObserver(obs)
+                if !buf.isEmpty { _ = ts.writeNonBlocking(buf) }
+                if doCloseWrite { ts.closeWrite() }
+                return
+            }
             let targetAddr: String
             if let realIP {
                 targetAddr = "\(SplitRules.formatIPv4(realIP)):\(self.port)"

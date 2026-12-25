@@ -633,4 +633,23 @@ final class CustomFeaturesTests: XCTestCase {
         // Final MATCH fallback
         XCTAssertEqual(engine.evaluate(domain: "completely-unlisted.example.org").verdict, "proxy")
     }
+
+    func testTailscaleAutoRoutingHelpers() {
+        let defaultRoutes = TailscaleRouting.parseCIDRs([])
+        XCTAssertEqual(defaultRoutes.map(\.cidrString), ["100.64.0.0/10"])
+
+        let customRoutes = TailscaleRouting.parseCIDRs(["192.168.50.0/24", "100.64.0.0/10"])
+        XCTAssertEqual(customRoutes.count, 2)
+
+        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("100.64.1.2")!, routes: defaultRoutes))
+        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("100.100.20.30")!, routes: defaultRoutes))
+        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("192.168.50.10")!, routes: customRoutes))
+        XCTAssertFalse(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("1.1.1.1")!, routes: customRoutes))
+        XCTAssertFalse(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("192.168.1.1")!, routes: customRoutes))
+
+        XCTAssertTrue(TailscaleRouting.matchesHost("box.demo.ts.net", suffixes: ["demo.ts.net"]))
+        XCTAssertTrue(TailscaleRouting.matchesHost("peer.ts.net", suffixes: []))
+        XCTAssertTrue(TailscaleRouting.matchesHost("nas.internal.mesh", suffixes: ["+.internal.mesh"]))
+        XCTAssertFalse(TailscaleRouting.matchesHost("example.com", suffixes: ["demo.ts.net"]))
+    }
 }

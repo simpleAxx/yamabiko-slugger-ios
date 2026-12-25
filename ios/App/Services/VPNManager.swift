@@ -905,9 +905,10 @@ final class VPNManager {
                 tsSuffixes.append(dom)
                 entries.append(CustomRuleEntry(kind: "suffix", value: dom, action: "tailscale"))
             }
+            entries.append(CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true))
             for r in ts.routes {
                 let cr = r.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cr.isEmpty {
+                if !cr.isEmpty && cr != "100.64.0.0/10" {
                     entries.append(CustomRuleEntry(kind: "cidr", value: cr, action: "tailscale", noResolve: true))
                 }
             }

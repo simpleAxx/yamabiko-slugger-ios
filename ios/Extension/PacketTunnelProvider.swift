@@ -84,7 +84,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // Load optional Tailscale mesh node config pushed from panel or imported manually.
-        var activeTailscaleRoutes: [String] = []
+        var tsStarted = false
+        var activeTailscaleCIDRs: [IPv4CIDR] = []
+        var activeTailscaleSuffixes: [String] = []
         if let tsJSON = proto.providerConfiguration?["tailscale_config"] as? String,
            let tsData = tsJSON.data(using: .utf8),
            let tsCfg = try? decoder.decode(TailscaleConfig.self, from: tsData),
@@ -92,12 +94,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             let tsDir = caches.appendingPathComponent("tsnet", isDirectory: true).path
-            activeTailscaleRoutes = tsCfg.routes
             do {
                 try tsBackend.start(config: tsCfg, stateDir: tsDir) { [weak self] msg in
                     self?.engine.logExternal(msg)
                 }
-                engine.setTailscaleBackend(tsBackend)
+                tsStarted = true
+                activeTailscaleCIDRs = TailscaleRouting.parseCIDRs(tsCfg.routes, alwaysIncludeCGNAT: true)
+                let dom = tsCfg.tailnetDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !dom.isEmpty {
+                    activeTailscaleSuffixes.append(dom)
+                }
+                engine.setTailscaleBackend(tsBackend, routes: tsCfg.routes, suffixes: activeTailscaleSuffixes)
+                engine.logExternal("tailscale: auto-routes=\(activeTailscaleCIDRs.map(\.cidrString).joined(separator: ","))")
             } catch {
                 tsBackend.stop()
                 engine.setTailscaleBackend(nil)
@@ -107,7 +115,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             tsBackend.stop()
             engine.setTailscaleBackend(nil)
         }
-        let tsActive = !activeTailscaleRoutes.isEmpty
+        let tsActive = tsStarted
 
         // Load selective HTTPS MitM & HTTP URL rewrite config.
         if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
@@ -197,6 +205,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 peerHosts: peerHosts,
                 includeFakeIPRoute: useFakeIP,
                 tailscaleActive: tsActive,
+                tailscaleRoutes: activeTailscaleCIDRs,
                 includeBypassCIDRs: config.isRuleMode,
                 remoteOverride: nil
             ) { [weak self] error in
@@ -224,6 +233,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         peerHosts: [String],
         includeFakeIPRoute: Bool,
         tailscaleActive: Bool,
+        tailscaleRoutes: [IPv4CIDR] = [],
         includeBypassCIDRs: Bool,
         remoteOverride: String?,
         completion: @escaping (Error?) -> Void
@@ -234,6 +244,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             peerHosts: peerHosts,
             includeFakeIPRoute: includeFakeIPRoute,
             tailscaleActive: tailscaleActive,
+            tailscaleRoutes: tailscaleRoutes,
             includeBypassCIDRs: includeBypassCIDRs,
             remoteOverride: remoteOverride
         )
@@ -250,6 +261,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     peerHosts: peerHosts,
                     includeFakeIPRoute: includeFakeIPRoute,
                     tailscaleActive: tailscaleActive,
+                    tailscaleRoutes: tailscaleRoutes,
                     includeBypassCIDRs: false,
                     remoteOverride: remoteOverride,
                     completion: completion
@@ -264,6 +276,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     peerHosts: peerHosts,
                     includeFakeIPRoute: includeFakeIPRoute,
                     tailscaleActive: tailscaleActive,
+                    tailscaleRoutes: tailscaleRoutes,
                     includeBypassCIDRs: includeBypassCIDRs,
                     remoteOverride: "10.9.0.1",
                     completion: completion
@@ -481,6 +494,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         peerHosts: [String] = [],
         includeFakeIPRoute: Bool = false,
         tailscaleActive: Bool = false,
+        tailscaleRoutes: [IPv4CIDR] = [],
         includeBypassCIDRs: Bool = true,
         remoteOverride: String? = nil
     ) -> NEPacketTunnelNetworkSettings {
@@ -495,6 +509,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteOverride ?? serverHost)
         settings.mtu = NSNumber(value: mtu)
 
+        let effectiveTSRoutes: [IPv4CIDR] = tailscaleActive
+            ? (tailscaleRoutes.isEmpty ? [TailscaleRouting.cgnatCIDR] : tailscaleRoutes)
+            : []
+
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
         var includedV4: [NEIPv4Route] = [
             NEIPv4Route.default(),
@@ -503,15 +521,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         if includeFakeIPRoute {
             includedV4.append(NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.255.0.0"))
         }
-        if tailscaleActive {
-            includedV4.append(NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"))
+        for tsCIDR in effectiveTSRoutes {
+            includedV4.append(NEIPv4Route(destinationAddress: tsCIDR.addressString, subnetMask: tsCIDR.maskString))
         }
         ipv4.includedRoutes = includedV4
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
-        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) cleanly out of any containing private block
-        // (e.g. 10.0.0.0/8) so iOS `NEIPv4Settings` NEVER has overlapping included & excluded routes
-        // on `10.x.x.x` campus/enterprise Wi-Fi networks (which could hijack virtual DNS `10.9.0.254`).
+        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) and any active Tailscale subnet routes cleanly
+        // out of containing private blocks so iOS `NEIPv4Settings` NEVER has overlapping included & excluded routes.
         let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
         let privateLANs: [(UInt32, Int)] = [
             (0x7F00_0000, 8),  // 127.0.0.0/8
@@ -520,9 +537,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             (0xAC10_0000, 12), // 172.16.0.0/12
             (0xC0A8_0000, 16), // 192.168.0.0/16
         ]
+        var exclusionsToSubtract: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
+        for tsCIDR in effectiveTSRoutes {
+            exclusionsToSubtract.append((tsCIDR.network, Int(tsCIDR.prefixLen)))
+        }
         var excluded: [NEIPv4Route] = []
         for (lanNet, lanPrefix) in privateLANs {
-            for (subNet, subPrefix) in subtractCIDR(baseNet: lanNet, basePrefix: lanPrefix, excludeNet: tunNetU32, excludePrefix: prefixLen) {
+            var remaining: [(UInt32, Int)] = [(lanNet, lanPrefix)]
+            for (exNet, exPrefix) in exclusionsToSubtract {
+                var next: [(UInt32, Int)] = []
+                for (rNet, rPrefix) in remaining {
+                    next.append(contentsOf: subtractCIDR(baseNet: rNet, basePrefix: rPrefix, excludeNet: exNet, excludePrefix: exPrefix))
+                }
+                remaining = next
+                if remaining.isEmpty { break }
+            }
+            for (subNet, subPrefix) in remaining {
                 excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
             }
         }
@@ -543,16 +573,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
                 excluded.reserveCapacity(excluded.count + bypass.count)
                 for cidr in bypass {
+                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
                     excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
                 }
                 // Also exclude user-defined direct CIDRs & custom CIDR rules marked direct
-                // (never exclude Tailscale's 100.64.0.0/10 when embedded Tailscale is active).
+                // (never exclude any active Tailscale mesh CIDR or overlapping range).
                 for cidr in CustomRuleEngine.shared.directCIDRs {
-                    if tailscaleActive && cidr.cidrString == "100.64.0.0/10" { continue }
+                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
                     excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
                 }
                 for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
-                    if tailscaleActive && item.cidr.cidrString == "100.64.0.0/10" { continue }
+                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, item.cidr) }) { continue }
                     excluded.append(NEIPv4Route(destinationAddress: item.cidr.addressString, subnetMask: item.cidr.maskString))
                 }
             } else {
@@ -635,6 +666,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
     }
 
+    private func cidrsOverlap(_ a: IPv4CIDR, _ b: IPv4CIDR) -> Bool {
+        a.network <= b.end && b.network <= a.end
+    }
+
     private func subtractCIDR(
         baseNet: UInt32,
         basePrefix: Int,
@@ -643,8 +678,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) -> [(net: UInt32, prefix: Int)] {
         let baseMask: UInt32 = basePrefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - basePrefix))
         let normBase = baseNet & baseMask
-        guard excludePrefix > basePrefix, excludePrefix <= 32,
-              (excludeNet & baseMask) == normBase else {
+        if excludePrefix <= basePrefix {
+            let exMask: UInt32 = excludePrefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - excludePrefix))
+            if (normBase & exMask) == (excludeNet & exMask) {
+                return []
+            }
+            return [(normBase, basePrefix)]
+        }
+        guard excludePrefix <= 32, (excludeNet & baseMask) == normBase else {
             return [(normBase, basePrefix)]
         }
         var out: [(UInt32, Int)] = []

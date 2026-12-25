@@ -166,6 +166,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let openStream: @Sendable (String) throws -> TsubasaStream
     private let openDirect: DirectTCPDialer?
     private let openTailscale: TailscaleTCPDialer?
+    private let tailscaleCIDRs: [IPv4CIDR]
+    private let tailscaleSuffixes: [String]
     private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
     private let enforceCustomRules: Bool
     private let logger: (@Sendable (String) -> Void)?
@@ -203,6 +205,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         openStream: @escaping @Sendable (String) throws -> TsubasaStream,
         openDirect: DirectTCPDialer? = nil,
         openTailscale: TailscaleTCPDialer? = nil,
+        tailscaleCIDRs: [IPv4CIDR] = [],
+        tailscaleSuffixes: [String] = [],
         resolveDomesticIPv4: (@Sendable (String) -> UInt32?)? = nil,
         enforceCustomRules: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil,
@@ -217,6 +221,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.openStream = openStream
         self.openDirect = openDirect
         self.openTailscale = openTailscale
+        self.tailscaleCIDRs = tailscaleCIDRs
+        self.tailscaleSuffixes = tailscaleSuffixes
         self.resolveDomesticIPv4 = resolveDomesticIPv4
         self.enforceCustomRules = enforceCustomRules
         self.logger = logger
@@ -356,6 +362,17 @@ public final class LocalTCPBridge: @unchecked Sendable {
         rescheduleTimer()
     }
 
+    private func matchesAutoTailscale(targetIP: UInt32, isFake: Bool, host: String) -> Bool {
+        guard openTailscale != nil else { return false }
+        if !isFake && TailscaleRouting.matchesIP(targetIP, routes: tailscaleCIDRs) {
+            return true
+        }
+        if !host.isEmpty && TailscaleRouting.matchesHost(host, suffixes: tailscaleSuffixes) {
+            return true
+        }
+        return false
+    }
+
     private func handleSYN(key: FlowKey, seg: ParsedTCP, now: ContinuousClock.Instant, out: inout [Data]) {
         if let existing = conns[key] {
             if existing.state == .synReceived && existing.rcvNxt == seg.seq &+ 1 {
@@ -403,9 +420,29 @@ public final class LocalTCPBridge: @unchecked Sendable {
             return
         }
 
+        let autoTS = matchesAutoTailscale(targetIP: targetIP, isFake: isFake, host: resolvedHost)
         let flowID: UInt64
         let stream: any TCPStreamEndpoint
-        if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM
+        if (autoTS || customHit?.action == "tailscale"), !wantsMitM, let openTailscale {
+            let tsDialAddr = (!isFake && TailscaleRouting.matchesIP(targetIP, routes: tailscaleCIDRs)) ? targetAddr : effectiveAddr
+            let tsTag = customHit?.by ?? "tailscale-auto"
+            do {
+                let tsStream = try openTailscale(tsDialAddr)
+                flowID = FlowTracker.shared.open(addr: tsDialAddr, host: resolvedHost, action: "tailscale")
+                FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "tailscale", ruleTag: tsTag)
+                logger?("tailscale tcp \(tsDialAddr) (\(tsTag))")
+                stream = tsStream
+            } catch {
+                logger?("tailscale failed \(tsDialAddr): \(error.localizedDescription)")
+                activeKeysLock.withLock { _ = $0.remove(key) }
+                out.append(buildRawRST(
+                    srcIP: key.dstIP, srcPort: key.dstPort,
+                    dstIP: key.srcIP, dstPort: key.srcPort,
+                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
+                ))
+                return
+            }
+        } else if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM
             && CustomRuleEngine.shared.needsIPResolution(forDomain: resolvedHost) {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "resolving")
             stream = GeoIPRoutingEndpoint(
@@ -417,25 +454,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 openStream: openStream,
                 openDirect: openDirect,
                 openTailscale: openTailscale,
+                tailscaleCIDRs: tailscaleCIDRs,
                 logger: logger
             )
-        } else if customHit?.action == "tailscale", !wantsMitM, let openTailscale {
-            do {
-                let tsStream = try openTailscale(effectiveAddr)
-                flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "tailscale")
-                FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "tailscale", ruleTag: customHit?.by)
-                logger?("rule tailscale tcp \(effectiveAddr) (\(customHit?.by ?? ""))")
-                stream = tsStream
-            } catch {
-                logger?("rule tailscale failed \(effectiveAddr): \(error.localizedDescription)")
-                activeKeysLock.withLock { _ = $0.remove(key) }
-                out.append(buildRawRST(
-                    srcIP: key.dstIP, srcPort: key.dstPort,
-                    dstIP: key.srcIP, dstPort: key.srcPort,
-                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
-                ))
-                return
-            }
         } else if customHit?.action == "direct", !wantsMitM, let openDirect {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
             FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by)
