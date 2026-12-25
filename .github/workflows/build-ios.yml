@@ -42,12 +42,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go (for live Swift <-> Go interop test)
+      - name: Set up Go (for shared Go 1.27.5 libtsnet + yamabiko 312.25 archive)
         uses: actions/setup-go@v5
         with:
-          go-version-file: third_party/tsubasa/go.mod
-          cache: ${{ runner.environment != 'self-hosted' }}
-          cache-dependency-path: third_party/tsubasa/go.sum
+          go-version-file: third_party/tsnet-ios/go.mod
+          cache: false
 
       - name: Verify Xcode & iOS SDK
         run: |

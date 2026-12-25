@@ -26,8 +26,8 @@ import (
 )
 
 func init() {
-	// Keep Go heap strictly bounded inside iOS PacketTunnel's 50 MiB Jetsam ceiling.
-	debug.SetMemoryLimit(18 << 20)
+	// Keep shared Go heap strictly bounded inside iOS PacketTunnel's 50 MiB Jetsam ceiling.
+	debug.SetMemoryLimit(24 << 20)
 	debug.SetGCPercent(20)
 	enforceDarwinInterfaceBinding()
 }

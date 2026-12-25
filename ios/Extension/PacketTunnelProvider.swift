@@ -23,6 +23,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }()
 
     private let engine = TsubasaEngine()
+    private let goYamabikoBackend = GoYamabikoBackend()
     private let tsBackend = TsnetBackend()
     private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
@@ -192,6 +193,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             do {
+                self.engine.setProxyBackend(self.goYamabikoBackend)
                 try self.engine.start(config: config) { [weak self] packets in
                     guard let self else { return }
                     let interceptor = self.dnsInterceptorLock.withLock { $0 }
@@ -311,6 +313,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         oldInt?.stop()
         tsBackend.stop()
         engine.setTailscaleBackend(nil)
+        engine.setProxyBackend(nil)
+        goYamabikoBackend.stop()
         engine.setDomesticDNSResolver(nil)
         pathObservation?.invalidate()
         pathObservation = nil

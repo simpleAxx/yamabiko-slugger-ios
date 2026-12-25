@@ -11,7 +11,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let fallbackAddr: String
     private let flowID: UInt64
     private let resolveIPv4: (@Sendable (String) -> UInt32?)?
-    private let openStream: @Sendable (String) throws -> TsubasaStream
+    private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
     private let openTailscale: TailscaleTCPDialer?
     private let tailscaleCIDRs: [IPv4CIDR]
@@ -32,7 +32,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         fallbackAddr: String,
         flowID: UInt64,
         resolveIPv4: (@Sendable (String) -> UInt32?)?,
-        openStream: @escaping @Sendable (String) throws -> TsubasaStream,
+        openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer?,
         openTailscale: TailscaleTCPDialer?,
         tailscaleCIDRs: [IPv4CIDR] = [],

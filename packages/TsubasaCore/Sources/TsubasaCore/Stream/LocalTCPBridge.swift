@@ -163,7 +163,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let ourMSS: Int
     private let virtualDNSIPLock: OSAllocatedUnfairLock<UInt32>
     private let remoteDNSIP: UInt32
-    private let openStream: @Sendable (String) throws -> TsubasaStream
+    private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
     private let openTailscale: TailscaleTCPDialer?
     private let tailscaleCIDRs: [IPv4CIDR]
@@ -202,7 +202,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         virtualDNSIP: UInt32 = 0,
         remoteDNSIP: UInt32 = 0x0101_0101,
         mitmEngine: MitMEngine? = nil,
-        openStream: @escaping @Sendable (String) throws -> TsubasaStream,
+        openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
         openTailscale: TailscaleTCPDialer? = nil,
         tailscaleCIDRs: [IPv4CIDR] = [],
@@ -463,7 +463,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
             logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? ""))")
             stream = openDirect(effectiveAddr)
         } else {
-            let rawStream: TsubasaStream
+            let rawStream: any TCPStreamEndpoint
             do {
                 rawStream = try openStream(effectiveAddr)
             } catch {

@@ -39,10 +39,10 @@ public final class MitMEngine: @unchecked Sendable {
     }
 
     public func wrap(
-        stream: TsubasaStream,
+        stream: any TCPStreamEndpoint,
         dstAddr: String,
         flowID: UInt64,
-        openUpstream: @escaping @Sendable (String) throws -> TsubasaStream,
+        openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
         openTailscale: TailscaleTCPDialer? = nil,
         enforceCustomRules: Bool = false,
@@ -88,7 +88,7 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let upstream: any TCPStreamEndpoint
     private let dstAddr: String
     private let flowID: UInt64
-    private let openUpstream: @Sendable (String) throws -> TsubasaStream
+    private let openUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
     private let openTailscale: TailscaleTCPDialer?
     private let enforceCustomRules: Bool
@@ -125,7 +125,7 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         upstream: any TCPStreamEndpoint,
         dstAddr: String,
         flowID: UInt64,
-        openUpstream: @escaping @Sendable (String) throws -> TsubasaStream,
+        openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
         openTailscale: TailscaleTCPDialer? = nil,
         enforceCustomRules: Bool = false,
