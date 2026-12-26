@@ -15,6 +15,7 @@ struct RulesView: View {
     @State private var nameSearch = ""
     @State private var showingRuleImportSheet = false
     @State private var ruleImportURL = ""
+    @State private var isReorderingRules = false
 
     private var accent: Color {
         vpn.currentLine.accentColor(for: colorScheme)
@@ -150,19 +151,24 @@ struct RulesView: View {
                 if vpn.config.routingPolicy == .rule {
                     Section {
                         ForEach($vpn.config.customRules) { $rule in
+                            let currentIndex = vpn.config.customRules.firstIndex(where: { $0.id == rule.id })
                             HStack(spacing: 10) {
-                                Toggle("", isOn: Binding(
-                                    get: { rule.enabled },
-                                    set: { val in
-                                        rule.enabled = val
-                                        vpn.saveConfigPublic()
-                                    }
-                                ))
-                                .labelsHidden()
-                                .fixedSize()
+                                if !isReorderingRules {
+                                    Toggle("", isOn: Binding(
+                                        get: { rule.enabled },
+                                        set: { val in
+                                            rule.enabled = val
+                                            vpn.saveConfigPublic()
+                                        }
+                                    ))
+                                    .labelsHidden()
+                                    .fixedSize()
+                                }
 
                                 Button {
-                                    editingRule = rule
+                                    if !isReorderingRules {
+                                        editingRule = rule
+                                    }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(rule.value)
@@ -189,6 +195,66 @@ struct RulesView: View {
                                     Spacer()
                                 }
                                 .buttonStyle(.plain)
+
+                                if isReorderingRules, let idx = currentIndex {
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            moveRuleToTop(id: rule.id)
+                                        } label: {
+                                            Image(systemName: "arrow.up.to.line")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == 0)
+
+                                        Button {
+                                            moveRule(id: rule.id, offset: -1)
+                                        } label: {
+                                            Image(systemName: "chevron.up")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == 0)
+
+                                        Button {
+                                            moveRule(id: rule.id, offset: 1)
+                                        } label: {
+                                            Image(systemName: "chevron.down")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx >= vpn.config.customRules.count - 1)
+                                    }
+                                    .foregroundStyle(accent)
+                                }
+                            }
+                            .contextMenu {
+                                if let idx = currentIndex {
+                                    if idx > 0 {
+                                        Button {
+                                            moveRuleToTop(id: rule.id)
+                                        } label: {
+                                            Label("移到最顶部", systemImage: "arrow.up.to.line")
+                                        }
+                                        Button {
+                                            moveRule(id: rule.id, offset: -1)
+                                        } label: {
+                                            Label("上移一位", systemImage: "arrow.up")
+                                        }
+                                    }
+                                    if idx < vpn.config.customRules.count - 1 {
+                                        Button {
+                                            moveRule(id: rule.id, offset: 1)
+                                        } label: {
+                                            Label("下移一位", systemImage: "arrow.down")
+                                        }
+                                        Button {
+                                            moveRuleToBottom(id: rule.id)
+                                        } label: {
+                                            Label("移到最底部", systemImage: "arrow.down.to.line")
+                                        }
+                                    }
+                                }
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
@@ -200,15 +266,41 @@ struct RulesView: View {
                                 }
                             }
                         }
+                        .onMove { source, destination in
+                            vpn.config.customRules.move(fromOffsets: source, toOffset: destination)
+                            vpn.saveConfigPublic()
+                        }
 
                         Button {
                             showingAddRule = true
                         } label: {
-                            Label("添加规则", systemImage: "plus.circle")
+                            Label("添加规则（默认置于顶部）", systemImage: "plus.circle")
                         }
                         .buttonStyle(.borderless)
                     } header: {
-                        Text("自定义规则 (\(vpn.config.customRules.count))")
+                        HStack {
+                            Text("自定义规则 (\(vpn.config.customRules.count))")
+                            Spacer()
+                            if vpn.config.customRules.count > 1 {
+                                Button {
+                                    withAnimation {
+                                        isReorderingRules.toggle()
+                                    }
+                                } label: {
+                                    Label(
+                                        isReorderingRules ? "完成" : "移动排序",
+                                        systemImage: isReorderingRules ? "checkmark" : "arrow.up.arrow.down"
+                                    )
+                                    .font(.caption.weight(.medium))
+                                    .textCase(nil)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    } footer: {
+                        if isReorderingRules {
+                            Text("可拖动右侧手柄或点击箭头调整优先级，排在越上方越先匹配。")
+                        }
                     }
 
                     Section {
@@ -333,6 +425,7 @@ struct RulesView: View {
                     Text("域名分流诊断")
                 }
             }
+            .environment(\.editMode, .constant(isReorderingRules ? .active : .inactive))
             .navigationTitle("规则")
             .toolbar {
                 if vpn.isConnectedOrConnecting {
@@ -345,13 +438,17 @@ struct RulesView: View {
                 }
             }
             .sheet(isPresented: $showingAddRule) {
-                RuleEditorSheet(existing: nil) { rule in
-                    vpn.config.customRules.append(rule)
+                RuleEditorSheet(existing: nil) { rule, insertAtTop in
+                    if insertAtTop {
+                        vpn.config.customRules.insert(rule, at: 0)
+                    } else {
+                        vpn.config.customRules.append(rule)
+                    }
                     vpn.saveConfigPublic()
                 }
             }
             .sheet(item: $editingRule) { rule in
-                RuleEditorSheet(existing: rule) { updated in
+                RuleEditorSheet(existing: rule) { updated, _ in
                     if let idx = vpn.config.customRules.firstIndex(where: { $0.id == updated.id }) {
                         vpn.config.customRules[idx] = updated
                         vpn.saveConfigPublic()
@@ -397,12 +494,42 @@ struct RulesView: View {
         }
     }
 
+    private func moveRule(id: UUID, offset: Int) {
+        guard let idx = vpn.config.customRules.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + offset
+        guard target >= 0 && target < vpn.config.customRules.count else { return }
+        withAnimation {
+            let item = vpn.config.customRules.remove(at: idx)
+            vpn.config.customRules.insert(item, at: target)
+        }
+        vpn.saveConfigPublic()
+    }
+
+    private func moveRuleToTop(id: UUID) {
+        guard let idx = vpn.config.customRules.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+        withAnimation {
+            let item = vpn.config.customRules.remove(at: idx)
+            vpn.config.customRules.insert(item, at: 0)
+        }
+        vpn.saveConfigPublic()
+    }
+
+    private func moveRuleToBottom(id: UUID) {
+        guard let idx = vpn.config.customRules.firstIndex(where: { $0.id == id }),
+              idx < vpn.config.customRules.count - 1 else { return }
+        withAnimation {
+            let item = vpn.config.customRules.remove(at: idx)
+            vpn.config.customRules.append(item)
+        }
+        vpn.saveConfigPublic()
+    }
+
     private func addQuickRule(domain: String, action: String) {
         let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        vpn.config.customRules.append(RoutingRule(kind: .suffix, value: clean, action: action))
+        vpn.config.customRules.insert(RoutingRule(kind: .suffix, value: clean, action: action), at: 0)
         vpn.saveConfigPublic()
-        vpn.showToast("已添加：\(clean) → \(actionLabel(action))")
+        vpn.showToast("已添加到顶部：\(clean) → \(actionLabel(action))")
     }
 
     private func actionLabel(_ action: String) -> String {
@@ -430,13 +557,14 @@ struct RulesView: View {
 
 private struct RuleEditorSheet: View {
     let existing: RoutingRule?
-    let onSave: (RoutingRule) -> Void
+    let onSave: (RoutingRule, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var kind: RuleKind = .suffix
     @State private var value = ""
     @State private var action = "direct"
     @State private var noResolve = false
+    @State private var insertAtTop = true
 
     var body: some View {
         NavigationStack {
@@ -458,6 +586,9 @@ private struct RuleEditorSheet: View {
                 if kind == .cidr || kind == .geoip {
                     Toggle("no-resolve（不主动解析域名）", isOn: $noResolve)
                 }
+                if existing == nil {
+                    Toggle("添加到列表最顶部（优先匹配）", isOn: $insertAtTop)
+                }
             }
             .navigationTitle(existing == nil ? "添加规则" : "编辑规则")
             .navigationBarTitleDisplayMode(.inline)
@@ -476,7 +607,7 @@ private struct RuleEditorSheet: View {
                             value: clean,
                             action: action,
                             noResolve: (kind == .cidr || kind == .geoip) ? noResolve : false
-                        ))
+                        ), insertAtTop)
                         dismiss()
                     }
                     .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
