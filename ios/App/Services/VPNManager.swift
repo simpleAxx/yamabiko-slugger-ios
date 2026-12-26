@@ -941,6 +941,17 @@ final class VPNManager {
 
     private func buildCustomRulesPayload(maxListEntries: Int? = nil) -> CustomRulePayload {
         var entries: [CustomRuleEntry] = []
+        var extraFakeIPFilter: [String] = config.fakeIPFilter
+        // Always route error log upload host directly so diagnostics can still be uploaded
+        // even when all proxy nodes are unreachable.
+        let uploadRaw = config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let uploadHost = URL(string: uploadRaw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !uploadHost.isEmpty {
+            entries.append(CustomRuleEntry(kind: "domain", value: uploadHost, action: "direct"))
+            if !extraFakeIPFilter.contains(where: { $0.lowercased() == uploadHost }) {
+                extraFakeIPFilter.append(uploadHost)
+            }
+        }
         // Automatically inject active Tailscale mesh routes & MagicDNS suffix first if not overridden.
         var tsSuffixes: [String] = []
         if let ts = config.activeTailscaleNode {
@@ -984,7 +995,7 @@ final class VPNManager {
             remoteDNS: [],
             suppressHTTPS: true,
             fakeIPEnabled: config.fakeIPEnabled,
-            fakeIPFilter: config.fakeIPFilter,
+            fakeIPFilter: extraFakeIPFilter,
             tailscaleSuffixes: tsSuffixes,
             geoipCNPackedBase64: config.geoipCNPackedBase64
         )
@@ -1283,7 +1294,9 @@ final class VPNManager {
         do {
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
+            req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Yamabiko-iOS/3.6.3", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
             if !auth.isEmpty {
                 req.setValue(auth, forHTTPHeaderField: "Authorization")
@@ -1294,7 +1307,11 @@ final class VPNManager {
                 "report": buildDiagnosticReportText(),
             ]
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            let ephemCfg = URLSessionConfiguration.ephemeral
+            ephemCfg.timeoutIntervalForRequest = 15
+            ephemCfg.timeoutIntervalForResource = 20
+            let uploadSession = URLSession(configuration: ephemCfg)
+            let (_, resp) = try await uploadSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 showToast("诊断日志已上传 (HTTP \(code))")
