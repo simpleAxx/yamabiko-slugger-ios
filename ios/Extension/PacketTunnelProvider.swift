@@ -710,11 +710,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 appendExcluded(dnsIP, "255.255.255.255")
             }
             if includeBypassCIDRs {
-                // Exclude strictly externally imported CN CIDRs (<= /18) and direct CIDRs; zero built-in lists.
-                for cidr in CustomRuleEngine.shared.geoipCNCIDRs where cidr.prefixLen <= 18 {
-                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
-                    appendExcluded(cidr.addressString, cidr.maskString)
-                }
+                // Add user-explicit direct CIDRs first so they are never dropped by route-budget caps.
                 for cidr in CustomRuleEngine.shared.directCIDRs {
                     guard cidr.prefixLen >= 8 else { continue }
                     if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
@@ -725,6 +721,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, item.cidr) }) { continue }
                     appendExcluded(item.cidr.addressString, item.cidr.maskString)
                 }
+                // Exclude externally imported CN CIDRs (largest prefixes first, including /19-/22)
+                // up to a safe iOS route budget so raw-IP domestic UDP VoIP/RTC media (e.g. DingTalk,
+                // WeChat calls, Tencent Meeting) bypass the tunnel natively without hitting OS limits.
+                let maxGeoIPExcluded = 1800
+                var geoAdded = 0
+                let sortedCN = CustomRuleEngine.shared.geoipCNCIDRs
+                    .filter { $0.prefixLen >= 8 && $0.prefixLen <= 22 }
+                    .sorted { $0.prefixLen < $1.prefixLen }
+                for cidr in sortedCN {
+                    if geoAdded >= maxGeoIPExcluded { break }
+                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
+                    let prevCount = excluded.count
+                    appendExcluded(cidr.addressString, cidr.maskString)
+                    if excluded.count > prevCount {
+                        geoAdded += 1
+                    }
+                }
+                engine.logExternal("tunnel: excludedRoutes=\(excluded.count) (geoipCN=\(geoAdded)/\(CustomRuleEngine.shared.geoipCNCIDRs.count), maxPrefix=22)")
             }
         }
         ipv4.excludedRoutes = excluded
