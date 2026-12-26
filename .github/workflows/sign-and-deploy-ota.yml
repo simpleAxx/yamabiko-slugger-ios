@@ -76,7 +76,7 @@ jobs:
           ORIG_KCS="$(security list-keychains -d user | tr -d '"' | xargs)"
           security list-keychains -d user -s "$KEYCHAIN" $ORIG_KCS
 
-          echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          python3 -c 'import base64,os,sys; open(sys.argv[1],"wb").write(base64.b64decode(os.environ[sys.argv[2]].strip()))' "$RUNNER_TEMP/cert.p12" IOS_CERT_P12
           security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign -T /usr/bin/security
           WWDR="$RUNNER_TEMP/AppleWWDRCAG3.cer"
           curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$WWDR"
@@ -91,7 +91,7 @@ jobs:
           echo "::add-mask::$SIGN_ID"
 
           # Decode provisioning profile and extract minimal matching entitlements
-          echo "$IOS_APP_PROFILE" | base64 --decode > "$RUNNER_TEMP/embedded.mobileprovision"
+          python3 -c 'import base64,os,sys; open(sys.argv[1],"wb").write(base64.b64decode(os.environ[sys.argv[2]].strip()))' "$RUNNER_TEMP/embedded.mobileprovision" IOS_APP_PROFILE
           python3 - "$RUNNER_TEMP/embedded.mobileprovision" "$RUNNER_TEMP/entitlements.plist" "$APP/Info.plist" <<'PY'
           import plistlib, sys
           prof_path, ent_out, info_path = sys.argv[1:4]
