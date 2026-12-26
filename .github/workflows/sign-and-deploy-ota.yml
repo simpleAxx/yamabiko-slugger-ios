@@ -1,9 +1,6 @@
 name: Sign & Deploy iOS OTA
 
 on:
-  workflow_run:
-    workflows: ["Build iOS IPA"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       run_id:

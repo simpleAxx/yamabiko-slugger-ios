@@ -487,6 +487,159 @@ jobs:
           path: dist/ios-arm64/*.ipa
           retention-days: 30
 
+      - name: Sign & Deploy OTA on Same Runner
+        if: steps.cfg.outputs.signed != 'true' && env.HAS_OTA == 'true'
+        env:
+          HAS_OTA: ${{ secrets.OTA_UPLOAD_TOKEN != '' && secrets.OTA_SLUG != '' && secrets.IOS_CERT_P12 != '' && secrets.IOS_APP_PROFILE != '' }}
+          IOS_CERT_P12: ${{ secrets.IOS_CERT_P12 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE }}
+          OTA_SLUG: ${{ secrets.OTA_SLUG }}
+          OTA_UPLOAD_TOKEN: ${{ secrets.OTA_UPLOAD_TOKEN }}
+        run: |
+          set -euo pipefail
+          IPA_PATH="$(ls dist/ios-arm64/*.ipa | head -n 1)"
+          WORK="$RUNNER_TEMP/ota-sign"
+          OUT="$RUNNER_TEMP/ota-out"
+          rm -rf "$WORK" "$OUT" && mkdir -p "$WORK" "$OUT"
+
+          unzip -q "$IPA_PATH" -d "$WORK"
+          APP="$WORK/Payload/Yamabiko.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+          test -d "$APP" && test -d "$EXT"
+
+          KEYCHAIN="$RUNNER_TEMP/ota.keychain-db"
+          KC_PASS="$(openssl rand -hex 16)"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          ORIG_KCS="$(security list-keychains -d user | tr -d '"' | xargs)"
+          security list-keychains -d user -s "$KEYCHAIN" $ORIG_KCS
+
+          python3 -c 'import base64,os,sys; open(sys.argv[1],"wb").write(base64.b64decode(os.environ[sys.argv[2]].strip()))' "$RUNNER_TEMP/cert.p12" IOS_CERT_P12
+          security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign -T /usr/bin/security
+          WWDR="$RUNNER_TEMP/AppleWWDRCAG3.cer"
+          curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$WWDR"
+          security import "$WWDR" -k "$KEYCHAIN" -T /usr/bin/codesign || true
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
+
+          SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
+          if [ -z "$SIGN_ID" ]; then
+            echo "ERROR: No codesigning identity found in temporary keychain." >&2
+            exit 1
+          fi
+          echo "::add-mask::$SIGN_ID"
+
+          python3 -c 'import base64,os,sys; open(sys.argv[1],"wb").write(base64.b64decode(os.environ[sys.argv[2]].strip()))' "$RUNNER_TEMP/embedded.mobileprovision" IOS_APP_PROFILE
+          python3 - "$RUNNER_TEMP/embedded.mobileprovision" "$RUNNER_TEMP/entitlements.plist" <<'PY'
+          import plistlib, sys
+          raw = open(sys.argv[1], "rb").read()
+          s = raw.find(b"<plist")
+          e = raw.find(b"</plist>") + len(b"</plist>")
+          pe = plistlib.loads(raw[s:e])["Entitlements"]
+          ent = {
+              "application-identifier": pe["application-identifier"],
+              "com.apple.developer.team-identifier": pe["com.apple.developer.team-identifier"],
+              "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"],
+              "get-task-allow": bool(pe.get("get-task-allow", False)),
+          }
+          with open(sys.argv[2], "wb") as f:
+              plistlib.dump(ent, f)
+          PY
+
+          APP_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+
+          cp "$RUNNER_TEMP/embedded.mobileprovision" "$EXT/embedded.mobileprovision"
+          cp "$RUNNER_TEMP/embedded.mobileprovision" "$APP/embedded.mobileprovision"
+          rm -rf "$EXT/_CodeSignature" "$APP/_CodeSignature"
+
+          codesign --force --sign "$SIGN_ID" --keychain "$KEYCHAIN" --entitlements "$RUNNER_TEMP/entitlements.plist" --generate-entitlement-der "$EXT"
+          codesign --force --sign "$SIGN_ID" --keychain "$KEYCHAIN" --entitlements "$RUNNER_TEMP/entitlements.plist" --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$OUT/Yamabiko.ipa")
+          IPA_URL="https://serve-sub.999330.xyz/ota/${OTA_SLUG}/Yamabiko.ipa"
+          MANIFEST_URL="https://serve-sub.999330.xyz/ota/${OTA_SLUG}/manifest.plist"
+          cat > "$OUT/manifest.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>${IPA_URL}</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>${APP_BUNDLE_ID}</string>
+                  <key>bundle-version</key>
+                  <string>${APP_VERSION}</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>Yamabiko</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+          cat > "$OUT/index.html" <<EOF
+          <!DOCTYPE html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>安装 Yamabiko iOS</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+              .card { background: #1e293b; border-radius: 20px; padding: 32px 24px; max-width: 360px; width: 100%; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.4); }
+              h1 { margin: 0 0 8px; font-size: 24px; }
+              .meta { color: #94a3b8; font-size: 14px; margin-bottom: 24px; line-height: 1.6; }
+              .btn { display: block; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; font-size: 17px; padding: 14px; border-radius: 14px; margin-bottom: 12px; }
+              .btn-sec { display: block; background: #334155; color: #e2e8f0; text-decoration: none; font-size: 14px; padding: 10px; border-radius: 12px; }
+              .tip { color: #64748b; font-size: 12px; margin-top: 18px; line-height: 1.5; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Yamabiko</h1>
+              <div class="meta">版本 ${APP_VERSION} (Build ${BUILD_NUMBER})<br/>构建时间：${BUILD_TIME}</div>
+              <a class="btn" href="itms-services://?action=download-manifest&amp;url=${MANIFEST_URL}">一键安装到 iPhone</a>
+              <a class="btn-sec" href="${IPA_URL}">下载已签名 IPA</a>
+              <div class="tip">请使用 iPhone Safari 打开本页面并点击「一键安装」<br/>安装完成后将自动覆盖更新并保留现有配置</div>
+            </div>
+          </body>
+          </html>
+          EOF
+
+          for F in Yamabiko.ipa manifest.plist index.html; do
+            curl -fsSL -X POST \
+              -A "Yamabiko-CI-OTA/1.0" \
+              -H "Authorization: Bearer ${OTA_UPLOAD_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${OUT}/${F}" \
+              "https://serve-sub.999330.xyz/ota/upload?name=${F}"
+            echo ""
+          done
+
+          security delete-keychain "$KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/embedded.mobileprovision" "$RUNNER_TEMP/entitlements.plist" "$WWDR"
+          echo "Signed and deployed OTA bundle on the same runner!"
+
       - name: Validate & Upload to TestFlight (App Store Connect)
         if: steps.cfg.outputs.validate_asc == 'true'
         env:
