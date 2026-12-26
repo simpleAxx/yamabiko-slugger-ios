@@ -1246,10 +1246,12 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.3"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
         lines.append("Time: \(ISO8601DateFormatter().string(from: Date()))")
-        lines.append("Version: \(ver) (Swift TsubasaCore)")
+        lines.append("Version: \(verDisplay) (Swift TsubasaCore)")
         lines.append("AppBundleID: \(Self.mainBundleID)")
         lines.append("ResolvedExtBundleID: \(Self.resolveProviderBundleIdentifier())")
         let configuredExt = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "-"
@@ -1296,7 +1298,9 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("Yamabiko-iOS/3.6.3", forHTTPHeaderField: "User-Agent")
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.3"
+            let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+            req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
             if !auth.isEmpty {
                 req.setValue(auth, forHTTPHeaderField: "Authorization")
