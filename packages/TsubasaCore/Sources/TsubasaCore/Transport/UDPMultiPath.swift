@@ -931,7 +931,7 @@ final class UDPMultiPath: @unchecked Sendable {
             let flightToSend: [Data]
             if attemptIdx == 0 {
                 flightToSend = firstFlight
-            } else if attemptIdx == 3, let range = hopRange, range.hi > range.lo {
+            } else if attemptIdx == 2, let range = hopRange, range.hi > range.lo {
                 let curPort = sockets[activeSockIdx].port
                 var freshPort = randomPort(lo: range.lo, hi: range.hi)
                 if freshPort == curPort {
@@ -946,6 +946,19 @@ final class UDPMultiPath: @unchecked Sendable {
                     sockets.append(SockAttempt(fd: freshFD, port: freshPort, hs: freshHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
                     flightToSend = freshFlight
+                } else {
+                    flightToSend = try sockets[activeSockIdx].hs.resend()
+                }
+            } else if attemptIdx == 4, hopRange != nil, !sockets.contains(where: { $0.port == basePort }) {
+                if let baseFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(basePort)),
+                   let (baseHS, baseFlight) = try? MimicClientHandshake.start(
+                       psk: psk,
+                       serverName: serverName,
+                       caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+                   ) {
+                    sockets.append(SockAttempt(fd: baseFD, port: basePort, hs: baseHS, lastSentAt: .now))
+                    activeSockIdx = sockets.count - 1
+                    flightToSend = baseFlight
                 } else {
                     flightToSend = try sockets[activeSockIdx].hs.resend()
                 }
@@ -1105,7 +1118,7 @@ final class UDPMultiPath: @unchecked Sendable {
         while ContinuousClock.now < deadline {
             if isCancelled() { throw TsubasaEngineError.cancelled }
 
-            if attemptIdx == 3, let range = hopRange, range.hi > range.lo {
+            if attemptIdx == 2, let range = hopRange, range.hi > range.lo {
                 let currentPort = sockets[activeSockIdx].port
                 var freshPort = randomPort(lo: range.lo, hi: range.hi)
                 if freshPort == currentPort {
@@ -1113,6 +1126,11 @@ final class UDPMultiPath: @unchecked Sendable {
                 }
                 if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort)) {
                     sockets.append((freshFD, freshPort))
+                    activeSockIdx = sockets.count - 1
+                }
+            } else if attemptIdx == 4, hopRange != nil, !sockets.contains(where: { $0.port == basePort }) {
+                if let baseFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(basePort)) {
+                    sockets.append((baseFD, basePort))
                     activeSockIdx = sockets.count - 1
                 }
             }

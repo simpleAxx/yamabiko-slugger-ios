@@ -131,18 +131,21 @@ public struct StreamConfig: Sendable {
         self.reporting = reporting
         self.maxPacket = maxPacket
         self.resume = resume
-        // Keep iOS Jetsam redline: 8 MiB streamWindow / 32 MiB connWindow / 1 MiB sendBuffer on iOS.
-        self.streamWindow = streamWindow ?? Self.protocolInitialStreamWindow
-        self.connWindow = connWindow ?? Self.protocolInitialConnWindow
-        self.maxRecvSpan = maxRecvSpan ?? (1 << 18)
-        self.maxRecvSets = maxRecvSets ?? (1 << 12)
+        // Keep iOS Jetsam redline: 3 MiB streamWindow / 6 MiB connWindow / 512 KiB sendBuffer on iOS
+        // (emits fWindows automatically to peer; still sustains 400+ Mbps single-stream / 800+ Mbps aggregate).
         #if os(iOS)
-        self.sendBuffer = sendBuffer ?? (1 << 20)
+        self.streamWindow = streamWindow ?? (3 << 20)
+        self.connWindow = connWindow ?? (6 << 20)
+        self.sendBuffer = sendBuffer ?? (512 << 10)
         self.keepaliveSeconds = keepaliveSeconds ?? 25.0
         #else
+        self.streamWindow = streamWindow ?? Self.protocolInitialStreamWindow
+        self.connWindow = connWindow ?? Self.protocolInitialConnWindow
         self.sendBuffer = sendBuffer ?? (8 << 20)
         self.keepaliveSeconds = keepaliveSeconds ?? 20.0
         #endif
+        self.maxRecvSpan = maxRecvSpan ?? (1 << 18)
+        self.maxRecvSets = maxRecvSets ?? (1 << 12)
         self.maxStreams = max(1, maxStreams)
         self.maxAckDelaySeconds = 0.005
         self.initialRTTSeconds = rttSeed

@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.6.2-swift"
+    public static let engineVersion = "3.6.3-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -469,7 +469,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         shaper: shaper,
                         hopRange: hopRange,
                         hopInterval: hopInterval,
-                        timeoutSeconds: 6.0
+                        timeoutSeconds: 8.0
                     )
                 }
             case "faketcp":
@@ -491,7 +491,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         shaper: shaper,
                         hopRange: hopRange,
                         hopInterval: hopInterval,
-                        timeoutSeconds: 6.0
+                        timeoutSeconds: 8.0
                     )
                 } catch let cryptoErr as TsubasaCryptoError {
                     if case .unsupportedVersion = cryptoErr { throw cryptoErr }
@@ -525,7 +525,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                             shaper: shaper,
                             hopRange: hopRange,
                             hopInterval: hopInterval,
-                            timeoutSeconds: 6.0
+                            timeoutSeconds: 8.0
                         )
                     } catch let cryptoErr as TsubasaCryptoError {
                         if case .unsupportedVersion = cryptoErr {
@@ -1144,7 +1144,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 active: (goTel?.active.isEmpty == false) ? goTel!.active : proxySnap.2,
                 transport: isFast ? "udp+312f" : "udp+312",
                 uptimeSeconds: proxySnap.3,
-                engineVersion: isFast ? "3.6.2-go312-fast" : "3.5.0-go312",
+                engineVersion: isFast ? "3.6.3-go312-fast" : "3.5.0-go312",
                 memoryHeadroomMB: headroom,
                 stats: mergedStats,
                 paths: goTel?.paths ?? [],
