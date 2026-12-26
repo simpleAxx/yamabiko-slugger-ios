@@ -165,7 +165,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let useGo312 = (config.engineMode.lowercased() == "go312")
                 && (config.transport.lowercased() != "tcp")
                 && (config.look.lowercased() != "tls")
-            let useSelectiveFastPath = useGo312 && self.goYamabikoBackend.supportsRawIPFastPath
+            // Use selective FakeIP (MitM/rewrite/module hostnames only) on both Swift and Go312 engines
+            // so all non-MitM domestic domains receive real IPs and bypass utun via excludedRoutes.
+            let useSelectiveFastPath = useFakeIP
+            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath)")
             if config.isRuleMode {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
