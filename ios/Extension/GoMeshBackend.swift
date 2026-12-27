@@ -166,9 +166,9 @@ final class GoMeshBackend: @unchecked Sendable {
         if snap.state == "off" {
             return (fallbackStatus, [])
         }
-        var selfIP = ""
+        var selfIP = snap.selfInside
         var peerEntries: [String] = []
-        for p in snap.peers {
+        for p in snap.nodes {
             if p.isSelf {
                 selfIP = p.inside
             } else if !p.inside.isEmpty {
