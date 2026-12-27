@@ -1296,9 +1296,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             isCancelled: effectiveCancel,
             ioQueue: ioQueue,
             logger: logger,
-            makeLink: { session, hsRttMs, linkMaxWire in
-                let effectiveMaxWire = linkMaxWire > 0 ? min(savedMaxWire, linkMaxWire) : savedMaxWire
-                let l = try TsubasaLink(session: session, win: savedWin, maxWire: effectiveMaxWire, policy: .auto)
+            makeLink: { session, hsRttMs, activeOverhead in
+                let l = try TsubasaLink(session: session, win: savedWin, maxWire: savedMaxWire, policy: .auto)
                 l.setHandshakeRTT(Double(hsRttMs) / 1000.0)
                 if cfg.fecEnabled {
                     l.enableFEC(maxGen: cfg.fecGen, redundancy: cfg.fecMin)
@@ -1306,7 +1305,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                         l.enableHARQ(HARQConfig())
                     }
                 }
-                if let shp = shaper {
+                if activeOverhead > 0 {
+                    l.enableObfs(overhead: activeOverhead)
+                } else if let shp = shaper {
                     l.enableObfs(overhead: shp.overhead)
                 }
                 return l
