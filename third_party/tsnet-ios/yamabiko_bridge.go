@@ -63,6 +63,9 @@ type ybStartPayload struct {
 	AllowHTTP3  bool   `json:"allow_http3"`
 	MemLimitMB  int    `json:"mem_limit_mb"`
 	RemoteDNS   string `json:"remote_dns"`
+	StateDir    string `json:"state_dir"`
+	MeshOnly    bool   `json:"mesh_only"`
+	MeshEnabled bool   `json:"mesh_enabled"`
 }
 
 // ybStreamConn wraps a lazy-originator net.Conn with a single bounded 64 KiB Go buffer.
@@ -555,6 +558,30 @@ func buildYamabikoTunnelTOML(cfg ybStartPayload) string {
 	b.WriteString("domestic = \"none\"\n")
 	b.WriteString("\n[names]\n")
 	b.WriteString("enabled = false\n")
+	if cfg.MeshEnabled || cfg.MeshOnly {
+		b.WriteString("\n[mesh]\n")
+		b.WriteString("dir = \"net\"\n")
+		b.WriteString("find = true\n")
+	}
+	return b.String()
+}
+
+func buildYamabikoMeshOnlyTOML(cfg ybStartPayload) string {
+	tunAddr := strings.TrimSpace(cfg.TunAddr)
+	if tunAddr == "" {
+		tunAddr = "10.9.9.2/24"
+	}
+	tunMTU := cfg.TunMTU
+	if tunMTU < 1200 || tunMTU > 1500 {
+		tunMTU = 1280
+	}
+	var b strings.Builder
+	b.WriteString("nodes = []\n")
+	b.WriteString(fmt.Sprintf("tun-addr = \"%s\"\n", sanitizeTOMLString(tunAddr)))
+	b.WriteString(fmt.Sprintf("tun-mtu = %d\n", tunMTU))
+	b.WriteString("\n[mesh]\n")
+	b.WriteString("dir = \"net\"\n")
+	b.WriteString("find = true\n")
 	return b.String()
 }
 
@@ -569,26 +596,31 @@ func yamabiko_start(cfgJSON *C.char) *C.char {
 	}
 	yamabiko_stop()
 
-	pskBytes, err := hex.DecodeString(strings.TrimSpace(cfg.PSKHex))
-	if err != nil || len(pskBytes) != 32 {
-		return C.CString("psk_hex must be 32-byte hex")
-	}
-
 	memLimit := cfg.MemLimitMB
 	if memLimit <= 0 {
-		memLimit = 30
+		if cfg.MeshOnly {
+			memLimit = 16
+		} else {
+			memLimit = 30
+		}
 	}
 	debug.SetGCPercent(100)
 	mobile.SetMemoryLimit(memLimit)
 
-	keysJSON, err := json.Marshal(map[string]string{
-		"__primed__": base64.StdEncoding.EncodeToString(pskBytes),
-	})
-	if err != nil {
-		return C.CString(err.Error())
-	}
-	if err := mobile.PrimeKeys(string(keysJSON)); err != nil {
-		return C.CString("prime keys: " + err.Error())
+	if !cfg.MeshOnly {
+		pskBytes, err := hex.DecodeString(strings.TrimSpace(cfg.PSKHex))
+		if err != nil || len(pskBytes) != 32 {
+			return C.CString("psk_hex must be 32-byte hex")
+		}
+		keysJSON, err := json.Marshal(map[string]string{
+			"__primed__": base64.StdEncoding.EncodeToString(pskBytes),
+		})
+		if err != nil {
+			return C.CString(err.Error())
+		}
+		if err := mobile.PrimeKeys(string(keysJSON)); err != nil {
+			return C.CString("prime keys: " + err.Error())
+		}
 	}
 
 	origIP, _ := computeOriginIP(cfg.TunAddr)
@@ -620,8 +652,14 @@ func yamabiko_start(cfgJSON *C.char) *C.char {
 	ybRemoteDNSIP = dnsIP
 	ybMu.Unlock()
 
-	tomlCfg := buildYamabikoTunnelTOML(cfg)
-	if _, err := mobile.StartTunnel(tomlCfg, "", ybPacketFlow{}); err != nil {
+	var tomlCfg string
+	if cfg.MeshOnly {
+		tomlCfg = buildYamabikoMeshOnlyTOML(cfg)
+	} else {
+		tomlCfg = buildYamabikoTunnelTOML(cfg)
+	}
+	stateDir := strings.TrimSpace(cfg.StateDir)
+	if _, err := mobile.StartTunnel(tomlCfg, stateDir, ybPacketFlow{}); err != nil {
 		ybHasOriginIP.Store(false)
 		return C.CString(err.Error())
 	}
@@ -630,6 +668,23 @@ func yamabiko_start(cfgJSON *C.char) *C.char {
 	ybActive = true
 	ybMu.Unlock()
 	return C.CString("")
+}
+
+//export yamabiko_control
+func yamabiko_control(method *C.char, target *C.char, body *C.char) *C.char {
+	m := "GET"
+	if method != nil {
+		m = C.GoString(method)
+	}
+	t := "/status"
+	if target != nil {
+		t = C.GoString(target)
+	}
+	b := ""
+	if body != nil {
+		b = C.GoString(body)
+	}
+	return C.CString(mobile.TunnelControl(m, t, b))
 }
 
 //export yamabiko_stop

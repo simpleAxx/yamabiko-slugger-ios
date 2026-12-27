@@ -297,6 +297,20 @@ final class VPNManager {
                let tsJSON = String(data: tsData, encoding: .utf8) {
                 provCfg["tailscale_config"] = tsJSON
             }
+            let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
+                var comps = URLComponents(url: subURL, resolvingAgainstBaseURL: false)
+                if let p = comps?.path, p.hasSuffix("/nodes.txt") {
+                    comps?.path = String(p.dropLast("/nodes.txt".count)) + "/mesh-invite"
+                    comps?.query = nil
+                    if let meshURL = comps?.url?.absoluteString {
+                        provCfg["mesh_invite_url"] = meshURL
+                        let rawID = DeviceIdentity.deviceID.replacingOccurrences(of: "ios-", with: "")
+                        let devShort = String(rawID.prefix(6)).lowercased()
+                        provCfg["mesh_device_name"] = "iphone-\(devShort)"
+                    }
+                }
+            }
             proto.providerConfiguration = provCfg
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = Self.tunnelDescription

@@ -24,6 +24,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let engine = TsubasaEngine()
     private let goYamabikoBackend = GoYamabikoBackend()
+    private let goMeshBackend = GoMeshBackend()
     private let tsBackend = TsnetBackend()
     private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
@@ -140,6 +141,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         stoppingLock.withLock { $0 = false }
 
         let peerHosts = (proto.providerConfiguration?["peer_hosts"] as? [String]) ?? []
+        let meshInviteURL = (proto.providerConfiguration?["mesh_invite_url"] as? String) ?? ""
+        let meshDeviceName = (proto.providerConfiguration?["mesh_device_name"] as? String) ?? "iphone"
         let ipcToken = (proto.providerConfiguration?["ipc_token"] as? String) ?? ""
         ipcServer?.stop()
         if !ipcToken.isEmpty {
@@ -232,6 +235,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.makeErrorWithLogs(code: 1002, message: error.localizedDescription))
                 return
             }
+            let meshActive = !useGo312 && !meshInviteURL.isEmpty
+            if meshActive {
+                self.goMeshBackend.start(
+                    inviteURL: meshInviteURL,
+                    deviceName: meshDeviceName,
+                    onPackets: { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    },
+                    logger: { [weak self] msg in
+                        self?.engine.logExternal(msg)
+                    }
+                )
+            } else {
+                self.goMeshBackend.stop()
+            }
             self.engine.logExternal("tunnel: engine.start ok, applying network settings")
 
             self.applyNetworkSettings(
@@ -241,6 +259,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 includeFakeIPRoute: useFakeIP,
                 tailscaleActive: tsActive,
                 tailscaleRoutes: activeTailscaleCIDRs,
+                meshActive: meshActive,
                 includeBypassCIDRs: config.isRuleMode,
                 remoteOverride: nil
             ) { [weak self] error in
@@ -269,6 +288,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         includeFakeIPRoute: Bool,
         tailscaleActive: Bool,
         tailscaleRoutes: [IPv4CIDR] = [],
+        meshActive: Bool = false,
         includeBypassCIDRs: Bool,
         remoteOverride: String?,
         completion: @escaping (Error?) -> Void
@@ -280,6 +300,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             includeFakeIPRoute: includeFakeIPRoute,
             tailscaleActive: tailscaleActive,
             tailscaleRoutes: tailscaleRoutes,
+            meshActive: meshActive,
             includeBypassCIDRs: includeBypassCIDRs,
             remoteOverride: remoteOverride
         )
@@ -297,6 +318,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     includeFakeIPRoute: includeFakeIPRoute,
                     tailscaleActive: tailscaleActive,
                     tailscaleRoutes: tailscaleRoutes,
+                    meshActive: meshActive,
                     includeBypassCIDRs: false,
                     remoteOverride: remoteOverride,
                     completion: completion
@@ -312,6 +334,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     includeFakeIPRoute: includeFakeIPRoute,
                     tailscaleActive: tailscaleActive,
                     tailscaleRoutes: tailscaleRoutes,
+                    meshActive: meshActive,
                     includeBypassCIDRs: includeBypassCIDRs,
                     remoteOverride: "10.9.0.1",
                     completion: completion
@@ -341,6 +364,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         engine.setTailscaleBackend(nil)
         engine.setProxyBackend(nil)
         goYamabikoBackend.stop()
+        goMeshBackend.stop()
         engine.setDomesticDNSResolver(nil)
         pathObservation?.invalidate()
         pathObservation = nil
@@ -428,17 +452,32 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             autoreleasepool {
                 var ipv4: [Data] = []
+                var meshPkts: [Data] = []
+                var meshDNSReplies: [Data] = []
                 var ipv6Rejects: [Data] = []
                 ipv4.reserveCapacity(packets.count)
                 for i in 0..<packets.count {
                     let proto = protocols[i].int32Value
                     if proto == AF_INET {
-                        ipv4.append(packets[i])
+                        let pkt = packets[i]
+                        if let dnsReply = self.goMeshBackend.resolveInternalDNS(pkt) {
+                            meshDNSReplies.append(dnsReply)
+                        } else if self.goMeshBackend.isMeshDestination(pkt) {
+                            meshPkts.append(pkt)
+                        } else {
+                            ipv4.append(pkt)
+                        }
                     } else if proto == AF_INET6 {
                         if let reply = self.refuser6.refuse(packets[i]) {
                             ipv6Rejects.append(reply)
                         }
                     }
+                }
+                if !meshDNSReplies.isEmpty {
+                    self.writePacketsToFlow(meshDNSReplies)
+                }
+                if !meshPkts.isEmpty {
+                    self.goMeshBackend.writePackets(meshPkts)
                 }
                 if !ipv6Rejects.isEmpty {
                     let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
@@ -626,6 +665,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         includeFakeIPRoute: Bool = false,
         tailscaleActive: Bool = false,
         tailscaleRoutes: [IPv4CIDR] = [],
+        meshActive: Bool = false,
         includeBypassCIDRs: Bool = true,
         remoteOverride: String? = nil
     ) -> NEPacketTunnelNetworkSettings {
@@ -655,6 +695,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         for tsCIDR in effectiveTSRoutes {
             includedV4.append(NEIPv4Route(destinationAddress: tsCIDR.addressString, subnetMask: tsCIDR.maskString))
         }
+        if meshActive {
+            includedV4.append(NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"))
+        }
         ipv4.includedRoutes = includedV4
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
@@ -669,6 +712,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             (0xC0A8_0000, 16), // 192.168.0.0/16
         ]
         var exclusionsToSubtract: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
+        if meshActive {
+            exclusionsToSubtract.append((0x0A00_0000, 8))
+        }
         for tsCIDR in effectiveTSRoutes {
             exclusionsToSubtract.append((tsCIDR.network, Int(tsCIDR.prefixLen)))
         }
