@@ -1987,7 +1987,6 @@ public final class TsubasaEngine: @unchecked Sendable {
                     // v313.05 KeepOver: server closed session gracefully (anew=true means 0.2s hot-reload).
                     // Trigger immediate reconnect while keeping StreamConn alive across session boundary.
                     let reason = anew ? "server hot-reload (KeepOver anew)" : "server graceful close (KeepOver)"
-                    log("[TsubasaEngine] \(reason); reconnecting immediately")
                     triggerReconnect(reason: reason, preferStream: false, settleMs: anew ? 150 : 0)
 
                 case .answer(let path):

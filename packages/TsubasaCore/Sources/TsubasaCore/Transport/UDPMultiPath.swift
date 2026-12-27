@@ -883,14 +883,14 @@ final class UDPMultiPath: @unchecked Sendable {
     private static func performMimicHandshake(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
-        peerKey: String,
+        peerKey: String = "",
         psk: Data,
         serverName: String,
         hopRange: (lo: UInt16, hi: UInt16)?,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
-        let useTwoKeys = twoKeysPeers.withLock { $0.contains(peerKey) }
+        let useTwoKeys = !peerKey.isEmpty && twoKeysPeers.withLock { $0.contains(peerKey) }
         let clientCaps = TsubasaCrypto.defaultClientCaps(pq: true)
         let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
         let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort))
