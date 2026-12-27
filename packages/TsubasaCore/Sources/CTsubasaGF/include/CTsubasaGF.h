@@ -28,6 +28,30 @@ void tsubasa_gf256_mul_slice(uint8_t *dst, const uint8_t *src, size_t len, uint8
 void tsubasa_gf256_mul_add_table(uint8_t *dst, const uint8_t *src, size_t len, uint8_t c);
 void tsubasa_gf256_mul_slice_table(uint8_t *dst, const uint8_t *src, size_t len, uint8_t c);
 
+/// Multi-source GF(256) linear combination: `dst[i] ^= sum_{j=0..k-1} coeffs[j] * srcs[j][i]`.
+/// On ARM64, uses standard ARMv8 `PMULL` (`vmull_p8`/`vmull_high_p8`) carry-less accumulation
+/// across all `k` sources with a single deferred GF(256) (`0x11D`) `PMUL + TBL + EOR3` reduction
+/// (strictly standard ARMv8 NEON + SHA3, zero undocumented AMX instructions).
+/// `src_lens` may be NULL if every source has at least `dst_len` bytes; shorter sources are zero-extended.
+void tsubasa_gf256_sum_pmull(
+    uint8_t *dst,
+    const uint8_t * const *srcs,
+    const size_t *src_lens,
+    const uint8_t *coeffs,
+    size_t k,
+    size_t dst_len
+);
+
+/// Pure scalar 256x256 reference multi-source linear combination (for exhaustive verification).
+void tsubasa_gf256_sum_table(
+    uint8_t *dst,
+    const uint8_t * const *srcs,
+    const size_t *src_lens,
+    const uint8_t *coeffs,
+    size_t k,
+    size_t dst_len
+);
+
 /// Batched 4-row x 64-byte NEON register-resident source subtraction for `FECBlock.rebuild`:
 /// Keeps 16 128-bit accumulators (`4 rows x 64 bytes` of `b`) live in ARM64 NEON registers across
 /// `batch_count` zero-padded sources (`payload_stride` is a multiple of 64, `b_stride >= 2 + payload_stride`),

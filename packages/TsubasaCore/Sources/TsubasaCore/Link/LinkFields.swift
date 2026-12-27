@@ -23,7 +23,7 @@ public struct HopStatus: Equatable, Sendable {
 /// Lock hierarchy invariant: `flagLock` is a strict leaf lock (never calls out), so
 /// `ctlLock -> flagLock` and `recvLock -> flagLock` form an acyclic lock DAG.
 final class LinkControl: @unchecked Sendable {
-    static let nDecl = Int(FrameCodec.fieldDeclHi - FrameCodec.fieldDeclLo) + 1 // 8
+    static let nDecl = Int(FrameCodec.fieldDeclHi - FrameCodec.fieldDeclLo) + 1 // 10 (0x10..0x19)
 
     static let dueSeen: UInt32 = 1 << 0
     static let dueDecl: UInt32 = 1 << 1
@@ -142,7 +142,7 @@ extension TsubasaLink {
     /// How many bytes of trailing TLV fields fit behind a plaintext of `n` bytes
     /// while staying under `baseMaxWire` and outside the calibrated drop window.
     func roomBehind(_ n: Int) -> Int {
-        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, TsubasaCrypto.overhead + $0.obfsOverhead) }
+        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, aroundLocked($0)) }
         var room = most - ov - n - 2
         if win.isActive && ov + n < win.lo {
             room = min(room, win.lo - 1 - ov - n - 2)
@@ -194,40 +194,49 @@ extension TsubasaLink {
             return buf
         }
 
-        let bit = UInt32(1) << UInt32(path)
-        if (ctl.owedMask & bit) != 0 && out.count + 2 + FrameCodec.ackLen <= room {
-            let canFitCame = out.count + 2 + FrameCodec.ackLen + FrameCodec.cameLen <= room
-            let ack: AckPayload? = recvLock.withLock { st in
-                let idx = Int(path)
-                guard ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
+        while out.count + 2 + FrameCodec.ackLen <= room {
+            let owed = ctl.owedMask
+            if owed == 0 { break }
+            let targetPath: UInt8
+            if (owed & (UInt32(1) << UInt32(path))) != 0 {
+                targetPath = path
+            } else {
+                targetPath = UInt8(owed.trailingZeroBitCount)
+            }
+            let bit = UInt32(1) << UInt32(targetPath)
+            let canFitCame = out.count + 2 + FrameCodec.ackCameLen <= room
+            let taken: (ack: AckPayload, includeCame: Bool)? = recvLock.withLock { st in
+                let idx = Int(targetPath)
+                guard idx < st.paths.count, ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
                 let nowLocked: ContinuousClock.Instant = .now
                 st.paths[idx].toldAt = nowLocked
                 st.paths[idx].toldPkts = st.paths[idx].pkts
                 let recvAtUs = max(0, durationNanos(st.paths[idx].highAt - epoch) / 1_000)
                 let holdUs = max(0, min(Int64(UInt32.max), durationNanos(nowLocked - st.paths[idx].highAt) / 1_000))
-                var cameLo: UInt64 = 0
-                var cameHi: UInt64 = 0
-                if st.paths[idx].coded && canFitCame {
-                    cameLo = st.paths[idx].cameLo
-                    cameHi = st.paths[idx].cameHi
+                let includeCame = st.paths[idx].coded && canFitCame
+                let c0 = includeCame ? st.paths[idx].came0 : 0
+                let c1 = includeCame ? st.paths[idx].came1 : 0
+                if includeCame {
                     st.paths[idx].coded = false
                 }
-                return AckPayload(
-                    path: path,
+                let ack = AckPayload(
+                    path: targetPath,
                     ctr: st.paths[idx].high,
                     packets: st.paths[idx].pkts,
                     bytes: st.paths[idx].bytes,
                     recvAtMicros: UInt64(recvAtUs),
                     holdMicros: UInt32(holdUs),
-                    cameLo: cameLo,
-                    cameHi: cameHi
+                    came0: c0,
+                    came1: c1
                 )
+                return (ack, includeCame)
             }
-            if let ack {
-                let hasCame = ack.cameLo != 0 || ack.cameHi != 0
+            if let taken {
                 out.append(FrameCodec.fieldReport)
-                out.append(UInt8(FrameCodec.ackLen + (hasCame ? FrameCodec.cameLen : 0)))
-                FrameCodec.appendAck(&out, ack)
+                out.append(UInt8(taken.includeCame ? FrameCodec.ackCameLen : FrameCodec.ackLen))
+                FrameCodec.appendAck(&out, taken.ack, includeCame: taken.includeCame)
+            } else if ctl.owedMask == owed {
+                break
             }
         }
         return out
@@ -238,7 +247,7 @@ extension TsubasaLink {
         if isPQPending {
             return nil
         }
-        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, TsubasaCrypto.overhead + $0.obfsOverhead) }
+        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, aroundLocked($0)) }
         let fields = gather(path: path, now: .now, room: most - ov - 1 - 2, alone: true)
         guard !fields.isEmpty else { return nil }
         var body = FrameCodec.buildNone(padTo: 1)
@@ -504,6 +513,20 @@ extension TsubasaLink {
             }
             return []
 
+        case FrameCodec.fieldHave:
+            guard v.count >= 12 else { return [] }
+            let digest = Data(v[base..<(base + 8)])
+            let half = FrameCodec.readBE32(v, base + 8)
+            return [.have(digest: digest, half: half)]
+
+        case FrameCodec.fieldFrom:
+            guard v.count >= 1 else { return [] }
+            let addrLen = Int(v[base])
+            guard (addrLen == 4 || addrLen == 16), v.count >= 1 + addrLen + 2 else { return [] }
+            let ip = Data(v[(base + 1)..<(base + 1 + addrLen)])
+            let port = FrameCodec.readBE16(v, base + 1 + addrLen)
+            return [.from(ip: ip, port: port)]
+
         default:
             return []
         }
@@ -522,7 +545,7 @@ extension TsubasaLink {
         let byNs = PathSet.answerTimeNanos(est.view())
         let sampledBefore = est.rttSamples()
         let hdr = TsubasaPacketHeader.parse(counter: a.ctr)
-        est.onAck(PathAck(
+        let sample = est.onAck(PathAck(
             ctr: a.ctr,
             number: hdr.number,
             packets: a.packets,
@@ -530,6 +553,63 @@ extension TsubasaLink {
             recvAtMicros: a.recvAtMicros,
             holdMicros: a.holdMicros
         ), now: now)
+        if sample.vanished > 0 {
+            counterLock.withLock { $0.vanishedLength = sample.vanished }
+        }
+        if a.hasCame {
+            alongLock.withLock { along in
+                along?.fates.onReport(
+                    path: a.path,
+                    highNumber: hdr.number,
+                    came0: a.came0,
+                    came1: a.came1,
+                    queueSeconds: sample.queueSeconds,
+                    now: now
+                )
+            }
+        }
+        // CapProbed PMTU evaluation & blackhole signal handling (`link/reach.go`, v313.05).
+        let (baseMW, obfsOv) = paramsLock.withLock { ($0.baseMaxWire, $0.obfsOverhead) }
+        var ceilingChanged = false
+        if a.hasCame || sample.suspect > 0 || sample.vanished > 0 {
+            let probed = session.hasCapability(TsubasaCrypto.capProbed)
+            ceilingChanged = reachLock.withLock { rs -> Bool in
+                var changed = false
+                if a.hasCame {
+                    let (upd, nextProbes) = rs.reach.onReport(
+                        path: a.path,
+                        highNumber: hdr.number,
+                        came0: a.came0,
+                        came1: a.came1,
+                        baseMaxWire: baseMW,
+                        now: now
+                    )
+                    if upd != nil { changed = true }
+                    if !nextProbes.isEmpty {
+                        rs.pendingProbes.append((path: a.path, probes: nextProbes))
+                    }
+                }
+                if sample.suspect > 0 || sample.vanished > 0 {
+                    let (newC, probes) = rs.reach.onLengthSignal(
+                        path: a.path,
+                        suspect: sample.suspect,
+                        drops: sample.vanished,
+                        probed: probed,
+                        baseMaxWire: baseMW,
+                        obfsOverhead: obfsOv,
+                        now: now
+                    )
+                    if newC != nil { changed = true }
+                    if !probes.isEmpty {
+                        rs.pendingProbes.append((path: a.path, probes: probes))
+                    }
+                }
+                return changed
+            }
+        }
+        if ceilingChanged {
+            applyEffectiveCeiling()
+        }
         if pathSet.isLossless && est.rttSamples() > sampledBefore {
             let lastRTTNs = Int64(est.lastRTTSeconds() * 1e9)
             pathSet.recordLosslessSample(path: a.path, late: sampledBefore > 0 && lastRTTNs > byNs)
@@ -547,6 +627,7 @@ extension TsubasaLink {
 
     @discardableResult
     public func askFEC(redundancy: Int, lossPPM: Int, flags rawFlags: UInt8) -> Bool {
+        if isAlongFEC { return false }
         let harqOn = sendLock.withLock { $0.harqOn }
         let flags = harqOn ? (rawFlags | FrameCodec.fecCfgHARQ) : rawFlags
         var v: [UInt8] = []
@@ -638,6 +719,41 @@ extension TsubasaLink {
     @discardableResult
     public func encodeInPlaceOf(_ old: TsubasaLink) -> Data? {
         guard sayInPlaceOf(old) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    /// Declares mesh map digest (`digest[8]`) and talk token `half` (`FieldHave = 0x18`, v313.05).
+    @discardableResult
+    public func sayHave(digest: Data, half: UInt32) -> Bool {
+        guard digest.count == 8 else { return false }
+        var v: [UInt8] = []
+        v.reserveCapacity(12)
+        v.append(contentsOf: digest)
+        FrameCodec.appendBE32(&v, half)
+        return ctl.declare(tag: FrameCodec.fieldHave, val: v)
+    }
+
+    @discardableResult
+    public func encodeHave(digest: Data, half: UInt32) -> Data? {
+        guard sayHave(digest: digest, half: half) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    /// Declares observed peer reflexive IP:port (`FieldFrom = 0x19`, v313.05).
+    @discardableResult
+    public func sayFrom(ip: Data, port: UInt16) -> Bool {
+        guard ip.count == 4 || ip.count == 16 else { return false }
+        var v: [UInt8] = []
+        v.reserveCapacity(1 + ip.count + 2)
+        v.append(UInt8(ip.count))
+        v.append(contentsOf: ip)
+        FrameCodec.appendBE16(&v, port)
+        return ctl.declare(tag: FrameCodec.fieldFrom, val: v)
+    }
+
+    @discardableResult
+    public func encodeFrom(ip: Data, port: UInt16) -> Data? {
+        guard sayFrom(ip: ip, port: port) else { return nil }
         return tellOn(path: pathSet.pick())
     }
 

@@ -245,6 +245,70 @@ public enum ConfigParsers {
     }
 }
 
+// MARK: - v313.05 Hello Capability Cache (`CapTwoKeys`)
+
+public final class HelloCapabilityCache: @unchecked Sendable {
+    public static let shared = HelloCapabilityCache()
+    public static let unansweredThreshold = 20
+
+    private struct Entry {
+        var supportsTwoKeys: Bool = false
+        var unanswered: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<[String: Entry]>(initialState: [:])
+
+    public init() {}
+
+    /// Returns `true` if the client should send a legacy duplicate X25519 share (`oneKey = true`),
+    /// or `false` to send the Chrome 159 independent X25519 key share (`hello=browser` / `CapTwoKeys`).
+    public func useLegacyOneKey(server: String, helloParam: String = "") -> Bool {
+        let h = helloParam.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h == "legacy" || h == "onekey" {
+            return true
+        }
+        if h == "browser" {
+            return lock.withLock { st in
+                if let e = st[server], e.unanswered >= Self.unansweredThreshold {
+                    return true
+                }
+                return false
+            }
+        }
+        return lock.withLock { st in
+            guard let e = st[server] else { return true }
+            if e.unanswered >= Self.unansweredThreshold { return true }
+            return !e.supportsTwoKeys
+        }
+    }
+
+    /// Records the negotiated peer `CapTwoKeys` support after a successful handshake.
+    public func recordHandshakeSuccess(server: String, peerAnnouncedTwoKeys: Bool) {
+        lock.withLock { st in
+            var e = st[server] ?? Entry()
+            e.supportsTwoKeys = peerAnnouncedTwoKeys
+            e.unanswered = 0
+            st[server] = e
+        }
+    }
+
+    /// Records an unanswered browser-hello attempt; after 20 consecutive misses falls back to `oneKey = true`.
+    public func recordUnanswered(server: String) {
+        lock.withLock { st in
+            var e = st[server] ?? Entry()
+            e.unanswered += 1
+            if e.unanswered >= Self.unansweredThreshold {
+                e.supportsTwoKeys = false
+            }
+            st[server] = e
+        }
+    }
+
+    public func reset() {
+        lock.withLock { $0.removeAll() }
+    }
+}
+
 // MARK: - Split Telemetry vs Logs IPC Payloads
 
 public struct TunnelStatsSnapshot: Codable, Equatable, Sendable {

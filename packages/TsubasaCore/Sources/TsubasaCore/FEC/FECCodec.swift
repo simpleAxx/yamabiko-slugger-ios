@@ -26,13 +26,15 @@ public struct RepairMeta: Equatable, Sendable {
     public let e: UInt16
     public let seed: UInt32
     public let mixed: Bool
+    public let r: Int
 
-    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32, mixed: Bool = false) {
+    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32, mixed: Bool = false, r: Int = 0) {
         self.gen = gen
         self.k = k
         self.e = e
         self.seed = seed
         self.mixed = mixed
+        self.r = r
     }
 }
 
@@ -123,9 +125,9 @@ public final class FECBlock: @unchecked Sendable {
         out.withUnsafeMutableBytes { outRaw in
             guard let dstPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             syms.withUnsafeBufferPointer { symBuf in
-                guard let symBase = symBuf.baseAddress else { return }
-                for i in 0..<symCount {
-                    GF256.addMulPtr(dst: dstPtr, src: symBase.advanced(by: i * symSize), len: symSize, c: coeffs[i])
+                coeffs.withUnsafeBufferPointer { cBuf in
+                    guard let symBase = symBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                    GF256.sumAddStrided(dst: dstPtr, base: symBase, stride: symSize, count: symCount, coeffs: cPtr)
                 }
             }
         }
@@ -351,6 +353,52 @@ public enum FECMath {
         let margin = z * sqrt(p * (1 - p) / nf + z2 / (4 * nf * nf))
         return min(1.0, (centre + margin) / (1 + z2 / nf))
     }
+
+    /// Negative-binomial repair count `fec.Enough(loss, clump, k, miss)` (`v313.05` `internal/fec/along.go`).
+    /// Returns the smallest `r >= 0` such that the probability of needing more than `r` repairs
+    /// to recover `k` sources under loss rate `loss` and burst clumpiness `clump >= 1` is `<= miss`.
+    public static func enough(loss rawLoss: Double, clump rawClump: Double, k: Int, miss: Double) -> Int {
+        guard k > 0, rawLoss > 0, miss > 0, miss < 1.0 else { return 0 }
+        let loss = min(max(rawLoss, 0.0), 0.95)
+        let clump = max(1.0, rawClump)
+        let q = 1.0 - (1.0 - loss) / clump
+        guard q > 0.0, q < 1.0 else { return 0 }
+        let denom = clump - 1.0 + loss
+        guard denom > 0.0 else { return 0 }
+        let shape = Double(k) * loss / denom
+        let maxR = max(k * 6, 512)
+
+        // Start in log-space when (1-q)^shape underflows Double, else direct recurrence.
+        let logP0 = shape * log1p(-q)
+        if logP0 > -700.0 {
+            var p = exp(logP0)
+            var cdf = p
+            if 1.0 - cdf <= miss { return 0 }
+            for r in 1...maxR {
+                p *= (shape + Double(r - 1)) / Double(r) * q
+                cdf += p
+                if 1.0 - cdf <= miss {
+                    return r
+                }
+            }
+            return maxR
+        }
+        // Large-shape fallback: log-gamma PMF summation around the mean.
+        let lgammaD: (Double) -> Double = Darwin.lgamma
+        let lgShape = lgammaD(shape)
+        let logQ = log(q)
+        var cdf = 0.0
+        for r in 0...maxR {
+            let lp = lgammaD(shape + Double(r)) - lgammaD(Double(r + 1)) - lgShape + logP0 + Double(r) * logQ
+            if lp > -745.0 {
+                cdf += exp(lp)
+            }
+            if 1.0 - cdf <= miss {
+                return r
+            }
+        }
+        return maxR
+    }
 }
 
 // MARK: - Encoder
@@ -534,23 +582,24 @@ public final class FECEncoder {
         c.withUnsafeMutableBytes { outRaw in
             guard let dstBase = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             let payloadDst = dstBase.advanced(by: FECConstants.symLenHdr)
+            var maxPayload = 0
             for i in 0..<k {
                 let f = coeffsScratch[i]
                 if f == 0 { continue }
-                let s = src[i]
-                let sLen = s.count
+                let sLen = src[i].count
+                if sLen > maxPayload { maxPayload = sLen }
                 dstBase[0] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen >> 8))
                 dstBase[1] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen))
-                if sLen > 0 {
-                    s.withUnsafeBytes { sRaw in
-                        if let srcPtr = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                            GF256.addMulPtr(dst: payloadDst, src: srcPtr, len: sLen, c: f)
-                        }
+            }
+            if maxPayload > 0 {
+                coeffsScratch.withUnsafeBufferPointer { cBuf in
+                    if let cPtr = cBuf.baseAddress {
+                        GF256.sumAddPtr(dst: payloadDst, dstLen: maxPayload, sources: src[0..<k], coeffs: cPtr)
                     }
                 }
             }
         }
-        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed), c)
+        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed, r: r), c)
     }
 }
 

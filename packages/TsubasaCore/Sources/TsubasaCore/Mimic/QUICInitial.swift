@@ -360,52 +360,139 @@ public struct QUICCryptoStream: Sendable {
 
 public enum QUICInitialAssembler {
     public static let chaffReserve = 64
+    public static let frontMin = 55
+    public static let frontSpan = 32 // front in 55...86
 
     public static func chaffShare(room: Int) -> Int {
         room - chaffReserve
     }
 
-    public static func initialHeaderOverhead(dcidLen: Int, scidLen: Int) -> Int {
-        1 + 4 + 1 + dcidLen + 1 + scidLen + 1 + 2 + 1
+    /// Chrome 159 packet number length: 2 bytes for PN #2 (`0xC1`), 1 byte otherwise (`0xC0`).
+    @inline(__always)
+    public static func numberLen(pn: UInt64) -> Int {
+        pn == 2 ? 2 : 1
     }
 
-    public static func buildInitialHeader(dcid: Data, scid: Data, payloadLen: Int, pn: UInt64) -> Data {
-        var h: [UInt8] = [0xC0, 0, 0, 0, 1]
+    public static func drawFront() -> Int {
+        frontMin + Int.random(in: 0..<frontSpan)
+    }
+
+    public static func initialHeaderOverhead(dcidLen: Int, scidLen: Int, tokenLen: Int = 0, pnLen: Int = 1) -> Int {
+        1 + 4 + 1 + dcidLen + 1 + scidLen + QUICVarint.encodedLength(UInt64(tokenLen)) + tokenLen + 2 + pnLen
+    }
+
+    public static func buildInitialHeader(dcid: Data, scid: Data, token: Data = Data(), payloadLen: Int, pn: UInt64, pnLen requestedPNLen: Int? = nil) -> Data {
+        let pnLen = requestedPNLen ?? numberLen(pn: pn)
+        var h: [UInt8] = [0xC0 | UInt8(max(0, min(3, pnLen - 1))), 0, 0, 0, 1]
         h.append(UInt8(dcid.count))
         h.append(contentsOf: dcid)
         h.append(UInt8(scid.count))
         h.append(contentsOf: scid)
-        h.append(0) // token len 0
+        QUICVarint.append(&h, UInt64(token.count))
+        if !token.isEmpty {
+            h.append(contentsOf: token)
+        }
         QUICVarint.append(&h, UInt64(payloadLen), size: 2)
-        h.append(UInt8(truncatingIfNeeded: pn))
+        for shift in stride(from: (pnLen - 1) * 8, through: 0, by: -8) {
+            h.append(UInt8(truncatingIfNeeded: pn >> UInt64(shift)))
+        }
         return Data(h)
     }
 
-    public static func chaffPayload(piece: [UInt8], offset: Int, room: Int) -> Data {
-        precondition(piece.count <= chaffShare(room: room))
-        var nFrames = Int.random(in: 3...10)
-        nFrames = min(nFrames, piece.count)
-        let nPings = Int.random(in: 2...8)
-
-        var cuts = Set<Int>()
-        if nFrames > 1 {
-            while cuts.count < nFrames - 1 {
-                cuts.insert(Int.random(in: 1..<piece.count))
+    /// Encodes an RFC 9000 multi-range QUIC ACK frame (0x02) covering every packet number in `numbers`
+    /// (`v313.05` `quicassemble.go:ackFrame`).
+    /// Vectors: `[1, 2] -> 02 02 00 00 01`; `[1, 3, 4] -> 02 04 00 01 01 00 00`.
+    public static func ackFrame(numbers rawNumbers: [UInt64]) -> Data {
+        let unique = Array(Set(rawNumbers)).sorted(by: >)
+        guard let largest = unique.first else {
+            return Data([UInt8(QUICFrameType.ack), 0, 0, 0, 0])
+        }
+        var ranges: [(lo: UInt64, hi: UInt64)] = []
+        var curHi = largest
+        var curLo = largest
+        for n in unique.dropFirst() {
+            if n + 1 == curLo {
+                curLo = n
+            } else {
+                ranges.append((curLo, curHi))
+                curHi = n
+                curLo = n
             }
         }
-        var at: [Int] = [0]
-        at.append(contentsOf: cuts.sorted())
-        at.append(piece.count)
+        ranges.append((curLo, curHi))
 
+        var out: [UInt8] = [UInt8(QUICFrameType.ack)]
+        QUICVarint.append(&out, largest)
+        out.append(0) // ack_delay = 0
+        QUICVarint.append(&out, UInt64(ranges.count - 1))
+        QUICVarint.append(&out, ranges[0].hi - ranges[0].lo) // first_ack_range
+        var prevLo = ranges[0].lo
+        for r in ranges.dropFirst() {
+            // RFC 9000 §19.3.1: gap = previous_smallest - current_largest - 2
+            let gap = prevLo - r.hi - 2
+            QUICVarint.append(&out, gap)
+            QUICVarint.append(&out, r.hi - r.lo)
+            prevLo = r.lo
+        }
+        return Data(out)
+    }
+
+    /// Chrome 159 `scatter()`: splits one or more `(offset, bytes)` CRYPTO runs `2..10` times,
+    /// encodes CRYPTO lengths with shortest QUIC varints (`lenSize: 0`), adds `2..10` PINGs and
+    /// random PADDING runs, and shuffles.
+    public static func chaffPayload(runs: [(offset: Int, bytes: [UInt8])], room: Int) -> Data {
+        let totalBytes = runs.reduce(0) { $0 + $1.bytes.count }
+        precondition(totalBytes <= chaffShare(room: room))
+
+        // Build cut points across the concatenated runs so total CRYPTO frames are in 2..10.
+        let targetSplits = min(max(2, Int.random(in: 2...10)), max(1, totalBytes))
         var frames: [[UInt8]] = []
         var used = 0
-        for i in 0..<(at.count - 1) {
-            if at[i] == at[i + 1] { continue }
-            var f: [UInt8] = []
-            QUICFrame.appendCrypto(&f, offset: UInt64(offset + at[i]), data: piece[at[i]..<at[i + 1]], offSize: 0, lenSize: 2)
-            frames.append(f)
-            used += f.count
+
+        if runs.count == 1 {
+            let run = runs[0]
+            var cuts = Set<Int>()
+            if targetSplits > 1 && run.bytes.count > 1 {
+                let want = min(targetSplits - 1, run.bytes.count - 1)
+                while cuts.count < want {
+                    cuts.insert(Int.random(in: 1..<run.bytes.count))
+                }
+            }
+            let at = [0] + cuts.sorted() + [run.bytes.count]
+            for i in 0..<(at.count - 1) where at[i] < at[i + 1] {
+                var f: [UInt8] = []
+                QUICFrame.appendCrypto(&f, offset: UInt64(run.offset + at[i]), data: run.bytes[at[i]..<at[i + 1]], offSize: 0, lenSize: 0)
+                frames.append(f)
+                used += f.count
+            }
+        } else {
+            // Distribute splits proportionally across runs (at least 1 frame per non-empty run).
+            var extraSplits = max(0, targetSplits - runs.count)
+            for (rIdx, run) in runs.enumerated() where !run.bytes.isEmpty {
+                let maxForRun = max(0, run.bytes.count - 1)
+                let takeSplits: Int
+                if rIdx == runs.count - 1 {
+                    takeSplits = min(extraSplits, maxForRun)
+                } else {
+                    takeSplits = min(maxForRun, extraSplits > 0 ? Int.random(in: 0...extraSplits) : 0)
+                }
+                extraSplits -= takeSplits
+                var cuts = Set<Int>()
+                while cuts.count < takeSplits {
+                    cuts.insert(Int.random(in: 1..<run.bytes.count))
+                }
+                let at = [0] + cuts.sorted() + [run.bytes.count]
+                for i in 0..<(at.count - 1) where at[i] < at[i + 1] {
+                    var f: [UInt8] = []
+                    QUICFrame.appendCrypto(&f, offset: UInt64(run.offset + at[i]), data: run.bytes[at[i]..<at[i + 1]], offSize: 0, lenSize: 0)
+                    frames.append(f)
+                    used += f.count
+                }
+            }
         }
+
+        let maxPings = max(0, min(10, room - used))
+        let nPings = maxPings >= 2 ? Int.random(in: 2...maxPings) : maxPings
         for _ in 0..<nPings {
             frames.append([UInt8(QUICFrameType.ping)])
             used += 1
@@ -414,7 +501,7 @@ public enum QUICInitialAssembler {
 
         var payload: [UInt8] = []
         payload.reserveCapacity(room)
-        var padLeft = room - used
+        var padLeft = max(0, room - used)
         for (i, f) in frames.enumerated() {
             if padLeft > 0 && i > 0 && Bool.random() {
                 let run = Int.random(in: 0...padLeft)
@@ -431,14 +518,20 @@ public enum QUICInitialAssembler {
         return Data(payload)
     }
 
+    public static func chaffPayload(piece: [UInt8], offset: Int, room: Int) -> Data {
+        chaffPayload(runs: [(offset: offset, bytes: piece)], room: room)
+    }
+
     public static func assembleClientInitial(
         secrets: QUICInitialSecrets,
         hello: Data,
         dcid: Data,
         scid: Data = Data(),
+        token: Data = Data(),
         datagramSize: Int = MimicConstants.defaultDatagramSize,
         firstPacket: UInt64 = 1,
-        useChaff: Bool = true
+        useChaff: Bool = true,
+        front: Int? = nil
     ) throws -> [Data] {
         guard datagramSize >= 1200 else {
             throw MimicError.protocolError("DatagramSize below 1200")
@@ -446,26 +539,75 @@ public enum QUICInitialAssembler {
         guard dcid.count <= 20 && scid.count <= 20 else {
             throw MimicError.protocolError("CID too long")
         }
-        let overhead = initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count)
-        let room = datagramSize - overhead - 16
-        guard room >= 64 else {
-            throw MimicError.protocolError("DatagramSize too small")
-        }
         let stream = Array(hello)
         guard stream.count <= QUICCryptoStream.maxBytes else {
             throw MimicError.protocolError("hello exceeds stream bound")
         }
 
-        let maxDatagrams = stream.count / (room - 16) + 2
+        func roomFor(pn: UInt64) throws -> (room: Int, pnLen: Int) {
+            let pnLen = numberLen(pn: pn)
+            let overhead = initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count, tokenLen: token.count, pnLen: pnLen)
+            let room = datagramSize - overhead - 16
+            guard room >= 64 else {
+                throw MimicError.protocolError("DatagramSize too small")
+            }
+            return (room, pnLen)
+        }
+
         var out: [Data] = []
-        var off = 0
         var pn = firstPacket
+
+        // Chrome 159 Initial layout: when chaff is enabled and the ClientHello spans >1 datagram,
+        // packet 0 carries `[0, front)` (head) AND `[end, n)` (tail), while packet 1+ carries `[front, end)` (middle).
+        let (room0, pnLen0) = try roomFor(pn: pn)
+        let cap0 = chaffShare(room: room0)
+        if useChaff && stream.count > cap0 {
+            let effectiveFront = min(max(1, front ?? drawFront()), min(cap0 - 1, stream.count - 1))
+            let tailLen = min(cap0 - effectiveFront, stream.count - effectiveFront)
+            let end = stream.count - tailLen
+            var runs0: [(offset: Int, bytes: [UInt8])] = [(0, Array(stream[0..<effectiveFront]))]
+            if end < stream.count {
+                runs0.append((end, Array(stream[end..<stream.count])))
+            }
+            let frames0 = chaffPayload(runs: runs0, room: room0)
+            let hdr0 = buildInitialHeader(dcid: dcid, scid: scid, token: token, payloadLen: pnLen0 + frames0.count + 16, pn: pn, pnLen: pnLen0)
+            let pkt0 = try secrets.client.seal(header: hdr0, pnLen: pnLen0, pn: pn, payload: frames0)
+            guard pkt0.count == datagramSize else {
+                throw MimicError.protocolError("assembled datagram size mismatch")
+            }
+            out.append(pkt0)
+            pn += 1
+
+            var off = effectiveFront
+            let maxDatagrams = stream.count / max(1, room0 - 16) + 3
+            while off < end {
+                guard out.count < maxDatagrams else {
+                    throw MimicError.protocolError("flight did not finish")
+                }
+                let (rm, pLen) = try roomFor(pn: pn)
+                let take = min(chaffShare(room: rm), end - off)
+                let frames = chaffPayload(runs: [(off, Array(stream[off..<(off + take)]))], room: rm)
+                off += take
+                let hdr = buildInitialHeader(dcid: dcid, scid: scid, token: token, payloadLen: pLen + frames.count + 16, pn: pn, pnLen: pLen)
+                let pkt = try secrets.client.seal(header: hdr, pnLen: pLen, pn: pn, payload: frames)
+                guard pkt.count == datagramSize else {
+                    throw MimicError.protocolError("assembled datagram size mismatch")
+                }
+                out.append(pkt)
+                pn += 1
+            }
+            return out
+        }
+
+        let maxDatagrams = stream.count / max(1, room0 - 16) + 2
+        var off = 0
         var first = true
         while first || off < stream.count {
             first = false
             guard out.count < maxDatagrams else {
                 throw MimicError.protocolError("flight did not finish")
             }
+            let (room, pnLen) = try roomFor(pn: pn)
             let frames: Data
             if useChaff {
                 let take = min(chaffShare(room: room), stream.count - off)
@@ -476,7 +618,7 @@ public enum QUICInitialAssembler {
                 let cryptoHdr = 1 + QUICVarint.encodedLength(UInt64(off)) + 2
                 let take = max(0, min(room - cryptoHdr, stream.count - off))
                 if take > 0 {
-                    QUICFrame.appendCrypto(&f, offset: UInt64(off), data: stream[off..<(off + take)], offSize: 0, lenSize: 2)
+                    QUICFrame.appendCrypto(&f, offset: UInt64(off), data: stream[off..<(off + take)], offSize: 0, lenSize: 0)
                     off += take
                 }
                 if f.count < room {
@@ -484,8 +626,8 @@ public enum QUICInitialAssembler {
                 }
                 frames = Data(f)
             }
-            let hdr = buildInitialHeader(dcid: dcid, scid: scid, payloadLen: 1 + frames.count + 16, pn: pn)
-            let pkt = try secrets.client.seal(header: hdr, pnLen: 1, pn: pn, payload: frames)
+            let hdr = buildInitialHeader(dcid: dcid, scid: scid, token: token, payloadLen: pnLen + frames.count + 16, pn: pn, pnLen: pnLen)
+            let pkt = try secrets.client.seal(header: hdr, pnLen: pnLen, pn: pn, payload: frames)
             guard pkt.count == datagramSize else {
                 throw MimicError.protocolError("assembled datagram size mismatch")
             }
@@ -503,7 +645,8 @@ public enum QUICInitialAssembler {
         frames: Data,
         size: Int
     ) throws -> Data {
-        let room = size - initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count) - 16
+        let pnLen = numberLen(pn: pn)
+        let room = size - initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count, pnLen: pnLen) - 16
         guard room >= frames.count && room >= 4 else {
             throw MimicError.protocolError("Initial packet size too small for frames")
         }
@@ -512,8 +655,8 @@ public enum QUICInitialAssembler {
         if room > frames.count {
             padded.append(Data(count: room - frames.count))
         }
-        let hdr = buildInitialHeader(dcid: dcid, scid: scid, payloadLen: 1 + padded.count + 16, pn: pn)
-        let pkt = try keys.seal(header: hdr, pnLen: 1, pn: pn, payload: padded)
+        let hdr = buildInitialHeader(dcid: dcid, scid: scid, payloadLen: pnLen + padded.count + 16, pn: pn, pnLen: pnLen)
+        let pkt = try keys.seal(header: hdr, pnLen: pnLen, pn: pn, payload: padded)
         guard pkt.count == size else {
             throw MimicError.protocolError("Initial packet size mismatch")
         }
@@ -524,12 +667,13 @@ public enum QUICInitialAssembler {
         datagrams: [Data],
         keyedDCID: Data?,
         useServerKeys: Bool
-    ) throws -> (stream: Data, dcid: Data, scid: Data, largestPN: UInt64) {
+    ) throws -> (stream: Data, dcid: Data, scid: Data, largestPN: UInt64, numbers: [UInt64]) {
         var cs = QUICCryptoStream()
         var keys: QUICInitialKeys? = nil
         var hdrDCID = Data()
         var hdrSCID = Data()
         var largest: UInt64 = 0
+        var numbers: [UInt64] = []
 
         for d in datagrams {
             var off = 0
@@ -544,6 +688,7 @@ public enum QUICInitialAssembler {
                 }
                 let pkt = Data(slice[slice.startIndex..<slice.startIndex.advanced(by: h.end)])
                 let (_, pn, payload) = try keys!.open(packet: pkt, pnOff: h.pnOffset, largest: -1)
+                numbers.append(pn)
                 if pn > largest { largest = pn }
                 let frames = try QUICFrame.parseAll(payload)
                 for f in frames where f.type == QUICFrameType.crypto {
@@ -552,6 +697,6 @@ public enum QUICInitialAssembler {
                 off += h.end
             }
         }
-        return (cs.contiguous(), hdrDCID, hdrSCID, largest)
+        return (cs.contiguous(), hdrDCID, hdrSCID, largest, numbers)
     }
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 
-// MARK: - Stream Wire Framing & Data Structures (100% bit-exact with `tsubasa/internal/stream/wire.go` v310.29)
+// MARK: - Stream Wire Framing & Data Structures (100% bit-exact with `tsubasa/internal/stream/wire.go` v312.25)
 //
-// Packet wire layout (v310.29):
+// Packet wire layout (v312.25):
 //   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
-//   report = TALLY (0x0D) | GONE (0x0F)
+//   report = TALLY (0x0D) | GONE (0x0F) | AGAIN (0x12) | WAYS (0x13) | COPY (0x15)
 //
 // Reports carry no packet number, ask for no acknowledgement, and are excluded
 // from stripe FEC coding (`ownPart` strips the `0x00 | n | report[n]` prefix).
@@ -24,21 +24,189 @@ enum StreamFrameType: UInt8, Sendable {
     case windows = 0x0E
     case gone = 0x0F
 
+    // Cap312 (v312.25) frames (`0x10`–`0x1F`)
+    case briefMember = 0x10
+    case briefRepair = 0x11
+    case again = 0x12
+    case ways = 0x13
+    case wholeRepair = 0x14
+    case copy = 0x15
+    case last = 0x18
+    case lastRepair = 0x1C
+
     @inline(__always)
     var isReport: Bool {
-        self == .tally || self == .gone
+        self == .tally || self == .gone || self == .again || self == .ways || self == .copy
     }
+
+    @inline(__always)
+    static func isReportByte(_ b: UInt8) -> Bool {
+        b == StreamFrameType.tally.rawValue
+            || b == StreamFrameType.gone.rawValue
+            || b == StreamFrameType.again.rawValue
+            || b == StreamFrameType.ways.rawValue
+            || b == StreamFrameType.copy.rawValue
+    }
+}
+
+/// Stream reset reason codes (`v313.05`).
+public enum StreamResetCode {
+    public static let normal: UInt8 = 0
+    public static let dialFailed: UInt8 = 1
+    public static let flowControl: UInt8 = 2
+    public static let cut: UInt8 = 3
+    public static let stopped: UInt8 = 4
+    /// Peer-to-peer mesh authorization denied (`resetNotGiven = 5`, `v313_mesh_spec.md`).
+    public static let notGiven: UInt8 = 5
 }
 
 enum StreamWireConstants {
     static let flagFIN: UInt8 = 0x01
+    static let flagUncut: UInt8 = 0x01
+    static let flagBrief: UInt8 = 0x02
     static let streamFrameOverhead = 1 + 1 + 10 + 10 + 10 // 32 bytes worst-case
     static let memberRoom = 1 + 2 + 3                     // 6 bytes worst-case (`fMember | index | off`)
+    static let lastTail = 1 + 2                           // 3 bytes (`index u8 | off u16`)
     static let repairHeader = 1 + 10 + 2 + 2 + 4 + 3      // 22 bytes (`fRepair | first | span | k | seed | len`)
+    static let lastRepairHeader = 1 + 3 + 2 + 1 + 2       // 9 bytes (`fLastRepair | back u24 | span u16 | k-1 u8 | r u16`)
     static let datagramOverhead = 64
     static let maxDatagramsOut = 64
     static let maxDatagramsIn = 64
+    static let datagramPacketPrefix: UInt8 = 0x01
     static let datagramMaxAgeSec: Double = 0.050
+    static let maxEarlyDatagrams = 64
+    static let earlyDatagramMaxAgeSec: Double = 2.0
+    static let quicFixedBit: UInt8 = 0x40
+    static let quicAlwaysBytes = 1200
+    static let quicIPHeadBytes = 28
+}
+
+/// Wire helpers for `CapDatagramPacket` (bit 19, `v313.05`) and Mesh UDP stream datagram chunking.
+public enum DatagramPacketCodec {
+    public static let prefix: UInt8 = StreamWireConstants.datagramPacketPrefix
+
+    /// Encodes `[0x01] [token u32 BE] [stream_id uvarint] [payload...]`.
+    public static func encode(token: UInt32, streamID: UInt64, payload: Data) -> Data {
+        var out: [UInt8] = []
+        out.reserveCapacity(1 + 4 + StreamWireCodec.uvLen(streamID) + payload.count)
+        out.append(prefix)
+        StreamWireCodec.appendBE32(&out, token)
+        StreamWireCodec.appendUvarint(&out, streamID)
+        out.append(contentsOf: payload)
+        return Data(out)
+    }
+
+    /// Decodes `[0x01] [token u32 BE] [stream_id uvarint] [payload...]`.
+    public static func decode(_ data: Data) -> (token: UInt32, streamID: UInt64, payload: Data)? {
+        guard data.count >= 6, data[data.startIndex] == prefix else { return nil }
+        return data.withUnsafeBytes { raw -> (UInt32, UInt64, Data)? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let token = (UInt32(base[1]) << 24)
+                | (UInt32(base[2]) << 16)
+                | (UInt32(base[3]) << 8)
+                | UInt32(base[4])
+            var r = StreamWireReader(base: base, count: raw.count, idx: 5, failed: false)
+            let streamID = r.readUv()
+            guard !r.failed else { return nil }
+            let rem = raw.count - r.idx
+            let payload = rem > 0 ? Data(bytes: base.advanced(by: r.idx), count: rem) : Data()
+            return (token, streamID, payload)
+        }
+    }
+
+    /// RFC 9000 §14 QUIC PMTU guard (`relay/streams.go:tooLong`, `v313.05`):
+    /// returns `true` when `payload` is a `>1200B` QUIC packet (`p[0] & 0x40 != 0`) that would
+    /// require fragmentation under the current link MTU (`!whole(payload.count + 28)`).
+    public static func shouldDropQUIC(_ payload: Data, fitsWhole: (_ appLen: Int) -> Bool) -> Bool {
+        guard payload.count > StreamWireConstants.quicAlwaysBytes,
+              (payload[payload.startIndex] & StreamWireConstants.quicFixedBit) != 0 else {
+            return false
+        }
+        return !fitsWhole(payload.count + StreamWireConstants.quicIPHeadBytes)
+    }
+}
+
+/// Mesh node-to-node UDP/IP stream datagram fragmentation (`relay/datagrams.go`, `v313_mesh_spec.md`).
+/// - Whole: `[0x00] || payload`
+/// - Fragmented (`1..255` pieces): `[msgSeq (1..255)] [pieceIdx (0..count-1)] [count] || slice`
+public enum MeshDatagramCodec {
+    public static let pieceHeader = 3
+
+    public static func encode(_ payload: Data, maxDatagram: Int, nextSeq: inout UInt8) -> [Data]? {
+        guard maxDatagram > pieceHeader else { return nil }
+        if payload.count + 1 <= maxDatagram {
+            var whole = Data(capacity: 1 + payload.count)
+            whole.append(0x00)
+            whole.append(payload)
+            return [whole]
+        }
+        let chunkMax = maxDatagram - pieceHeader
+        let count = (payload.count + chunkMax - 1) / chunkMax
+        guard count >= 1 && count <= 255 else { return nil }
+        nextSeq &+= 1
+        if nextSeq == 0 { nextSeq = 1 }
+        let seq = nextSeq
+        var out: [Data] = []
+        out.reserveCapacity(count)
+        let base = payload.startIndex
+        for idx in 0..<count {
+            let off = idx * chunkMax
+            let end = min(off + chunkMax, payload.count)
+            var piece = Data(capacity: pieceHeader + (end - off))
+            piece.append(seq)
+            piece.append(UInt8(idx))
+            piece.append(UInt8(count))
+            piece.append(payload[(base + off)..<(base + end)])
+            out.append(piece)
+        }
+        return out
+    }
+
+    public struct Reassembler: Sendable {
+        private var currentSeq: UInt8 = 0
+        private var expectedCount: Int = 0
+        private var pieces: [Data?] = []
+        private var received: Int = 0
+
+        public init() {}
+
+        public mutating func push(_ frame: Data) -> Data? {
+            guard !frame.isEmpty else { return nil }
+            let base = frame.startIndex
+            let tag = frame[base]
+            if tag == 0x00 {
+                return Data(frame[(base + 1)..<frame.endIndex])
+            }
+            guard frame.count >= pieceHeader else { return nil }
+            let idx = Int(frame[base + 1])
+            let count = Int(frame[base + 2])
+            guard count >= 1, idx < count else { return nil }
+            if tag != currentSeq || count != expectedCount {
+                currentSeq = tag
+                expectedCount = count
+                pieces = [Data?](repeating: nil, count: count)
+                received = 0
+            }
+            if pieces[idx] == nil {
+                pieces[idx] = Data(frame[(base + pieceHeader)..<frame.endIndex])
+                received += 1
+            }
+            if received == expectedCount {
+                var total = 0
+                for p in pieces { total += p?.count ?? 0 }
+                var joined = Data(capacity: total)
+                for p in pieces {
+                    if let p { joined.append(p) }
+                }
+                currentSeq = 0
+                expectedCount = 0
+                pieces.removeAll(keepingCapacity: true)
+                received = 0
+                return joined
+            }
+            return nil
+        }
+    }
 }
 
 @inline(__always)
@@ -55,6 +223,8 @@ func streamDurationFromSeconds(_ s: Double) -> Duration {
 
 struct StreamWireFrame: Sendable {
     var type: StreamFrameType
+    var brief: Bool = false
+    var uncut: Bool = false
     var id: UInt64 = 0
     var off: UInt64 = 0
     var fin: Bool = false
@@ -70,6 +240,7 @@ struct StreamWireReader {
     let base: UnsafePointer<UInt8>
     let count: Int
     var idx: Int = 0
+    var pn: UInt64 = 0
     var failed: Bool = false
 
     var remaining: Int { count - idx }
@@ -215,20 +386,118 @@ enum StreamWireCodec {
         out.append(contentsOf: data)
     }
 
-    static func appendRepair(_ out: inout [UInt8], first: UInt64, span: UInt64, k: Int, seed: UInt32, coded: Data) {
-        out.append(StreamFrameType.repair.rawValue)
+    /// Writes the header of a `Cap312` `fLast` (`0x18..0x1B`) stream frame that runs to the packet end;
+    /// caller MUST finish it with `endLast(_:at:index:brief:off:)`.
+    static func appendLast(_ out: inout [UInt8], id: UInt64, off: UInt64, fin: Bool) {
+        var typ = StreamFrameType.last.rawValue
+        if fin { typ |= StreamWireConstants.flagFIN }
+        out.append(typ)
+        appendUvarint(&out, id)
+        appendUvarint(&out, off)
+    }
+
+    static func endLast(_ out: inout [UInt8], at: Int, index: Int, brief: Bool, off: UInt64) {
+        if brief {
+            out[at] |= StreamWireConstants.flagBrief
+        }
+        out.append(UInt8(truncatingIfNeeded: index))
+        out.append(UInt8(truncatingIfNeeded: off >> 8))
+        out.append(UInt8(truncatingIfNeeded: off))
+    }
+
+    static func appendRepair(
+        _ out: inout [UInt8],
+        first: UInt64,
+        span: UInt64,
+        k: Int,
+        seed: UInt32,
+        coded: Data,
+        brief: Bool = false,
+        uncut: Bool = false
+    ) {
+        var typ = StreamFrameType.repair.rawValue
+        var kField = UInt64(k)
+        if brief {
+            typ = StreamFrameType.briefRepair.rawValue
+            kField = (kField << 1) | (uncut ? 1 : 0)
+        } else if uncut {
+            typ = StreamFrameType.wholeRepair.rawValue
+        }
+        out.append(typ)
         appendUvarint(&out, first)
         appendUvarint(&out, span)
-        appendUvarint(&out, UInt64(k))
+        appendUvarint(&out, kField)
         appendBE32(&out, seed)
         appendUvarint(&out, UInt64(coded.count))
         out.append(contentsOf: coded)
     }
 
-    static func appendMember(_ out: inout [UInt8], index: Int, off: UInt64) {
-        out.append(StreamFrameType.member.rawValue)
+    /// Writes a `Cap312` compact `fLastRepair` (`0x1C..0x1F`) frame running to the packet end.
+    static func appendLastRepair(
+        _ out: inout [UInt8],
+        back: UInt64,
+        span: UInt64,
+        k: Int,
+        brief: Bool,
+        uncut: Bool,
+        r: Int,
+        coded: Data
+    ) {
+        var typ = StreamFrameType.lastRepair.rawValue
+        if brief { typ |= StreamWireConstants.flagBrief }
+        if uncut { typ |= StreamWireConstants.flagUncut }
+        out.append(typ)
+        out.append(UInt8(truncatingIfNeeded: back >> 16))
+        out.append(UInt8(truncatingIfNeeded: back >> 8))
+        out.append(UInt8(truncatingIfNeeded: back))
+        out.append(UInt8(truncatingIfNeeded: span >> 8))
+        out.append(UInt8(truncatingIfNeeded: span))
+        out.append(UInt8(truncatingIfNeeded: k - 1))
+        out.append(UInt8(truncatingIfNeeded: r >> 8))
+        out.append(UInt8(truncatingIfNeeded: r))
+        out.append(contentsOf: coded)
+    }
+
+    static func appendMember(_ out: inout [UInt8], index: Int, off: UInt64, brief: Bool = false) {
+        out.append(brief ? StreamFrameType.briefMember.rawValue : StreamFrameType.member.rawValue)
         appendUvarint(&out, UInt64(index))
         appendUvarint(&out, off)
+    }
+
+    static func appendAgain(_ out: inout [UInt8], thousandths: UInt64) {
+        out.append(StreamFrameType.again.rawValue)
+        appendUvarint(&out, thousandths)
+    }
+
+    static func appendWays(_ out: inout [UInt8], entries: [(path: UInt8, short: UInt64)]) {
+        guard !entries.isEmpty else { return }
+        out.append(StreamFrameType.ways.rawValue)
+        appendUvarint(&out, UInt64(entries.count))
+        for e in entries {
+            out.append(e.path)
+            appendUvarint(&out, e.short)
+        }
+    }
+
+    static func appendCopy(_ out: inout [UInt8]) {
+        out.append(StreamFrameType.copy.rawValue)
+    }
+
+    static func isIdle(_ packet: Data) -> Bool {
+        guard let own = ownPart(packet), !own.isEmpty else { return true }
+        return own.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return true }
+            var r = StreamWireReader(base: base, count: raw.count)
+            _ = r.readUv() // pn
+            _ = r.readUv() // below
+            if r.failed { return true }
+            return r.remaining == 1 && base[r.idx] == StreamFrameType.ping.rawValue
+        }
+    }
+
+    static func isAckEliciting(_ packet: Data) -> Bool {
+        guard let own = ownPart(packet) else { return false }
+        return !own.isEmpty
     }
 
     static func appendDatagram(_ out: inout [UInt8], id: UInt64, payload: Data) {
@@ -317,6 +586,7 @@ enum StreamWireCodec {
             if r.failed || pn == 0 {
                 return nil
             }
+            r.pn = pn
             guard parseFrames(&r, into: &out, reports: false) else {
                 return nil
             }
@@ -331,10 +601,64 @@ enum StreamWireCodec {
     ) -> Bool {
         while r.remaining > 0 && !r.failed {
             let rawType = r.readByte()
-            guard !r.failed, let ft = StreamFrameType(rawValue: rawType) else {
+            if r.failed { return false }
+            if StreamFrameType.isReportByte(rawType) != reports {
                 return false
             }
-            if ft.isReport != reports {
+
+            // Cap312 fLast (`0x18..0x1B`): stream frame running to packet end + trailing 3B member
+            if (rawType & 0xFC) == StreamFrameType.last.rawValue {
+                let fin = (rawType & StreamWireConstants.flagFIN) != 0
+                let brief = (rawType & StreamWireConstants.flagBrief) != 0
+                let id = r.readUv()
+                let off = r.readUv()
+                if r.failed || r.remaining < StreamWireConstants.lastTail {
+                    return false
+                }
+                let dataLen = r.remaining - StreamWireConstants.lastTail
+                guard let payload = r.readBytes(dataLen),
+                      let tail = r.readBytes(StreamWireConstants.lastTail),
+                      !r.failed else {
+                    return false
+                }
+                var sf = StreamWireFrame(type: .stream)
+                sf.fin = fin
+                sf.id = id
+                sf.off = off
+                sf.data = payload
+                out.append(sf)
+
+                var mf = StreamWireFrame(type: .member)
+                mf.brief = brief
+                let tb = tail.startIndex
+                mf.id = UInt64(tail[tb])
+                mf.off = (UInt64(tail[tb + 1]) << 8) | UInt64(tail[tb + 2])
+                out.append(mf)
+                continue
+            }
+
+            // Cap312 fLastRepair (`0x1C..0x1F`): compact repair frame running to packet end
+            if (rawType & 0xFC) == StreamFrameType.lastRepair.rawValue {
+                guard let hdr = r.readBytes(8) else { return false }
+                let hb = hdr.startIndex
+                let back = (UInt64(hdr[hb]) << 16) | (UInt64(hdr[hb + 1]) << 8) | UInt64(hdr[hb + 2])
+                let span = (UInt64(hdr[hb + 3]) << 8) | UInt64(hdr[hb + 4])
+                let k = UInt64(hdr[hb + 5]) &+ 1
+                let rIdx = (Int(hdr[hb + 6]) << 8) | Int(hdr[hb + 7])
+                guard let coded = r.readBytes(r.remaining), !r.failed else { return false }
+                var f = StreamWireFrame(type: .repair)
+                f.brief = (rawType & StreamWireConstants.flagBrief) != 0
+                f.uncut = (rawType & StreamWireConstants.flagUncut) != 0
+                f.off = r.pn &- min(back, r.pn)
+                f.max = span
+                f.id = k
+                f.seed = FECEncoder.repairSeed(gen: 0, r: rIdx)
+                f.data = coded
+                out.append(f)
+                continue
+            }
+
+            guard let ft = StreamFrameType(rawValue: rawType) else {
                 return false
             }
             var f = StreamWireFrame(type: ft)
@@ -363,8 +687,23 @@ enum StreamWireCodec {
                 guard let rawAddr = r.readBytes(n) else { return false }
                 f.addr = String(data: rawAddr, encoding: .utf8) ?? ""
 
-            case .ping, .gone:
+            case .ping, .gone, .copy:
                 break
+
+            case .again:
+                f.id = r.readUv()
+
+            case .ways:
+                let startIdx = r.idx
+                let count = r.readUv()
+                if r.failed || count > 64 { return false }
+                for _ in 0..<count {
+                    _ = r.readByte()
+                    _ = r.readUv()
+                    if r.failed { return false }
+                }
+                let endIdx = r.idx
+                f.data = Data(bytes: r.base.advanced(by: startIdx), count: endIdx - startIdx)
 
             case .tally:
                 guard let t = StreamTallyCodec.readTally(&r) else { return false }
@@ -382,19 +721,31 @@ enum StreamWireCodec {
                 guard let payload = r.readBytes(Int(n)) else { return false }
                 f.data = payload
 
-            case .member:
+            case .member, .briefMember:
+                f.type = .member
+                f.brief = (ft == .briefMember)
                 f.id = r.readUv()
                 f.off = r.readUv()
 
-            case .repair:
+            case .repair, .briefRepair, .wholeRepair:
+                f.type = .repair
+                f.brief = (ft == .briefRepair)
+                f.uncut = (ft == .wholeRepair)
                 f.off = r.readUv()
                 f.max = r.readUv()
                 f.id = r.readUv()
+                if f.brief {
+                    f.uncut = (f.id & 1) != 0
+                    f.id >>= 1
+                }
                 f.seed = r.readBE32()
                 let rawLen = r.readUv()
                 let take = Int(min(rawLen, 1 << 16))
                 guard let coded = r.readBytes(take) else { return false }
                 f.data = coded
+
+            case .last, .lastRepair:
+                return false
             }
             if r.failed {
                 return false

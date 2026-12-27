@@ -74,7 +74,7 @@ void tsubasa_gf256_init(void) {
 
 const char *tsubasa_gf256_kernel_name(void) {
 #if TSUBASA_GF_HAS_NEON
-    return "neon";
+    return "neon-pmull";
 #else
     return "table";
 #endif
@@ -153,6 +153,226 @@ void tsubasa_gf256_mul_slice_table(uint8_t *dst, const uint8_t *src, size_t len,
     for (; i < len; i++) {
         dst[i] = row[src[i]];
     }
+}
+
+void tsubasa_gf256_sum_table(
+    uint8_t *dst,
+    const uint8_t * const *srcs,
+    const size_t *src_lens,
+    const uint8_t *coeffs,
+    size_t k,
+    size_t dst_len
+) {
+    if (k == 0 || dst_len == 0 || dst == NULL || srcs == NULL || coeffs == NULL) {
+        return;
+    }
+    tsubasa_gf256_init();
+    for (size_t j = 0; j < k; j++) {
+        uint8_t c = coeffs[j];
+        if (c == 0 || srcs[j] == NULL) {
+            continue;
+        }
+        size_t slen = src_lens ? src_lens[j] : dst_len;
+        if (slen > dst_len) {
+            slen = dst_len;
+        }
+        if (slen > 0) {
+            tsubasa_gf256_mul_add_table(dst, srcs[j], slen, c);
+        }
+    }
+}
+
+#if TSUBASA_GF_HAS_NEON
+// Deferred GF(256) (poly 0x11D) overflow reduction table indexed by `H >> 4` (0..7).
+// For any carry-less 8x8 product sum P = H*x^8 + L (bit 15 == 0, so H in 0..127):
+//   H*x^8 mod 0x11D = vmulq_p8(H, 0x1D) ^ over[H >> 4]
+static const uint8_t gf_pmull_over[16] = {
+    0x00, 0x1D, 0x27, 0x3A, 0x53, 0x4E, 0x74, 0x69,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+#if defined(__APPLE__) && defined(__clang__) && !defined(__ARM_FEATURE_SHA3)
+__attribute__((target("sha3")))
+#endif
+static inline uint8x16_t gf256_reduce_pmull_16(
+    uint16x8_t acc_lo,
+    uint16x8_t acc_hi,
+    poly8x16_t poly1d,
+    uint8x16_t over_tbl
+) {
+    uint8x16_t raw0 = vreinterpretq_u8_u16(acc_lo);
+    uint8x16_t raw1 = vreinterpretq_u8_u16(acc_hi);
+    uint8x16_t lo = vuzp1q_u8(raw0, raw1);
+    uint8x16_t hi = vuzp2q_u8(raw0, raw1);
+    uint8x16_t q_lo = vreinterpretq_u8_p8(vmulq_p8(vreinterpretq_p8_u8(hi), poly1d));
+    uint8x16_t q_hi = vqtbl1q_u8(over_tbl, vshrq_n_u8(hi, 4));
+    return TSUBASA_EOR3(lo, q_lo, q_hi);
+}
+
+#if defined(__APPLE__) && defined(__clang__) && !defined(__ARM_FEATURE_SHA3)
+__attribute__((target("sha3")))
+#endif
+static void gf256_sum_pmull_neon(
+    uint8_t *dst,
+    const uint8_t * const *srcs,
+    const size_t *src_lens,
+    const uint8_t *coeffs,
+    size_t k,
+    size_t dst_len
+) {
+    const poly8x16_t poly1d = vdupq_n_p8((poly8_t)0x1D);
+    const uint8x16_t over_tbl = vld1q_u8(gf_pmull_over);
+
+    size_t off = 0;
+    // 64-byte register-resident deferred-reduction main loop (8 x poly16x8_t accumulators).
+    for (; off + 64 <= dst_len; off += 64) {
+        uint16x8_t a0l = vdupq_n_u16(0), a0h = vdupq_n_u16(0);
+        uint16x8_t a1l = vdupq_n_u16(0), a1h = vdupq_n_u16(0);
+        uint16x8_t a2l = vdupq_n_u16(0), a2h = vdupq_n_u16(0);
+        uint16x8_t a3l = vdupq_n_u16(0), a3h = vdupq_n_u16(0);
+
+        for (size_t j = 0; j < k; j++) {
+            uint8_t c = coeffs[j];
+            if (c == 0 || srcs[j] == NULL) {
+                continue;
+            }
+            size_t slen = src_lens ? src_lens[j] : dst_len;
+            if (slen <= off) {
+                continue;
+            }
+            const uint8_t *sp;
+            uint8_t tmp[64];
+            if (slen >= off + 64) {
+                sp = srcs[j] + off;
+            } else {
+                size_t rem = slen - off;
+                memcpy(tmp, srcs[j] + off, rem);
+                memset(tmp + rem, 0, 64 - rem);
+                sp = tmp;
+            }
+
+            poly8x16_t cv = vdupq_n_p8((poly8_t)c);
+            poly8x8_t cv_lo = vget_low_p8(cv);
+
+            poly8x16_t s0 = vld1q_p8((const poly8_t *)(sp + 0));
+            poly8x16_t s1 = vld1q_p8((const poly8_t *)(sp + 16));
+            poly8x16_t s2 = vld1q_p8((const poly8_t *)(sp + 32));
+            poly8x16_t s3 = vld1q_p8((const poly8_t *)(sp + 48));
+
+            a0l = veorq_u16(a0l, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(s0), cv_lo)));
+            a0h = veorq_u16(a0h, vreinterpretq_u16_p16(vmull_high_p8(s0, cv)));
+            a1l = veorq_u16(a1l, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(s1), cv_lo)));
+            a1h = veorq_u16(a1h, vreinterpretq_u16_p16(vmull_high_p8(s1, cv)));
+            a2l = veorq_u16(a2l, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(s2), cv_lo)));
+            a2h = veorq_u16(a2h, vreinterpretq_u16_p16(vmull_high_p8(s2, cv)));
+            a3l = veorq_u16(a3l, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(s3), cv_lo)));
+            a3h = veorq_u16(a3h, vreinterpretq_u16_p16(vmull_high_p8(s3, cv)));
+        }
+
+        uint8x16_t r0 = gf256_reduce_pmull_16(a0l, a0h, poly1d, over_tbl);
+        uint8x16_t r1 = gf256_reduce_pmull_16(a1l, a1h, poly1d, over_tbl);
+        uint8x16_t r2 = gf256_reduce_pmull_16(a2l, a2h, poly1d, over_tbl);
+        uint8x16_t r3 = gf256_reduce_pmull_16(a3l, a3h, poly1d, over_tbl);
+
+        vst1q_u8(dst + off + 0,  veorq_u8(vld1q_u8(dst + off + 0),  r0));
+        vst1q_u8(dst + off + 16, veorq_u8(vld1q_u8(dst + off + 16), r1));
+        vst1q_u8(dst + off + 32, veorq_u8(vld1q_u8(dst + off + 32), r2));
+        vst1q_u8(dst + off + 48, veorq_u8(vld1q_u8(dst + off + 48), r3));
+    }
+
+    // 16-byte deferred-reduction loop
+    for (; off + 16 <= dst_len; off += 16) {
+        uint16x8_t al = vdupq_n_u16(0), ah = vdupq_n_u16(0);
+        for (size_t j = 0; j < k; j++) {
+            uint8_t c = coeffs[j];
+            if (c == 0 || srcs[j] == NULL) {
+                continue;
+            }
+            size_t slen = src_lens ? src_lens[j] : dst_len;
+            if (slen <= off) {
+                continue;
+            }
+            const uint8_t *sp;
+            uint8_t tmp[16];
+            if (slen >= off + 16) {
+                sp = srcs[j] + off;
+            } else {
+                size_t rem = slen - off;
+                memcpy(tmp, srcs[j] + off, rem);
+                memset(tmp + rem, 0, 16 - rem);
+                sp = tmp;
+            }
+            poly8x16_t cv = vdupq_n_p8((poly8_t)c);
+            poly8x16_t s0 = vld1q_p8((const poly8_t *)sp);
+            al = veorq_u16(al, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(s0), vget_low_p8(cv))));
+            ah = veorq_u16(ah, vreinterpretq_u16_p16(vmull_high_p8(s0, cv)));
+        }
+        uint8x16_t r0 = gf256_reduce_pmull_16(al, ah, poly1d, over_tbl);
+        vst1q_u8(dst + off, veorq_u8(vld1q_u8(dst + off), r0));
+    }
+
+    // Tail (< 16 bytes)
+    if (off < dst_len) {
+        for (size_t j = 0; j < k; j++) {
+            uint8_t c = coeffs[j];
+            if (c == 0 || srcs[j] == NULL) {
+                continue;
+            }
+            size_t slen = src_lens ? src_lens[j] : dst_len;
+            if (slen > dst_len) {
+                slen = dst_len;
+            }
+            if (slen <= off) {
+                continue;
+            }
+            const uint8_t *row = gf_mul[c];
+            const uint8_t *sp = srcs[j];
+            for (size_t i = off; i < slen; i++) {
+                dst[i] ^= row[sp[i]];
+            }
+        }
+    }
+}
+#endif
+
+#if TSUBASA_GF_HAS_NEON
+static void gf256_mul_add_neon(uint8_t *dst, const uint8_t *src, size_t len, uint8_t c);
+#endif
+
+void tsubasa_gf256_sum_pmull(
+    uint8_t *dst,
+    const uint8_t * const *srcs,
+    const size_t *src_lens,
+    const uint8_t *coeffs,
+    size_t k,
+    size_t dst_len
+) {
+    if (k == 0 || dst_len == 0 || dst == NULL || srcs == NULL || coeffs == NULL) {
+        return;
+    }
+    tsubasa_gf256_init();
+#if TSUBASA_GF_HAS_NEON
+    // Match Go kernel_arm64.go fallback threshold: use addMul one-by-one when k < 5 or dst_len < 16.
+    if (k < 5 || dst_len < 16) {
+        for (size_t j = 0; j < k; j++) {
+            uint8_t c = coeffs[j];
+            if (c == 0 || srcs[j] == NULL) {
+                continue;
+            }
+            size_t slen = src_lens ? src_lens[j] : dst_len;
+            if (slen > dst_len) {
+                slen = dst_len;
+            }
+            if (slen > 0) {
+                gf256_mul_add_neon(dst, srcs[j], slen, c);
+            }
+        }
+        return;
+    }
+    gf256_sum_pmull_neon(dst, srcs, src_lens, coeffs, k, dst_len);
+#else
+    tsubasa_gf256_sum_table(dst, srcs, src_lens, coeffs, k, dst_len);
+#endif
 }
 
 #if TSUBASA_GF_HAS_NEON

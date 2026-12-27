@@ -111,6 +111,15 @@ public final class PathSet: @unchecked Sendable {
     public static let reportEverySeconds: Double = 0.250
     public static let deadChance: Double = 1e-6
     public static let lossInMost: Double = 0.75
+    /// Wall-clock silence threshold after which dead-path detection caps probes to `<= 2` (`CapWaits`, v313.05).
+    public static let longSilenceSeconds: Double = 60.0
+    /// Mesh relay selection loss penalty (`link.WayLossCost = 100ms`, v313.05).
+    public static let wayLossCostSeconds: Double = 0.100
+    /// `FieldCarry` flags matching `third_party/tsubasa/link/paths.go` / `relay/explore.go`:
+    /// low 6 bits = count, `0x40` = `carryFew` (fixed extra paths), `0x80` = `carryAlone`.
+    public static let carryAlone: Int = 0x80
+    public static let carryFew: Int = 0x40
+    public static let carryCountMask: Int = 0x3F
 
     private static let lossMarginAbs = 0.02
     private static let lossMarginRel = 0.25
@@ -148,6 +157,8 @@ public final class PathSet: @unchecked Sendable {
         var reportedAt: ContinuousClock.Instant?
         var dueFrom: ContinuousClock.Instant?
         var everAcked: Bool = false
+        var lastRecvWallSec: Double = 0
+        var byWay: Bool = false
     }
 
     struct Way {
@@ -207,6 +218,7 @@ public final class PathSet: @unchecked Sendable {
     private struct State {
         var send = [PathSend](repeating: PathSend(), count: TsubasaCrypto.maxPaths)
         var active: [UInt8] = [0]
+        var timedMask: UInt32 = 0
         var steady: UInt8 = 0
         var turn: UInt32 = 0
         var multi: Bool = false
@@ -282,7 +294,7 @@ public final class PathSet: @unchecked Sendable {
     }
 
     public func setCarry(_ n: Int) {
-        lock.withLock { $0.carry = max(0, n) }
+        lock.withLock { $0.carry = max(0, n & Self.carryCountMask) }
     }
 
     public func setJudgeOn(_ n: Int) {
@@ -349,6 +361,7 @@ public final class PathSet: @unchecked Sendable {
         st.send[idx].unackedSince = nil
         st.send[idx].reportedAt = now
         st.send[idx].dueFrom = nil
+        st.timedMask &= ~(UInt32(1) << UInt32(idx))
         estimators[idx].reset()
         for j in 0..<estimators.count where j != idx {
             estimators[j].mark(idx)
@@ -382,6 +395,82 @@ public final class PathSet: @unchecked Sendable {
 
     public func pickSteady() -> UInt8 {
         lock.withLock { $0.steady }
+    }
+
+    /// Marks whether `path` traverses a mesh blind relay (`TypeVia`) rather than a direct link.
+    public func setByWay(path: UInt8, isRelay: Bool) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        lock.withLock { $0.send[idx].byWay = isRelay }
+    }
+
+    public func isByWay(path: UInt8) -> Bool {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return false }
+        return lock.withLock { $0.send[idx].byWay }
+    }
+
+    /// Picks a direct (non-relayed) open path for `TypeVia` forwarding (refusing nested relays),
+    /// returning `nil` if all paths traverse a relay.
+    public func pickDirect() -> UInt8? {
+        lock.withLock { st in
+            var directActive: [UInt8] = []
+            for id in st.active where !st.send[Int(id)].byWay && !st.send[Int(id)].dead {
+                directActive.append(id)
+            }
+            if !directActive.isEmpty {
+                if directActive.count == 1 { return directActive[0] }
+                st.turn &+= 1
+                return directActive[Int(st.turn) % directActive.count]
+            }
+            for i in 0..<st.send.count where st.send[i].open && !st.send[i].dead && !st.send[i].byWay {
+                return UInt8(i)
+            }
+            return nil
+        }
+    }
+
+    public func hasDirectPath() -> Bool {
+        pickDirect() != nil
+    }
+
+    /// Records wall-clock arrival time on `path` so `questionTerms` can detect >1m sleep silence (`longSilence`).
+    public func noteRecvWall(path: UInt8, nowWallSec: Double = Date().timeIntervalSince1970) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        lock.withLock { $0.send[idx].lastRecvWallSec = nowWallSec }
+    }
+
+    /// Returns the paths a `Cap312` stream connection may stripe packets across right now
+    /// (`Link.StreamPaths` in `third_party/tsubasa/link/paths.go`).
+    public func streamPaths(cap312: Bool) -> (paths: [UInt8], most: Int) {
+        lock.withLock { st in
+            let steady = st.steady
+            let timed = st.timedMask
+            var paths: [UInt8] = []
+            if cap312 && (timed & (timed &- 1)) != 0 {
+                var steadyUntimed = false
+                for i in 0..<st.send.count {
+                    let s = st.send[i]
+                    let on = (timed & (UInt32(1) << UInt32(i))) != 0
+                    if UInt8(i) == steady && !on && !s.dead {
+                        steadyUntimed = true
+                        break
+                    }
+                    if on && s.open && !s.dead {
+                        paths.append(UInt8(i))
+                    }
+                }
+                if steadyUntimed {
+                    paths.removeAll()
+                }
+            }
+            if paths.isEmpty {
+                paths.append(steady)
+            }
+            let most = st.carry > 0 ? st.carry : paths.count
+            return (paths, most)
+        }
     }
 
     public func activeIDs() -> [UInt8] {
@@ -474,14 +563,16 @@ public final class PathSet: @unchecked Sendable {
         timed: Bool,
         retell1Ns: Int64,
         estimators: [PathEstimator],
-        inboundLosses: [(loss: Double, n: Double)]
+        inboundLosses: [(loss: Double, n: Double)],
+        nowWallSec: Double = Date().timeIntervalSince1970
     ) -> (need: Int, waitNs: Int64) {
-        let (openMask, lossless, late, answers) = lock.withLock { st -> ([Bool], Bool, UInt64, UInt64) in
+        let (openMask, lossless, late, answers, lastWall) = lock.withLock { st -> ([Bool], Bool, UInt64, UInt64, Double) in
             (
                 st.send.map(\.open),
                 st.lossless,
                 st.send[idx].late,
-                st.send[idx].answers
+                st.send[idx].answers,
+                st.send[idx].lastRecvWallSec
             )
         }
         var out = Way()
@@ -495,13 +586,18 @@ public final class PathSet: @unchecked Sendable {
             let (l, n) = inboundLosses[j]
             back.add(mine: j == idx, open: openMask[j], lost: l * n, n: n)
         }
-        let need: Int
+        var need: Int
         if lossless {
             need = Self.lateToDeath(late: late, answers: answers)
         } else if !timed {
             need = Self.questionsToDeath(out: back, back: back)
         } else {
             need = Self.questionsToDeath(out: out, back: back)
+        }
+        // v313.05 CapWaits: after >=1m wall-clock silence (e.g., OS sleep), cap probes to <=2
+        // so dead NAT mappings fail over in ~2*RTT instead of 7-12 probes.
+        if lastWall > 0 && (nowWallSec - lastWall) >= Self.longSilenceSeconds {
+            need = min(need, 2)
         }
         let v = estimators[idx].view()
         if v.srttNs > 0 {
@@ -552,13 +648,14 @@ public final class PathSet: @unchecked Sendable {
     }
 
     /// Clears `asked` & `dead` when an untimed keepalive answer arrives.
-    public func clearAsked(path: UInt8) {
+    public func clearAsked(path: UInt8, nowWallSec: Double = Date().timeIntervalSince1970) {
         let idx = Int(path)
         guard idx < TsubasaCrypto.maxPaths else { return }
         lock.withLock { st in
             st.send[idx].asked = 0
             st.send[idx].dead = false
             st.send[idx].everAcked = true
+            st.send[idx].lastRecvWallSec = nowWallSec
         }
     }
 
@@ -571,9 +668,10 @@ public final class PathSet: @unchecked Sendable {
         }
     }
 
-    public func onPathAcked(path: UInt8, estimators: [PathEstimator], now: ContinuousClock.Instant = .now) {
+    public func onPathAcked(path: UInt8, estimators: [PathEstimator], now: ContinuousClock.Instant = .now, nowWallSec: Double = Date().timeIntervalSince1970) {
         let idx = Int(path)
         guard idx < TsubasaCrypto.maxPaths else { return }
+        let outKnown = estimators[idx].outDelayNanos().1
         lock.withLock { st in
             st.send[idx].asked = 0
             st.send[idx].dead = false
@@ -581,6 +679,10 @@ public final class PathSet: @unchecked Sendable {
             st.send[idx].unackedSince = nil
             st.send[idx].reportedAt = now
             st.send[idx].dueFrom = nil
+            st.send[idx].lastRecvWallSec = nowWallSec
+            if outKnown {
+                st.timedMask |= (UInt32(1) << UInt32(idx))
+            }
         }
         evaluatePaths(estimators: estimators, now: now)
     }

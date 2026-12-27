@@ -60,21 +60,127 @@ struct ResolvedAddress: Sendable {
     }
 }
 
-/// Single connected non-blocking POSIX UDP socket with stepped Darwin buffer tuning
-/// and GCD `DispatchSourceRead` event-driven draining.
+/// Single connected non-blocking POSIX UDP socket with stepped Darwin buffer tuning,
+/// GCD `DispatchSourceRead` event-driven draining, and optional `CapBack` 0-RTT flow state.
 final class UDPSocketSlot: @unchecked Sendable {
     let fd: Int32
     let port: UInt16
+    let addr: ResolvedAddress
     private let source: DispatchSourceRead
-    private let stateLock = OSAllocatedUnfairLock(initialState: false)
+    private let flowShaper: (any WireShaper)?
+    private let fallbackShaper: (any WireShaper)?
 
-    static func dialRaw(to addr: ResolvedAddress) throws -> Int32 {
+    private struct SlotState {
+        var closed: Bool = false
+        var lastCrossedWallSec: Double = CFAbsoluteTimeGetCurrent()
+        var pendingHandshake: MimicClientHandshake? = nil
+        var handshakeTries: Int = 0
+        var heldPackets: [Data] = []
+        var onSessionGone: (@Sendable () -> Void)? = nil
+    }
+    private let stateLock: OSAllocatedUnfairLock<SlotState>
+
+    private static let maxHeldPackets = 64
+    private static let darwinIPDontFrag: Int32 = 28
+    private static let darwinIPv6DontFrag: Int32 = 62
+
+    /// Sets IP Don't-Fragment (`IP_DONTFRAG` / `IPV6_DONTFRAG`) on a UDP socket (`v313.05`).
+    static func setDontFragment(fd: Int32, family: Int32) {
+        var one: Int32 = 1
+        if family == AF_INET {
+            _ = setsockopt(fd, IPPROTO_IP, darwinIPDontFrag, &one, socklen_t(MemoryLayout<Int32>.size))
+        } else if family == AF_INET6 {
+            _ = setsockopt(fd, IPPROTO_IPV6, darwinIPv6DontFrag, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
+    }
+
+    /// Queries the local outgoing interface MTU for a connected UDP socket (`relay/mtu_other.go`, v313.05).
+    /// Returns MTU >= 576, falling back to 1500 if unavailable.
+    static func routeMTU(fd: Int32, family: Int32) -> Int {
+        var local = sockaddr_storage()
+        var localLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        guard withUnsafeMutablePointer(to: &local, { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &localLen) == 0
+            }
+        }) else {
+            return 1500
+        }
+
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let head = ifap else {
+            return 1500
+        }
+        defer { freeifaddrs(head) }
+
+        var matchedName: String? = nil
+        var cur: UnsafeMutablePointer<ifaddrs>? = head
+        while let node = cur {
+            if let sa = node.pointee.ifa_addr, Int32(sa.pointee.sa_family) == family {
+                if family == AF_INET {
+                    let a = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                    let b = withUnsafePointer(to: &local) {
+                        $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                    }
+                    if a == b, let namePtr = node.pointee.ifa_name {
+                        matchedName = String(cString: namePtr)
+                        break
+                    }
+                } else if family == AF_INET6 {
+                    let match = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 -> Bool in
+                        var a6 = sin6.pointee.sin6_addr
+                        return withUnsafePointer(to: &local) { lptr in
+                            lptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { l6 in
+                                var b6 = l6.pointee.sin6_addr
+                                return memcmp(&a6, &b6, MemoryLayout<in6_addr>.size) == 0
+                            }
+                        }
+                    }
+                    if match, let namePtr = node.pointee.ifa_name {
+                        matchedName = String(cString: namePtr)
+                        break
+                    }
+                }
+            }
+            cur = node.pointee.ifa_next
+        }
+        guard let ifName = matchedName else { return 1500 }
+
+        var ifr = ifreq()
+        withUnsafeMutablePointer(to: &ifr.ifr_name) { namePtr in
+            namePtr.withMemoryRebound(to: CChar.self, capacity: Int(IFNAMSIZ)) { dst in
+                _ = strlcpy(dst, ifName, Int(IFNAMSIZ))
+            }
+        }
+        let ioctlFD = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard ioctlFD >= 0 else { return 1500 }
+        defer { Darwin.close(ioctlFD) }
+        // Darwin SIOCGIFMTU = _IOWR('i', 51, struct ifreq) = 0xC0206933
+        let siocgifmtu: UInt = 0xC020_6933
+        if Darwin.ioctl(ioctlFD, siocgifmtu, &ifr) == 0 {
+            let mtu = Int(ifr.ifr_ifru.ifru_mtu)
+            if mtu >= 576 {
+                return mtu
+            }
+        }
+        return 1500
+    }
+
+    static func longestWire(mtu: Int, family: Int32) -> Int {
+        let ipUdpHdr = (family == AF_INET6) ? 48 : 28
+        return max(PathReach.reachMin, mtu - ipUdpHdr)
+    }
+
+    static func dialRaw(to addr: ResolvedAddress, setDF: Bool = true) throws -> Int32 {
         let fd = Darwin.socket(addr.family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             throw TsubasaEngineError.socketFailed("socket(): errno=\(errno)")
         }
         var nosigpipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
+        if setDF {
+            setDontFragment(fd: fd, family: addr.family)
+        }
 
         #if os(iOS)
         let bufLadder = [2 << 20, 1 << 20, 512 << 10]
@@ -116,12 +222,27 @@ final class UDPSocketSlot: @unchecked Sendable {
     init(
         fd: Int32,
         port: UInt16,
+        addr: ResolvedAddress,
         queue: DispatchQueue,
         shaper: (any WireShaper)?,
+        fallbackShaper: (any WireShaper)? = nil,
+        pendingHandshake: MimicClientHandshake? = nil,
+        onSessionGone: (@Sendable () -> Void)? = nil,
         onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) {
         self.fd = fd
         self.port = port
+        self.addr = addr
+        self.flowShaper = shaper
+        self.fallbackShaper = fallbackShaper
+        self.stateLock = OSAllocatedUnfairLock(initialState: SlotState(
+            closed: false,
+            lastCrossedWallSec: CFAbsoluteTimeGetCurrent(),
+            pendingHandshake: pendingHandshake,
+            handshakeTries: 0,
+            heldPackets: [],
+            onSessionGone: onSessionGone
+        ))
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         self.source = src
 
@@ -139,15 +260,18 @@ final class UDPSocketSlot: @unchecked Sendable {
                         Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
                     }
                     if n <= 0 {
+                        if n < 0 && errno == EMSGSIZE {
+                            continue
+                        }
                         break
                     }
                     let rawPkt = Data(bytes: recvBox.bytes, count: n)
-                    if let shp = shaper {
-                        if let inner = try? shp.unwrap(rawPkt) {
-                            batch.append(inner)
-                        }
-                    } else {
-                        batch.append(rawPkt)
+                    if self.handlePendingHandshakeInbound(rawPkt) {
+                        continue
+                    }
+                    if let inner = self.unwrapInbound(rawPkt) {
+                        self.stateLock.withLock { $0.lastCrossedWallSec = CFAbsoluteTimeGetCurrent() }
+                        batch.append(inner)
                     }
                 }
                 if !batch.isEmpty {
@@ -159,19 +283,124 @@ final class UDPSocketSlot: @unchecked Sendable {
             Darwin.close(fd)
         }
         src.resume()
+
+        if pendingHandshake != nil {
+            scheduleHandshakeResend(on: queue)
+        }
+    }
+
+    private func unwrapInbound(_ rawPkt: Data) -> Data? {
+        if let shp = flowShaper {
+            if let inner = try? shp.unwrap(rawPkt) {
+                return inner
+            }
+            if let fb = fallbackShaper, let inner = try? fb.unwrap(rawPkt) {
+                return inner
+            }
+            return nil
+        }
+        return rawPkt
+    }
+
+    /// Offers an inbound packet to an active returning `CapBack` handshake (`lookFlow.hear`).
+    /// Returns `true` if the packet was a QUIC long-header handshake packet consumed by the handshake.
+    private func handlePendingHandshakeInbound(_ rawPkt: Data) -> Bool {
+        guard !rawPkt.isEmpty, (rawPkt[rawPkt.startIndex] & 0x80) != 0 else { return false }
+        let outcome: (secondFlight: [Data], held: [Data], goneCallback: (@Sendable () -> Void)?, consumed: Bool) = stateLock.withLock { st in
+            guard !st.closed, let hs = st.pendingHandshake else {
+                return ([], [], nil, false)
+            }
+            do {
+                guard let _ = try hs.receive(rawPkt) else {
+                    return ([], [], nil, true)
+                }
+                st.lastCrossedWallSec = CFAbsoluteTimeGetCurrent()
+                let second = (try? hs.secondFlight()) ?? []
+                let gone = hs.isGone
+                let cb = gone ? st.onSessionGone : nil
+                let held = st.heldPackets
+                st.heldPackets.removeAll()
+                st.pendingHandshake = nil
+                st.onSessionGone = nil
+                return (second, held, cb, true)
+            } catch {
+                let second = (try? hs.secondFlight()) ?? []
+                let cb = st.onSessionGone
+                let held = st.heldPackets
+                st.heldPackets.removeAll()
+                st.pendingHandshake = nil
+                st.onSessionGone = nil
+                return (second, held, cb, true)
+            }
+        }
+        for d in outcome.secondFlight {
+            _ = sendRawDatagram(d)
+        }
+        for pkt in outcome.held {
+            _ = sendNormal(pkt)
+        }
+        if let goneCb = outcome.goneCallback {
+            goneCb()
+        }
+        return outcome.consumed
+    }
+
+    private func scheduleHandshakeResend(on queue: DispatchQueue) {
+        let tries = stateLock.withLock { $0.handshakeTries }
+        let delayMs = 300 << min(tries, 3)
+        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+            guard let self else { return }
+            let action: (resendFlight: [Data], flushHeld: [Data], scheduleMore: Bool) = self.stateLock.withLock { st in
+                guard !st.closed, let hs = st.pendingHandshake else {
+                    return ([], [], false)
+                }
+                st.handshakeTries += 1
+                if st.handshakeTries > 3 {
+                    let held = st.heldPackets
+                    st.heldPackets.removeAll()
+                    st.pendingHandshake = nil
+                    return ([], held, false)
+                }
+                let flight = (try? hs.resend()) ?? []
+                return (flight, [], true)
+            }
+            for d in action.resendFlight {
+                _ = self.sendRawDatagram(d)
+            }
+            for pkt in action.flushHeld {
+                _ = self.sendNormal(pkt)
+            }
+            if action.scheduleMore {
+                self.scheduleHandshakeResend(on: queue)
+            }
+        }
+    }
+
+    var isWaitingHandshake: Bool {
+        stateLock.withLock { !$0.closed && $0.pendingHandshake != nil }
+    }
+
+    func isFlowOver(flowOverSeconds: Double) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        return stateLock.withLock { st in
+            let silent = now - st.lastCrossedWallSec
+            return silent < -1.0 || silent >= flowOverSeconds
+        }
+    }
+
+    func forceRetireFlow() {
+        stateLock.withLock { $0.lastCrossedWallSec = 0 }
     }
 
     @discardableResult
-    func send(_ sealed: Data, shaper: (any WireShaper)?) -> Bool {
-        let isClosed = stateLock.withLock { $0 }
-        if isClosed { return false }
-        let wire = shaper?.wrap(sealed) ?? sealed
-        let sent = wire.withUnsafeBytes { raw in
-            Darwin.send(fd, raw.baseAddress, raw.count, 0)
+    func sendRawDatagram(_ raw: Data) -> Bool {
+        if stateLock.withLock({ $0.closed }) { return false }
+        let sent = raw.withUnsafeBytes { buf in
+            Darwin.send(fd, buf.baseAddress, buf.count, 0)
         }
         if sent < 0 {
             let e = errno
-            if e == ENOBUFS || e == EAGAIN || e == EWOULDBLOCK {
+            if e == ENOBUFS || e == EAGAIN || e == EWOULDBLOCK || e == EMSGSIZE {
                 return true
             }
             return false
@@ -179,10 +408,55 @@ final class UDPSocketSlot: @unchecked Sendable {
         return true
     }
 
+    @discardableResult
+    private func sendNormal(_ sealed: Data) -> Bool {
+        let wire = flowShaper?.wrap(sealed) ?? sealed
+        return sendRawDatagram(wire)
+    }
+
+    @discardableResult
+    func send(_ sealed: Data, markCrossed: Bool = true) -> Bool {
+        enum Mode {
+            case closed
+            case normal
+            case early(MimicClientHandshake, MimicDataShaper)
+            case buffered
+        }
+        let mode: Mode = stateLock.withLock { st in
+            guard !st.closed else { return .closed }
+            if markCrossed {
+                st.lastCrossedWallSec = CFAbsoluteTimeGetCurrent()
+            }
+            if let hs = st.pendingHandshake, let ds = flowShaper as? MimicDataShaper {
+                if sealed.count + ds.overhead + MimicDataShaper.earlyOverhead <= MimicConstants.defaultDatagramSize {
+                    return .early(hs, ds)
+                }
+                if st.heldPackets.count < Self.maxHeldPackets {
+                    st.heldPackets.append(sealed)
+                }
+                return .buffered
+            }
+            return .normal
+        }
+        switch mode {
+        case .closed:
+            return false
+        case .buffered:
+            return true
+        case .early(let hs, let ds):
+            return sendRawDatagram(hs.early(shaper: ds, packet: sealed))
+        case .normal:
+            return sendNormal(sealed)
+        }
+    }
+
     func close() {
-        let alreadyClosed = stateLock.withLock { closed -> Bool in
-            if closed { return true }
-            closed = true
+        let alreadyClosed = stateLock.withLock { st -> Bool in
+            if st.closed { return true }
+            st.closed = true
+            st.pendingHandshake = nil
+            st.heldPackets.removeAll()
+            st.onSessionGone = nil
             return false
         }
         if !alreadyClosed {
@@ -191,13 +465,28 @@ final class UDPSocketSlot: @unchecked Sendable {
     }
 }
 
-/// Multi-path UDP wire with CapPQ two-step upgrade, `-look quic` 1-RTT Chrome 158 mimicry
-/// (+ `PathJoin` on extra paths & port-hops), and zero-drop make-before-break background port hopping.
+/// Multi-path UDP wire with `Cap312` short-header/shaper upgrade, `CapBack` QUIC browser-lifecycle
+/// 0-RTT flow resume (`29s` flow retirement, `0xD0` early data, per-flow CID, `fieldHere` check),
+/// `also=` extra server addresses, `CapPQ` two-step upgrade, and zero-drop make-before-break port hopping.
 final class UDPMultiPath: @unchecked Sendable {
+    public static let defaultFlowSaysSeconds: Double = 27.0
+    public static let defaultFlowOverSeconds: Double = 29.0
+    /// 4-port non-look UDP handshake racing constants (`relay/askports.go`, v313.05).
+    public static let asksFrom = 4
+    public static let asksMost = 8
+    public static let askGapMs = 4
+
     private let baseAddr: ResolvedAddress
     private let basePort: UInt16
+    private let serverKey: String
+    private let helloParam: String
+    private let slotAddrs: [ResolvedAddress]
     private let psk: Data
     private let sessionID: UInt32
+    private let cap312: Bool
+    private let capBack: Bool
+    private let peerTwoKeys: Bool
+    private let flowOverSeconds: Double
     private let look: String
     private let lookName: String
     private let hopRange: (lo: UInt16, hi: UInt16)?
@@ -206,6 +495,8 @@ final class UDPMultiPath: @unchecked Sendable {
     private let ioQueue: DispatchQueue
     private let hopQueue = DispatchQueue(label: "com.theslugger.yamabiko.udp.hop", qos: .utility)
     private let onDatagramBatch: @Sendable ([Data]) -> Void
+    private let onSessionGone: (@Sendable () -> Void)?
+    private let onPathBackKeepalive: (@Sendable (UInt8) -> Data?)?
     private let logger: RingLogger
 
     private struct State {
@@ -220,27 +511,66 @@ final class UDPMultiPath: @unchecked Sendable {
     }
     private let stateLock: OSAllocatedUnfairLock<State>
 
-    /// Performs the path-0 handshake (either `-look quic` Chrome 158 1-RTT hybrid ML-KEM-768
-    /// OR standard 1-RTT X25519+PSK followed by synchronous two-step `CapPQ` upgrade),
-    /// then opens paths `1..N` (with parallel `PathJoin` handshakes under `-look quic`).
+    /// Returns whether `shaper` is compatible with `Cap312` `ShortHeader` + `obfs.Short` / `DataShaper.Short()`.
+    /// Legacy `obfs=quic` / `obfs=dtls` (without `look`) MUST withhold `Cap312` so `v312.25` servers use legacy `obfs`.
+    static func supportsCap312(shaper: (any WireShaper)?, look: String) -> Bool {
+        if !look.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let obfs = shaper as? Obfuscator {
+            return obfs.supportsCap312
+        }
+        return true
+    }
+
+    /// Upgrades `shaper` to its `Cap312` short-header variant when `session` negotiated `Cap312`.
+    static func upgradeShaper(_ shaper: (any WireShaper)?, for session: TsubasaSession) -> (any WireShaper)? {
+        guard session.hasCapability(TsubasaCrypto.cap312) else { return shaper }
+        if let ds = shaper as? MimicDataShaper {
+            return ds.short()
+        }
+        if let obfs = shaper as? Obfuscator, obfs.supportsCap312 {
+            return obfs.short()
+        }
+        return shaper
+    }
+
+    /// Performs the path-0 handshake (either `-look quic` Chrome 159 1-RTT hybrid ML-KEM-768
+    /// OR 1-RTT `InPieces` ML-KEM-768 + 4-port racing with clean 2-RTT `<=312.25` fallback),
+    /// upgrades `shaper` to `.short()` if `Cap312` negotiated, applies `routeMTU` (`fits`),
+    /// and opens paths `1..N` (promoting runner-up raced sockets and `also=` endpoints).
     static func dialAndHandshake(
         endpoint: ServerEndpoint,
+        extraEndpoints: [ServerEndpoint] = [],
         psk: Data,
         paths: Int,
         shaper: (any WireShaper)?,
         look: String = "",
         lookName: String = "",
+        hello: String = "",
+        fecEnabled: Bool = false,
         pqEnabled: Bool = true,
+        allowCapBack: Bool = true,
+        flowOverSeconds: Double = UDPMultiPath.defaultFlowOverSeconds,
         hopRange: (lo: UInt16, hi: UInt16)?,
         hopIntervalSeconds: Double,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool,
         ioQueue: DispatchQueue,
         logger: RingLogger,
-        makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
+        makeLink: (TsubasaSession, Int, Int) throws -> TsubasaLink,
+        onSessionGone: (@Sendable () -> Void)? = nil,
+        onPathBackKeepalive: (@Sendable (UInt8) -> Data?)? = nil,
         onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) throws -> (link: TsubasaLink, wire: UDPMultiPath, rttMs: Int) {
         let baseAddr = try ResolvedAddress.resolve(host: endpoint.host, port: endpoint.port)
+        var extraAddrs: [(addr: ResolvedAddress, port: UInt16)] = []
+        for ep in extraEndpoints {
+            if let resolved = try? ResolvedAddress.resolve(host: ep.host, port: ep.port) {
+                extraAddrs.append((resolved, ep.port))
+            }
+        }
+        let serverKey = "\(endpoint.host):\(endpoint.port)"
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? endpoint.host
@@ -250,66 +580,126 @@ final class UDPMultiPath: @unchecked Sendable {
         let firstFD: Int32
         let firstPort: UInt16
         let rttMs: Int
+        var promotedFDs: [(fd: Int32, port: UInt16, base: ResolvedAddress)] = []
+        var finishedOneRTTNonLook = false
 
         if lookLower == "quic" {
             (session, firstFD, firstPort, rttMs) = try performMimicHandshake(
                 baseAddr: baseAddr,
                 basePort: endpoint.port,
-                peerKey: "\(endpoint.host):\(endpoint.port)",
+                serverKey: serverKey,
+                helloParam: hello,
+                fecEnabled: fecEnabled,
                 psk: psk,
                 serverName: effectiveLookName,
+                allowCapBack: allowCapBack,
                 hopRange: hopRange,
                 timeoutSeconds: timeoutSeconds,
                 isCancelled: isCancelled
             )
+            // v313.05: set IPv6 DF after look handshake completes.
+            if baseAddr.family == AF_INET6 {
+                UDPSocketSlot.setDontFragment(fd: firstFD, family: AF_INET6)
+            }
         } else {
-            (session, firstFD, firstPort, rttMs) = try performHandshake(
+            let hs = try performHandshake(
                 baseAddr: baseAddr,
                 basePort: endpoint.port,
                 psk: psk,
                 pqEnabled: pqEnabled,
+                fecEnabled: fecEnabled,
+                wantPaths: max(1, min(paths, TsubasaCrypto.maxPaths)),
                 shaper: shaper,
                 hopRange: hopRange,
                 timeoutSeconds: timeoutSeconds,
                 isCancelled: isCancelled
             )
+            session = hs.session
+            firstFD = hs.fd
+            firstPort = hs.port
+            rttMs = hs.rttMs
+            promotedFDs = hs.extraFDs.map { ($0.fd, $0.port, baseAddr) }
+            finishedOneRTTNonLook = hs.oneRTTPQ
         }
+
+        let activeShaper = upgradeShaper(shaper, for: session)
+        let activeOverhead = activeShaper?.overhead ?? 0
+        let hasCap312 = session.hasCapability(TsubasaCrypto.cap312)
+        let hasCapBack = (lookLower == "quic") && allowCapBack && session.hasCapability(TsubasaCrypto.capBack)
+        let peerTwoKeys = session.peerAnnounced(TsubasaCrypto.capTwoKeys)
 
         let link: TsubasaLink
         do {
-            link = try makeLink(session, rttMs)
-            // Two-step CapPQ upgrade on path-0 BEFORE attaching DispatchSourceRead or opening paths 1..N.
+            link = try makeLink(session, rttMs, activeOverhead)
+            // Apply local interface/route MTU (`routeMTU`, v313.05).
+            let ifMTU = UDPSocketSlot.routeMTU(fd: firstFD, family: baseAddr.family)
+            link.fits(UDPSocketSlot.longestWire(mtu: ifMTU, family: baseAddr.family))
+
+            // Two-step CapPQ upgrade on path-0 ONLY when legacy <=312.25 peer fell back to phase 0.
             if link.isPQPending {
                 try performPQUpgrade(
                     fd: firstFD,
-                    shaper: shaper,
+                    shaper: activeShaper,
                     link: link,
                     rttMs: rttMs,
                     isCancelled: isCancelled
                 )
+            } else if finishedOneRTTNonLook {
+                // v313.05 post-1-RTT confirmation packet (`l.Here(true)` = TypeNone | FlagWant).
+                let hereWire = activeShaper?.wrap(link.here(want: true)) ?? link.here(want: true)
+                _ = hereWire.withUnsafeBytes { raw in
+                    Darwin.send(firstFD, raw.baseAddress, raw.count, 0)
+                }
             }
         } catch {
             Darwin.close(firstFD)
+            for p in promotedFDs { Darwin.close(p.fd) }
             throw error
         }
 
         let firstSlot = UDPSocketSlot(
             fd: firstFD,
             port: firstPort,
+            addr: baseAddr.withPort(firstPort),
             queue: ioQueue,
-            shaper: shaper,
+            shaper: activeShaper,
             onDatagramBatch: onDatagramBatch
         )
         var slots: [UDPSocketSlot] = [firstSlot]
+        var slotAddrs: [ResolvedAddress] = [baseAddr]
 
-        let nPaths = max(1, min(paths, TsubasaCrypto.maxPaths))
+        let requestedPaths = max(paths, 1 + extraAddrs.count)
+        let nPaths = max(1, min(requestedPaths, TsubasaCrypto.maxPaths))
         if nPaths > 1 {
-            var extraFDs: [(fd: Int32, port: UInt16, pathIdx: UInt8)] = []
-            for pIdx in 1..<nPaths {
-                let p = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+            var extraFDs: [(fd: Int32, port: UInt16, base: ResolvedAddress, pathIdx: UInt8)] = []
+            var nextPathIdx = 1
+
+            // First place any `also=` extra server endpoints.
+            for ea in extraAddrs {
+                guard nextPathIdx < nPaths else { break }
+                let setDF = (lookLower != "quic" || ea.addr.family != AF_INET6)
+                if let fd = try? UDPSocketSlot.dialRaw(to: ea.addr.withPort(ea.port), setDF: setDF) {
+                    extraFDs.append((fd, ea.port, ea.addr, UInt8(nextPathIdx)))
+                    nextPathIdx += 1
+                }
+            }
+            // Next promote runner-up winning sockets from 4-port racing (zero extra dials!).
+            for p in promotedFDs {
+                if nextPathIdx < nPaths {
+                    extraFDs.append((p.fd, p.port, p.base, UInt8(nextPathIdx)))
+                    nextPathIdx += 1
+                } else {
+                    Darwin.close(p.fd)
+                }
+            }
+            // Fill any remaining requested paths.
+            while nextPathIdx < nPaths {
+                let targetPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+                let setDF = (lookLower != "quic" || baseAddr.family != AF_INET6)
                 do {
-                    let fd = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(p))
-                    extraFDs.append((fd, p, UInt8(pIdx)))
+                    let fd = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(targetPort), setDF: setDF)
+                    extraFDs.append((fd, targetPort, baseAddr, UInt8(nextPathIdx)))
+                    nextPathIdx += 1
                 } catch {
                     break
                 }
@@ -319,41 +709,60 @@ final class UDPMultiPath: @unchecked Sendable {
             // so the path's 5-tuple begins with a Chrome QUIC Initial before sending short-header data.
             if lookLower == "quic" && !extraFDs.isEmpty {
                 let pathTimeout = min(max(2.0 * (Double(rttMs) / 1000.0) + 0.300, 0.400), 1.500)
+                let useOneKey = !peerTwoKeys && HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: hello)
                 performParallelPathJoin(
-                    sockets: extraFDs,
+                    sockets: extraFDs.map { ($0.fd, $0.port, $0.pathIdx) },
                     psk: psk,
                     sid: session.id,
                     serverName: effectiveLookName,
-                    independentX25519: session.hasCapability(TsubasaCrypto.capTwoKeys),
+                    fecEnabled: fecEnabled,
+                    oneKey: useOneKey,
+                    allowCapBack: allowCapBack,
                     timeoutSeconds: pathTimeout,
                     isCancelled: isCancelled
                 )
+                for entry in extraFDs where entry.base.family == AF_INET6 {
+                    UDPSocketSlot.setDontFragment(fd: entry.fd, family: AF_INET6)
+                }
             }
 
             for entry in extraFDs {
                 slots.append(UDPSocketSlot(
                     fd: entry.fd,
                     port: entry.port,
+                    addr: entry.base.withPort(entry.port),
                     queue: ioQueue,
-                    shaper: shaper,
+                    shaper: activeShaper,
                     onDatagramBatch: onDatagramBatch
                 ))
+                slotAddrs.append(entry.base)
             }
+        } else {
+            for p in promotedFDs { Darwin.close(p.fd) }
         }
 
         let wire = UDPMultiPath(
             baseAddr: baseAddr,
             basePort: endpoint.port,
+            serverKey: serverKey,
+            helloParam: hello,
+            slotAddrs: slotAddrs,
             psk: psk,
             sessionID: session.id,
+            cap312: hasCap312,
+            capBack: hasCapBack,
+            peerTwoKeys: peerTwoKeys,
+            flowOverSeconds: flowOverSeconds,
             look: lookLower,
             lookName: effectiveLookName,
             slots: slots,
             hopRange: hopRange,
             hopIntervalSeconds: hopIntervalSeconds,
-            shaper: shaper,
+            shaper: activeShaper,
             ioQueue: ioQueue,
             logger: logger,
+            onSessionGone: onSessionGone,
+            onPathBackKeepalive: onPathBackKeepalive,
             onDatagramBatch: onDatagramBatch
         )
         return (link, wire, rttMs)
@@ -371,11 +780,7 @@ final class UDPMultiPath: @unchecked Sendable {
         guard link.isPQPending else { return }
 
         func sendAll(_ pkts: [Data]) throws {
-            for (idx, w) in pkts.enumerated() {
-                if idx > 0 {
-                    // Slight pacing reduces cellular 5G UDP burst tail-drop on single-port IPv4 servers.
-                    usleep(3_000)
-                }
+            for w in pkts {
                 let wire = shaper?.wrap(w) ?? w
                 let rc = wire.withUnsafeBytes { raw in
                     Darwin.send(fd, raw.baseAddress, raw.count, 0)
@@ -441,307 +846,6 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
-    /// Real 1-RTT `tsubasa` UDP handshake latency probe (supports IPv4 & IPv6, optional obfs/look=quic/portHop).
-    /// Measures actual elapsed time from sending the ClientHello/Initial until verifying the server's reply.
-    static func probeHandshakeRTT(
-        endpoint: ServerEndpoint,
-        psk: Data,
-        shaper: (any WireShaper)?,
-        look: String = "",
-        lookName: String = "",
-        hopRange: (lo: UInt16, hi: UInt16)?,
-        timeoutSeconds: Double = 2.5
-    ) -> ServerProbeResult {
-        guard let baseAddr = try? ResolvedAddress.resolve(host: endpoint.host, port: endpoint.port) else {
-            return ServerProbeResult(ok: false, rttMs: 0, message: "解析失败")
-        }
-        let isIPv6 = (baseAddr.family == AF_INET6)
-
-        func mapErrno(_ e: Int32) -> ServerProbeResult {
-            switch e {
-            case ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL:
-                return ServerProbeResult(ok: false, rttMs: 0, message: isIPv6 ? "无IPv6网络" : "网络不可达")
-            case ECONNREFUSED:
-                return ServerProbeResult(ok: false, rttMs: 0, message: "端口拒绝")
-            default:
-                return ServerProbeResult(ok: false, rttMs: 0, message: "不可达(\(e))")
-            }
-        }
-
-        func dialForProbe(to addr: ResolvedAddress) -> (fd: Int32, err: Int32) {
-            let fd = Darwin.socket(addr.family, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else { return (-1, errno) }
-            var nosigpipe: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
-            let flags = fcntl(fd, F_GETFL, 0)
-            if flags >= 0 {
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-            }
-            var storage = addr.storage
-            let rc = withUnsafePointer(to: &storage) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.connect(fd, sa, addr.length)
-                }
-            }
-            if rc != 0 {
-                let e = errno
-                Darwin.close(fd)
-                return (-1, e)
-            }
-            return (fd, 0)
-        }
-
-        func socketError(_ fd: Int32) -> Int32 {
-            var soErr: Int32 = 0
-            var len = socklen_t(MemoryLayout<Int32>.size)
-            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 {
-                return soErr
-            }
-            return 0
-        }
-
-        let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
-        let firstDial = dialForProbe(to: baseAddr.withPort(firstPort))
-        guard firstDial.fd >= 0 else {
-            return mapErrno(firstDial.err)
-        }
-        let firstFD = firstDial.fd
-
-        var sockets: [(fd: Int32, port: UInt16)] = [(firstFD, firstPort)]
-        defer {
-            for s in sockets { Darwin.close(s.fd) }
-        }
-
-        let clampedTimeout = max(0.3, min(10.0, timeoutSeconds))
-        let deadline = ContinuousClock.now + .milliseconds(Int((clampedTimeout * 1000.0).rounded()))
-        let retryScheduleMs = [700, 1400]
-        let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? endpoint.host
-            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let probeCaps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
-        var recvBuf = [UInt8](repeating: 0, count: 4096)
-
-        if lookLower == "quic" {
-            guard let (firstHS, firstFlight) = try? MimicClientHandshake.start(
-                psk: psk,
-                serverName: effectiveLookName,
-                caps: probeCaps
-            ) else {
-                return ServerProbeResult(ok: false, rttMs: 0, message: "初始化失败")
-            }
-            var mimicSockets: [(fd: Int32, port: UInt16, hs: MimicClientHandshake, sentAt: ContinuousClock.Instant)] = [
-                (firstFD, firstPort, firstHS, .now)
-            ]
-            var activeIdx = 0
-            var attemptIdx = 0
-
-            while ContinuousClock.now < deadline {
-                let flight: [Data]
-                if attemptIdx == 0 {
-                    flight = firstFlight
-                } else if attemptIdx == 1, let range = hopRange, range.hi > range.lo {
-                    let curPort = mimicSockets[activeIdx].port
-                    var freshPort = randomPort(lo: range.lo, hi: range.hi)
-                    if freshPort == curPort {
-                        freshPort = (curPort < range.hi) ? (curPort + 1) : range.lo
-                    }
-                    let freshDial = dialForProbe(to: baseAddr.withPort(freshPort))
-                    if freshDial.fd >= 0,
-                       let (freshHS, freshFlight) = try? MimicClientHandshake.start(
-                           psk: psk,
-                           serverName: effectiveLookName,
-                           caps: probeCaps
-                       ) {
-                        sockets.append((freshDial.fd, freshPort))
-                        mimicSockets.append((freshDial.fd, freshPort, freshHS, .now))
-                        activeIdx = mimicSockets.count - 1
-                        flight = freshFlight
-                    } else if let resent = try? mimicSockets[activeIdx].hs.resend() {
-                        if freshDial.fd >= 0 { Darwin.close(freshDial.fd) }
-                        flight = resent
-                    } else {
-                        if freshDial.fd >= 0 { Darwin.close(freshDial.fd) }
-                        break
-                    }
-                } else if let resent = try? mimicSockets[activeIdx].hs.resend() {
-                    flight = resent
-                } else {
-                    break
-                }
-
-                for d in flight {
-                    let rc = d.withUnsafeBytes { raw in
-                        Darwin.send(mimicSockets[activeIdx].fd, raw.baseAddress, raw.count, 0)
-                    }
-                    if rc < 0 {
-                        let e = errno
-                        if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
-                            return mapErrno(e)
-                        }
-                    }
-                }
-                let sentAt: ContinuousClock.Instant = .now
-                mimicSockets[activeIdx].sentAt = sentAt
-
-                let waitMs = retryScheduleMs[min(attemptIdx, retryScheduleMs.count - 1)]
-                attemptIdx += 1
-                let nextRetry = min(deadline, sentAt + .milliseconds(waitMs))
-
-                while ContinuousClock.now < nextRetry {
-                    let remMs = max(1, min(50, Int(durationSeconds(nextRetry - .now) * 1000.0)))
-                    var pfds = mimicSockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN | POLLERR), revents: 0) }
-                    let ready = Darwin.poll(&pfds, nfds_t(pfds.count), Int32(remMs))
-                    if ready < 0 {
-                        if errno == EINTR { continue }
-                        return mapErrno(errno)
-                    }
-                    if ready == 0 { continue }
-
-                    for idx in 0..<pfds.count {
-                        let rev = pfds[idx].revents
-                        if (rev & Int16(POLLERR)) != 0 {
-                            let soErr = socketError(mimicSockets[idx].fd)
-                            if soErr == ECONNREFUSED || soErr == ENETUNREACH || soErr == EHOSTUNREACH {
-                                return mapErrno(soErr)
-                            }
-                        }
-                        if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
-                        let n = recvBuf.withUnsafeMutableBytes { raw in
-                            Darwin.recv(mimicSockets[idx].fd, raw.baseAddress, raw.count, 0)
-                        }
-                        if n < 0 {
-                            let e = errno
-                            if e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH {
-                                return mapErrno(e)
-                            }
-                            continue
-                        }
-                        if n == 0 { continue }
-                        let rawResp = Data(bytes: recvBuf, count: n)
-                        do {
-                            if let _ = try mimicSockets[idx].hs.receive(rawResp) {
-                                let rttMs = max(1, Int((durationSeconds(.now - mimicSockets[idx].sentAt) * 1000.0).rounded()))
-                                return ServerProbeResult(ok: true, rttMs: rttMs, message: "可达")
-                            }
-                        } catch let verErr as TsubasaCryptoError {
-                            if case .unsupportedVersion = verErr {
-                                return ServerProbeResult(ok: false, rttMs: 0, message: "版本不匹配")
-                            }
-                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
-                        } catch {
-                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
-                        }
-                    }
-                }
-            }
-            return ServerProbeResult(ok: false, rttMs: 0, message: "超时")
-        }
-
-        // Standard 1-RTT X25519 + PSK handshake probe
-        var activeSockIdx = 0
-        var attemptIdx = 0
-        var attempts: [(initiator: TsubasaInitiator, sentAt: ContinuousClock.Instant)] = []
-
-        while ContinuousClock.now < deadline {
-            if attemptIdx == 1, let range = hopRange, range.hi > range.lo {
-                let currentPort = sockets[activeSockIdx].port
-                var freshPort = randomPort(lo: range.lo, hi: range.hi)
-                if freshPort == currentPort {
-                    freshPort = (currentPort < range.hi) ? (currentPort + 1) : range.lo
-                }
-                let freshDial = dialForProbe(to: baseAddr.withPort(freshPort))
-                if freshDial.fd >= 0 {
-                    sockets.append((freshDial.fd, freshPort))
-                    activeSockIdx = sockets.count - 1
-                }
-            }
-
-            guard let initiator = try? TsubasaInitiator(psk: psk, caps: probeCaps),
-                  let hello = try? initiator.makeHello() else {
-                return ServerProbeResult(ok: false, rttMs: 0, message: "初始化失败")
-            }
-            let wireHello = shaper?.wrap(hello) ?? hello
-            let sendFD = sockets[activeSockIdx].fd
-            let sendRes = wireHello.withUnsafeBytes { raw in
-                Darwin.send(sendFD, raw.baseAddress, raw.count, 0)
-            }
-            if sendRes < 0 {
-                let e = errno
-                if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
-                    return mapErrno(e)
-                }
-            }
-            let sentAt: ContinuousClock.Instant = .now
-            attempts.append((initiator, sentAt))
-
-            let waitMs = retryScheduleMs[min(attemptIdx, retryScheduleMs.count - 1)]
-            attemptIdx += 1
-            let nextRetry = min(deadline, sentAt + .milliseconds(waitMs))
-
-            while ContinuousClock.now < nextRetry {
-                let remMs = max(1, min(50, Int(durationSeconds(nextRetry - .now) * 1000.0)))
-                var pfds = sockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN | POLLERR), revents: 0) }
-                let ready = Darwin.poll(&pfds, nfds_t(pfds.count), Int32(remMs))
-                if ready < 0 {
-                    if errno == EINTR { continue }
-                    return mapErrno(errno)
-                }
-                if ready == 0 { continue }
-
-                for idx in 0..<pfds.count {
-                    let rev = pfds[idx].revents
-                    if (rev & Int16(POLLERR)) != 0 {
-                        let soErr = socketError(sockets[idx].fd)
-                        if soErr == ECONNREFUSED || soErr == ENETUNREACH || soErr == EHOSTUNREACH {
-                            return mapErrno(soErr)
-                        }
-                    }
-                    if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
-
-                    let n = recvBuf.withUnsafeMutableBytes { raw in
-                        Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0)
-                    }
-                    if n < 0 {
-                        let e = errno
-                        if e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH {
-                            return mapErrno(e)
-                        }
-                        continue
-                    }
-                    if n == 0 { continue }
-
-                    let rawResp = Data(bytes: recvBuf, count: n)
-                    let resp: Data
-                    if let shp = shaper {
-                        guard let unwrapped = try? shp.unwrap(rawResp) else { continue }
-                        resp = unwrapped
-                    } else {
-                        resp = rawResp
-                    }
-
-                    for attempt in attempts.reversed() {
-                        do {
-                            _ = try attempt.initiator.finish(response: resp)
-                            let rttMs = max(1, Int((durationSeconds(.now - attempt.sentAt) * 1000.0).rounded()))
-                            return ServerProbeResult(ok: true, rttMs: rttMs, message: "可达")
-                        } catch TsubasaCryptoError.authFailed, TsubasaCryptoError.shortPacket {
-                            continue
-                        } catch let verErr as TsubasaCryptoError {
-                            if case .unsupportedVersion = verErr {
-                                return ServerProbeResult(ok: false, rttMs: 0, message: "版本不匹配")
-                            }
-                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
-                        } catch {
-                            return ServerProbeResult(ok: false, rttMs: 0, message: "握手失败")
-                        }
-                    }
-                }
-            }
-        }
-        return ServerProbeResult(ok: false, rttMs: 0, message: "超时")
-    }
-
     /// Lightweight one-shot UDP connectivity + post-handshake survival probe for TCP/TLS -> UDP auto-recovery.
     static func probeUDPConnectivity(
         endpoint: ServerEndpoint,
@@ -766,12 +870,17 @@ final class UDPMultiPath: @unchecked Sendable {
 
         let session: TsubasaSession
         let fd: Int32
+        let serverKey = "\(endpoint.host):\(endpoint.port)"
         if lookLower == "quic" {
             guard let res = try? performMimicHandshake(
                 baseAddr: baseAddr,
                 basePort: endpoint.port,
+                serverKey: serverKey,
+                helloParam: "",
+                fecEnabled: false,
                 psk: psk,
                 serverName: effectiveLookName,
+                allowCapBack: false,
                 hopRange: hopRange,
                 timeoutSeconds: hsTimeout,
                 isCancelled: isCancelled
@@ -784,6 +893,8 @@ final class UDPMultiPath: @unchecked Sendable {
                 basePort: endpoint.port,
                 psk: psk,
                 pqEnabled: false,
+                fecEnabled: false,
+                wantPaths: 1,
                 shaper: shaper,
                 hopRange: hopRange,
                 timeoutSeconds: hsTimeout,
@@ -791,12 +902,14 @@ final class UDPMultiPath: @unchecked Sendable {
             ) else { return false }
             session = res.session
             fd = res.fd
+            for extra in res.extraFDs { Darwin.close(extra.fd) }
         }
         defer { Darwin.close(fd) }
+        let activeShaper = upgradeShaper(shaper, for: session)
 
         func sendSealed(_ plain: Data) -> Bool {
             let sealed = session.seal(path: 0, plaintext: plain)
-            let wire = shaper?.wrap(sealed) ?? sealed
+            let wire = activeShaper?.wrap(sealed) ?? sealed
             let rc = wire.withUnsafeBytes { raw in
                 Darwin.send(fd, raw.baseAddress, raw.count, 0)
             }
@@ -856,7 +969,7 @@ final class UDPMultiPath: @unchecked Sendable {
 
             let rawResp = Data(bytes: recvBuf, count: n)
             let inner: Data
-            if let shp = shaper {
+            if let shp = activeShaper {
                 guard let unwrapped = try? shp.unwrap(rawResp) else { continue }
                 inner = unwrapped
             } else {
@@ -874,32 +987,37 @@ final class UDPMultiPath: @unchecked Sendable {
         return false
     }
 
-    // MARK: - Chrome 158 QUIC 1-RTT Hybrid Mimic Handshake
-
-    /// Remembers endpoints confirmed to announce `capTwoKeys` (v313.05+) so subsequent
-    /// handshakes use browser-exact independent X25519 key shares (PROTOCOL.md 8.2).
-    private static let twoKeysPeers = OSAllocatedUnfairLock(initialState: Set<String>())
+    // MARK: - Chrome 159 QUIC 1-RTT Hybrid Mimic Handshake (PR #45 + CapTwoKeys)
 
     private static func performMimicHandshake(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
-        peerKey: String = "",
+        serverKey: String,
+        helloParam: String,
+        fecEnabled: Bool,
         psk: Data,
         serverName: String,
+        allowCapBack: Bool,
         hopRange: (lo: UInt16, hi: UInt16)?,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
-        let useTwoKeys = !peerKey.isEmpty && twoKeysPeers.withLock { $0.contains(peerKey) }
-        let clientCaps = TsubasaCrypto.defaultClientCaps(pq: true)
         let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
-        let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort))
+        // IPv6 DF is deferred until after look handshake (v313.05 §4.3).
+        let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort), setDF: baseAddr.family != AF_INET6)
+        var mimicCaps = allowCapBack
+            ? TsubasaCrypto.allCapabilities
+            : (TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack)
+        if fecEnabled {
+            mimicCaps |= TsubasaCrypto.capAlong
+        }
+        let initialOneKey = HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: helloParam)
 
         let (firstHS, firstFlight) = try MimicClientHandshake.start(
             psk: psk,
             serverName: serverName,
-            caps: clientCaps,
-            independentX25519: useTwoKeys
+            caps: mimicCaps,
+            oneKey: initialOneKey
         )
         struct SockAttempt {
             let fd: Int32
@@ -922,7 +1040,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 }
                 if rc < 0 {
                     let e = errno
-                    if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
+                    if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != EMSGSIZE {
                         throw TsubasaEngineError.handshakeFailed("mimic UDP send failed (errno=\(e))")
                     }
                 }
@@ -941,36 +1059,37 @@ final class UDPMultiPath: @unchecked Sendable {
             let flightToSend: [Data]
             if attemptIdx == 0 {
                 flightToSend = firstFlight
-            } else if attemptIdx == 2, let range = hopRange, range.hi > range.lo {
+            } else if attemptIdx == 2 && !initialOneKey && helloParam.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "browser" {
+                // If a previously CapTwoKeys server downgraded, also try oneKey=true on retry.
+                HelloCapabilityCache.shared.recordUnanswered(server: serverKey)
+                if let (fallbackHS, fallbackFlight) = try? MimicClientHandshake.start(
+                    psk: psk,
+                    serverName: serverName,
+                    caps: mimicCaps,
+                    oneKey: true
+                ), let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(sockets[activeSockIdx].port), setDF: baseAddr.family != AF_INET6) {
+                    sockets.append(SockAttempt(fd: freshFD, port: sockets[activeSockIdx].port, hs: fallbackHS, lastSentAt: .now))
+                    activeSockIdx = sockets.count - 1
+                    flightToSend = fallbackFlight
+                } else {
+                    flightToSend = try sockets[activeSockIdx].hs.resend()
+                }
+            } else if attemptIdx == 3, let range = hopRange, range.hi > range.lo {
                 let curPort = sockets[activeSockIdx].port
                 var freshPort = randomPort(lo: range.lo, hi: range.hi)
                 if freshPort == curPort {
                     freshPort = (curPort < range.hi) ? (curPort + 1) : range.lo
                 }
-                if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort)),
+                if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort), setDF: baseAddr.family != AF_INET6),
                    let (freshHS, freshFlight) = try? MimicClientHandshake.start(
                        psk: psk,
                        serverName: serverName,
-                       caps: clientCaps,
-                       independentX25519: useTwoKeys
+                       caps: mimicCaps,
+                       oneKey: initialOneKey
                    ) {
                     sockets.append(SockAttempt(fd: freshFD, port: freshPort, hs: freshHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
                     flightToSend = freshFlight
-                } else {
-                    flightToSend = try sockets[activeSockIdx].hs.resend()
-                }
-            } else if attemptIdx == 4, hopRange != nil, !sockets.contains(where: { $0.port == basePort }) {
-                if let baseFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(basePort)),
-                   let (baseHS, baseFlight) = try? MimicClientHandshake.start(
-                       psk: psk,
-                       serverName: serverName,
-                       caps: clientCaps,
-                       independentX25519: useTwoKeys
-                   ) {
-                    sockets.append(SockAttempt(fd: baseFD, port: basePort, hs: baseHS, lastSentAt: .now))
-                    activeSockIdx = sockets.count - 1
-                    flightToSend = baseFlight
                 } else {
                     flightToSend = try sockets[activeSockIdx].hs.resend()
                 }
@@ -1007,9 +1126,10 @@ final class UDPMultiPath: @unchecked Sendable {
                     let rawResp = Data(bytes: recvBuf, count: n)
                     do {
                         if let sess = try sockets[idx].hs.receive(rawResp) {
-                            if sess.hasCapability(TsubasaCrypto.capTwoKeys) {
-                                _ = twoKeysPeers.withLock { $0.insert(peerKey) }
-                            }
+                            HelloCapabilityCache.shared.recordHandshakeSuccess(
+                                server: serverKey,
+                                peerAnnouncedTwoKeys: sess.peerAnnounced(TsubasaCrypto.capTwoKeys)
+                            )
                             let rttMs = max(1, Int((durationSeconds(.now - sockets[idx].lastSentAt) * 1000.0).rounded()))
                             if let second = try? sockets[idx].hs.secondFlight(), !second.isEmpty {
                                 try? sendRaw(sockets[idx].fd, second)
@@ -1032,6 +1152,9 @@ final class UDPMultiPath: @unchecked Sendable {
                 }
             }
         }
+        if !initialOneKey {
+            HelloCapabilityCache.shared.recordUnanswered(server: serverKey)
+        }
         throw TsubasaEngineError.handshakeTimeout
     }
 
@@ -1041,7 +1164,9 @@ final class UDPMultiPath: @unchecked Sendable {
         psk: Data,
         sid: UInt32,
         serverName: String,
-        independentX25519: Bool = false,
+        fecEnabled: Bool = false,
+        oneKey: Bool = false,
+        allowCapBack: Bool = true,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) {
@@ -1050,15 +1175,21 @@ final class UDPMultiPath: @unchecked Sendable {
             let hs: MimicClientHandshake
             var done: Bool = false
         }
+        var mimicCaps = allowCapBack
+            ? TsubasaCrypto.allCapabilities
+            : (TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack)
+        if fecEnabled {
+            mimicCaps |= TsubasaCrypto.capAlong
+        }
         var entries: [Entry] = []
         entries.reserveCapacity(sockets.count)
         for s in sockets {
             if let (hs, flight) = try? MimicClientHandshake.start(
                 psk: psk,
                 serverName: serverName,
-                caps: TsubasaCrypto.defaultClientCaps(pq: true),
+                caps: mimicCaps,
                 pathJoin: PathJoin(sid: sid, path: s.pathIdx),
-                independentX25519: independentX25519
+                oneKey: oneKey
             ) {
                 for d in flight {
                     _ = d.withUnsafeBytes { Darwin.send(s.fd, $0.baseAddress, $0.count, 0) }
@@ -1096,83 +1227,164 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
-    // MARK: - Standard 1-RTT X25519 + PSK Handshake
+    // MARK: - 1-RTT PQ (`InPieces`) + 4-Port Racing Handshake (with clean <=312.25 2-RTT fallback)
 
     private static func performHandshake(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
         psk: Data,
         pqEnabled: Bool,
+        fecEnabled: Bool,
+        wantPaths: Int,
         shaper: (any WireShaper)?,
         hopRange: (lo: UInt16, hi: UInt16)?,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
-    ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
-        let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
-        let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort))
+    ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int, extraFDs: [(fd: Int32, port: UInt16)], oneRTTPQ: Bool) {
+        // Race up to `asksFrom = 4` ports on non-look UDP when hopping or multi-path is configured.
+        let raceCount: Int
+        if hopRange != nil || wantPaths > 1 {
+            raceCount = min(Self.asksFrom, max(2, min(wantPaths, Self.asksMost)))
+        } else {
+            raceCount = 1
+        }
 
-        var sockets: [(fd: Int32, port: UInt16)] = [(firstFD, firstPort)]
+        struct RacedSocket {
+            let fd: Int32
+            let port: UInt16
+            var heard: Int = 0
+        }
+        var sockets: [RacedSocket] = []
+        sockets.reserveCapacity(raceCount)
+        var usedPorts: Set<UInt16> = []
+        for i in 0..<raceCount {
+            var p = basePort
+            if let range = hopRange {
+                p = randomPort(lo: range.lo, hi: range.hi)
+                if usedPorts.contains(p) && range.hi > range.lo {
+                    p = (p < range.hi) ? (p + 1) : range.lo
+                }
+            }
+            usedPorts.insert(p)
+            do {
+                let fd = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(p), setDF: true)
+                sockets.append(RacedSocket(fd: fd, port: p, heard: 0))
+            } catch {
+                if i == 0 { throw error }
+                break
+            }
+        }
         var handedOff = false
         defer {
             if !handedOff {
-                for s in sockets {
-                    Darwin.close(s.fd)
+                for s in sockets { Darwin.close(s.fd) }
+            }
+        }
+
+        // CRITICAL: Only negotiate Cap312 when obfs is off or uses plain/tls (`obfs.Short` compatible);
+        // withhold Cap312 for legacy obfs=quic/dtls so v312.25 servers use legacy obfs seamlessly.
+        let canCap312 = supportsCap312(shaper: shaper, look: "")
+        let useInPieces = pqEnabled && canCap312
+        let announcedCaps: UInt64 = (pqEnabled ? TsubasaCrypto.capPQ : 0)
+            | TsubasaCrypto.capStream
+            | TsubasaCrypto.capDatagram
+            | TsubasaCrypto.cap310
+            | (canCap312 ? TsubasaCrypto.cap312 : 0)
+            | TsubasaCrypto.capTwoKeys
+            | (fecEnabled ? TsubasaCrypto.capAlong : 0)
+            | TsubasaCrypto.capWaits
+            | TsubasaCrypto.capDatagramPacket
+            | TsubasaCrypto.capAnyCut
+            | TsubasaCrypto.capProbed
+
+        func sendPieceBatch(fd: Int32, initiator: TsubasaInitiator, count: Int) throws {
+            for _ in 0..<count {
+                let hello = try initiator.makeHello()
+                let wireHello = shaper?.wrap(hello) ?? hello
+                let rc = wireHello.withUnsafeBytes { raw in
+                    Darwin.send(fd, raw.baseAddress, raw.count, 0)
+                }
+                if rc < 0 {
+                    let e = errno
+                    if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != EMSGSIZE {
+                        throw TsubasaEngineError.handshakeFailed("UDP send failed (errno=\(e))")
+                    }
                 }
             }
         }
 
-        let announcedCaps: UInt64 = TsubasaCrypto.defaultClientCaps(pq: pqEnabled)
-
         let deadline = ContinuousClock.now + .milliseconds(Int(timeoutSeconds * 1000))
-        let retryScheduleMs = [200, 300, 500, 800, 1200]
+        let retryScheduleMs = [250, 500, 1000, 2000]
         var attemptIdx = 0
-        var activeSockIdx = 0
         var attempts: [(initiator: TsubasaInitiator, sentAt: ContinuousClock.Instant)] = []
+        var partialAttemptIdx: Int? = nil
+        var partialNextRetry: ContinuousClock.Instant? = nil
         var recvBuf = [UInt8](repeating: 0, count: 2048)
 
         while ContinuousClock.now < deadline {
             if isCancelled() { throw TsubasaEngineError.cancelled }
 
-            if attemptIdx == 2, let range = hopRange, range.hi > range.lo {
-                let currentPort = sockets[activeSockIdx].port
-                var freshPort = randomPort(lo: range.lo, hi: range.hi)
-                if freshPort == currentPort {
-                    freshPort = (currentPort < range.hi) ? (currentPort + 1) : range.lo
+            if let pIdx = partialAttemptIdx, let pDue = partialNextRetry, ContinuousClock.now >= pDue {
+                // Partial 1-RTT PQ response stall: send `n` more init pieces on best socket to elicit repair pieces.
+                let bestSock = sockets.max(by: { $0.heard < $1.heard }) ?? sockets[0]
+                let nPieces = max(1, attempts[pIdx].initiator.piecesCount)
+                try sendPieceBatch(fd: bestSock.fd, initiator: attempts[pIdx].initiator, count: nPieces)
+                let elapsedSec = max(0.060, durationSeconds(.now - attempts[pIdx].sentAt))
+                let nextWaitSec = TsubasaLink.pqWaitSeconds(rttSeconds: min(elapsedSec, 1.0))
+                partialNextRetry = .now + streamDurationFromSeconds(nextWaitSec)
+            } else if partialAttemptIdx == nil {
+                if attemptIdx == 3, let range = hopRange, range.hi > range.lo, sockets.count < Self.asksMost {
+                    var freshPort = randomPort(lo: range.lo, hi: range.hi)
+                    if usedPorts.contains(freshPort) {
+                        freshPort = (freshPort < range.hi) ? (freshPort + 1) : range.lo
+                    }
+                    if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort), setDF: true) {
+                        sockets.append(RacedSocket(fd: freshFD, port: freshPort, heard: 0))
+                        usedPorts.insert(freshPort)
+                    }
                 }
-                if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort)) {
-                    sockets.append((freshFD, freshPort))
-                    activeSockIdx = sockets.count - 1
+
+                let initiator = try TsubasaInitiator(psk: psk, caps: announcedCaps, inPieces: useInPieces)
+                let sentAt: ContinuousClock.Instant = .now
+                let n = initiator.piecesCount
+                if !useInPieces {
+                    for sIdx in 0..<sockets.count {
+                        try sendPieceBatch(fd: sockets[sIdx].fd, initiator: initiator, count: 1)
+                        if sIdx + 1 < sockets.count {
+                            let stagger = Int.random(in: 0..<Self.askGapMs)
+                            if stagger > 0 { Thread.sleep(forTimeInterval: Double(stagger) / 1000.0) }
+                        }
+                    }
+                } else if sockets.count == 1 {
+                    let count = 2 * n + Int.random(in: 0...4)
+                    try sendPieceBatch(fd: sockets[0].fd, initiator: initiator, count: count)
+                } else {
+                    // 4-port racing: all sockets to the same server IP share one `TsubasaInitiator`,
+                    // each sending `n` distinct pieces staggered by `rand(0..<askGapMs)`.
+                    for sIdx in 0..<sockets.count {
+                        try sendPieceBatch(fd: sockets[sIdx].fd, initiator: initiator, count: n)
+                        if sIdx + 1 < sockets.count {
+                            let stagger = Int.random(in: 0..<Self.askGapMs)
+                            if stagger > 0 { Thread.sleep(forTimeInterval: Double(stagger) / 1000.0) }
+                        }
+                    }
                 }
-            } else if attemptIdx == 4, hopRange != nil, !sockets.contains(where: { $0.port == basePort }) {
-                if let baseFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(basePort)) {
-                    sockets.append((baseFD, basePort))
-                    activeSockIdx = sockets.count - 1
+                attempts.append((initiator, sentAt))
+                if attempts.count > 16 {
+                    attempts.removeFirst()
                 }
+                attemptIdx += 1
             }
 
-            let initiator = try TsubasaInitiator(psk: psk, caps: announcedCaps)
-            let hello = try initiator.makeHello()
-            let wireHello = shaper?.wrap(hello) ?? hello
-            let sendFD = sockets[activeSockIdx].fd
-            let sendRes = wireHello.withUnsafeBytes { raw in
-                Darwin.send(sendFD, raw.baseAddress, raw.count, 0)
+            let waitMs = retryScheduleMs[min(max(0, attemptIdx - 1), retryScheduleMs.count - 1)]
+            var nextWake = min(deadline, (attempts.last?.sentAt ?? .now) + .milliseconds(waitMs))
+            if let pDue = partialNextRetry {
+                nextWake = min(deadline, pDue)
             }
-            if sendRes < 0 {
-                let e = errno
-                if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
-                    throw TsubasaEngineError.handshakeFailed("UDP send failed (errno=\(e))")
-                }
-            }
-            let sentAt: ContinuousClock.Instant = .now
-            attempts.append((initiator, sentAt))
 
-            let waitMs = retryScheduleMs[min(attemptIdx, retryScheduleMs.count - 1)]
-            attemptIdx += 1
-            let nextRetry = min(deadline, sentAt + .milliseconds(waitMs))
-
-            while ContinuousClock.now < nextRetry {
+            while ContinuousClock.now < nextWake {
                 if isCancelled() { throw TsubasaEngineError.cancelled }
-                let remMs = max(1, min(50, Int(durationSeconds(nextRetry - .now) * 1000)))
+                let remMs = max(1, min(50, Int(durationSeconds(nextWake - .now) * 1000)))
                 var pfds = sockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN), revents: 0) }
                 let ready = Darwin.poll(&pfds, nfds_t(pfds.count), Int32(remMs))
                 if ready < 0 {
@@ -1185,39 +1397,65 @@ final class UDPMultiPath: @unchecked Sendable {
                     let rev = pfds[idx].revents
                     if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
 
-                    let n = recvBuf.withUnsafeMutableBytes { raw in
-                        Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0)
-                    }
-                    if n <= 0 { continue }
+                    while true {
+                        let n = recvBuf.withUnsafeMutableBytes { raw in
+                            Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0)
+                        }
+                        if n <= 0 { break }
 
-                    let rawResp = Data(bytes: recvBuf, count: n)
-                    let resp: Data
-                    if let shp = shaper {
-                        guard let unwrapped = try? shp.unwrap(rawResp) else { continue }
-                        resp = unwrapped
-                    } else {
-                        resp = rawResp
-                    }
+                        let rawResp = Data(bytes: recvBuf, count: n)
+                        let resp: Data
+                        if let shp = shaper {
+                            guard let unwrapped = try? shp.unwrap(rawResp) else { continue }
+                            resp = unwrapped
+                        } else {
+                            resp = rawResp
+                        }
 
-                    for attempt in attempts.reversed() {
-                        do {
-                            let sess = try attempt.initiator.finish(response: resp)
-                            let rttMs = max(1, Int((durationSeconds(.now - attempt.sentAt) * 1000.0).rounded()))
-                            let winner = sockets[idx]
-                            for (otherIdx, other) in sockets.enumerated() where otherIdx != idx {
-                                Darwin.close(other.fd)
+                        for aIdx in stride(from: attempts.count - 1, through: 0, by: -1) {
+                            do {
+                                let sess = try attempts[aIdx].initiator.finish(response: resp)
+                                sockets[idx].heard += 1
+                                let rttMs = max(1, Int((durationSeconds(.now - attempts[aIdx].sentAt) * 1000.0).rounded()))
+                                // Rank sockets by heard desc (winner first), promote runner-ups to extra paths!
+                                var ranked = sockets.enumerated().map { ($0.offset, $0.element) }
+                                ranked.sort { a, b in
+                                    if a.1.heard != b.1.heard { return a.1.heard > b.1.heard }
+                                    if a.0 == idx { return true }
+                                    if b.0 == idx { return false }
+                                    return a.0 < b.0
+                                }
+                                let winner = ranked[0].1
+                                let keepExtras = max(0, wantPaths - 1)
+                                var extras: [(fd: Int32, port: UInt16)] = []
+                                for (pos, item) in ranked.dropFirst().enumerated() {
+                                    if pos < keepExtras {
+                                        extras.append((fd: item.1.fd, port: item.1.port))
+                                    } else {
+                                        Darwin.close(item.1.fd)
+                                    }
+                                }
+                                handedOff = true
+                                return (sess, winner.fd, winner.port, rttMs, extras, sess.isUpgraded)
+                            } catch TsubasaCryptoError.needMore {
+                                sockets[idx].heard += 1
+                                if partialAttemptIdx == nil {
+                                    partialAttemptIdx = aIdx
+                                    let rttSec = max(0.005, durationSeconds(.now - attempts[aIdx].sentAt))
+                                    partialNextRetry = .now + streamDurationFromSeconds(TsubasaLink.pqWaitSeconds(rttSeconds: rttSec))
+                                    nextWake = min(nextWake, partialNextRetry!)
+                                }
+                                break
+                            } catch TsubasaCryptoError.authFailed, TsubasaCryptoError.shortPacket {
+                                continue
+                            } catch let verErr as TsubasaCryptoError {
+                                if case .unsupportedVersion = verErr {
+                                    throw verErr
+                                }
+                                throw TsubasaEngineError.handshakeFailed(verErr.localizedDescription)
+                            } catch {
+                                throw TsubasaEngineError.handshakeFailed(error.localizedDescription)
                             }
-                            handedOff = true
-                            return (sess, winner.fd, winner.port, rttMs)
-                        } catch TsubasaCryptoError.authFailed, TsubasaCryptoError.shortPacket {
-                            continue
-                        } catch let verErr as TsubasaCryptoError {
-                            if case .unsupportedVersion = verErr {
-                                throw verErr
-                            }
-                            throw TsubasaEngineError.handshakeFailed(verErr.localizedDescription)
-                        } catch {
-                            throw TsubasaEngineError.handshakeFailed(error.localizedDescription)
                         }
                     }
                 }
@@ -1229,8 +1467,15 @@ final class UDPMultiPath: @unchecked Sendable {
     private init(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
+        serverKey: String,
+        helloParam: String,
+        slotAddrs: [ResolvedAddress],
         psk: Data,
         sessionID: UInt32,
+        cap312: Bool,
+        capBack: Bool,
+        peerTwoKeys: Bool,
+        flowOverSeconds: Double,
         look: String,
         lookName: String,
         slots: [UDPSocketSlot],
@@ -1239,12 +1484,21 @@ final class UDPMultiPath: @unchecked Sendable {
         shaper: (any WireShaper)?,
         ioQueue: DispatchQueue,
         logger: RingLogger,
+        onSessionGone: (@Sendable () -> Void)?,
+        onPathBackKeepalive: (@Sendable (UInt8) -> Data?)?,
         onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) {
         self.baseAddr = baseAddr
         self.basePort = basePort
+        self.serverKey = serverKey
+        self.helloParam = helloParam
+        self.slotAddrs = slotAddrs
         self.psk = psk
         self.sessionID = sessionID
+        self.cap312 = cap312
+        self.capBack = capBack
+        self.peerTwoKeys = peerTwoKeys
+        self.flowOverSeconds = flowOverSeconds
         self.look = look
         self.lookName = lookName
         self.hopRange = hopRange
@@ -1252,6 +1506,8 @@ final class UDPMultiPath: @unchecked Sendable {
         self.shaper = shaper
         self.ioQueue = ioQueue
         self.logger = logger
+        self.onSessionGone = onSessionGone
+        self.onPathBackKeepalive = onPathBackKeepalive
         self.onDatagramBatch = onDatagramBatch
         self.stateLock = OSAllocatedUnfairLock(initialState: State(slots: slots))
 
@@ -1264,47 +1520,136 @@ final class UDPMultiPath: @unchecked Sendable {
         stateLock.withLock { $0.slots.count }
     }
 
+    var shaperOverhead: Int {
+        shaper?.overhead ?? 0
+    }
+
+    var isCapBackActive: Bool { capBack }
+
+    /// Reports whether outbound packets will ride as 0-RTT early data behind a returning QUIC hello
+    /// (leaving 8 extra bytes of `MimicDataShaper.earlyOverhead` headroom).
+    var isBehindHello: Bool {
+        guard capBack else { return false }
+        let slots = stateLock.withLock { $0.slots }
+        guard !slots.isEmpty else { return false }
+        var overCount = 0
+        for s in slots {
+            if s.isWaitingHandshake { return true }
+            if s.isFlowOver(flowOverSeconds: flowOverSeconds) { overCount += 1 }
+        }
+        return overCount == slots.count
+    }
+
+    /// Forces all QUIC browser flows into retired state so the next outbound send triggers
+    /// a live `CapBack` returning ClientHello + 0-RTT `0xD0` early-data resume (used by tests & verification).
+    func forceRetireFlowsForTesting() {
+        let slots = stateLock.withLock { $0.slots }
+        for s in slots {
+            s.forceRetireFlow()
+        }
+    }
+
+    /// Resolves the active `UDPSocketSlot` for `path`, transparently resuming a retired `CapBack`
+    /// QUIC browser flow on a fresh ephemeral local port with 0-RTT early data when needed.
+    private func activeSlot(for path: Int) -> UDPSocketSlot? {
+        let current: UDPSocketSlot? = stateLock.withLock { st in
+            guard !st.closed, !st.slots.isEmpty else { return nil }
+            let idx = (path >= 0 && path < st.slots.count) ? path : 0
+            return st.slots[idx]
+        }
+        guard let slot = current else { return nil }
+        guard capBack, slot.isFlowOver(flowOverSeconds: flowOverSeconds) else {
+            return slot
+        }
+        return resumeCapBackFlow(at: (path >= 0 && path < slotAddrs.count) ? path : 0, replacing: slot) ?? slot
+    }
+
+    private func resumeCapBackFlow(at pathIdx: Int, replacing expiredSlot: UDPSocketSlot) -> UDPSocketSlot? {
+        let targetAddr = pathIdx < slotAddrs.count ? slotAddrs[pathIdx] : baseAddr
+        let port = hopRange.map { Self.randomPort(lo: $0.lo, hi: $0.hi) } ?? expiredSlot.port
+        let dialAddr = targetAddr.withPort(port)
+        guard let newFD = try? UDPSocketSlot.dialRaw(to: dialAddr) else {
+            return nil
+        }
+        let caps = TsubasaCrypto.allCapabilities
+        let useOneKey = !peerTwoKeys && HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: helloParam)
+        guard let (hs, flight) = try? MimicClientHandshake.start(
+            psk: psk,
+            serverName: lookName,
+            caps: caps,
+            pathJoin: PathJoin(sid: sessionID, path: UInt8(pathIdx), back: true),
+            returns: true,
+            oneKey: useOneKey
+        ) else {
+            Darwin.close(newFD)
+            return nil
+        }
+        let flowShaper = hs.flowShaper(short: cap312)
+        for d in flight {
+            let rc = d.withUnsafeBytes { Darwin.send(newFD, $0.baseAddress, $0.count, 0) }
+            if rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS {
+                Darwin.close(newFD)
+                return nil
+            }
+        }
+        let newSlot = UDPSocketSlot(
+            fd: newFD,
+            port: port,
+            addr: dialAddr,
+            queue: ioQueue,
+            shaper: flowShaper,
+            fallbackShaper: shaper,
+            pendingHandshake: hs,
+            onSessionGone: onSessionGone,
+            onDatagramBatch: onDatagramBatch
+        )
+        let swappedOld: UDPSocketSlot? = stateLock.withLock { st in
+            guard !st.closed, pathIdx < st.slots.count else { return nil }
+            // Avoid double-resuming if another caller already swapped this slot concurrently.
+            guard st.slots[pathIdx] === expiredSlot else { return nil }
+            let old = st.slots[pathIdx]
+            st.slots[pathIdx] = newSlot
+            st.draining.append(old)
+            return old
+        }
+        guard let old = swappedOld else {
+            newSlot.close()
+            return stateLock.withLock { st in
+                (!st.closed && pathIdx < st.slots.count) ? st.slots[pathIdx] : nil
+            }
+        }
+        logger.log("CapBack: path \(pathIdx) resumed with 0-RTT returning hello -> :\(port)")
+        if let ka = onPathBackKeepalive?(UInt8(pathIdx)) {
+            _ = newSlot.send(ka, markCrossed: true)
+        }
+        ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            old.close()
+            self?.stateLock.withLock { st in
+                st.draining.removeAll { $0 === old }
+            }
+        }
+        return newSlot
+    }
+
     @discardableResult
     func send(_ sealed: Data) -> Bool {
-        let slot: UDPSocketSlot? = stateLock.withLock { st in
-            guard !st.closed, !st.slots.isEmpty else { return nil }
-            var path = 0
-            if sealed.count >= 12 {
-                let base = sealed.startIndex
-                if (sealed[base] | sealed[base + 1] | sealed[base + 2] | sealed[base + 3]) != 0 {
-                    let p = Int(sealed[base + 4] & 0x7F)
-                    if p < st.slots.count {
-                        path = p
-                    }
-                }
+        var path = 0
+        if sealed.count >= TsubasaCrypto.shortHeader {
+            let base = sealed.startIndex
+            if (sealed[base] | sealed[base + 1] | sealed[base + 2] | sealed[base + 3]) != 0 {
+                path = Int(sealed[base + 4] & 0x7F)
             }
-            return st.slots[path]
         }
-        guard let slot else { return false }
-        return slot.send(sealed, shaper: shaper)
+        guard let slot = activeSlot(for: path) else { return false }
+        return slot.send(sealed)
     }
 
     @discardableResult
     func sendBatch(_ sealedBatch: [Data]) -> Bool {
         guard !sealedBatch.isEmpty else { return true }
-        let slots: [UDPSocketSlot] = stateLock.withLock { st in
-            guard !st.closed else { return [] }
-            return st.slots
-        }
-        guard !slots.isEmpty else { return false }
         var allOK = true
         for sealed in sealedBatch {
-            var path = 0
-            if sealed.count >= 12 {
-                let base = sealed.startIndex
-                if (sealed[base] | sealed[base + 1] | sealed[base + 2] | sealed[base + 3]) != 0 {
-                    let p = Int(sealed[base + 4] & 0x7F)
-                    if p < slots.count {
-                        path = p
-                    }
-                }
-            }
-            if !slots[path].send(sealed, shaper: shaper) {
+            if !send(sealed) {
                 allOK = false
             }
         }
@@ -1397,6 +1742,7 @@ final class UDPMultiPath: @unchecked Sendable {
         }
         guard !shouldSkip else { return }
 
+        let targetBase = targetIdx < slotAddrs.count ? slotAddrs[targetIdx] : baseAddr
         let newPort = Self.randomPort(lo: range.lo, hi: range.hi)
         if look == "quic" {
             // Run bounded PathJoin off ioQueue so we never stall data I/O on active sockets.
@@ -1404,18 +1750,24 @@ final class UDPMultiPath: @unchecked Sendable {
                 guard let self else { return }
                 let stillOpen = self.stateLock.withLock { !$0.closed && !$0.idle && !$0.sleeping }
                 guard stillOpen else { return }
-                if let fd = try? UDPSocketSlot.dialRaw(to: self.baseAddr.withPort(newPort)) {
+                if let fd = try? UDPSocketSlot.dialRaw(to: targetBase.withPort(newPort), setDF: targetBase.family != AF_INET6) {
+                    let useOneKey = !self.peerTwoKeys && HelloCapabilityCache.shared.useLegacyOneKey(server: self.serverKey, helloParam: self.helloParam)
                     Self.performParallelPathJoin(
                         sockets: [(fd, newPort, UInt8(targetIdx))],
                         psk: self.psk,
                         sid: self.sessionID,
                         serverName: self.lookName,
+                        oneKey: useOneKey,
+                        allowCapBack: self.capBack,
                         timeoutSeconds: 0.75,
                         isCancelled: { [weak self] in
                             self?.stateLock.withLock { $0.closed } ?? true
                         }
                     )
-                    self.installHoppedFD(fd, newPort: newPort)
+                    if targetBase.family == AF_INET6 {
+                        UDPSocketSlot.setDontFragment(fd: fd, family: AF_INET6)
+                    }
+                    self.installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort))
                 }
                 self.ioQueue.async { [weak self] in
                     self?.scheduleNextHop()
@@ -1424,16 +1776,17 @@ final class UDPMultiPath: @unchecked Sendable {
             return
         }
 
-        if let fd = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(newPort)) {
-            installHoppedFD(fd, newPort: newPort)
+        if let fd = try? UDPSocketSlot.dialRaw(to: targetBase.withPort(newPort)) {
+            installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort))
         }
         scheduleNextHop()
     }
 
-    private func installHoppedFD(_ fd: Int32, newPort: UInt16) {
+    private func installHoppedFD(_ fd: Int32, newPort: UInt16, addr: ResolvedAddress) {
         let newSlot = UDPSocketSlot(
             fd: fd,
             port: newPort,
+            addr: addr,
             queue: ioQueue,
             shaper: shaper,
             onDatagramBatch: onDatagramBatch

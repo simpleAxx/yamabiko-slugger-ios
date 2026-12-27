@@ -20,12 +20,270 @@ public struct PathAck: Sendable {
     }
 }
 
+public enum CCSendKind: UInt8, Sendable {
+    case offered = 0
+    case unsaid = 1
+    case filler = 2
+}
+
 public struct PathSample: Sendable {
     public let rttSeconds: Double
     public let queueSeconds: Double
-    public init(rttSeconds: Double = 0, queueSeconds: Double = 0) {
+    /// Wire length (bytes) detected by passive `CCLengths` as vanishing completely, or `0` if none.
+    public let vanished: Int
+    /// Immediate single-report blackhole suspect size (`CCLengths.doubt()`), or `0` if none.
+    public let suspect: Int
+
+    public init(rttSeconds: Double = 0, queueSeconds: Double = 0, vanished: Int = 0, suspect: Int = 0) {
         self.rttSeconds = rttSeconds
         self.queueSeconds = queueSeconds
+        self.vanished = vanished
+        self.suspect = suspect
+    }
+}
+
+/// Passive length-drop detector matching `third_party/tsubasa/internal/cc/lengths.go` (v313.05).
+/// Tracks sent packet lengths across 64 x 32-byte buckets (`0..2048B`) against cumulative receiver
+/// packet & byte counts, detecting blackholed length windows or MTU ceilings with `p < 1e-9`,
+/// plus fast single-report `doubt()` (`lengthFew = 4`) for `CapProbed` PMTU discovery.
+public struct CCLengths: Sendable {
+    public static let lengthStep = 32
+    public static let lengthDoubt = 1e-9
+    public static let lengthReports = 3
+    public static let lengthFew = 4
+    private static let bucketCount = 64
+
+    private struct Alike: Sendable {
+        var n: Int = 0
+        var least: Int = 0
+        var most: Int = 0
+        var bytes: Int = 0
+
+        mutating func add(_ b: Alike) {
+            guard b.n > 0 else { return }
+            if n == 0 {
+                least = b.least
+            }
+            n += b.n
+            if b.least < least { least = b.least }
+            if b.most > most { most = b.most }
+            bytes += b.bytes
+        }
+    }
+
+    private struct GoneBucket: Sendable {
+        var n: Int = 0
+        var reports: Int = 0
+        var others: Int = 0
+        var othersLost: Int = 0
+    }
+
+    private struct AboveBucket: Sendable {
+        var n: Int = 0
+        var came: Int = 0
+        var reports: Int = 0
+        var others: Int = 0
+        var othersLost: Int = 0
+    }
+
+    private var tells = [Alike](repeating: Alike(), count: bucketCount)
+    private var early = [Alike](repeating: Alike(), count: bucketCount)
+    private var some: UInt64 = 0
+    private var someE: UInt64 = 0
+    private var count: Int = 0
+
+    private var gone = [GoneBucket](repeating: GoneBucket(), count: bucketCount)
+    private var above = [AboveBucket](repeating: AboveBucket(), count: bucketCount)
+
+    public private(set) var passes: Int = 0
+    public private(set) var drops: Int = 0
+    public private(set) var suspect: Int = 0
+
+    public init() {}
+
+    public mutating func add(bytes: Int, early isEarly: Bool) {
+        let k = min(max(0, bytes / Self.lengthStep), Self.bucketCount - 1)
+        let entry = Alike(n: 1, least: bytes, most: bytes, bytes: bytes)
+        if isEarly {
+            early[k].add(entry)
+            someE |= (UInt64(1) << UInt64(k))
+        } else {
+            tells[k].add(entry)
+            some |= (UInt64(1) << UInt64(k))
+        }
+        count += 1
+    }
+
+    public mutating func came(bytes: Int) {
+        let k = min(max(0, bytes / Self.lengthStep), Self.bucketCount - 1)
+        gone[k] = GoneBucket()
+        for i in 0...k {
+            above[i] = AboveBucket()
+        }
+        if bytes > passes { passes = bytes }
+        if bytes >= drops { drops = 0 }
+    }
+
+    @discardableResult
+    public mutating func judge(lost: Int, lostBytes: Int) -> Int {
+        var vanished = 0
+        suspect = 0
+        if lost >= 0 && some != 0 {
+            suspect = doubt(lost: lost, lostBytes: lostBytes)
+            vanished = tooLong(lost: lost, lostBytes: lostBytes)
+        }
+        var left = some
+        while left != 0 && lost >= 0 {
+            let k = left.trailingZeroBitCount
+            left &= left &- 1
+            let n = tells[k].n
+            let cameLen = (lost == 0) ? tells[k].most : tells[k].least
+            let (most, least) = among(k: k, lost: lost, lostBytes: lostBytes)
+            if most < 0 {
+                continue
+            } else if most < n {
+                came(bytes: cameLen)
+            } else if least == n && lost < count {
+                gone[k].n += n
+                gone[k].reports += 1
+                gone[k].others += (count - n)
+                gone[k].othersLost += (lost - n)
+                let loss = Double(gone[k].othersLost + 1) / Double(gone[k].others + 2)
+                if gone[k].reports >= Self.lengthReports
+                    && loss > 0 && loss < 1
+                    && Double(gone[k].n) >= log(Self.lengthDoubt) / log(loss)
+                    && vanished == 0
+                {
+                    vanished = max(k * Self.lengthStep, 1)
+                    gone[k] = GoneBucket()
+                    if passes <= vanished + Self.lengthStep {
+                        passes = 0
+                        drops = vanished
+                    }
+                }
+            }
+        }
+        var clearMask = some | someE
+        while clearMask != 0 {
+            let k = clearMask.trailingZeroBitCount
+            clearMask &= clearMask &- 1
+            tells[k] = Alike()
+            early[k] = Alike()
+        }
+        some = 0
+        someE = 0
+        count = 0
+        return vanished
+    }
+
+    private func among(k: Int, lost: Int, lostBytes: Int) -> (most: Int, least: Int) {
+        var others = Alike()
+        var left = (some & ~(UInt64(1) << UInt64(k))) | someE
+        while left != 0 {
+            let i = left.trailingZeroBitCount
+            left &= left &- 1
+            if i != k {
+                others.add(tells[i])
+            }
+            others.add(early[i])
+        }
+        let own = tells[k]
+        var most = -1
+        var least = -1
+        var j = min(own.n, lost)
+        while j >= 0 && (lost - j) <= others.n {
+            let rest = lost - j
+            if lostBytes - j * own.least >= rest * others.least
+                && lostBytes - j * own.most <= rest * others.most
+            {
+                if most < 0 { most = j }
+                least = j
+            }
+            j -= 1
+        }
+        return (most, least)
+    }
+
+    private mutating func tooLong(lost: Int, lostBytes: Int) -> Int {
+        var long = Alike()
+        var short = Alike()
+        var shortEarly = Alike()
+        var mask = some | someE
+        while mask != 0 {
+            let k = mask.trailingZeroBitCount
+            mask &= mask &- 1
+            short.add(tells[k])
+            shortEarly.add(early[k])
+        }
+        let arrived = count - lost
+        let bytesIn = short.bytes + shortEarly.bytes - lostBytes
+        var n = 0
+        var surest = 0.0
+        var from = 0
+        for k in stride(from: Self.bucketCount - 1, through: 1, by: -1) {
+            let t = tells[k]
+            let e = early[k]
+            if t.n + e.n > 0 {
+                long.add(t)
+                long.add(e)
+                n += t.n
+                short.n -= t.n
+                short.bytes -= t.bytes
+                shortEarly.n -= e.n
+                shortEarly.bytes -= e.bytes
+                if arrived > short.n + shortEarly.n || bytesIn > short.bytes + shortEarly.bytes {
+                    came(bytes: long.least)
+                    break
+                }
+            }
+            if n == 0 || long.least <= 0 { continue }
+            let cameEst = min(n, max(0, bytesIn / long.least))
+            let shortCame = arrived - cameEst - shortEarly.n
+            if shortCame <= 0 { continue }
+            above[k].n += n
+            above[k].came += cameEst
+            above[k].reports += 1
+            above[k].others += short.n
+            above[k].othersLost += max(0, short.n - shortCame)
+            if above[k].reports >= Self.lengthReports {
+                let pass = 1.0 - Double(above[k].othersLost + 1) / Double(above[k].others + 2)
+                let share = Double(above[k].came) / Double(above[k].n)
+                if share < pass && pass > 0 && pass < 1 {
+                    let u = Double(above[k].n) * (Self.xlog(share, pass) + Self.xlog(1.0 - share, 1.0 - pass))
+                    if u > max(surest, -log(Self.lengthDoubt)) {
+                        surest = u
+                        from = k * Self.lengthStep
+                    }
+                }
+            }
+        }
+        if from > 0 {
+            above = [AboveBucket](repeating: AboveBucket(), count: Self.bucketCount)
+            passes = 0
+            drops = from
+        }
+        return from
+    }
+
+    /// Fast single-report suspect check (`lengths.go:doubt`, v313.05): triggers immediately when
+    /// `>= lengthFew (4)` packets of the longest size bucket all vanish while shorter packets arrive
+    /// and no packet that long has passed yet.
+    private func doubt(lost: Int, lostBytes: Int) -> Int {
+        guard lost > 0, lost < count else { return 0 }
+        let topBucket = 63 - some.leadingZeroBitCount
+        guard topBucket >= 1, topBucket < Self.bucketCount else { return 0 }
+        let own = tells[topBucket]
+        guard own.n >= Self.lengthFew, passes < own.least else { return 0 }
+        let (_, least) = among(k: topBucket, lost: lost, lostBytes: lostBytes)
+        if least == own.n {
+            return max(topBucket * Self.lengthStep, 1)
+        }
+        return 0
+    }
+
+    private static func xlog(_ x: Double, _ y: Double) -> Double {
+        guard x > 0, y > 0 else { return 0 }
+        return x * log(x / y)
     }
 }
 
@@ -81,23 +339,23 @@ public struct CCTally: Sendable {
 }
 
 /// Unified per-path RTT, one-way queue, delivery-rate, loss, and BBR/Careful-Resume
-/// controller matching `third_party/tsubasa/internal/cc/{cc,view}.go`.
+/// controller matching `third_party/tsubasa/internal/cc/{cc,view,beside}.go` (`v313.05`).
 ///
 /// iOS 50 MiB Jetsam redline:
-/// - Lazily allocates send ring on first `onSend` (`4096` slots on iOS, `16384` on macOS).
+/// - Starts lazily at `sendLeast = 64` slots (growing dynamically on demand) and frees rings via `rest(now:)` after 5s idle.
 /// - `lengthen()` caps growth strictly at `<= 16384` slots on iOS (`<= 65536` on macOS).
 public final class PathEstimator: @unchecked Sendable {
     public static let marksCount = 16
     public static let tagShare = 8
+    public static let restAfterSeconds: Double = 5.0
     private static let lossTauSec: Double = 15.0
     private static let minLossPackets: Double = 50.0
     private static let owdWindowNs: Int64 = 10_000_000_000
 
+    public static let sendRingInitial = 64
     #if os(iOS)
-    public static let sendRingInitial = 4096
     public static let sendRingMax = 16384
     #else
-    public static let sendRingInitial = 16384
     public static let sendRingMax = 65536
     #endif
 
@@ -186,8 +444,17 @@ public final class PathEstimator: @unchecked Sendable {
         var fated: UInt64 = 0
         var lost: UInt64 = 0
         var late: UInt64 = 0
+        var lengths = CCLengths()
+        var vanished: Int = 0
+        var suspect: Int = 0
+        var longestCap: Int = 0
+        var changes: UInt64 = 0
+        var lastAtNs: Int64 = 0
+        var lastOutNs: Int64 = 0
+        var lastActivityAt: ContinuousClock.Instant = .now
 
         var rate: CCRate = CCRate(mss: 1200)
+        var beside = CCBeside()
         var heldAt: ContinuousClock.Instant?
 
         var epoch: ContinuousClock.Instant?
@@ -227,8 +494,39 @@ public final class PathEstimator: @unchecked Sendable {
         }
     }
 
-    public func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now, filler: Bool = false) {
+    public var changeCount: UInt64 {
+        lock.withLock { $0.changes }
+    }
+
+    public func setLongest(_ n: Int) {
+        lock.withLock { $0.longestCap = max(0, n) }
+    }
+
+    public var longest: Int {
+        lock.withLock { $0.longestCap }
+    }
+
+    /// Frees `sent` and `tags` rings after `restAfterSeconds (5s)` of idle (`cc.Estimator.Rest`).
+    public func rest(now: ContinuousClock.Instant = .now) {
         lock.withLock { st in
+            guard !st.sent.isEmpty, st.sum == st.ackSum else { return }
+            if durationSeconds(now - st.lastActivityAt) >= Self.restAfterSeconds {
+                st.sent.removeAll(keepingCapacity: false)
+                st.tags.removeAll(keepingCapacity: false)
+            }
+        }
+    }
+
+    public func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now, filler: Bool = false) {
+        onSend(ctr: ctr, bytes: bytes, now: now, kind: filler ? .filler : .offered)
+    }
+
+    public func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now, kind: CCSendKind) {
+        let filler = (kind == .filler)
+        let unsaid = (kind == .unsaid)
+        lock.withLock { st in
+            st.changes &+= 1
+            st.lastActivityAt = now
             if st.epoch == nil {
                 st.epoch = now
             }
@@ -236,10 +534,22 @@ public final class PathEstimator: @unchecked Sendable {
                 st.sent = [SendSlot](repeating: SendSlot(), count: Self.sendRingInitial)
                 st.tags = [SentTag](repeating: SentTag(), count: Self.sendRingInitial / Self.tagShare)
             }
+            if unsaid {
+                st.beside.sent(now: now)
+            }
             let atNs = durationNanos(now - st.epoch!)
             let r = st.rate
             let idle = st.sum == st.ackSum
-            let limited = filler || st.limitedUntil > 0 || r.mode == .probeRTT
+            // cc/beside.go: Unsaid packets are marked `limited = true` unless `beside.full()` so a low-rate
+            // voice call/game doesn't cap a concurrent download's initial CWND.
+            let limited: Bool
+            if filler {
+                limited = true
+            } else if unsaid {
+                limited = !st.beside.isFull
+            } else {
+                limited = st.limitedUntil > 0 || r.mode == .probeRTT
+            }
             var phase = r.phase(appLimited: true)
             var cycle: UInt8 = 0
             if !filler {
@@ -320,8 +630,12 @@ public final class PathEstimator: @unchecked Sendable {
     @discardableResult
     public func onAck(_ a: PathAck, now: ContinuousClock.Instant = .now) -> PathSample {
         lock.withLock { st in
+            st.changes &+= 1
+            st.lastActivityAt = now
             var sampleRTTNs: Int64 = 0
             var sampleQueueNs: Int64 = 0
+            var sampleVanished: Int = 0
+            var sampleSuspect: Int = 0
             var rs = CCRateSample()
             let r = st.rate
             let epoch = st.epoch ?? now
@@ -359,7 +673,10 @@ public final class PathEstimator: @unchecked Sendable {
                     let minOwd = st.owd.add(owd, now: now)
                     sampleQueueNs = max(0, owd &- minOwd)
                     st.queueNs = sampleQueueNs
+                    st.lastAtNs = recvAtNs
+                    st.lastOutNs = owd
                     rs.rttNs = rttNs
+                    rs.sentAtNs = si.atNs
                     var base = r.minRTTNs
                     if base == 0 || rttNs < base { base = rttNs }
                     rs.outNs = base &+ sampleQueueNs
@@ -413,16 +730,45 @@ public final class PathEstimator: @unchecked Sendable {
                 if sentPkts > 0 {
                     Self.decayLossLocked(&st, now: now)
                     let recvDelta = a.packets >= st.last.packets ? (a.packets - st.last.packets) : 0
-                    st.lossSent += Double(sentPkts)
-                    st.lossCounted += Double(sentPkts)
-                    st.lossRecv += Double(recvDelta)
-                    for i in 0..<st.since.count {
-                        st.since[i].sent += Double(sentPkts)
-                        st.since[i].recv += Double(recvDelta)
+                    // CapProbed: exclude packets larger than `longestCap` from path loss statistics
+                    // so MTU blackhole probes don't poison CC or path selection.
+                    var excludedOversized: UInt64 = 0
+                    if st.longestCap > 0 && !st.sent.isEmpty && sentPkts <= UInt64(st.sent.count) {
+                        let base = a.ctr &- a.number
+                        let sMask = UInt64(st.sent.count - 1)
+                        var seqN = st.last.number &+ 1
+                        while seqN <= a.number {
+                            let c = base &+ seqN
+                            let sl = st.sent[Int(c & sMask)]
+                            if sl.isSet && sl.ctr == c && Int(sl.bytes) > st.longestCap {
+                                excludedOversized &+= 1
+                            }
+                            seqN &+= 1
+                        }
+                    }
+                    let effSent = sentPkts > excludedOversized ? (sentPkts - excludedOversized) : 0
+                    let effRecv = min(recvDelta, effSent)
+                    if effSent > 0 {
+                        st.lossSent += Double(effSent)
+                        st.lossCounted += Double(effSent)
+                        st.lossRecv += Double(effRecv)
+                        for i in 0..<st.since.count {
+                            st.since[i].sent += Double(effSent)
+                            st.since[i].recv += Double(effRecv)
+                        }
                     }
                     Self.spanLocked(&st, ack: a)
+                    sampleVanished = st.vanished
+                    sampleSuspect = st.suspect
                 } else if a.packets > st.last.packets {
-                    st.late &+= (a.packets - st.last.packets)
+                    // PR #29: credit late packets back to lossRecv and since[].recv (clamped <= sent).
+                    let lateDelta = a.packets - st.last.packets
+                    st.late &+= lateDelta
+                    let ld = Double(lateDelta)
+                    st.lossRecv = min(st.lossSent, st.lossRecv + ld)
+                    for i in 0..<st.since.count {
+                        st.since[i].recv = min(st.since[i].sent, st.since[i].recv + ld)
+                    }
                 }
             } else {
                 Self.decayLossLocked(&st, now: now)
@@ -433,14 +779,26 @@ public final class PathEstimator: @unchecked Sendable {
             st.first = false
             st.retag = true
 
+            if rs.outNs > 0 {
+                st.beside.report(queueNs: sampleQueueNs, minRTTNs: r.minRTTNs, now: now)
+            }
             if advanced {
                 let inflight = st.sum >= st.ackSum ? Int(st.sum - st.ackSum) : 0
-                r.onAck(now: now, delivered: a.bytes, rs: rs, inflight: inflight)
+                r.onAck(
+                    now: now,
+                    delivered: a.bytes,
+                    rs: rs,
+                    inflight: inflight,
+                    besideActive: st.beside.isActive(now: now),
+                    besideFull: st.beside.isFull
+                )
             }
 
             return PathSample(
                 rttSeconds: Double(sampleRTTNs) * 1e-9,
-                queueSeconds: Double(sampleQueueNs) * 1e-9
+                queueSeconds: Double(sampleQueueNs) * 1e-9,
+                vanished: sampleVanished,
+                suspect: sampleSuspect
             )
         }
     }
@@ -450,10 +808,12 @@ public final class PathEstimator: @unchecked Sendable {
         let to = a.number
         guard to > from else { return }
         let sent = to - from
+        let owed = st.late
         let recvDelta = a.packets >= st.last.packets ? (a.packets - st.last.packets) : 0
-        let got = recvDelta &+ st.late
+        let got = recvDelta &+ owed
         let arrived = min(got, sent)
         st.late = got - arrived
+        st.vanished = 0
         st.fated &+= sent
         st.lost &+= (sent - arrived)
         let share = Double(arrived) / Double(sent)
@@ -472,11 +832,24 @@ public final class PathEstimator: @unchecked Sendable {
         let base = a.ctr &- a.number
         let sMask = ring - 1
         let tMask = st.tags.count - 1
+        var known: UInt64 = 0
+        var totalBytes: Int = 0
+        var toldAtNs: Int64 = -1
+        if st.haveLast {
+            let lastIdx = Int(st.last.ctr & sMask)
+            let lastSlot = st.sent[lastIdx]
+            if lastSlot.isSet && lastSlot.ctr == st.last.ctr {
+                toldAtNs = lastSlot.atNs &+ Int64(st.last.holdMicros) &* 1_000 &+ st.rttVarNs
+            }
+        }
         var n = from &+ 1
         while n <= to {
             let ctr = base &+ n
             let si = st.sent[Int(ctr & sMask)]
             if si.isSet && si.ctr == ctr {
+                st.lengths.add(bytes: Int(si.bytes), early: si.atNs <= toldAtNs)
+                known &+= 1
+                totalBytes += Int(si.bytes)
                 var phase = CCRate.phaseUncounted
                 var cycle: UInt8 = 0
                 if si.tag != 0 && !st.tags.isEmpty {
@@ -494,6 +867,18 @@ public final class PathEstimator: @unchecked Sendable {
             }
             n &+= 1
         }
+        let bytesDelta = a.bytes >= st.last.bytes ? Int(min(a.bytes - st.last.bytes, UInt64(Int.max))) : 0
+        let lostBytes = totalBytes - bytesDelta
+        var lenLost = -1
+        if known == sent && owed == 0 {
+            if got <= sent {
+                lenLost = Int(sent - got)
+            } else if got == sent &+ 1 && lostBytes < 0 {
+                st.lengths.came(bytes: -lostBytes)
+            }
+        }
+        st.vanished = st.lengths.judge(lost: lenLost, lostBytes: lostBytes)
+        st.suspect = st.lengths.suspect
         let r = st.rate
         for k in kinds {
             let deliv = k.bytes * share
@@ -557,7 +942,18 @@ public final class PathEstimator: @unchecked Sendable {
             v.knee = r.knee
             v.resume = r.cr.outcome
             v.keepNs = r.keepNs()
+            v.outKnown = st.owd.minVal().1
+            v.atNs = st.lastAtNs
+            v.outNs = st.lastOutNs
+            v.passes = st.lengths.passes
+            v.drops = st.lengths.drops
             return v
+        }
+    }
+
+    public func still(for durationSeconds: Double, now: ContinuousClock.Instant = .now) {
+        lock.withLock { st in
+            st.rate.still(for: durationSeconds, now: now)
         }
     }
 
@@ -708,6 +1104,8 @@ public final class PathEstimator: @unchecked Sendable {
             st.ackSum = st.sum
             st.limitedUntil = 0
             st.late = 0
+            st.lengths = CCLengths()
+            st.vanished = 0
             st.retag = true
             st.rate = CCRate(mss: st.rate.mss)
         }

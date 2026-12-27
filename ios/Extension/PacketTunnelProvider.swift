@@ -243,9 +243,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return (info.status, info.peers)
             }
             if meshActive {
+                let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
+                let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
                 self.goMeshBackend.start(
                     inviteURL: meshInviteURL,
                     deviceName: meshDeviceName,
+                    tunIP: tunIP,
+                    mtu: mtu,
+                    bindInterfaceIndex: { [weak self] in
+                        self?.detectPhysicalInterface()?.index
+                    },
                     onPackets: { [weak self] pkts in
                         self?.writePacketsToFlow(pkts)
                     },
@@ -458,7 +465,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             autoreleasepool {
                 var ipv4: [Data] = []
-                var meshPkts: [Data] = []
                 var meshDNSReplies: [Data] = []
                 var ipv6Rejects: [Data] = []
                 ipv4.reserveCapacity(packets.count)
@@ -468,8 +474,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let pkt = packets[i]
                         if let dnsReply = self.goMeshBackend.resolveInternalDNS(pkt) {
                             meshDNSReplies.append(dnsReply)
-                        } else if self.goMeshBackend.isMeshDestination(pkt) {
-                            meshPkts.append(pkt)
                         } else {
                             ipv4.append(pkt)
                         }
@@ -482,18 +486,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if !meshDNSReplies.isEmpty {
                     self.writePacketsToFlow(meshDNSReplies)
                 }
-                if !meshPkts.isEmpty {
-                    self.goMeshBackend.writePackets(meshPkts)
-                }
                 if !ipv6Rejects.isEmpty {
                     let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
                     self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
-                    let interceptor = self.dnsInterceptorLock.withLock { $0 }
-                    let forward = interceptor?.interceptOutbound(ipv4) ?? ipv4
-                    if !forward.isEmpty {
-                        self.engine.pushPackets(forward)
+                    let nonMesh = self.goMeshBackend.interceptOutbound(ipv4)
+                    if !nonMesh.isEmpty {
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let forward = interceptor?.interceptOutbound(nonMesh) ?? nonMesh
+                        if !forward.isEmpty {
+                            self.engine.pushPackets(forward)
+                        }
                     }
                 }
             }
@@ -553,6 +557,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
                 self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> make-before-break reconnect")
                 self.engine.handleNetworkPathChange()
+                self.goMeshBackend.handleNetworkPathChange()
             }
         }
         monitor.start(queue: tunnelQueue)
@@ -573,6 +578,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.lastNEPathSig = sig
                 guard !prev.isEmpty, prev != sig, newPath.status == .satisfied else { return }
                 self.engine.handleNetworkPathChange()
+                self.goMeshBackend.handleNetworkPathChange()
             }
         }
     }

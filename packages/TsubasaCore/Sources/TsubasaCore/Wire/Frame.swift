@@ -14,6 +14,17 @@ public enum FrameType: UInt8, Sendable {
     case nack = 0x0D
     case kem = 0x0E
     case stream = 0x0F
+    // v313.05 Mesh frames (v313_mesh_spec.md §1.4.1)
+    case map = 0x11
+    case via = 0x12
+    // Cap312 short tunnel frames (no length field, no padding).
+    case streamShort = 0x13
+    case dataShort = 0x14
+    case fecDataShort = 0x15
+    case fecRepairShort = 0x16
+    // v313.05 CapAlong streaming UDP FEC frames (`internal/frame/frame.go`)
+    case source = 0x17
+    case repair = 0x18
 }
 
 public enum FrameError: Error, LocalizedError, Equatable {
@@ -60,9 +71,12 @@ public struct AckPayload: Equatable, Sendable {
     public let bytes: UInt64
     public let recvAtMicros: UInt64
     public let holdMicros: UInt32
-    /// v313.05: optional 128-bit arrival bitmap (`came[0]` = newest 64 packets, LSB = `ctr`; `came[1]` = next 64).
-    public let cameLo: UInt64
-    public let cameHi: UInt64
+    /// v313.05 128-bit arrival bitmap (`Came[0]`, `Came[1]`) for `CapAlong` / `CapProbed`.
+    /// Bit `d` of `came.0` (0..63) and `d - 64` of `came.1` (64..127) records wire packet `N - d`.
+    public let came0: UInt64
+    public let came1: UInt64
+
+    public var hasCame: Bool { came0 != 0 || came1 != 0 }
 
     public init(
         path: UInt8,
@@ -71,8 +85,8 @@ public struct AckPayload: Equatable, Sendable {
         bytes: UInt64,
         recvAtMicros: UInt64,
         holdMicros: UInt32,
-        cameLo: UInt64 = 0,
-        cameHi: UInt64 = 0
+        came0: UInt64 = 0,
+        came1: UInt64 = 0
     ) {
         self.path = path
         self.ctr = ctr
@@ -80,13 +94,15 @@ public struct AckPayload: Equatable, Sendable {
         self.bytes = bytes
         self.recvAtMicros = recvAtMicros
         self.holdMicros = holdMicros
-        self.cameLo = cameLo
-        self.cameHi = cameHi
+        self.came0 = came0
+        self.came1 = came1
     }
 }
 
 public struct ParsedFrame: Sendable {
     public var type: FrameType
+    /// `true` when decoded from a `Cap312` short frame (`0x13`..`0x16`): `seq`, `fecGen`, and `token` hold truncated low bytes and `fecSeed` must be reconstructed via `FECEncoder.repairSeed`.
+    public var isShort: Bool = false
     public var data: Data = Data()
     public var seq: UInt32 = 0
     public var msgID: UInt16 = 0
@@ -115,6 +131,17 @@ public struct ParsedFrame: Sendable {
     // STREAM / KEEPALIVE
     public var token: UInt32 = 0
     public var keep: UInt8 = 0
+    public var anew: Bool = false
+
+    // CapAlong streaming FEC (`TypeSource = 0x17`, `TypeRepair = 0x18`)
+    public var sourceNum: UInt32 = 0
+    public var repairLast: UInt16 = 0
+    public var repairHow: UInt16 = 0
+
+    // Mesh (`TypeMap = 0x11`, `TypeVia = 0x12`)
+    public var mapMessages: [Data] = []
+    public var viaNode: Data = Data()
+    public var viaHow: UInt8 = 0
 }
 
 public enum FrameCodec {
@@ -129,7 +156,7 @@ public enum FrameCodec {
     public static let fieldWantHops: UInt8 = 0x03
     public static let fieldHops: UInt8 = 0x04
 
-    // Versioned declaration tags (0x10...0x17)
+    // Versioned declaration tags (0x10...0x19)
     public static let fieldFEC: UInt8 = 0x10
     public static let fieldShape: UInt8 = 0x11
     public static let fieldCarry: UInt8 = 0x12
@@ -138,15 +165,19 @@ public enum FrameCodec {
     public static let fieldAddrs6: UInt8 = 0x15
     public static let fieldPlace: UInt8 = 0x16
     public static let fieldEvery: UInt8 = 0x17
+    // v313.05 Mesh declaration tags
+    public static let fieldHave: UInt8 = 0x18
+    public static let fieldFrom: UInt8 = 0x19
 
     public static let fieldDeclLo: UInt8 = fieldFEC
-    public static let fieldDeclHi: UInt8 = fieldEvery
+    public static let fieldDeclHi: UInt8 = fieldFrom
 
     public static let hopLen = 13
     /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.
     public static let ackLen = 37
-    /// v313.05: optional trailing 128-bit `came` bitmap in FieldReport.
+    /// Extended `FieldReport` trailing `Came` bitmap (`2 * u64 BE = 16B`, total `53B`).
     public static let cameLen = 16
+    public static let ackCameLen = ackLen + cameLen // 53
 
     public static let dataHdr = 7
     public static let fragHdr = 13
@@ -158,6 +189,29 @@ public enum FrameCodec {
     public static let nackEntryLen = 7
     public static let kemHdr = 9
     public static let streamHdr = 7
+    public static let streamShortHdr = 2
+    public static let dataShortHdr = 4
+    public static let fecDataShortHdr = 4
+    public static let fecRepairShortHdr = 5
+    // v313.05 CapAlong & Mesh frame headers
+    public static let sourceHdr = 4
+    public static let repairHdr = 5
+    public static let viaHdr = 12
+    public static let mapRoom = 1100
+    public static let viaToMaker: UInt8 = 1 << 0
+    public static let viaPassedOn: UInt8 = 1 << 1
+
+    /// Canonical frame type of a plaintext (maps `Cap312` short frame opcodes `0x13`..`0x16` to their base types).
+    public static func canonicalType(of plain: Data) -> FrameType? {
+        guard let first = plain.first, let ft = FrameType(rawValue: first & typeBits) else { return nil }
+        switch ft {
+        case .streamShort: return .stream
+        case .dataShort: return .data
+        case .fecDataShort: return .fecData
+        case .fecRepairShort: return .fecRepair
+        default: return ft
+        }
+    }
 
     public static let fecCfgHARQ: UInt8 = 1 << 0
     public static let fecCfgRest: UInt8 = 1 << 1
@@ -165,7 +219,6 @@ public enum FrameCodec {
     public static let fecCfgWide: UInt8 = 1 << 3
 
     public static let keepMoved: UInt8 = 1
-    /// v313.05: KEEPALIVE body `[2, anew]` — graceful session close (anew=1: server restarting anew).
     public static let keepOver: UInt8 = 2
     public static let maxPorts = 64
 
@@ -263,29 +316,32 @@ public enum FrameCodec {
         return (tag, val, rest)
     }
 
-    /// Encodes `AckPayload` as a 37-byte (or 53-byte with `came`) `FieldReport` value.
-    public static func appendAck(_ b: inout [UInt8], _ a: AckPayload) {
+    /// Encodes `AckPayload` as a 37-byte (or 53-byte when `includeCame` is true) `FieldReport` value.
+    public static func appendAck(_ b: inout [UInt8], _ a: AckPayload, includeCame: Bool = false) {
         b.append(a.path)
         appendBE64(&b, a.ctr)
         appendBE64(&b, a.packets)
         appendBE64(&b, a.bytes)
         appendBE64(&b, a.recvAtMicros)
         appendBE32(&b, a.holdMicros)
-        if a.cameLo != 0 || a.cameHi != 0 {
-            appendBE64(&b, a.cameLo)
-            appendBE64(&b, a.cameHi)
+        if includeCame {
+            appendBE64(&b, a.came0)
+            appendBE64(&b, a.came1)
         }
     }
 
-    /// Decodes a 37-byte (or 53-byte with `came`) `FieldReport` value into `AckPayload`.
+    /// Decodes a 37-byte or 53-byte `FieldReport` value into `AckPayload`.
     public static func parseAck(_ v: Data) -> AckPayload? {
         guard v.count >= ackLen else { return nil }
         let base = v.startIndex
-        var cameLo: UInt64 = 0
-        var cameHi: UInt64 = 0
-        if v.count >= ackLen + cameLen {
-            cameLo = readBE64(v, base + ackLen)
-            cameHi = readBE64(v, base + ackLen + 8)
+        let came0: UInt64
+        let came1: UInt64
+        if v.count >= ackCameLen {
+            came0 = readBE64(v, base + ackLen)
+            came1 = readBE64(v, base + ackLen + 8)
+        } else {
+            came0 = 0
+            came1 = 0
         }
         return AckPayload(
             path: v[base],
@@ -294,8 +350,8 @@ public enum FrameCodec {
             bytes: readBE64(v, base + 17),
             recvAtMicros: readBE64(v, base + 25),
             holdMicros: readBE32(v, base + 33),
-            cameLo: cameLo,
-            cameHi: cameHi
+            came0: came0,
+            came1: came1
         )
     }
 
@@ -369,6 +425,17 @@ public enum FrameCodec {
             p[1] = keepMoved
             putBE32(p, 2, sid)
         }
+        return out
+    }
+
+    /// Builds a v313.05 `KeepOver = 0x02` graceful shutdown / live-reload frame:
+    /// `[0x03][0x02][anew u8][0..7 zero padding]`.
+    public static func buildKeepOver(anew: Bool, pad: Int = 0) -> Data {
+        let extra = max(0, min(pad, 7))
+        var out = Data(count: 3 + extra)
+        out[0] = FrameType.keepalive.rawValue
+        out[1] = keepOver
+        out[2] = anew ? 1 : 0
         return out
     }
 
@@ -505,6 +572,113 @@ public enum FrameCodec {
         return out
     }
 
+    public static func buildStreamShort(token: UInt32, data: Data) -> Data {
+        var out = Data(capacity: streamShortHdr + data.count)
+        out.append(FrameType.streamShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: token))
+        out.append(data)
+        return out
+    }
+
+    public static func buildDataShort(_ data: Data, seq: UInt32) -> Data {
+        var out = Data(capacity: dataShortHdr + data.count)
+        out.append(FrameType.dataShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: seq >> 16))
+        out.append(UInt8(truncatingIfNeeded: seq >> 8))
+        out.append(UInt8(truncatingIfNeeded: seq))
+        out.append(data)
+        return out
+    }
+
+    public static func buildFecDataShort(gen: UInt32, idx: UInt8, inner: Data) -> Data {
+        var out = Data(capacity: fecDataShortHdr + inner.count)
+        out.append(FrameType.fecDataShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: gen >> 8))
+        out.append(UInt8(truncatingIfNeeded: gen))
+        out.append(idx)
+        out.append(inner)
+        return out
+    }
+
+    public static func buildFecRepairShort(gen: UInt32, k: UInt16, idx: UInt8, coded: Data) -> Data {
+        var out = Data(capacity: fecRepairShortHdr + coded.count)
+        out.append(FrameType.fecRepairShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: gen >> 8))
+        out.append(UInt8(truncatingIfNeeded: gen))
+        out.append(UInt8(truncatingIfNeeded: k &- 1))
+        out.append(idx)
+        out.append(coded)
+        return out
+    }
+
+    // MARK: - v313.05 CapAlong (`TypeSource = 0x17`, `TypeRepair = 0x18`) & Mesh (`TypeMap = 0x11`, `TypeVia = 0x12`) Builders
+
+    public static func buildSource(num: UInt32, inner: Data) -> Data {
+        var out = Data(capacity: sourceHdr + inner.count)
+        out.append(FrameType.source.rawValue)
+        out.append(UInt8(truncatingIfNeeded: num >> 16))
+        out.append(UInt8(truncatingIfNeeded: num >> 8))
+        out.append(UInt8(truncatingIfNeeded: num))
+        out.append(inner)
+        return out
+    }
+
+    public static func buildRepair(last: UInt16, how: UInt16, coded: Data, padTo: Int = 0) -> Data {
+        let need = repairHdr + coded.count
+        let total = max(padTo, need)
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            p[0] = FrameType.repair.rawValue
+            putBE16(p, 1, last)
+            putBE16(p, 3, how)
+        }
+        if !coded.isEmpty {
+            out.replaceSubrange(repairHdr..<(repairHdr + coded.count), with: coded)
+        }
+        return out
+    }
+
+    public static func buildMap(_ messages: [Data], padTo: Int = 0) throws -> Data {
+        var need = 1
+        for m in messages {
+            guard !m.isEmpty && m.count <= 0xFFFF else { throw FrameError.outOfBounds }
+            need += 2 + m.count
+        }
+        let total = max(padTo, need)
+        var out = Data(count: total)
+        out[0] = FrameType.map.rawValue
+        var off = 1
+        for m in messages {
+            out[off] = UInt8(truncatingIfNeeded: m.count >> 8)
+            out[off + 1] = UInt8(truncatingIfNeeded: m.count)
+            off += 2
+            out.replaceSubrange(off..<(off + m.count), with: m)
+            off += m.count
+        }
+        return out
+    }
+
+    public static func buildVia(node: Data, how: UInt8, datagram: Data, padTo: Int = 0) throws -> Data {
+        guard node.count == 8, datagram.count <= 0xFFFF else {
+            throw FrameError.outOfBounds
+        }
+        let need = viaHdr + datagram.count
+        let total = max(padTo, need)
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            p[0] = FrameType.via.rawValue
+            putBE16(p, 1, UInt16(datagram.count))
+            p[11] = how
+        }
+        out.replaceSubrange(3..<11, with: node)
+        if !datagram.isEmpty {
+            out.replaceSubrange(viaHdr..<(viaHdr + datagram.count), with: datagram)
+        }
+        return out
+    }
+
     // MARK: - Parser
 
     public static func parse(_ plain: Data) throws -> ParsedFrame {
@@ -549,12 +723,12 @@ public enum FrameCodec {
 
         case .keepalive:
             var f = ParsedFrame(type: .keepalive)
-            if count >= 6 && plain[base + 1] == keepMoved {
+            if count >= 3 && plain[base + 1] == keepOver {
+                f.keep = keepOver
+                f.anew = plain[base + 2] != 0
+            } else if count >= 6 && plain[base + 1] == keepMoved {
                 f.keep = keepMoved
                 f.token = readBE32(plain, base + 2)
-            } else if count >= 3 && plain[base + 1] == keepOver {
-                f.keep = keepOver
-                f.token = UInt32(plain[base + 2])
             }
             return f
 
@@ -638,6 +812,88 @@ public enum FrameCodec {
             var f = ParsedFrame(type: .stream)
             f.token = readBE32(plain, base + 3)
             f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
+            return f
+
+        case .streamShort:
+            guard count >= streamShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .stream)
+            f.isShort = true
+            f.token = UInt32(plain[base + 1])
+            f.data = Data(plain[(base + streamShortHdr)..<(base + count)])
+            return f
+
+        case .dataShort:
+            guard count >= dataShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .data)
+            f.isShort = true
+            f.seq = (UInt32(plain[base + 1]) << 16)
+                | (UInt32(plain[base + 2]) << 8)
+                | UInt32(plain[base + 3])
+            f.data = Data(plain[(base + dataShortHdr)..<(base + count)])
+            return f
+
+        case .fecDataShort:
+            guard count >= fecDataShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .fecData)
+            f.isShort = true
+            f.fecGen = UInt32(readBE16(plain, base + 1))
+            f.fecIdx = UInt16(plain[base + 3])
+            f.data = Data(plain[(base + fecDataShortHdr)..<(base + count)])
+            return f
+
+        case .fecRepairShort:
+            guard count >= fecRepairShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .fecRepair)
+            f.isShort = true
+            f.fecGen = UInt32(readBE16(plain, base + 1))
+            f.fecK = UInt16(plain[base + 3]) &+ 1
+            f.fecIdx = UInt16(plain[base + 4])
+            let codedLen = count - fecRepairShortHdr
+            f.fecE = UInt16(truncatingIfNeeded: codedLen)
+            f.data = Data(plain[(base + fecRepairShortHdr)..<(base + count)])
+            return f
+
+        case .source:
+            guard count >= sourceHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .source)
+            f.sourceNum = (UInt32(plain[base + 1]) << 16)
+                | (UInt32(plain[base + 2]) << 8)
+                | UInt32(plain[base + 3])
+            f.data = Data(plain[(base + sourceHdr)..<(base + count)])
+            return f
+
+        case .repair:
+            guard count >= repairHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .repair)
+            f.repairLast = readBE16(plain, base + 1)
+            f.repairHow = readBE16(plain, base + 3)
+            f.data = Data(plain[(base + repairHdr)..<(base + count)])
+            return f
+
+        case .map:
+            var msgs: [Data] = []
+            var pos = base + 1
+            let end = base + count
+            while pos + 2 <= end {
+                let n = Int(readBE16(plain, pos))
+                pos += 2
+                if n == 0 { break }
+                guard pos + n <= end else { throw FrameError.outOfBounds }
+                msgs.append(Data(plain[pos..<(pos + n)]))
+                pos += n
+            }
+            var f = ParsedFrame(type: .map)
+            f.mapMessages = msgs
+            return f
+
+        case .via:
+            guard count >= viaHdr else { throw FrameError.truncated }
+            let n = Int(readBE16(plain, base + 1))
+            guard viaHdr + n <= count else { throw FrameError.outOfBounds }
+            var f = ParsedFrame(type: .via)
+            f.viaNode = Data(plain[(base + 3)..<(base + 11)])
+            f.viaHow = plain[base + 11]
+            f.data = Data(plain[(base + viaHdr)..<(base + viaHdr + n)])
             return f
         }
     }

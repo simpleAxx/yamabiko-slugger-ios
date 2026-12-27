@@ -62,6 +62,7 @@ final class TCPTLSStream: @unchecked Sendable {
         insecure: Bool,
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         pqEnabled: Bool = true,
         queue: DispatchQueue,
         makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
@@ -79,6 +80,7 @@ final class TCPTLSStream: @unchecked Sendable {
                 endpoint: endpoint,
                 psk: psk,
                 serverName: effectiveName,
+                hello: hello,
                 queue: queue,
                 makeLink: makeLink,
                 onMessages: onMessages,
@@ -259,11 +261,12 @@ final class TCPTLSStream: @unchecked Sendable {
         return conn
     }
 
-    /// Raw TCP Chrome 158 TLS 1.3 mimicry (`-look quic` / `-look tls`).
+    /// Raw TCP Chrome 159 TLS 1.3 mimicry (`-look quic` / `-look tls`, PR #45 + CapTwoKeys).
     private static func dialMimicTLS(
         endpoint: ServerEndpoint,
         psk: Data,
         serverName: String,
+        hello: String,
         queue: DispatchQueue,
         makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
         onMessages: @escaping @Sendable ([Data]) -> Void,
@@ -276,13 +279,22 @@ final class TCPTLSStream: @unchecked Sendable {
             insecure: false,
             queue: queue
         )
+        let serverKey = "\(endpoint.host):\(endpoint.port)"
+        let useOneKey = HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: hello)
         let hsStart: ContinuousClock.Instant = .now
         let hsResult: MimicTLSClient.HandshakeResult
         do {
             hsResult = try MimicTLSClient.handshake(
                 psk: psk,
                 serverName: serverName,
-                caps: TsubasaCrypto.capPQ,
+                caps: TsubasaCrypto.capPQ
+                    | TsubasaCrypto.cap310
+                    | TsubasaCrypto.cap312
+                    | TsubasaCrypto.capTwoKeys
+                    | TsubasaCrypto.capWaits
+                    | TsubasaCrypto.capAnyCut
+                    | TsubasaCrypto.capProbed,
+                oneKey: useOneKey,
                 writeAll: { data in
                     try syncSendRaw(conn: conn, data: data, timeout: handshakeTimeoutSeconds)
                 },
@@ -290,7 +302,14 @@ final class TCPTLSStream: @unchecked Sendable {
                     try syncReadExact(conn: conn, count: count, timeout: handshakeTimeoutSeconds)
                 }
             )
+            HelloCapabilityCache.shared.recordHandshakeSuccess(
+                server: serverKey,
+                peerAnnouncedTwoKeys: hsResult.session.peerAnnounced(TsubasaCrypto.capTwoKeys)
+            )
         } catch {
+            if !useOneKey {
+                HelloCapabilityCache.shared.recordUnanswered(server: serverKey)
+            }
             conn.cancel()
             throw error
         }
@@ -336,7 +355,14 @@ final class TCPTLSStream: @unchecked Sendable {
         let initiator: TsubasaInitiator
         let hello: Data
         do {
-            initiator = try TsubasaInitiator(psk: psk, caps: pqEnabled ? TsubasaCrypto.capPQ : 0)
+            let streamCaps: UInt64 = (pqEnabled ? TsubasaCrypto.capPQ : 0)
+                | TsubasaCrypto.cap310
+                | TsubasaCrypto.cap312
+                | TsubasaCrypto.capTwoKeys
+                | TsubasaCrypto.capWaits
+                | TsubasaCrypto.capAnyCut
+                | TsubasaCrypto.capProbed
+            initiator = try TsubasaInitiator(psk: psk, caps: streamCaps)
             hello = try initiator.makeHello()
         } catch {
             conn.cancel()

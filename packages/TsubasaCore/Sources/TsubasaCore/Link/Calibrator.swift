@@ -57,6 +57,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private struct State {
         var stopped: Bool = false
         var paused: Bool = false
+        var lookRequested: Bool = false
         var gen: UInt32 = 0
         var pending: [UInt32: [Int: Int]] = [:]
     }
@@ -65,10 +66,12 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private let sendReq: @Sendable (UInt32, [ProbeSpec]) -> Bool
     private let onResult: @Sendable (DropWindow, Int) -> Void
     private let shouldRunPeriodic: @Sendable () -> Bool
+    private let watched: @Sendable () -> Bool
     private let log: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.calib", qos: .utility)
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let stopSem = DispatchSemaphore(value: 0)
+    private let wakeSem = DispatchSemaphore(value: 0)
     private var canary: Int = 0
 
     init(
@@ -76,12 +79,14 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         sendReq: @escaping @Sendable (UInt32, [ProbeSpec]) -> Bool,
         onResult: @escaping @Sendable (DropWindow, Int) -> Void,
         shouldRunPeriodic: @escaping @Sendable () -> Bool = { true },
+        watched: @escaping @Sendable () -> Bool = { false },
         log: @escaping @Sendable (String) -> Void
     ) {
         self.settings = settings
         self.sendReq = sendReq
         self.onResult = onResult
         self.shouldRunPeriodic = shouldRunPeriodic
+        self.watched = watched
         self.log = log
     }
 
@@ -95,15 +100,29 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         }
     }
 
+    /// Triggers an on-demand calibration round (e.g., on `Cap312` passive `Lengths` drop or `PROBE(gen=0)`).
+    func look() {
+        let shouldWake = lock.withLock { st -> Bool in
+            if st.stopped || st.lookRequested { return false }
+            st.lookRequested = true
+            return true
+        }
+        if shouldWake {
+            wakeSem.signal()
+        }
+    }
+
     func stop() {
         let shouldSignal = lock.withLock { st -> Bool in
             if st.stopped { return false }
             st.stopped = true
+            st.lookRequested = false
             st.pending.removeAll()
             return true
         }
         if shouldSignal {
             stopSem.signal()
+            wakeSem.signal()
         }
     }
 
@@ -131,6 +150,20 @@ final class SizeWindowCalibrator: @unchecked Sendable {
             return false
         }
         return !isStopped()
+    }
+
+    /// Sleeps up to `seconds`, waking immediately if `look()` or `stop()` is called.
+    /// Returns `false` if stopped.
+    private func awaitNextWake(_ seconds: TimeInterval) -> Bool {
+        if isStopped() { return false }
+        if lock.withLock({ $0.lookRequested }) { return true }
+        guard seconds > 0 else { return true }
+        _ = wakeSem.wait(timeout: .now() + seconds)
+        if isStopped() {
+            wakeSem.signal()
+            return false
+        }
+        return true
     }
 
     private func nextIntervalSeconds() -> TimeInterval {
@@ -167,15 +200,25 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     }
 
     private func runLoop() {
-        guard sleepOrStop(settings.initialDelay) else { return }
+        if !watched() {
+            guard awaitNextWake(settings.initialDelay) else { return }
+        } else {
+            // Under Cap312 passive length-drop detection (`Lengths`), stay quiet until `look()` wakes us.
+            guard awaitNextWake(nextIntervalSeconds()) else { return }
+        }
         var retry = Self.retryAfter
         var completedInitial = false
         while !isStopped() {
+            let forced = lock.withLock { st -> Bool in
+                let f = st.lookRequested
+                st.lookRequested = false
+                return f
+            }
             var wait = nextIntervalSeconds()
             let isPaused = lock.withLock { $0.paused }
-            if isPaused || (completedInitial && !shouldRunPeriodic()) {
-                // Skip periodic calibration while sleeping or idle so cellular radios stay in RRC_IDLE.
-                guard sleepOrStop(wait) else { return }
+            if isPaused || (!forced && ((completedInitial && !shouldRunPeriodic()) || watched())) {
+                // Skip periodic calibration while sleeping, idle, or watched passively by Cap312.
+                guard awaitNextWake(wait) else { return }
                 continue
             }
             if let win = calibrateOnce() {
@@ -188,7 +231,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
                 wait = min(jitteredRetry, wait)
                 retry = min(retry * 2.0, settings.interval)
             }
-            guard sleepOrStop(wait) else { return }
+            guard awaitNextWake(wait) else { return }
         }
     }
 

@@ -82,6 +82,143 @@ public enum GF256 {
         }
     }
 
+    /// Multi-source GF(256) linear combination using ARMv8 `PMULL + EOR3` deferred reduction:
+    /// `dst[0..<len] ^= sum_{j} coeffs[j] * sources[j][0..<min(sources[j].count, len)]`.
+    public static func sumAdd(dst: inout [UInt8], sources: [Data], coeffs: [UInt8]) {
+        let k = min(sources.count, coeffs.count)
+        let len = dst.count
+        guard k > 0, len > 0 else { return }
+        dst.withUnsafeMutableBufferPointer { dp in
+            coeffs.withUnsafeBufferPointer { cp in
+                guard let dPtr = dp.baseAddress, let cPtr = cp.baseAddress else { return }
+                sumAddPtr(dst: dPtr, dstLen: len, sources: sources[0..<k], coeffs: cPtr, useTable: false)
+            }
+        }
+    }
+
+    /// Scalar 256x256 table reference multi-source linear combination (for exhaustive verification).
+    public static func sumAddTableReference(dst: inout [UInt8], sources: [Data], coeffs: [UInt8]) {
+        let k = min(sources.count, coeffs.count)
+        let len = dst.count
+        guard k > 0, len > 0 else { return }
+        dst.withUnsafeMutableBufferPointer { dp in
+            coeffs.withUnsafeBufferPointer { cp in
+                guard let dPtr = dp.baseAddress, let cPtr = cp.baseAddress else { return }
+                sumAddPtr(dst: dPtr, dstLen: len, sources: sources[0..<k], coeffs: cPtr, useTable: true)
+            }
+        }
+    }
+
+    /// Raw pointer multi-source GF(256) linear combination (`PMULL + EOR3` deferred reduction on ARM64).
+    static func sumAddPtr(
+        dst: UnsafeMutablePointer<UInt8>,
+        dstLen: Int,
+        sources: ArraySlice<Data>,
+        coeffs: UnsafePointer<UInt8>,
+        useTable: Bool = false
+    ) {
+        let k = sources.count
+        guard k > 0, dstLen > 0 else { return }
+        if !useTable && (k < 5 || dstLen < 16) {
+            for i in 0..<k {
+                let c = coeffs[i]
+                if c == 0 { continue }
+                let s = sources[sources.startIndex + i]
+                let slen = min(s.count, dstLen)
+                if slen > 0 {
+                    s.withUnsafeBytes { raw in
+                        if let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            tsubasa_gf256_mul_add(dst, ptr, slen, c)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        let batchMax = 32
+        var ptrs = [UnsafePointer<UInt8>?](repeating: nil, count: min(k, batchMax))
+        var lens = [Int](repeating: 0, count: min(k, batchMax))
+        var off = 0
+        while off < k {
+            let take = min(batchMax, k - off)
+            let slice = sources[(sources.startIndex + off)..<(sources.startIndex + off + take)]
+            bindAndSumBatch(
+                dst: dst,
+                dstLen: dstLen,
+                sources: slice,
+                coeffs: coeffs.advanced(by: off),
+                ptrs: &ptrs,
+                lens: &lens,
+                idx: 0,
+                useTable: useTable
+            )
+            off += take
+        }
+    }
+
+    private static func bindAndSumBatch(
+        dst: UnsafeMutablePointer<UInt8>,
+        dstLen: Int,
+        sources: ArraySlice<Data>,
+        coeffs: UnsafePointer<UInt8>,
+        ptrs: inout [UnsafePointer<UInt8>?],
+        lens: inout [Int],
+        idx: Int,
+        useTable: Bool
+    ) {
+        if idx == sources.count {
+            ptrs.withUnsafeBufferPointer { pBuf in
+                lens.withUnsafeBufferPointer { lBuf in
+                    if useTable {
+                        tsubasa_gf256_sum_table(dst, pBuf.baseAddress, lBuf.baseAddress, coeffs, idx, dstLen)
+                    } else {
+                        tsubasa_gf256_sum_pmull(dst, pBuf.baseAddress, lBuf.baseAddress, coeffs, idx, dstLen)
+                    }
+                }
+            }
+            return
+        }
+        let item = sources[sources.startIndex + idx]
+        item.withUnsafeBytes { raw in
+            ptrs[idx] = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            lens[idx] = raw.count
+            bindAndSumBatch(
+                dst: dst,
+                dstLen: dstLen,
+                sources: sources,
+                coeffs: coeffs,
+                ptrs: &ptrs,
+                lens: &lens,
+                idx: idx + 1,
+                useTable: useTable
+            )
+        }
+    }
+
+    /// Raw strided contiguous-row multi-source GF(256) sum (used by `FECBlock.repair`).
+    static func sumAddStrided(
+        dst: UnsafeMutablePointer<UInt8>,
+        base: UnsafePointer<UInt8>,
+        stride: Int,
+        count k: Int,
+        coeffs: UnsafePointer<UInt8>
+    ) {
+        guard k > 0, stride > 0 else { return }
+        if k < 5 || stride < 16 {
+            for i in 0..<k {
+                tsubasa_gf256_mul_add(dst, base.advanced(by: i * stride), stride, coeffs[i])
+            }
+            return
+        }
+        var ptrs = [UnsafePointer<UInt8>?](repeating: nil, count: k)
+        for i in 0..<k {
+            ptrs[i] = base.advanced(by: i * stride)
+        }
+        ptrs.withUnsafeBufferPointer { pBuf in
+            tsubasa_gf256_sum_pmull(dst, pBuf.baseAddress, nil, coeffs, k, stride)
+        }
+    }
+
     /// Raw pointer `dst[0..<len] ^= src[0..<len] * c`.
     @inline(__always)
     static func addMulPtr(dst: UnsafeMutablePointer<UInt8>, src: UnsafePointer<UInt8>, len: Int, c: UInt8) {
@@ -148,7 +285,7 @@ public enum GF256 {
     }
 
     @inline(__always)
-    static func fillCoeffs(into out: inout [UInt8], seed: UInt32, count n: Int, mixed: Bool) {
+    public static func fillCoeffs(into out: inout [UInt8], seed: UInt32, count n: Int, mixed: Bool) {
         if out.count < n {
             out = [UInt8](repeating: 0, count: n)
         }

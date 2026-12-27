@@ -3,8 +3,8 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Chrome 158 QUIC 1-RTT hybrid handshake (`third_party/tsubasa/internal/mimic/carrier.go`)
-/// and raw TCP Chrome 158 TLS 1.3 mimicry (`third_party/tsubasa/internal/mimic/tlslook.go`).
+/// Chrome 159 QUIC 1-RTT hybrid handshake (`third_party/tsubasa/internal/mimic/carrier.go`)
+/// and raw TCP Chrome 159 TLS 1.3 mimicry (`third_party/tsubasa/internal/mimic/tlslook.go`).
 public struct MimicShape: Sendable {
     public var datagram: Int
     public var filler: Int
@@ -24,37 +24,63 @@ public final class MimicClientHandshake {
     private let psk: Data
     private let shape: MimicShape
     public let dcid: Data
+    private let token: Data
+    public let isReturning: Bool
     public let hello: Data
     private let ch: ClientHello
-    private let x25519: Data
+    public let x25519: Data
     private let hybrid: HybridInitiator
+    private let front: Int
     private var nextPN: UInt64 = 1
 
     private var serverSCID: Data = Data()
-    private var serverPN: UInt64 = 0
+    private var heard: [UInt64] = []
     private var suite: UInt16 = 0
     private var hpCipher: AESBlockCipher?
 
     private var heldInitials: [Data] = []
     private var heldHandshake: [Data] = []
 
+    /// Reports, after `receive(_:)` succeeds on a `PathJoin(back: true)` returning handshake,
+    /// that the server no longer holds the session (`fieldHere == 0`).
+    public var isGone: Bool { hybrid.isGone }
+
+    /// Starts a Chrome 159 QUIC look handshake.
+    /// - `oneKey == false` (PR #45 / `CapTwoKeys` / `hello=browser`): standalone `0x001d` carries a fresh,
+    ///   independent X25519 public key (distinct from `ephC` inside `0x11ec`).
+    /// - `oneKey == true`: legacy `<=312.25` compatibility mode where `0x001d` duplicates `ephC`.
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.defaultClientCaps(pq: true),
+        caps: UInt64 = TsubasaCrypto.allCapabilities,
         shape: MimicShape = .default,
         pathJoin: PathJoin? = nil,
-        independentX25519: Bool = false
+        returns: Bool = false,
+        oneKey: Bool = false
     ) throws -> (handshake: MimicClientHandshake, flight: [Data]) {
         let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)
         let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
         let initMsg = try hi.makeInit(sealedLen: payloadLen - MimicConstants.echNonceLen)
 
         let random = TsubasaCrypto.randomBytes(32)
-        // v313.05: ECH enc must be a valid X25519 public key (not raw random bytes).
+        // PR #45 Flaw #2: ECH `enc` MUST be a valid Curve25519 public key x-coordinate.
         let enc = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        // PR #45 Flaw #1: standalone `0x001d` X25519 key is independent when `oneKey == false`.
+        let standaloneX25519 = oneKey
+            ? initMsg.x25519
+            : Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         let cfg = TsubasaCrypto.randomBytes(1)[0]
         let dcid = TsubasaCrypto.randomBytes(8)
+
+        var ticket: Data? = nil
+        var token = Data()
+        if returns {
+            let (ticketLen, tokenLen) = ChromeTemplates.givenBefore(serverName: serverName)
+            ticket = TsubasaCrypto.randomBytes(ticketLen)
+            if tokenLen > 0 {
+                token = TsubasaCrypto.randomBytes(tokenLen)
+            }
+        }
 
         var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)
         echPayload.append(initMsg.nonce)
@@ -64,12 +90,6 @@ public final class MimicClientHandshake {
         hybridKey.append(initMsg.kemKey)
         hybridKey.append(initMsg.x25519)
 
-        // v313.05 (capTwoKeys): send an independent X25519 share like a real browser
-        // when the responder is known to support bit 16; otherwise reuse initMsg.x25519.
-        let standaloneX25519 = independentX25519
-            ? Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-            : initMsg.x25519
-
         let hello = try ChromeTemplates.quic.build(ClientHelloFill(
             random: random,
             sessionID: Data(),
@@ -77,17 +97,22 @@ public final class MimicClientHandshake {
             hybridKey: hybridKey,
             x25519Key: standaloneX25519,
             quicParams: ChromeTemplates.chromeTransportParams(),
-            echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload)
+            echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload),
+            ticket: ticket,
+            early: returns
         ))
         let (ch, _) = try ClientHello.parse(hello)
         let hs = MimicClientHandshake(
             psk: psk,
             shape: shape,
             dcid: dcid,
+            token: token,
+            isReturning: returns,
             hello: hello,
             ch: ch,
             x25519: initMsg.x25519,
-            hybrid: hi
+            hybrid: hi,
+            front: QUICInitialAssembler.drawFront()
         )
         let flight = try hs.resend()
         return (hs, flight)
@@ -97,33 +122,52 @@ public final class MimicClientHandshake {
         psk: Data,
         shape: MimicShape,
         dcid: Data,
+        token: Data,
+        isReturning: Bool,
         hello: Data,
         ch: ClientHello,
         x25519: Data,
-        hybrid: HybridInitiator
+        hybrid: HybridInitiator,
+        front: Int
     ) {
         self.psk = psk
         self.shape = shape
         self.dcid = dcid
+        self.token = token
+        self.isReturning = isReturning
         self.hello = hello
         self.ch = ch
         self.x25519 = x25519
         self.hybrid = hybrid
+        self.front = front
     }
 
-    /// Re-emits the same ClientHello with incremented packet numbers and fresh chaff layout.
+    /// Re-emits the same ClientHello with incremented packet numbers and fresh chaff layout (preserving `front`).
     public func resend() throws -> [Data] {
         let secrets = QUICInitialSecrets.derive(dcid: dcid)
         let flight = try QUICInitialAssembler.assembleClientInitial(
             secrets: secrets,
             hello: hello,
             dcid: dcid,
+            token: token,
             datagramSize: shape.datagram,
             firstPacket: nextPN,
-            useChaff: true
+            useChaff: true,
+            front: front
         )
         nextPN += UInt64(flight.count)
         return flight
+    }
+
+    /// Wraps a sealed data packet as a QUIC v1 0-RTT (`0xD0`) early-data packet sent behind a returning hello.
+    public func early(shaper: MimicDataShaper, packet: Data) -> Data {
+        shaper.wrapEarly(dcid: dcid, pkt: packet)
+    }
+
+    /// Builds a per-flow `MimicDataShaper` carrying `flowID(psk, x25519)` for a returning `CapBack` flow.
+    public func flowShaper(short: Bool = false) -> MimicDataShaper {
+        let base = MimicDataShaper(psk: psk, isClient: true).withFlow(MimicDataShaper.flowID(psk: psk, x25519: x25519))
+        return short ? base.short() : base
     }
 
     /// Feeds one datagram from the server (possibly coalesced Initial + Handshake packets).
@@ -173,56 +217,133 @@ public final class MimicClientHandshake {
         return nil
     }
 
-    /// Cosmetic client SecondFlight matching Chrome 159 (PROTOCOL.md 8.2):
-    /// one 1250-byte Initial ACK datagram, then two separate Handshake datagrams
-    /// of 39 bytes (ACK) and 73 bytes (89 for AES-256) (Finished).
+    /// Cosmetic Chrome 159 client SecondFlight (`v313.05` `carrier.go:SecondFlight`):
+    /// - Non-returning: 3 datagrams `[Initial(1250B, ackFrame(heard)), HS_ack(39B, pn=0), HS_fin(73B AES-128 / 89B AES-256, pn=1)]`.
+    /// - Returning (`isReturning`): 1 datagram (1250B) `Initial(1250-len(fin), ackFrame(heard)) || HS_fin(78B AES-128 / 94B AES-256, pn=0)`.
     public func secondFlight() throws -> [Data] {
         guard let hpCipher else { return [] }
+        let out = try Self.buildSecondFlight(
+            hpCipher: hpCipher,
+            dcid: dcid,
+            serverSCID: serverSCID,
+            suite: suite,
+            heard: heard,
+            isReturning: isReturning,
+            datagramSize: shape.datagram,
+            pn: nextPN
+        )
+        nextPN += 1
+        return out
+    }
+
+    public static func buildSecondFlight(
+        hpKey: Data,
+        dcid: Data,
+        serverSCID: Data,
+        suite: UInt16,
+        heard: [UInt64],
+        isReturning: Bool,
+        datagramSize: Int = MimicConstants.defaultDatagramSize,
+        pn: UInt64 = 3
+    ) throws -> [Data] {
+        try buildSecondFlight(
+            hpCipher: AESBlockCipher(key: hpKey),
+            dcid: dcid,
+            serverSCID: serverSCID,
+            suite: suite,
+            heard: heard,
+            isReturning: isReturning,
+            datagramSize: datagramSize,
+            pn: pn
+        )
+    }
+
+    private static func buildSecondFlight(
+        hpCipher: AESBlockCipher,
+        dcid: Data,
+        serverSCID: Data,
+        suite: UInt16,
+        heard: [UInt64],
+        isReturning: Bool,
+        datagramSize: Int,
+        pn: UInt64
+    ) throws -> [Data] {
         let secrets = QUICInitialSecrets.derive(dcid: dcid)
-        var ack: [UInt8] = [UInt8(QUICFrameType.ack)]
-        QUICVarint.append(&ack, serverPN)
-        ack.append(contentsOf: [0, 0, 0])
+        let ack = QUICInitialAssembler.ackFrame(numbers: heard)
+        let hdrLen = Self.handshakeHeaderLen(dcidLen: serverSCID.count, scidLen: 0)
+        let isAES256 = (suite == MimicConstants.suiteAES256GCMSHA384)
+
+        if isReturning {
+            let finTarget = max(hdrLen + 16, isAES256 ? 94 : 78)
+            let finBody = TsubasaCrypto.randomBytes(finTarget - hdrLen)
+            let finPkt = try Self.buildHandshakePacket(
+                hpCipher: hpCipher,
+                dcid: serverSCID,
+                scid: Data(),
+                pn: 0,
+                payload: finBody,
+                size: finTarget
+            )
+            let initPkt = try QUICInitialAssembler.buildSingleInitialPacket(
+                keys: secrets.client,
+                dcid: serverSCID,
+                scid: Data(),
+                pn: pn,
+                frames: ack,
+                size: datagramSize - finPkt.count
+            )
+            var d1 = Data(capacity: initPkt.count + finPkt.count)
+            d1.append(initPkt)
+            d1.append(finPkt)
+            return [d1]
+        }
 
         let initPkt = try QUICInitialAssembler.buildSingleInitialPacket(
             keys: secrets.client,
             dcid: serverSCID,
             scid: Data(),
-            pn: nextPN,
-            frames: Data(ack),
-            size: shape.datagram
+            pn: pn,
+            frames: ack,
+            size: datagramSize
         )
-        nextPN += 1
 
-        let hdrLen = Self.handshakeHeaderLen(dcidLen: serverSCID.count, scidLen: 0)
-        let ackTotal = max(39, hdrLen + 16)
-        let ackBody = TsubasaCrypto.randomBytes(ackTotal - hdrLen)
+        let ackTarget = max(hdrLen + 16, 39)
+        let ackBody = TsubasaCrypto.randomBytes(ackTarget - hdrLen)
         let hsAck = try Self.buildHandshakePacket(
             hpCipher: hpCipher,
             dcid: serverSCID,
             scid: Data(),
             pn: 0,
             payload: ackBody,
-            size: ackTotal
+            size: ackTarget
         )
 
-        let finTarget = (suite == 0x1302) ? 89 : 73
-        let finTotal = max(finTarget, hdrLen + 16)
-        let finBody = TsubasaCrypto.randomBytes(finTotal - hdrLen)
+        let finTarget = max(hdrLen + 16, isAES256 ? 89 : 73)
+        let finBody = TsubasaCrypto.randomBytes(finTarget - hdrLen)
         let finPkt = try Self.buildHandshakePacket(
             hpCipher: hpCipher,
             dcid: serverSCID,
             scid: Data(),
             pn: 1,
             payload: finBody,
-            size: finTotal
+            size: finTarget
         )
         return [initPkt, hsAck, finPkt]
+    }
+
+    private func recordHeard(_ numbers: [UInt64]) {
+        for n in numbers where !heard.contains(n) {
+            if heard.count < Self.maxHeldInitials {
+                heard.append(n)
+            }
+        }
     }
 
     private func tryComplete(initialPacket: Data) throws -> (session: TsubasaSession?, keep: Bool) {
         guard let opened = try? QUICInitialAssembler.openInitial(datagrams: [initialPacket], keyedDCID: dcid, useServerKeys: true) else {
             return (nil, false)
         }
+        recordHeard(opened.numbers)
         let stream = Array(opened.stream)
         guard stream.count >= 4, stream[0] == 2 else {
             return (nil, false)
@@ -271,7 +392,6 @@ public final class MimicClientHandshake {
             do {
                 let sess = try hybrid.finish(reply: reply)
                 self.serverSCID = opened.scid
-                self.serverPN = opened.largestPN
                 self.suite = sh.suite
                 self.hpCipher = hp
                 return (sess, true)
@@ -432,13 +552,13 @@ public final class MimicTLSClient {
         public let s2cStream: AESCTRStream
     }
 
-    /// Runs the Chrome 158 TLS 1.3 mimic handshake over synchronous read/write closures,
+    /// Runs the Chrome 159 TLS 1.3 mimic handshake over synchronous read/write closures,
     /// matching Go `mimic.TLSClientHandshake` bit-for-bit.
     public static func handshake(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.defaultClientCaps(pq: true),
-        independentX25519: Bool = false,
+        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.cap310 | TsubasaCrypto.cap312 | TsubasaCrypto.capTwoKeys | TsubasaCrypto.capAnyCut,
+        oneKey: Bool = false,
         writeAll: (Data) throws -> Void,
         readExact: (Int) throws -> Data
     ) throws -> HandshakeResult {
@@ -448,7 +568,12 @@ public final class MimicTLSClient {
 
         let random = TsubasaCrypto.randomBytes(32)
         let sessionID = TsubasaCrypto.randomBytes(32)
+        // PR #45 Flaw #2: real Curve25519 public key for ECH `enc`.
         let enc = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        // PR #45 Flaw #1: independent X25519 key in standalone `0x001d` when `!oneKey`.
+        let standaloneX25519 = oneKey
+            ? initMsg.x25519
+            : Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         let cfg = TsubasaCrypto.randomBytes(1)[0]
 
         var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)
@@ -457,10 +582,6 @@ public final class MimicTLSClient {
         var hybridKey = Data(capacity: initMsg.kemKey.count + initMsg.x25519.count)
         hybridKey.append(initMsg.kemKey)
         hybridKey.append(initMsg.x25519)
-
-        let standaloneX25519 = independentX25519
-            ? Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-            : initMsg.x25519
 
         let hello = try ChromeTemplates.tls.build(ClientHelloFill(
             random: random,

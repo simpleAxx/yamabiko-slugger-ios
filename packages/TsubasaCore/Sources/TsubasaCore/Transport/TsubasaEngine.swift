@@ -1296,8 +1296,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             isCancelled: effectiveCancel,
             ioQueue: ioQueue,
             logger: logger,
-            makeLink: { session, hsRttMs in
-                let l = try TsubasaLink(session: session, win: savedWin, maxWire: savedMaxWire, policy: .auto)
+            makeLink: { session, hsRttMs, linkMaxWire in
+                let effectiveMaxWire = linkMaxWire > 0 ? min(savedMaxWire, linkMaxWire) : savedMaxWire
+                let l = try TsubasaLink(session: session, win: savedWin, maxWire: effectiveMaxWire, policy: .auto)
                 l.setHandshakeRTT(Double(hsRttMs) / 1000.0)
                 if cfg.fecEnabled {
                     l.enableFEC(maxGen: cfg.fecGen, redundancy: cfg.fecMin)
@@ -1996,11 +1997,14 @@ public final class TsubasaEngine: @unchecked Sendable {
                         sawUDPKeepalive = true
                     }
 
-                case .closed(let anew):
+                case .keepOver(let anew):
                     // v313.05 KeepOver: server closed session gracefully (anew=true means 0.2s hot-reload).
                     // Trigger immediate reconnect while keeping StreamConn alive across session boundary.
                     let reason = anew ? "server hot-reload (KeepOver anew)" : "server graceful close (KeepOver)"
                     triggerReconnect(reason: reason, preferStream: false, settleMs: anew ? 150 : 0)
+
+                case .map, .via, .have, .from:
+                    break
 
                 case .answer(let path):
                     if isStream {
@@ -2858,25 +2862,25 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard let psk = ConfigParsers.decodeHex(pskHex), psk.count == TsubasaCrypto.pskSize else {
             return ServerProbeResult(ok: false, rttMs: 0, message: "密钥无效")
         }
-        let hopRange = (try? ConfigParsers.parsePortRange(portHop)) ?? nil
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let shaper: (any WireShaper)?
-        if lookLower == "quic" {
-            shaper = nil
-        } else if obfsEnabled {
-            shaper = Obfuscator(psk: psk, mode: ObfsMode(fromWireName: obfsPrefix))
-        } else {
-            shaper = nil
-        }
-        return UDPMultiPath.probeHandshakeRTT(
-            endpoint: endpoint,
-            psk: psk,
-            shaper: shaper,
+        let target = NodeProbeTarget(
+            id: server,
+            name: server,
+            server: server,
+            pskHex: pskHex,
+            transport: "udp",
             look: lookLower,
             lookName: lookName,
-            hopRange: hopRange,
-            timeoutSeconds: timeoutSeconds
+            obfsEnabled: obfsEnabled,
+            obfsPrefix: obfsPrefix
         )
+        let res = TsubasaNodeProbe.probe(target, timeoutSeconds: timeoutSeconds)
+        if res.status == .reachable, let rtt = res.rttMs {
+            let note = res.note ?? ""
+            return ServerProbeResult(ok: true, rttMs: rtt, message: note.isEmpty ? "\(rtt) ms" : note)
+        }
+        let note = res.note ?? ""
+        return ServerProbeResult(ok: false, rttMs: 0, message: note.isEmpty ? "超时" : note)
     }
 
     private func normalized(_ raw: TunnelConfig) -> TunnelConfig {
