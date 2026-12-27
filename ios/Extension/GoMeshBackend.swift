@@ -94,7 +94,7 @@ final class GoMeshBackend: @unchecked Sendable {
             if offset + 2 + n > txPackBuf.count {
                 if offset > 0 {
                     txPackBuf.withUnsafeBytes { raw in
-                        _ = yamabiko_tunnel_write_batch(raw.baseAddress, Int32(offset))
+                        _ = yamabiko_tunnel_write_batch(UnsafeMutableRawPointer(mutating: raw.baseAddress), Int32(offset))
                     }
                     offset = 0
                 }
@@ -109,7 +109,7 @@ final class GoMeshBackend: @unchecked Sendable {
         }
         if offset > 0 {
             txPackBuf.withUnsafeBytes { raw in
-                _ = yamabiko_tunnel_write_batch(raw.baseAddress, Int32(offset))
+                _ = yamabiko_tunnel_write_batch(UnsafeMutableRawPointer(mutating: raw.baseAddress), Int32(offset))
             }
         }
     }
@@ -154,7 +154,8 @@ final class GoMeshBackend: @unchecked Sendable {
         guard qclass == 1 else { return nil } // IN
         let questionEnd = pos + 4
 
-        let targetIP: UInt32? = stateLock.withLock { $0.nameToIP[labels[0]] }
+        let queryName = labels[0]
+        let targetIP: UInt32? = stateLock.withLock { $0.nameToIP[queryName] }
         guard let ip = targetIP else { return nil }
 
         // Build DNS response (A record if qtype==1, else NODATA for AAAA/HTTPS)
@@ -264,7 +265,7 @@ final class GoMeshBackend: @unchecked Sendable {
               let jsonStr = String(data: jsonData, encoding: .utf8) else {
             return
         }
-        let errPtr = jsonStr.withCString { yamabiko_start($0) }
+        let errPtr = jsonStr.withCString { yamabiko_start(UnsafeMutablePointer(mutating: $0)) }
         let errStr = Self.takeCString(errPtr)
         if !errStr.isEmpty {
             log?("mesh: yamabiko_start(mesh_only) failed: \(errStr)")
@@ -330,7 +331,11 @@ final class GoMeshBackend: @unchecked Sendable {
         let ptr = method.withCString { m in
             target.withCString { t in
                 body.withCString { b in
-                    yamabiko_control(m, t, b)
+                    yamabiko_control(
+                        UnsafeMutablePointer(mutating: m),
+                        UnsafeMutablePointer(mutating: t),
+                        UnsafeMutablePointer(mutating: b)
+                    )
                 }
             }
         }
@@ -376,16 +381,19 @@ final class GoMeshBackend: @unchecked Sendable {
                 names[name.lowercased()] = ip
             }
         }
+        let finalPeers = peers
+        let finalNames = names
+        let finalSelfIP = selfIP
         let prevCount = stateLock.withLock { st -> Int in
             let prev = st.nodeCount
-            st.peerIPs = peers
-            st.nameToIP = names
-            st.selfIP = selfIP
-            st.nodeCount = peers.count
+            st.peerIPs = finalPeers
+            st.nameToIP = finalNames
+            st.selfIP = finalSelfIP
+            st.nodeCount = finalPeers.count
             return prev
         }
-        if prevCount != peers.count {
-            logCallback?("mesh: map synced (\(peers.count) peer(s), self=\(Self.formatIPv4(selfIP)))")
+        if prevCount != finalPeers.count {
+            logCallback?("mesh: map synced (\(finalPeers.count) peer(s), self=\(Self.formatIPv4(finalSelfIP)))")
         }
     }
 
@@ -406,7 +414,7 @@ final class GoMeshBackend: @unchecked Sendable {
             guard keepGoing else { return }
 
             let n: Int32 = buf.withUnsafeMutableBytes { raw in
-                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(raw.count), 250)
+                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(buf.count), 24, 200)
             }
             if n < 0 { return }
             if n == 0 { continue }
