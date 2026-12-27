@@ -124,6 +124,80 @@ struct NodesView: View {
                 }
             }
 
+            Section {
+                Toggle(isOn: Binding(
+                    get: { vpn.config.meshEnabled },
+                    set: { val in
+                        Task { await vpn.setMeshEnabled(val) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Tsubasa Mesh 组网")
+                                .font(.body.weight(.semibold))
+                            Text("v313.05")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.cyan.opacity(0.14)))
+                        }
+                        if !vpn.config.meshEnabled {
+                            Text("已关闭（0 MB 内存）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else if let status = vpn.telemetry?.meshStatus, !status.isEmpty {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(status.hasPrefix("已入网") ? .green : (status.contains("403") || status.contains("失败") ? .orange : .secondary))
+                        } else {
+                            Text(vpn.isConnectedOrConnecting ? "正在同步 Mesh 状态…" : "连接 VPN 后按面板权限自动入网")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .disabled(vpn.isBusy)
+
+                if vpn.config.meshEnabled, let peers = vpn.telemetry?.meshPeers, !peers.isEmpty {
+                    ForEach(peers, id: \.self) { entry in
+                        let parts = entry.split(separator: "|", maxSplits: 1).map(String.init)
+                        let peerName = parts.first ?? entry
+                        let peerIP = parts.count > 1 ? parts[1] : ""
+                        Button {
+                            if !peerIP.isEmpty {
+                                UIPasteboard.general.string = peerIP
+                                vpn.showToast("已复制 \(peerName) 内网 IP: \(peerIP)")
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(peerName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text("\(peerName).internal")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !peerIP.isEmpty {
+                                    Text(peerIP)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.cyan)
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Tsubasa Mesh 组网")
+            } footer: {
+                Text("由 serve-hub 按用户权限控制（默认仅管理员开启）。点击节点可一键复制 Mesh 内网 IP 用于 RustDesk 直连。")
+            }
+
             if !vpn.config.tailscaleNodes.isEmpty {
                 Section {
                     Picker("运行模式", selection: Binding(

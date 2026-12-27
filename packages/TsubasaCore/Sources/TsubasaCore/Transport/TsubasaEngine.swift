@@ -1114,10 +1114,17 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     // MARK: - Split Telemetry & Logs Snapshots
 
+    private let meshStatusLock = OSAllocatedUnfairLock<(@Sendable () -> (String, [String]))?>(initialState: nil)
+
+    public func setMeshStatusProvider(_ provider: (@Sendable () -> (String, [String]))?) {
+        meshStatusLock.withLock { $0 = provider }
+    }
+
     public func telemetrySnapshot() -> TelemetrySnapshot {
         let logMeta = logger.meta()
         let headroom = Self.finite(currentProcessMemoryHeadroomMB())
         let tsStatus = tailscaleLock.withLock { $0.backend?.statusSummary() ?? "" }
+        let meshInfo = meshStatusLock.withLock { $0 }?() ?? ("", [])
 
         let proxySnap = stateLock.withLock { st -> (Bool, Bool, String, Int, UInt64, UInt64) in
             (st.running, st.usingProxyBackend, st.config?.name ?? "", st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0, st.bytesUp, st.bytesDown)
@@ -1152,7 +1159,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                 logCount: logMeta.count,
                 logCap: logMeta.cap,
                 pqSecured: goTel?.secured ?? false,
-                tailscaleStatus: tsStatus
+                tailscaleStatus: tsStatus,
+                meshStatus: meshInfo.0,
+                meshPeers: meshInfo.1
             )
         }
 
@@ -1181,7 +1190,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                 logSeq: logMeta.seq,
                 logCount: logMeta.count,
                 logCap: logMeta.cap,
-                tailscaleStatus: tsStatus
+                tailscaleStatus: tsStatus,
+                meshStatus: meshInfo.0,
+                meshPeers: meshInfo.1
             )
         }
 
@@ -1224,7 +1235,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             logCount: logMeta.count,
             logCap: logMeta.cap,
             pqSecured: link.isSecured,
-            tailscaleStatus: tsStatus
+            tailscaleStatus: tsStatus,
+            meshStatus: meshInfo.0,
+            meshPeers: meshInfo.1
         )
     }
 

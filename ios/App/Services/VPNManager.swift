@@ -297,6 +297,7 @@ final class VPNManager {
                let tsJSON = String(data: tsData, encoding: .utf8) {
                 provCfg["tailscale_config"] = tsJSON
             }
+            provCfg["mesh_enabled"] = config.meshEnabled
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
                 var comps = URLComponents(url: subURL, resolvingAgainstBaseURL: false)
@@ -371,6 +372,16 @@ final class VPNManager {
         saveConfig()
         showToast("已切换为\(mode.title)")
 
+        if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    func setMeshEnabled(_ enabled: Bool) async {
+        guard config.meshEnabled != enabled else { return }
+        config.meshEnabled = enabled
+        saveConfig()
+        showToast(enabled ? "Tsubasa Mesh 组网已开启" : "Tsubasa Mesh 组网已关闭")
         if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)
         }

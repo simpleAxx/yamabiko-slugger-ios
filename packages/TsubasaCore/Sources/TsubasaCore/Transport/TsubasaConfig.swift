@@ -316,6 +316,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var logCap: Int
     public var pqSecured: Bool = false
     public var tailscaleStatus: String = ""
+    public var meshStatus: String = ""
+    public var meshPeers: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case running
@@ -331,6 +333,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case logCap = "log_cap"
         case pqSecured = "pq_secured"
         case tailscaleStatus = "tailscale_status"
+        case meshStatus = "mesh_status"
+        case meshPeers = "mesh_peers"
     }
 
     public init(
@@ -346,7 +350,9 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCount: Int,
         logCap: Int,
         pqSecured: Bool = false,
-        tailscaleStatus: String = ""
+        tailscaleStatus: String = "",
+        meshStatus: String = "",
+        meshPeers: [String] = []
     ) {
         self.running = running
         self.active = active
@@ -361,6 +367,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.logCap = logCap
         self.pqSecured = pqSecured
         self.tailscaleStatus = tailscaleStatus
+        self.meshStatus = meshStatus
+        self.meshPeers = meshPeers
     }
 
     public init(from decoder: Decoder) throws {
@@ -378,6 +386,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCap = try c.decode(Int.self, forKey: .logCap)
         pqSecured = try c.decodeIfPresent(Bool.self, forKey: .pqSecured) ?? false
         tailscaleStatus = try c.decodeIfPresent(String.self, forKey: .tailscaleStatus) ?? ""
+        meshStatus = try c.decodeIfPresent(String.self, forKey: .meshStatus) ?? ""
+        meshPeers = try c.decodeIfPresent([String].self, forKey: .meshPeers) ?? []
     }
 }
 

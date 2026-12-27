@@ -1029,6 +1029,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var tailscaleNodes: [TailscaleNodeConfig] = []
     public var activeTailscaleID: String = ""
     public var tailscaleMode: TailscaleMode = .onDemand
+    public var meshEnabled: Bool = true
     public var customRules: [RoutingRule] = []
     public var directCIDRs: [String] = []
     public var rulePackURL: String = ""
@@ -1056,6 +1057,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case tailscaleNodes = "tailscale_nodes"
         case activeTailscaleID = "active_tailscale_id"
         case tailscaleMode = "tailscale_mode"
+        case meshEnabled = "mesh_enabled"
         case customRules = "custom_rules"
         case directCIDRs = "direct_cidrs"
         case rulePackURL = "rule_pack_url"
@@ -1084,6 +1086,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         tailscaleNodes: [TailscaleNodeConfig] = [],
         activeTailscaleID: String = "",
         tailscaleMode: TailscaleMode = .onDemand,
+        meshEnabled: Bool = true,
         customRules: [RoutingRule] = [],
         directCIDRs: [String] = [],
         rulePackURL: String = "",
@@ -1110,6 +1113,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.tailscaleNodes = tailscaleNodes
         self.activeTailscaleID = activeTailscaleID
         self.tailscaleMode = tailscaleMode
+        self.meshEnabled = meshEnabled
         self.customRules = customRules
         self.directCIDRs = directCIDRs
         self.rulePackURL = rulePackURL
@@ -1139,6 +1143,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         tailscaleNodes = try c.decodeIfPresent([TailscaleNodeConfig].self, forKey: .tailscaleNodes) ?? []
         activeTailscaleID = try c.decodeIfPresent(String.self, forKey: .activeTailscaleID) ?? ""
         tailscaleMode = try c.decodeIfPresent(TailscaleMode.self, forKey: .tailscaleMode) ?? .onDemand
+        meshEnabled = try c.decodeIfPresent(Bool.self, forKey: .meshEnabled) ?? true
         customRules = try c.decodeIfPresent([RoutingRule].self, forKey: .customRules) ?? []
         directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
         rulePackURL = try c.decodeIfPresent(String.self, forKey: .rulePackURL) ?? ""

@@ -17,6 +17,7 @@ final class GoMeshBackend: @unchecked Sendable {
         var nameToIP: [String: UInt32] = [:]
         var selfIP: UInt32 = 0
         var nodeCount: Int = 0
+        var statusText: String = "未启动"
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: MeshState())
@@ -37,7 +38,10 @@ final class GoMeshBackend: @unchecked Sendable {
         stop()
         deliverCallback = onPackets
         logCallback = logger
-        stateLock.withLock { $0.stopping = false }
+        stateLock.withLock {
+            $0.stopping = false
+            $0.statusText = "正在校验权限并连接..."
+        }
 
         ctrlQueue.async { [weak self] in
             self?.bootstrap(inviteURL: inviteURL, deviceName: deviceName)
@@ -53,6 +57,7 @@ final class GoMeshBackend: @unchecked Sendable {
             st.nameToIP.removeAll()
             st.selfIP = 0
             st.nodeCount = 0
+            st.statusText = "已关闭"
             return prev
         }
         pollTimer?.cancel()
@@ -61,6 +66,15 @@ final class GoMeshBackend: @unchecked Sendable {
             yamabiko_stop()
         }
         rxThread = nil
+    }
+
+    func telemetryInfo() -> (status: String, peers: [String]) {
+        stateLock.withLock { st in
+            let list = st.nameToIP
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)|\(Self.formatIPv4($0.value))" }
+            return (st.statusText, list)
+        }
     }
 
     /// Fast O(1) check whether an outbound IPv4 packet targets a live Mesh peer IP (`10.x.y.z`).
@@ -239,11 +253,13 @@ final class GoMeshBackend: @unchecked Sendable {
         if let url = URL(string: inviteURL) {
             let (status, invite) = fetchInviteSync(url: url)
             if status == 403 {
+                stateLock.withLock { $0.statusText = "未开启组网权限 (403)" }
                 log?("mesh: user not authorized by serve-hub (403); Mesh disabled")
                 return
             } else if status == 200, let invite, invite.hasPrefix("tsubasa-join:") {
                 fetchedInvite = invite
             } else if !hasExistingNet {
+                stateLock.withLock { $0.statusText = "拉取邀请码失败 (HTTP \(status))" }
                 log?("mesh: invite fetch failed (HTTP \(status)) and no cached Mesh state; skipping")
                 return
             }
@@ -268,11 +284,15 @@ final class GoMeshBackend: @unchecked Sendable {
         let errPtr = jsonStr.withCString { yamabiko_start(UnsafeMutablePointer(mutating: $0)) }
         let errStr = Self.takeCString(errPtr)
         if !errStr.isEmpty {
+            stateLock.withLock { $0.statusText = "启动失败: \(errStr.prefix(40))" }
             log?("mesh: yamabiko_start(mesh_only) failed: \(errStr)")
             return
         }
 
-        stateLock.withLock { $0.active = true }
+        stateLock.withLock {
+            $0.active = true
+            $0.statusText = "已启动，同步拓扑中..."
+        }
         log?("mesh: Go v313.05 mesh-only runtime started (stateDir=\(stateDir))")
 
         // Join Mesh if state is "none"
@@ -390,6 +410,11 @@ final class GoMeshBackend: @unchecked Sendable {
             st.nameToIP = finalNames
             st.selfIP = finalSelfIP
             st.nodeCount = finalPeers.count
+            if finalSelfIP != 0 {
+                st.statusText = "已入网 · 本机 \(Self.formatIPv4(finalSelfIP)) · \(finalPeers.count) 节点"
+            } else if !finalPeers.isEmpty {
+                st.statusText = "已入网 · \(finalPeers.count) 节点"
+            }
             return prev
         }
         if prevCount != finalPeers.count {

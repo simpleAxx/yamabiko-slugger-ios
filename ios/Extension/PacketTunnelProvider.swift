@@ -143,6 +143,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let peerHosts = (proto.providerConfiguration?["peer_hosts"] as? [String]) ?? []
         let meshInviteURL = (proto.providerConfiguration?["mesh_invite_url"] as? String) ?? ""
         let meshDeviceName = (proto.providerConfiguration?["mesh_device_name"] as? String) ?? "iphone"
+        let meshEnabledCfg = (proto.providerConfiguration?["mesh_enabled"] as? Bool) ?? true
         let ipcToken = (proto.providerConfiguration?["ipc_token"] as? String) ?? ""
         ipcServer?.stop()
         if !ipcToken.isEmpty {
@@ -235,7 +236,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.makeErrorWithLogs(code: 1002, message: error.localizedDescription))
                 return
             }
-            let meshActive = !useGo312 && !meshInviteURL.isEmpty
+            let meshActive = !useGo312 && meshEnabledCfg && !meshInviteURL.isEmpty
+            self.engine.setMeshStatusProvider { [weak self] in
+                guard let self else { return ("", []) }
+                let info = self.goMeshBackend.telemetryInfo()
+                return (info.status, info.peers)
+            }
             if meshActive {
                 self.goMeshBackend.start(
                     inviteURL: meshInviteURL,
