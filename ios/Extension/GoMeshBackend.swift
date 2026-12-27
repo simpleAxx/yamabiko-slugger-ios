@@ -408,13 +408,14 @@ final class GoMeshBackend: @unchecked Sendable {
     }
 
     private func rxLoop() {
-        var buf = [UInt8](repeating: 0, count: 65536)
+        let bufCap = 65536
+        var buf = [UInt8](repeating: 0, count: bufCap)
         while true {
             let keepGoing = stateLock.withLock { $0.active && !$0.stopping }
             guard keepGoing else { return }
 
             let n: Int32 = buf.withUnsafeMutableBytes { raw in
-                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(buf.count), 24, 200)
+                yamabiko_tunnel_read_batch(raw.baseAddress, Int32(bufCap), 24, 200)
             }
             if n < 0 { return }
             if n == 0 { continue }
