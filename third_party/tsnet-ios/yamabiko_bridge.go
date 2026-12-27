@@ -334,6 +334,8 @@ func (o *ybOriginator) dialTCP(ctx context.Context, addr string) (net.Conn, erro
 
 type ybPacketFlow struct{}
 
+func (ybPacketFlow) ChangeSettings(settings string) {}
+
 var (
 	ybMu           sync.Mutex
 	ybActive       bool
