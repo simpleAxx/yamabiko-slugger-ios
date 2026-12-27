@@ -172,7 +172,8 @@ final class GoMeshBackend: @unchecked Sendable {
             if p.isSelf {
                 selfIP = p.inside
             } else if !p.inside.isEmpty {
-                let rttSuffix = p.rttMs > 0 ? " (\(Int(p.rttMs.rounded()))ms)" : ""
+                let modeLabel = p.direct ? "直连" : "中继"
+                let rttSuffix = p.rttMs > 0 ? " (\(modeLabel) \(Int(p.rttMs.rounded()))ms)" : " (\(modeLabel))"
                 peerEntries.append("\(p.name)\(rttSuffix)|\(p.inside)")
             }
         }
