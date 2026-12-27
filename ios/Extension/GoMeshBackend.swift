@@ -295,9 +295,13 @@ final class GoMeshBackend: @unchecked Sendable {
         }
         log?("mesh: Go v313.05 mesh-only runtime started (stateDir=\(stateDir))")
 
-        // Join Mesh if state is "none"
+        // Join Mesh if state is "off" or "none"
         let statusRaw = control(method: "GET", target: "/mesh", body: "")
-        if statusRaw.contains("\"state\":\"none\"") || statusRaw.contains("\"state\": \"none\"") {
+        let needsJoin = statusRaw.contains("\"state\":\"off\"")
+            || statusRaw.contains("\"state\": \"off\"")
+            || statusRaw.contains("\"state\":\"none\"")
+            || statusRaw.contains("\"state\": \"none\"")
+        if needsJoin {
             if let line = fetchedInvite {
                 let cleanName = deviceName.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
                 let joinName = cleanName.isEmpty ? "iphone" : String(cleanName.prefix(24))
@@ -307,7 +311,7 @@ final class GoMeshBackend: @unchecked Sendable {
                     log?("mesh: joined as \(joinName) (\(res.prefix(120)))")
                 }
             } else {
-                log?("mesh: state=none and no invite line available")
+                log?("mesh: state=off/none and no invite line available")
             }
         }
 
@@ -384,21 +388,24 @@ final class GoMeshBackend: @unchecked Sendable {
         var peers = Set<UInt32>()
         var names: [String: UInt32] = [:]
         var selfIP: UInt32 = 0
+        let selfID = (obj["self"] as? String) ?? ""
 
         if let selfAddr = obj["inside"] as? String, let ip = Self.parseIPv4(selfAddr) {
             selfIP = ip
         }
-        let list = (obj["machines"] as? [[String: Any]]) ?? (obj["nodes"] as? [[String: Any]]) ?? []
+        let list = (obj["nodes"] as? [[String: Any]]) ?? (obj["machines"] as? [[String: Any]]) ?? []
         for item in list {
             let ipStr = (item["inside"] as? String) ?? (item["ip"] as? String) ?? ""
             guard let ip = Self.parseIPv4(ipStr), ip != 0 else { continue }
-            if let isSelf = item["self"] as? Bool, isSelf {
+            let itemID = (item["id"] as? String) ?? ""
+            let isSelf = (!selfID.isEmpty && itemID == selfID) || ((item["self"] as? Bool) == true)
+            if isSelf {
                 selfIP = ip
             } else {
                 peers.insert(ip)
-            }
-            if let name = item["name"] as? String, !name.isEmpty {
-                names[name.lowercased()] = ip
+                if let name = item["name"] as? String, !name.isEmpty {
+                    names[name.lowercased()] = ip
+                }
             }
         }
         let finalPeers = peers
