@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+import CryptoKit
 import Foundation
 
 /// Fake-TCP `-look` TLS 1.3 segment handshake (`SegClient`) and 5-byte `RecordShaper`,
@@ -19,7 +20,7 @@ public final class TLSSegClient {
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        caps: UInt64 = TsubasaCrypto.defaultClientCaps(pq: true)
     ) throws -> (client: TLSSegClient, segments: [Data]) {
         let hi = try HybridInitiator(psk: psk, caps: caps)
         let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
@@ -27,7 +28,7 @@ public final class TLSSegClient {
 
         let random = TsubasaCrypto.randomBytes(32)
         let sessionID = TsubasaCrypto.randomBytes(32)
-        let enc = TsubasaCrypto.randomBytes(32)
+        let enc = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         let cfg = TsubasaCrypto.randomBytes(1)[0]
 
         var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)

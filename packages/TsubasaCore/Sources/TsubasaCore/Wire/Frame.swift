@@ -60,14 +60,28 @@ public struct AckPayload: Equatable, Sendable {
     public let bytes: UInt64
     public let recvAtMicros: UInt64
     public let holdMicros: UInt32
+    /// v313.05: optional 128-bit arrival bitmap (`came[0]` = newest 64 packets, LSB = `ctr`; `came[1]` = next 64).
+    public let cameLo: UInt64
+    public let cameHi: UInt64
 
-    public init(path: UInt8, ctr: UInt64, packets: UInt64, bytes: UInt64, recvAtMicros: UInt64, holdMicros: UInt32) {
+    public init(
+        path: UInt8,
+        ctr: UInt64,
+        packets: UInt64,
+        bytes: UInt64,
+        recvAtMicros: UInt64,
+        holdMicros: UInt32,
+        cameLo: UInt64 = 0,
+        cameHi: UInt64 = 0
+    ) {
         self.path = path
         self.ctr = ctr
         self.packets = packets
         self.bytes = bytes
         self.recvAtMicros = recvAtMicros
         self.holdMicros = holdMicros
+        self.cameLo = cameLo
+        self.cameHi = cameHi
     }
 }
 
@@ -131,6 +145,8 @@ public enum FrameCodec {
     public static let hopLen = 13
     /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.
     public static let ackLen = 37
+    /// v313.05: optional trailing 128-bit `came` bitmap in FieldReport.
+    public static let cameLen = 16
 
     public static let dataHdr = 7
     public static let fragHdr = 13
@@ -149,6 +165,8 @@ public enum FrameCodec {
     public static let fecCfgWide: UInt8 = 1 << 3
 
     public static let keepMoved: UInt8 = 1
+    /// v313.05: KEEPALIVE body `[2, anew]` — graceful session close (anew=1: server restarting anew).
+    public static let keepOver: UInt8 = 2
     public static let maxPorts = 64
 
     public static let kemKeySource: UInt8 = 1
@@ -245,7 +263,7 @@ public enum FrameCodec {
         return (tag, val, rest)
     }
 
-    /// Encodes `AckPayload` as a 37-byte `FieldReport` value.
+    /// Encodes `AckPayload` as a 37-byte (or 53-byte with `came`) `FieldReport` value.
     public static func appendAck(_ b: inout [UInt8], _ a: AckPayload) {
         b.append(a.path)
         appendBE64(&b, a.ctr)
@@ -253,19 +271,31 @@ public enum FrameCodec {
         appendBE64(&b, a.bytes)
         appendBE64(&b, a.recvAtMicros)
         appendBE32(&b, a.holdMicros)
+        if a.cameLo != 0 || a.cameHi != 0 {
+            appendBE64(&b, a.cameLo)
+            appendBE64(&b, a.cameHi)
+        }
     }
 
-    /// Decodes a 37-byte `FieldReport` value into `AckPayload`.
+    /// Decodes a 37-byte (or 53-byte with `came`) `FieldReport` value into `AckPayload`.
     public static func parseAck(_ v: Data) -> AckPayload? {
         guard v.count >= ackLen else { return nil }
         let base = v.startIndex
+        var cameLo: UInt64 = 0
+        var cameHi: UInt64 = 0
+        if v.count >= ackLen + cameLen {
+            cameLo = readBE64(v, base + ackLen)
+            cameHi = readBE64(v, base + ackLen + 8)
+        }
         return AckPayload(
             path: v[base],
             ctr: readBE64(v, base + 1),
             packets: readBE64(v, base + 9),
             bytes: readBE64(v, base + 17),
             recvAtMicros: readBE64(v, base + 25),
-            holdMicros: readBE32(v, base + 33)
+            holdMicros: readBE32(v, base + 33),
+            cameLo: cameLo,
+            cameHi: cameHi
         )
     }
 
@@ -522,6 +552,9 @@ public enum FrameCodec {
             if count >= 6 && plain[base + 1] == keepMoved {
                 f.keep = keepMoved
                 f.token = readBE32(plain, base + 2)
+            } else if count >= 3 && plain[base + 1] == keepOver {
+                f.keep = keepOver
+                f.token = UInt32(plain[base + 2])
             }
             return f
 

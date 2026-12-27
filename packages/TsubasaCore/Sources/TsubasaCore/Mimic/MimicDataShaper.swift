@@ -60,7 +60,8 @@ public final class MimicDataShaper: WireShaper, @unchecked Sendable {
 
         var out: [UInt8] = []
         out.reserveCapacity(overhead + pktBytes.count)
-        out.append(0x40 | (firstByte & 0x3F))
+        // v313.05: Clear QUIC spin bit (0x20) to match Chrome/browser short-header packets.
+        out.append(0x40 | (firstByte & 0x1F))
         if isClient {
             out.append(contentsOf: computeConnID(pktBytes))
         }

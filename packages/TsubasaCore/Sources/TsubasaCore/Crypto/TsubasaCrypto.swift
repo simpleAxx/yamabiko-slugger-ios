@@ -52,6 +52,18 @@ public enum TsubasaCrypto {
     public static let capDatagram: UInt64 = 1 << 4
     public static let capCarry: UInt64 = 1 << 5
     public static let capHops: UInt64 = 1 << 6
+    public static let capFlowResume: UInt64 = 1 << 12
+    /// v313.05: Browser-exact ClientHello with independent X25519 key share (PROTOCOL.md 8.2).
+    public static let capTwoKeys: UInt64 = 1 << 16
+    /// v313.05: Server keeps idle/sleeping client session & streams alive for up to 24h.
+    public static let capSleepWait: UInt64 = 1 << 18
+    /// v313.05: FieldReport appends 128-bit `came` bitmap after PROBE for path-MTU discovery.
+    public static let capProbeCame: UInt64 = 1 << 21
+
+    /// Default capabilities announced by the native Swift client (v313.05 compatible).
+    public static func defaultClientCaps(pq: Bool = true) -> UInt64 {
+        (pq ? capPQ : 0) | capStream | capDatagram | capTwoKeys | capSleepWait | capProbeCame
+    }
 
     static let pubSize = 32
     static let nonceSize = 12

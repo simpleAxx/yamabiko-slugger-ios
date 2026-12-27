@@ -26,6 +26,8 @@ public enum LinkEvent: Sendable {
     case nack(entries: [NackEntry])
     case ack(path: UInt8, number: UInt64)
     case keepalive(token: UInt32)
+    /// v313.05: KEEPALIVE `[2, anew]` graceful close (`anew=true`: server hot-reloading, reconnect immediately).
+    case closed(anew: Bool)
     case reply([Data])
     case carry(Int)
     case ports([UInt16])
@@ -247,7 +249,33 @@ public final class TsubasaLink: @unchecked Sendable {
         var toldPkts: UInt64 = 0
         var pkts: UInt64 = 0
         var bytes: UInt64 = 0
+        var cameLo: UInt64 = 0
+        var cameHi: UInt64 = 0
+        var coded: Bool = false
         var inbound = CCTally()
+
+        mutating func markCame(ahead: UInt64) {
+            if ahead == 0 {
+                cameLo |= 1
+            } else if ahead >= 128 {
+                cameLo = 1
+                cameHi = 0
+            } else if ahead >= 64 {
+                cameHi = cameLo << (ahead - 64)
+                cameLo = 1
+            } else {
+                cameHi = (cameHi << ahead) | (cameLo >> (64 - ahead))
+                cameLo = (cameLo << ahead) | 1
+            }
+        }
+
+        mutating func markCameOld(diff: UInt64) {
+            if diff < 64 {
+                cameLo |= (1 &<< diff)
+            } else if diff < 128 {
+                cameHi |= (1 &<< (diff - 64))
+            }
+        }
     }
 
     struct RecvState {
@@ -1226,6 +1254,16 @@ public final class TsubasaLink: @unchecked Sendable {
                     }
                     st.paths[idx].high = ctr
                     st.paths[idx].highAt = now
+                    st.paths[idx].markCame(ahead: ahead)
+                } else {
+                    let highNum = TsubasaPacketHeader.parse(counter: st.paths[idx].high).number
+                    let curNum = TsubasaPacketHeader.parse(counter: ctr).number
+                    if highNum >= curNum {
+                        st.paths[idx].markCameOld(diff: highNum - curNum)
+                    }
+                }
+                if parsed?.type == .probe && session.hasCapability(TsubasaCrypto.capProbeCame) {
+                    st.paths[idx].coded = true
                 }
                 st.paths[idx].pkts &+= 1
                 st.paths[idx].bytes &+= UInt64(wire.count)
@@ -1297,6 +1335,9 @@ public final class TsubasaLink: @unchecked Sendable {
         case .nack:
             return [.nack(entries: f.nacks)]
         case .keepalive:
+            if f.keep == FrameCodec.keepOver {
+                return [.closed(anew: f.token != 0)]
+            }
             return [.keepalive(token: f.keep == FrameCodec.keepMoved ? f.token : 0)]
         case .stream:
             return [.stream(token: f.token, data: f.data)]

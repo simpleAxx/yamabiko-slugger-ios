@@ -255,6 +255,7 @@ final class UDPMultiPath: @unchecked Sendable {
             (session, firstFD, firstPort, rttMs) = try performMimicHandshake(
                 baseAddr: baseAddr,
                 basePort: endpoint.port,
+                peerKey: "\(endpoint.host):\(endpoint.port)",
                 psk: psk,
                 serverName: effectiveLookName,
                 hopRange: hopRange,
@@ -323,6 +324,7 @@ final class UDPMultiPath: @unchecked Sendable {
                     psk: psk,
                     sid: session.id,
                     serverName: effectiveLookName,
+                    independentX25519: session.hasCapability(TsubasaCrypto.capTwoKeys),
                     timeoutSeconds: pathTimeout,
                     isCancelled: isCancelled
                 )
@@ -874,22 +876,30 @@ final class UDPMultiPath: @unchecked Sendable {
 
     // MARK: - Chrome 158 QUIC 1-RTT Hybrid Mimic Handshake
 
+    /// Remembers endpoints confirmed to announce `capTwoKeys` (v313.05+) so subsequent
+    /// handshakes use browser-exact independent X25519 key shares (PROTOCOL.md 8.2).
+    private static let twoKeysPeers = OSAllocatedUnfairLock(initialState: Set<String>())
+
     private static func performMimicHandshake(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
+        peerKey: String,
         psk: Data,
         serverName: String,
         hopRange: (lo: UInt16, hi: UInt16)?,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
+        let useTwoKeys = twoKeysPeers.withLock { $0.contains(peerKey) }
+        let clientCaps = TsubasaCrypto.defaultClientCaps(pq: true)
         let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
         let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort))
 
         let (firstHS, firstFlight) = try MimicClientHandshake.start(
             psk: psk,
             serverName: serverName,
-            caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+            caps: clientCaps,
+            independentX25519: useTwoKeys
         )
         struct SockAttempt {
             let fd: Int32
@@ -941,7 +951,8 @@ final class UDPMultiPath: @unchecked Sendable {
                    let (freshHS, freshFlight) = try? MimicClientHandshake.start(
                        psk: psk,
                        serverName: serverName,
-                       caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+                       caps: clientCaps,
+                       independentX25519: useTwoKeys
                    ) {
                     sockets.append(SockAttempt(fd: freshFD, port: freshPort, hs: freshHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
@@ -954,7 +965,8 @@ final class UDPMultiPath: @unchecked Sendable {
                    let (baseHS, baseFlight) = try? MimicClientHandshake.start(
                        psk: psk,
                        serverName: serverName,
-                       caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+                       caps: clientCaps,
+                       independentX25519: useTwoKeys
                    ) {
                     sockets.append(SockAttempt(fd: baseFD, port: basePort, hs: baseHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
@@ -995,6 +1007,9 @@ final class UDPMultiPath: @unchecked Sendable {
                     let rawResp = Data(bytes: recvBuf, count: n)
                     do {
                         if let sess = try sockets[idx].hs.receive(rawResp) {
+                            if sess.hasCapability(TsubasaCrypto.capTwoKeys) {
+                                _ = twoKeysPeers.withLock { $0.insert(peerKey) }
+                            }
                             let rttMs = max(1, Int((durationSeconds(.now - sockets[idx].lastSentAt) * 1000.0).rounded()))
                             if let second = try? sockets[idx].hs.secondFlight(), !second.isEmpty {
                                 try? sendRaw(sockets[idx].fd, second)
@@ -1026,6 +1041,7 @@ final class UDPMultiPath: @unchecked Sendable {
         psk: Data,
         sid: UInt32,
         serverName: String,
+        independentX25519: Bool = false,
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) {
@@ -1040,8 +1056,9 @@ final class UDPMultiPath: @unchecked Sendable {
             if let (hs, flight) = try? MimicClientHandshake.start(
                 psk: psk,
                 serverName: serverName,
-                caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram,
-                pathJoin: PathJoin(sid: sid, path: s.pathIdx)
+                caps: TsubasaCrypto.defaultClientCaps(pq: true),
+                pathJoin: PathJoin(sid: sid, path: s.pathIdx),
+                independentX25519: independentX25519
             ) {
                 for d in flight {
                     _ = d.withUnsafeBytes { Darwin.send(s.fd, $0.baseAddress, $0.count, 0) }
@@ -1104,9 +1121,7 @@ final class UDPMultiPath: @unchecked Sendable {
             }
         }
 
-        let announcedCaps: UInt64 = (pqEnabled ? TsubasaCrypto.capPQ : 0)
-            | TsubasaCrypto.capStream
-            | TsubasaCrypto.capDatagram
+        let announcedCaps: UInt64 = TsubasaCrypto.defaultClientCaps(pq: pqEnabled)
 
         let deadline = ContinuousClock.now + .milliseconds(Int(timeoutSeconds * 1000))
         let retryScheduleMs = [200, 300, 500, 800, 1200]

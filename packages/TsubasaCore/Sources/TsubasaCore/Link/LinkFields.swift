@@ -196,6 +196,7 @@ extension TsubasaLink {
 
         let bit = UInt32(1) << UInt32(path)
         if (ctl.owedMask & bit) != 0 && out.count + 2 + FrameCodec.ackLen <= room {
+            let canFitCame = out.count + 2 + FrameCodec.ackLen + FrameCodec.cameLen <= room
             let ack: AckPayload? = recvLock.withLock { st in
                 let idx = Int(path)
                 guard ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
@@ -204,18 +205,28 @@ extension TsubasaLink {
                 st.paths[idx].toldPkts = st.paths[idx].pkts
                 let recvAtUs = max(0, durationNanos(st.paths[idx].highAt - epoch) / 1_000)
                 let holdUs = max(0, min(Int64(UInt32.max), durationNanos(nowLocked - st.paths[idx].highAt) / 1_000))
+                var cameLo: UInt64 = 0
+                var cameHi: UInt64 = 0
+                if st.paths[idx].coded && canFitCame {
+                    cameLo = st.paths[idx].cameLo
+                    cameHi = st.paths[idx].cameHi
+                    st.paths[idx].coded = false
+                }
                 return AckPayload(
                     path: path,
                     ctr: st.paths[idx].high,
                     packets: st.paths[idx].pkts,
                     bytes: st.paths[idx].bytes,
                     recvAtMicros: UInt64(recvAtUs),
-                    holdMicros: UInt32(holdUs)
+                    holdMicros: UInt32(holdUs),
+                    cameLo: cameLo,
+                    cameHi: cameHi
                 )
             }
             if let ack {
+                let hasCame = ack.cameLo != 0 || ack.cameHi != 0
                 out.append(FrameCodec.fieldReport)
-                out.append(UInt8(FrameCodec.ackLen))
+                out.append(UInt8(FrameCodec.ackLen + (hasCame ? FrameCodec.cameLen : 0)))
                 FrameCodec.appendAck(&out, ack)
             }
         }
