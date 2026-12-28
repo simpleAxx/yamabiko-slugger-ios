@@ -74,3 +74,15 @@ Build 53 报告实际记录：
 ## 7. 附带发现
 
 本轮保持监测到 Windows Go Mesh 的 `sent` 计数持续快速增长（例如 5 秒 +170 个 map 数据报），`jp-aliyun` 的 `/v1/map` digest 约每秒变化而暴露的四个活动节点 `said` 版本不变。它是真实存在的 Mesh 控制面放大现象，可能加剧移动网络/电量消耗，也可能与后续 RustDesk 时序有关；该现象独立于本轮四项修复，仍需继续定位产生 digest 变化的具体签名记录。
+
+## 8. 目标补全：IPv6 CIDR 诊断（3.6.6 / Build 55）
+
+首版 Build 54 已覆盖 IPv4/IPv4:port；目标中还包括 IPv6 CIDR，因此补充：
+
+- 新增 `IPv6CIDR` 规范化与匹配，以及原生规则种类 `cidr6`；编辑器可选“IPv6 网段”，支持 `2001:db8::/32`。
+- Clash YAML、远程规则列表、Quantumult X 模块解析保留 `IP-CIDR6` / `IP6-CIDR`，不再静默丢弃；压缩 provider payload 使用代码 `6` 往返保存 IPv6 规则。
+- 诊断接受 IPv6 字面量、方括号与端口（`[2001:db8::1]:443`），按顺序命中 `IP-CIDR6`、IPv6 直连网段、`GEOIP:PRIVATE`，最后才是 `MATCH`。
+- 边界：Yamabiko 的隧道数据面仍是 IPv4 单栈并主动拒绝 IPv6；本轮增加的是规则导入、计数和诊断准确性，不把 IPv6 变成新的代理出口。
+- 新增 IPv6 CIDR6 顺序、方括号端口、PRIVATE、不匹配回退、压缩往返测试。Core 与 YamabikoShared 均在 VM 编译成功。测试过程中修正了测试调用的压缩接口归属以及 /33–/127 IPv6 掩码的 UInt8 溢出；最终 VM 独立可执行自检输出 `DOMAIN_TEST_OK`，GitHub runner 完整 Swift 测试（含 IPv4/IPv6 新用例）通过，随后进入 Release archive。
+- 最终发布提交：`60e48af`；GitHub Actions：`52266346911`，结论 `success`；发布版本 `3.6.6 (Build 55)`。
+- 在线回验：`版本 3.6.6 (Build 55)`，构建时间 `2026-12-28 17:41:37`。回下载 IPA 为 14,761,842 字节，SHA-256 `5e46624f599850442f902318cd5cb1a3532ab853c410d68b7aa9cdeaa5098fee`；主 App 与扩展均为 `3.6.6 / 55`，均包含本地网络用途声明。留档 `dist/ios-arm64/Yamabiko-iOS-v3.6.6-b55.ipa`。
