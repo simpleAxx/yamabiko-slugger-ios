@@ -31,6 +31,7 @@ final class VPNManager {
     /// `sendProviderMessage`, requiring no hardcoded App Group container).
     private static let mainBundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
     private static let tunnelDescription = "Yamabiko"
+    private static let desiredConnectedKey = "yamabiko.vpn.desiredConnected"
 
     /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
     /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
@@ -110,6 +111,9 @@ final class VPNManager {
     @ObservationIgnored private var expectingTunnelStart: Bool = false
     @ObservationIgnored private var userInitiatedDisconnect: Bool = false
     @ObservationIgnored private var plannedStopInProgress: Bool = false
+    @ObservationIgnored private var desiredConnected: Bool = false
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectAttempt: Int = 0
     @ObservationIgnored private var lastRecordedIPCError: String?
     @ObservationIgnored private var currentIPCToken: String = ""
     @ObservationIgnored private var ipcChannel: String = "none"
@@ -135,6 +139,7 @@ final class VPNManager {
         self.configURL = dir.appendingPathComponent("config.json")
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
         self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
+        self.desiredConnected = UserDefaults.standard.bool(forKey: Self.desiredConnectedKey)
 
         loadConfigWithMigration()
         syncImportedRuleStatus()
@@ -183,6 +188,7 @@ final class VPNManager {
             syncStatusFromCachedManager()
             startTelemetryLoopIfNeeded()
             Task { await autoRefreshSubscriptionIfNeeded() }
+            Task { await resumeDesiredConnectionIfNeeded() }
         } else {
             telemetryTask?.cancel()
             telemetryTask = nil
@@ -201,8 +207,13 @@ final class VPNManager {
         }
     }
 
-    func connect(node: NodeConfig) async {
+    func connect(node: NodeConfig, automatic: Bool = false) async {
         guard !isBusy else { return }
+        if !automatic {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectAttempt = 0
+        }
         let server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
         let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ServerEndpoint.parse(server) != nil else {
@@ -356,14 +367,21 @@ final class VPNManager {
             userInitiatedDisconnect = false
             plannedStopInProgress = false
             expectingTunnelStart = true
+            desiredConnected = true
+            UserDefaults.standard.set(true, forKey: Self.desiredConnectedKey)
             try mgr.connection.startVPNTunnel()
             syncStatusFromCachedManager()
         } catch {
             expectingTunnelStart = false
             plannedStopInProgress = false
             let msg = Self.formatConnectionError(error.localizedDescription)
-            recordError(msg)
-            showToast(msg)
+            if automatic {
+                lastDisconnectError = msg
+            } else {
+                recordError(msg)
+                showToast(msg)
+            }
+            scheduleAutomaticReconnect()
         }
     }
 
@@ -374,6 +392,11 @@ final class VPNManager {
 
         userInitiatedDisconnect = true
         plannedStopInProgress = true
+        desiredConnected = false
+        UserDefaults.standard.set(false, forKey: Self.desiredConnectedKey)
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
         expectingTunnelStart = false
         ipcError = nil
         lastRecordedIPCError = nil
@@ -1309,7 +1332,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.6"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.7"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1366,7 +1389,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.6"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.7"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1569,6 +1592,7 @@ final class VPNManager {
                     self.expectingTunnelStart = false
                     self.plannedStopInProgress = false
                     self.userInitiatedDisconnect = false
+                    self.reconnectAttempt = 0
                     try? await Task.sleep(for: .milliseconds(350))
                     guard self.vpnStatus == .connected else { return }
                     self.startTelemetryLoopIfNeeded()
@@ -1584,6 +1608,7 @@ final class VPNManager {
                         self.plannedStopInProgress = false
                         if unexpected {
                             await self.surfaceLastDisconnectErrorIfAny()
+                            self.scheduleAutomaticReconnect()
                         }
                     }
                 }
@@ -1654,7 +1679,43 @@ final class VPNManager {
         let formatted = Self.formatConnectionError(msg)
         lastDisconnectError = formatted
         recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
-        showToast(formatted)
+        if nsErr.domain == "NEVPNConnectionErrorDomain" && nsErr.code == 12 && desiredConnected {
+            showToast("VPN 会话被系统中断，正在自动恢复…")
+        } else {
+            showToast(formatted)
+        }
+    }
+
+    /// Bounded in-process recovery on top of NetworkExtension On-Demand. On-Demand is owned
+    /// by nehelper while the app is suspended; this covers the foreground/active case where
+    /// the extension dies (NEVPNConnectionErrorDomain 12) without an automatic restart.
+    private func scheduleAutomaticReconnect() {
+        guard desiredConnected, !userInitiatedDisconnect, reconnectTask == nil, reconnectAttempt < 3 else { return }
+        let delays: [Double] = [0.8, 2.5, 6.0]
+        let delay = delays[min(reconnectAttempt, delays.count - 1)]
+        reconnectAttempt += 1
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            await self.reconnectIfStillDesired()
+        }
+    }
+
+    private func reconnectIfStillDesired() async {
+        guard desiredConnected, !userInitiatedDisconnect, !isBusy,
+              vpnStatus == .disconnected || vpnStatus == .invalid,
+              let node = activeNode else { return }
+        await connect(node: node, automatic: true)
+    }
+
+    private func resumeDesiredConnectionIfNeeded() async {
+        guard desiredConnected, vpnStatus == .disconnected || vpnStatus == .invalid else { return }
+        // A fresh foreground session gets a fresh retry budget.
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
+        await reconnectIfStillDesired()
     }
 
     private static func formatConnectionError(_ raw: String) -> String {

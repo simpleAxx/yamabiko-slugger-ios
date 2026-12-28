@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.7] - 2026-12-28
+
+### Persistent desired connection / automatic recovery
+- Persist explicit connect/disconnect intent. Unexpected packet-tunnel termination (including
+  `NEVPNConnectionErrorDomain` code 12) now triggers bounded in-process retries (0.8 s,
+  2.5 s, 6 s, at most three), with a fresh budget when the app returns to foreground.
+  Explicit disconnect clears intent and cancels retries; node switches stay suppressed as
+  planned teardown. On-Demand remains the background recovery mechanism.
+- Build54 evidence captured the actual RustDesk target as Tailscale `100.114.24.76:21118`
+  (`tailscale tcp`), with no Mesh SYN to `10.212.37.224`; this release adds no fake bypass
+  and relies on the existing Mesh tracing to verify the correct destination after retest.
+
 ## [3.6.6] - 2026-12-28
 
 ### IPv6 IP-rule diagnostics
