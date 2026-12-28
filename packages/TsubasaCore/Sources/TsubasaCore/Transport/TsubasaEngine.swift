@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.6.3-swift"
+    public static let engineVersion = "3.6.4-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -2507,7 +2507,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     return .none
                 }
                 st.lastKeepaliveProbeAt = now
-                _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
+                // A NAT keepalive is a single datagram. Do not wake the 25 ms fast timer
+                // for it: that turned every 25 s background keepalive into 5.5 s of 40 Hz
+                // polling. If the peer owes a report/answer, the receive path wakes the
+                // timer briefly to flush it and then parks again.
                 return .sendDatagramKeepalive(link, st.transport)
 
             case .stream:

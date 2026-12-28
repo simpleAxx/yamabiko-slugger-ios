@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.4] - 2026-12-28
+
+### Reliability / iOS background connectivity
+- Enabled a system-managed connect-on-demand rule for the packet tunnel, so an extension
+  termination or transient NetworkExtension failure is recovered without waiting for the
+  foreground UI. Explicit Disconnect and node switching persist `isOnDemandEnabled = false`
+  before stopping the old session; a user-initiated disconnect never restarts itself.
+- Stopped routine NAT keepalives from waking the 25 ms fast timer for 5.5 s each in the
+  background. The mesh maintenance timer now runs at 1 Hz, pauses during NE device sleep,
+  and resumes immediately on wake.
+
+### Tsubasa Mesh / RustDesk
+- Fixed stale/revoked iOS mesh identities: a persisted `out`/`late` member is archived and
+  re-joins automatically with the fresh subscription invitation instead of displaying a
+  misleading connected status and silently dropping traffic.
+- Added a bounded iOS Mesh UDP relay (`MeshUDPBridge`) over Go-compatible datagram streams,
+  complementing the existing TCP bridge. UDP to a peer's inside IP is no longer silently
+  discarded, covering RustDesk's local UDP transport (21119) as well as TCP (21118).
+- Disabled third-party BitTorrent-DHT background peer lookup on iOS. Direct addresses and
+  mesh relays remain available, without periodic external DHT queries when a peer is absent.
+
 ---
 
 ## [3.2.0] - 2026-12-24

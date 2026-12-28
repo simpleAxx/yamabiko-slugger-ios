@@ -62,6 +62,12 @@ final class GoMeshBackend: @unchecked Sendable {
         mgr?.handleNetworkPathChange()
     }
 
+    /// Avoid 1 Hz topology work while the device is asleep; resume on NE wake.
+    func setDeviceSleeping(_ sleeping: Bool) {
+        let mgr = lock.withLock { $0.manager }
+        mgr?.setDeviceSleeping(sleeping)
+    }
+
     /// Intercepts outbound IPv4 packets targeting Mesh peers (`10.x.y.z`, TCP/UDP/ICMP)
     /// and returns remaining non-Mesh packets for normal proxy/direct routing.
     func interceptOutbound(_ packets: [Data]) -> [Data] {
@@ -208,6 +214,9 @@ final class GoMeshBackend: @unchecked Sendable {
         let mgr = MeshManager(
             rootURL: rootURL,
             runsName: "yamabiko-ios 313.05",
+            // iOS is a consumer of this network. Public relays/direct endpoints are enough
+            // to join; do not create background BitTorrent-DHT lookups for unknown peers.
+            findEnabled: false,
             bindInterfaceIndex: bindInterfaceIndex
         )
         let hasPersisted = mgr.store.primaryDir.isIn
@@ -233,10 +242,20 @@ final class GoMeshBackend: @unchecked Sendable {
         if lock.withLock({ $0.stopping }) { return }
 
         mgr.loadAndStart()
-        if !mgr.isActive {
+        let loadedState = mgr.statusSnapshot().state
+        // `isActive` only means a primary directory exists. A persisted identity which the
+        // owner revoked (or whose invitation expired) is still "active" in that sense, yet it
+        // can never exchange traffic again. The panel deliberately issues a fresh short-lived
+        // invitation on every subscription fetch, so discard the dead identity and re-join.
+        let needsFreshJoin = !mgr.isActive || loadedState == "out" || loadedState == "late"
+        if needsFreshJoin {
             if let line = fetchedInvite {
                 let cleanName = MeshCert.sanitizeName(deviceName.isEmpty ? MeshDir.defaultHostName() : deviceName)
                 do {
+                    if mgr.isActive {
+                        logger("mesh: persisted identity is \(loadedState); archiving it and re-joining with fresh invitation")
+                        try mgr.leave()
+                    }
                     try mgr.join(line: line, name: cleanName)
                     logger("mesh: native Swift Mesh joined as \(cleanName)")
                 } catch {
@@ -244,7 +263,7 @@ final class GoMeshBackend: @unchecked Sendable {
                     logger("mesh: native join failed: \(error.localizedDescription)")
                     return
                 }
-            } else {
+            } else if !mgr.isActive {
                 lock.withLock { $0.statusText = "等待入网邀请码" }
                 return
             }

@@ -249,6 +249,11 @@ final class VPNManager {
             // If a tunnel is already running (e.g. seamless node switch or policy switch),
             // cleanly stop and await `.disconnected` before starting the new configuration.
             if mgr.connection.status != .disconnected && mgr.connection.status != .invalid {
+                // An always-on demand rule would immediately relaunch the old profile.
+                // Disable it persistently before replacing the node configuration.
+                mgr.isOnDemandEnabled = false
+                try? await mgr.saveToPreferences()
+                try? await mgr.loadFromPreferences()
                 mgr.connection.stopVPNTunnel()
                 let deadline = Date().addingTimeInterval(3.0)
                 while Date() < deadline {
@@ -316,6 +321,13 @@ final class VPNManager {
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = Self.tunnelDescription
             mgr.isEnabled = true
+            // Keep the packet tunnel alive across app backgrounding and recover from
+            // transient NetworkExtension/provider terminations without waiting for the
+            // foreground UI. Explicit Disconnect below removes this rule first.
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            mgr.onDemandRules = [connectRule]
+            mgr.isOnDemandEnabled = true
 
             try await mgr.saveToPreferences()
             try await mgr.loadFromPreferences()
@@ -350,7 +362,18 @@ final class VPNManager {
         expectingTunnelStart = false
         ipcError = nil
         lastRecordedIPCError = nil
-        manager?.connection.stopVPNTunnel()
+        if let mgr = manager {
+            // With on-demand enabled a bare stopVPNTunnel() is immediately undone by
+            // nehelper. Persist the user's intent first, then stop the active session.
+            mgr.isOnDemandEnabled = false
+            do {
+                try await mgr.saveToPreferences()
+                try await mgr.loadFromPreferences()
+            } catch {
+                recordError("保存断开设置失败：\(error.localizedDescription)")
+            }
+            mgr.connection.stopVPNTunnel()
+        }
         syncStatusFromCachedManager()
         resetMetricsBuffers()
     }
@@ -1271,7 +1294,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.3"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.4"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1323,7 +1346,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.3"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.4"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)

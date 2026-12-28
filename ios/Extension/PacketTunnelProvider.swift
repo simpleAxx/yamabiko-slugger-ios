@@ -394,6 +394,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     public override func sleep(completionHandler: @escaping () -> Void) {
         tunnelQueue.async { [weak self] in
+            self?.goMeshBackend.setDeviceSleeping(true)
             self?.engine.handleSleep()
             completionHandler()
         }
@@ -402,6 +403,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     public override func wake() {
         tunnelQueue.async { [weak self] in
             self?.engine.handleWake()
+            self?.goMeshBackend.setDeviceSleeping(false)
         }
     }
 

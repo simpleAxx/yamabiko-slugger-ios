@@ -823,13 +823,38 @@ public final class MeshRuntime: @unchecked Sendable {
             _ = try? door.ensureOpen(port: bindPort)
         }
 
+        armMaintenanceTimer()
+    }
+
+    private func armMaintenanceTimer() {
+        tickTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
-        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(500), leeway: .milliseconds(50))
+        // Keepalive/dial work is due in whole seconds. A 2 Hz unconditional tick kept the
+        // extension awake in the background and amplified digest/topology chatter; 1 Hz is
+        // ample for mesh maintenance and still retires idle talks promptly.
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(1000), leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             self?.maintenanceTick()
         }
         self.tickTimer = timer
         timer.resume()
+    }
+
+    /// Pauses maintenance during Apple NE device sleep without tearing down the mesh graph.
+    /// `wake()` rearms the timer and immediately runs one round to refresh liveness/dials.
+    public func setDeviceSleeping(_ sleeping: Bool) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let running = self.stateLock.withLock { $0.running }
+            guard running else { return }
+            if sleeping {
+                self.tickTimer?.cancel()
+                self.tickTimer = nil
+            } else if self.tickTimer == nil {
+                self.maintenanceTick()
+                self.armMaintenanceTimer()
+            }
+        }
     }
 
     public func stop() {
@@ -2546,12 +2571,13 @@ public final class MeshManager: @unchecked Sendable {
         var findEnabled: Bool = true
         var adapterIP: MeshIP = MeshIP(v4: 10, 9, 0, 2)
         var tcpBridge: LocalTCPBridge?
+        var udpBridge: MeshUDPBridge?
         var deliverToTUN: (@Sendable ([Data]) -> Void)?
     }
 
     public let store: MeshDirectoryStore
     private let runsName: String
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let lock: OSAllocatedUnfairLock<State>
     private let bindInterfaceIndex: (@Sendable () -> UInt32?)?
     private let canUseDHTNow: (@Sendable () -> Bool)?
     private let onChanged: (@Sendable () -> Void)?
@@ -2559,12 +2585,14 @@ public final class MeshManager: @unchecked Sendable {
     public init(
         rootURL: URL,
         runsName: String = "yamabiko 313.05",
+        findEnabled: Bool = true,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         onChanged: (@Sendable () -> Void)? = nil
     ) {
         self.store = MeshDirectoryStore(rootURL: rootURL)
         self.runsName = runsName
+        self.lock = OSAllocatedUnfairLock(initialState: State(findEnabled: findEnabled))
         self.bindInterfaceIndex = bindInterfaceIndex
         self.canUseDHTNow = canUseDHTNow
         self.onChanged = onChanged
@@ -2589,14 +2617,16 @@ public final class MeshManager: @unchecked Sendable {
     }
 
     public func stop() {
-        let (p, sh, br) = lock.withLock { st -> (MeshRuntime?, [MeshRuntime], LocalTCPBridge?) in
-            let out = (st.primary, Array(st.shared.values), st.tcpBridge)
+        let (p, sh, br, udp) = lock.withLock { st -> (MeshRuntime?, [MeshRuntime], LocalTCPBridge?, MeshUDPBridge?) in
+            let out = (st.primary, Array(st.shared.values), st.tcpBridge, st.udpBridge)
             st.primary = nil
             st.shared.removeAll()
             st.tcpBridge = nil
+            st.udpBridge = nil
             return out
         }
         br?.stop()
+        udp?.stop()
         p?.stop()
         for r in sh { r.stop() }
     }
@@ -2611,10 +2641,20 @@ public final class MeshManager: @unchecked Sendable {
         for rt in runtimes { rt.handleNetworkPathChange() }
     }
 
+    public func setDeviceSleeping(_ sleeping: Bool) {
+        let runtimes = lock.withLock { st -> [MeshRuntime] in
+            var arr: [MeshRuntime] = []
+            if let p = st.primary { arr.append(p) }
+            arr.append(contentsOf: st.shared.values)
+            return arr
+        }
+        for rt in runtimes { rt.setDeviceSleeping(sleeping) }
+    }
+
     /// Attaches a TUN adapter for outbound `10.a.b.c` / `Behind` TCP interception & `ip:` delivery.
     public func attachTUN(adapterIP: String, mtu: Int, deliverToTUN: @escaping @Sendable ([Data]) -> Void) {
         let ip = MeshIP.parse(adapterIP) ?? MeshIP(v4: 10, 9, 0, 2)
-        let oldBridge = lock.withLock { st -> LocalTCPBridge? in
+        let (oldBridge, oldUDP) = lock.withLock { st -> (LocalTCPBridge?, MeshUDPBridge?) in
             st.adapterIP = ip
             st.deliverToTUN = deliverToTUN
             st.primary?.setAdapterIP(ip)
@@ -2628,25 +2668,38 @@ public final class MeshManager: @unchecked Sendable {
                 },
                 deliverToTUN: deliverToTUN
             )
-            return prev
+            let prevUDP = st.udpBridge
+            st.udpBridge = MeshUDPBridge(
+                openDatagramStream: { [weak self] addr in
+                    guard let self else { throw StreamError.closed }
+                    return try self.openMeshDatagramStream(addr: addr)
+                },
+                deliverToTUN: deliverToTUN,
+                logger: { _ in }
+            )
+            return (prev, prevUDP)
         }
         oldBridge?.stop()
+        oldUDP?.stop()
     }
 
     public func detachTUN() {
-        let old = lock.withLock { st -> LocalTCPBridge? in
+        let (old, oldUDP) = lock.withLock { st -> (LocalTCPBridge?, MeshUDPBridge?) in
             let b = st.tcpBridge
+            let u = st.udpBridge
             st.tcpBridge = nil
+            st.udpBridge = nil
             st.deliverToTUN = nil
-            return b
+            return (b, u)
         }
         old?.stop()
+        oldUDP?.stop()
     }
 
     /// Intercepts outbound TUN IPv4 packets destined to any Mesh `10.a.b.c` peer or `Behind` subnet.
     /// Returns remaining packets to pass to regular VPN exit / `TsubasaEngine`.
     public func interceptTUNOutbound(_ packets: [Data]) -> [Data] {
-        let (bridge, hasAnyMesh) = lock.withLock { ($0.tcpBridge, $0.primary != nil || !$0.shared.isEmpty) }
+        let (bridge, udpBridge, hasAnyMesh) = lock.withLock { ($0.tcpBridge, $0.udpBridge, $0.primary != nil || !$0.shared.isEmpty) }
         guard hasAnyMesh else { return packets }
 
         var meshPkts: [Data] = []
@@ -2665,6 +2718,9 @@ public final class MeshManager: @unchecked Sendable {
         }
         if !meshPkts.isEmpty, let bridge {
             _ = bridge.interceptOutbound(meshPkts, allowNewStreams: true)
+        }
+        if !meshPkts.isEmpty, let udpBridge {
+            udpBridge.interceptOutbound(meshPkts)
         }
         return passthrough
     }
@@ -3013,5 +3069,17 @@ public final class MeshManager: @unchecked Sendable {
         }
         let what = behind ? addr : ":\(ep.port)"
         return try rt.openStream(to: pid, what: what)
+    }
+
+    private func openMeshDatagramStream(addr: String) throws -> TsubasaStream {
+        // addr is "udp:HOST:PORT" (IPv4 literal), as used by bridgeUDPStream on the peer.
+        guard addr.hasPrefix("udp:") else { throw StreamError.unavailable }
+        let target = String(addr.dropFirst(4))
+        guard let ep = ServerEndpoint.parse(target), let ip = MeshIP.parse(ep.host),
+              let (rt, pid, behind) = resolvePeer(forInsideIP: ip) else {
+            throw StreamError.unavailable
+        }
+        let what = behind ? addr : "udp::\(ep.port)"
+        return try rt.openStream(to: pid, what: what, timeoutSeconds: 4.0)
     }
 }
