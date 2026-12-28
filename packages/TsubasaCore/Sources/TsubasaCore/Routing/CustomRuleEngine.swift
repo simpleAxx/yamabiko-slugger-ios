@@ -254,7 +254,7 @@ public struct IPv6CIDR: Equatable, Hashable, Sendable {
         // Normalize host bits exactly like IPv4CIDR(network:prefixLen:).
         for i in 0..<16 {
             let bitsHere = min(max(prefix - i * 8, 0), 8)
-            let mask: UInt8 = bitsHere == 0 ? 0 : (bitsHere == 8 ? 0xFF : UInt8(0xFF << (8 - bitsHere)))
+            let mask: UInt8 = bitsHere == 0 ? 0 : (bitsHere == 8 ? 0xFF : (~UInt8(0) << UInt8(8 - bitsHere)))
             bytes[i] &= mask
         }
         return IPv6CIDR(network: bytes, prefixLen: prefix)
@@ -266,7 +266,7 @@ public struct IPv6CIDR: Equatable, Hashable, Sendable {
         if whole > 0, Array(address[0..<whole]) != Array(network[0..<whole]) { return false }
         let rem = prefixLen % 8
         if rem > 0 {
-            let mask = UInt8(0xFF << (8 - rem))
+            let mask: UInt8 = ~UInt8(0) << UInt8(8 - rem)
             if (address[whole] & mask) != (network[whole] & mask) { return false }
         }
         return true
