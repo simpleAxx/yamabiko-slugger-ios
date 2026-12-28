@@ -1,0 +1,1709 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tsubasa 统一管理面板</title>
+<style>
+:root {
+  --bg: #0f141c; --card: #161d28; --card2: #1c2533; --border: #2a3548;
+  --text: #e6edf5; --muted: #8b9bb4; --accent: #3b82f6; --accent-h: #2563eb;
+  --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --purple: #a855f7;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+.hidden { display: none !important; }
+button, input, select, textarea { font: inherit; color: var(--text); }
+input, select, textarea { background: #0c1118; border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; outline: none; width: 100%; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.btn { background: var(--accent); border: none; border-radius: 6px; padding: 7px 13px; color: #fff; cursor: pointer; font-weight: 500; transition: .15s; white-space: nowrap; }
+.btn:hover { background: var(--accent-h); }
+.btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 5px; }
+.btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+.btn-ghost:hover { background: var(--card2); }
+.btn-ok { background: #16a34a; } .btn-ok:hover { background: #15803d; }
+.btn-warn { background: #d97706; } .btn-warn:hover { background: #b45309; }
+.btn-err { background: #dc2626; } .btn-err:hover { background: #b91c1c; }
+
+/* Login */
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.login-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 28px; width: 100%; max-width: 360px; box-shadow: 0 20px 50px rgba(0,0,0,.4); }
+.login-box h1 { margin: 0 0 6px; font-size: 20px; }
+.login-box p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+
+/* Layout */
+.topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 0 20px; display: flex; align-items: center; justify-content: space-between; height: 54px; position: sticky; top: 0; z-index: 20; }
+.brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.tabs { display: flex; gap: 4px; overflow-x: auto; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: var(--card); }
+.tab { padding: 8px 14px; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); white-space: nowrap; border-bottom: 2px solid transparent; }
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.container { max-width: 1280px; margin: 0 auto; padding: 20px; }
+
+.grid { display: grid; gap: 14px; }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.kpi-val { font-size: 26px; font-weight: 700; margin: 4px 0; }
+.kpi-sub { color: var(--muted); font-size: 12px; }
+
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
+th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+.actions { display: flex; gap: 5px; flex-wrap: wrap; }
+
+.badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.b-ok { background: rgba(34,197,94,.16); color: #4ade80; }
+.b-warn { background: rgba(245,158,11,.16); color: #fbbf24; }
+.b-err { background: rgba(239,68,68,.16); color: #f87171; }
+.b-info { background: rgba(59,130,246,.16); color: #60a5fa; }
+.b-purp { background: rgba(168,85,247,.16); color: #c084fc; }
+.b-mute { background: rgba(139,155,180,.15); color: var(--muted); }
+
+.bar { height: 7px; background: #0c1118; border-radius: 99px; overflow: hidden; margin-top: 4px; min-width: 90px; }
+.bar > div { height: 100%; background: var(--accent); border-radius: 99px; }
+.bar.warn > div { background: var(--warn); }
+.bar.err > div { background: var(--err); }
+.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.muted { color: var(--muted); }
+.alert { padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; border: 1px solid; }
+.alert-warn { background: rgba(245,158,11,.1); border-color: rgba(245,158,11,.35); color: #fcd34d; }
+.alert-info { background: rgba(59,130,246,.1); border-color: rgba(59,130,246,.35); color: #93c5fd; }
+
+/* Modal */
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+.modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto; padding: 20px; }
+.modal h3 { margin: 0 0 14px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.form-group { margin-bottom: 10px; }
+.form-group label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.copy-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.copy-row input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.toast { position: fixed; right: 20px; bottom: 20px; background: #1f2937; border: 1px solid var(--border); padding: 10px 16px; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.45); z-index: 100; font-size: 13px; }
+pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-all; }
+.checkbox-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.checkbox-list label { display: inline-flex; align-items: center; gap: 5px; background: var(--card2); padding: 5px 10px; border-radius: 6px; cursor: pointer; margin: 0; color: var(--text); font-size: 12px; }
+.checkbox-list input { width: auto; }
+.modal input[type="checkbox"] { width: auto; flex: 0 0 auto; margin: 0; accent-color: var(--accent); }
+.esw-users-box { max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #0c1118; padding: 4px 8px; }
+.esw-user-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 6px; border-bottom: 1px solid rgba(42,53,72,.55); cursor: pointer; margin: 0; color: var(--text); font-size: 13px; }
+.esw-user-row:last-child { border-bottom: none; }
+.esw-user-row:hover { background: rgba(59,130,246,.08); border-radius: 6px; }
+.esw-user-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.esw-check-inline { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--text); margin: 0; }
+@media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } .container { padding: 12px; } }
+</style>
+</head>
+<body>
+
+<div id="loginView" class="login-wrap hidden">
+  <div class="login-box">
+    <h1>Tsubasa 统一管理面板</h1>
+    <p>请输入管理员密码以继续</p>
+    <div id="loginErr" class="alert alert-warn hidden"></div>
+    <div class="form-group">
+      <label>管理员密码</label>
+      <input id="loginPw" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
+    <button class="btn" style="width:100%" onclick="doLogin()">登录</button>
+  </div>
+</div>
+
+<div id="appView" class="hidden">
+  <div class="topbar">
+    <div class="brand"><span class="brand-dot"></span> Tsubasa 统一管理面板 <span class="badge b-info mono">/233</span></div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <span id="wsBadge" class="badge b-mute" title="WebSocket 实时推送状态">连接中</span>
+      <button class="btn btn-ghost btn-sm" onclick="refreshAll()">刷新</button>
+      <button class="btn btn-ghost btn-sm" onclick="doLogout()">退出</button>
+    </div>
+  </div>
+  <div class="tabs">
+    <div class="tab active" data-tab="dash" onclick="switchTab('dash')">概览</div>
+    <div class="tab" data-tab="servers" onclick="switchTab('servers')">节点管理</div>
+    <div class="tab" data-tab="users" onclick="switchTab('users')">用户管理</div>
+    <div class="tab" data-tab="traffic" onclick="switchTab('traffic')">流量中心</div>
+    <div class="tab" data-tab="upgrade" onclick="switchTab('upgrade')">版本与跨代升级</div>
+    <div class="tab" data-tab="releases" onclick="switchTab('releases')">客户端推送</div>
+    <div class="tab" data-tab="tailscale" onclick="switchTab('tailscale')">Tailscale 组网</div>
+    <div class="tab" data-tab="mesh" onclick="switchTab('mesh')">Tsubasa Mesh 组网</div>
+    <div class="tab" data-tab="audit" onclick="switchTab('audit')">审计与设置</div>
+  </div>
+
+  <div class="container">
+    <div id="uiUpdateBanner" class="alert alert-warn hidden" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <span>🔄 面板前端页面结构已更新，当前数据仍正常同步；如需使用新版界面请手动刷新。</span>
+      <button class="btn btn-sm btn-ok" onclick="location.reload()">立即刷新页面</button>
+    </div>
+    <!-- Dashboard -->
+    <div id="tab-dash" class="tab-pane"></div>
+    <!-- Servers -->
+    <div id="tab-servers" class="tab-pane hidden"></div>
+    <!-- Users -->
+    <div id="tab-users" class="tab-pane hidden"></div>
+    <!-- Traffic -->
+    <div id="tab-traffic" class="tab-pane hidden"></div>
+    <!-- Upgrade -->
+    <div id="tab-upgrade" class="tab-pane hidden"></div>
+    <!-- Releases -->
+    <div id="tab-releases" class="tab-pane hidden"></div>
+    <!-- Audit -->
+    <div id="tab-tailscale" class="tab-pane hidden"></div>
+    <div id="tab-mesh" class="tab-pane hidden"></div>
+    <div id="tab-audit" class="tab-pane hidden"></div>
+  </div>
+</div>
+
+<div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modalBox"></div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const API = "/233/api";
+let currentTab = "dash";
+let cache = { servers: [], users: [], dash: null, traffic: null, releases: null, audit: null };
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function fmtGB(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1e12) return (b / 1e12).toFixed(2) + " TB";
+  if (b >= 1e9) return (b / 1e9).toFixed(2) + " GB";
+  if (b >= 1e6) return (b / 1e6).toFixed(2) + " MB";
+  return (b / 1e3).toFixed(1) + " KB";
+}
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.classList.remove("hidden");
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+window._clip = {};
+window._clipSeq = 0;
+function regClip(val) {
+  const k = "c" + (++window._clipSeq);
+  window._clip[k] = String(val ?? "");
+  return k;
+}
+function copyClip(k, label = "已复制") {
+  return copyText(window._clip[k] || "", label);
+}
+async function copyText(t, label = "已复制") {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(t);
+      toast(label);
+      return;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = t;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    toast(ok ? label : "复制失败，请手动选中复制");
+  } catch {
+    toast("复制失败，请手动选中复制");
+  }
+}
+async function api(path, opts = {}) {
+  const r = await fetch(API + path, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (r.status === 401 && path !== "/login") {
+    showLogin(); throw new Error("未登录");
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function showLogin() {
+  disconnectPanelWs();
+  document.getElementById("appView").classList.add("hidden");
+  document.getElementById("loginView").classList.remove("hidden");
+}
+function showApp() {
+  document.getElementById("loginView").classList.add("hidden");
+  document.getElementById("appView").classList.remove("hidden");
+  connectPanelWs();
+}
+function openModal(html) {
+  document.getElementById("modalBox").innerHTML = html;
+  document.getElementById("modalBg").classList.remove("hidden");
+}
+function closeModal() {
+  document.getElementById("modalBg").classList.add("hidden");
+}
+async function doLogin() {
+  const pw = document.getElementById("loginPw").value;
+  const errEl = document.getElementById("loginErr");
+  errEl.classList.add("hidden");
+  try {
+    await api("/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+    showApp(); await refreshAll();
+  } catch (e) {
+    errEl.textContent = e.message; errEl.classList.remove("hidden");
+  }
+}
+async function doLogout() {
+  await api("/logout", { method: "POST" }).catch(() => {});
+  showLogin();
+}
+function switchTab(t) {
+  currentTab = t;
+  document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.tab === t));
+  document.querySelectorAll(".tab-pane").forEach(el => el.classList.toggle("hidden", el.id !== "tab-" + t));
+  renderTab(t);
+}
+async function refreshAll(forceGh = false) {
+  const [dash, servers, users, traffic, releases, audit, tsData, meshData] = await Promise.all([
+    api("/dashboard" + (forceGh ? "?refresh=1" : "")),
+    api("/servers"),
+    api("/users"),
+    api("/traffic"),
+    api("/releases"),
+    api("/audit"),
+    api("/tailscale").catch(() => ({ nodes: [] })),
+    api("/mesh").catch(() => ({ initialized: false, nodes: [] })),
+  ]);
+  cache.tailscale = (tsData && tsData.nodes) || [];
+  cache.mesh = meshData || { initialized: false, nodes: [] };
+  cache.dash = dash;
+  cache.servers = servers.servers || [];
+  cache.users = users.users || [];
+  cache.traffic = traffic;
+  cache.releases = releases;
+  cache.audit = audit.logs || [];
+  cache.emergencySwitches = (dash && dash.emergency_switches) || [];
+  cache.emergencyHistory = (dash && dash.emergency_history) || [];
+  renderTab(currentTab);
+}
+function renderTab(t) {
+  if (t === "dash") renderDash();
+  else if (t === "servers") renderServers();
+  else if (t === "users") renderUsers();
+  else if (t === "traffic") renderTraffic();
+  else if (t === "upgrade") renderUpgrade();
+  else if (t === "releases") renderReleases();
+  else if (t === "tailscale") renderTailscale();
+  else if (t === "mesh") renderMesh();
+  else if (t === "audit") renderAudit();
+}
+
+function renderFamilyBadge(fam, src) {
+  if (fam === "ipv4") return `<span class="badge b-info" title="${src === 'reported' ? '客户端实时上报' : '按单栈配置推断'}">IPv4</span>`;
+  if (fam === "ipv6") return `<span class="badge b-purp" title="${src === 'reported' ? '客户端实时上报' : '按单栈配置推断'}">IPv6</span>`;
+  if (fam === "v4+v6") return '<span class="badge b-warn" title="多设备分别经 IPv4 与 IPv6 入站">v4+v6</span>';
+  if (fam === "v4/v6") return '<span class="badge b-mute" title="双栈节点，待新版客户端上报具体协议栈">v4/v6</span>';
+  return "";
+}
+function pctBar(used, limitGb) {
+  if (!limitGb || limitGb <= 0) return `<div><b>${fmtGB(used || 0)}</b> <span class="muted">/ 不限额</span></div>`;
+  const pct = Math.min(100, used / (limitGb * 1e9) * 100);
+  const cls = pct >= 95 ? "err" : (pct >= 80 ? "warn" : "");
+  return `<div>${fmtGB(used)} / ${limitGb} GB (${pct.toFixed(1)}%)</div><div class="bar ${cls}"><div style="width:${pct}%"></div></div>`;
+}
+
+function renderDash() {
+  const d = cache.dash; if (!d) return;
+  const tsbLatest = d.github?.tsubasa?.version || "-";
+  const tsbGen = d.github?.tsubasa?.generation || 0;
+  const ymbLatest = d.github?.yamabiko?.version || "-";
+  const genDistHtml = Object.entries(d.client_gen_dist || {}).map(([k, v]) => `<span class="badge b-info" style="margin-right:6px">${esc(k)}: ${v}</span>`).join("") || '<span class="muted">暂无上报</span>';
+
+  const cs = d.canary_summary || { canary_users: [], pending_files: [], pending_count: 0 };
+  const csNames = (cs.canary_users || []).map(u => u.username).join(", ") || "暂无灰度用户";
+  const canaryDashBanner = cs.pending_count > 0
+    ? `<div class="alert alert-info" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+         <span>🧪 当前有 <b>${cs.pending_count}</b> 个灰度版本待验证并全量推送（当前仅向 <b>${esc(csNames)}</b> 下发）</span>
+         <button class="btn btn-sm btn-ok" onclick="switchTab('releases')">前往发布页全量推送</button>
+       </div>`
+    : "";
+  document.getElementById("tab-dash").innerHTML = `
+    ${renderEmergencyBanner()}
+    ${canaryDashBanner}
+    <div class="grid grid-4" style="margin-bottom:14px">
+      <div class="card"><div class="kpi-sub">在线节点</div><div class="kpi-val">${d.servers_online} / ${d.servers_total}</div><div class="kpi-sub">锁定停服: ${d.servers_locked}</div></div>
+      <div class="card"><div class="kpi-sub">活跃用户</div><div class="kpi-val">${d.users_active} / ${d.users_total}</div><div class="kpi-sub">超额停用: ${d.users_exceeded}</div></div>
+      <div class="card"><div class="kpi-sub">节点本周期总流量</div><div class="kpi-val">${fmtGB(d.total_server_bytes)}</div><div class="kpi-sub">活跃会话: ${d.total_sessions}</div></div>
+      <div class="card"><div class="kpi-sub">GitHub 最新版本</div><div class="kpi-val" style="font-size:20px">服务端 v${esc(tsbLatest)}</div><div class="kpi-sub">客户端 v${esc(ymbLatest)} (gen ${tsbGen})</div></div>
+    </div>
+    <div class="grid grid-2">
+      <div class="card">
+        <h3>节点概览</h3>
+        <div class="table-wrap"><table>
+          <tr><th>节点</th><th>状态</th><th>版本</th><th>流量</th></tr>
+          ${(d.servers || []).map(s => `
+            <tr>
+              <td><b>${esc(s.name)}</b><div class="muted mono">${esc(s.ipv4 || s.ipv6)}:${s.port}</div></td>
+              <td>${s.quota_locked ? '<span class="badge b-err">超额锁定</span>' : (s.online ? `<span class="badge b-ok">在线 (${esc(s.service_status)})</span>` : '<span class="badge b-mute">离线</span>')}</td>
+              <td class="mono">${esc(s.version || "-")} ${s.generation ? `<span class="badge b-info">gen ${s.generation}</span>` : ""}</td>
+              <td>${pctBar(s.used_bytes, s.quota_limit_gb)}</td>
+            </tr>`).join("") || '<tr><td colspan="4" class="muted">暂无节点</td></tr>'}
+        </table></div>
+      </div>
+      <div class="card">
+        <h3>客户端代数分布</h3>
+        <div style="margin-bottom:14px">${genDistHtml}</div>
+        <h3>最近远程任务</h3>
+        <div class="table-wrap"><table>
+          <tr><th>节点</th><th>任务</th><th>状态</th><th>时间</th></tr>
+          ${(d.recent_tasks || []).slice(0, 8).map(t => `
+            <tr>
+              <td>${esc(t.server_name || t.server_id)}</td>
+              <td class="mono">${esc(t.task_type)}</td>
+              <td>${t.status === 'done' ? '<span class="badge b-ok">完成</span>' : t.status === 'failed' ? '<span class="badge b-err">失败</span>' : '<span class="badge b-warn">' + esc(t.status) + '</span>'}</td>
+              <td class="muted mono">${esc((t.created_at || "").slice(5, 19).replace("T"," "))}</td>
+            </tr>`).join("") || '<tr><td colspan="4" class="muted">暂无任务</td></tr>'}
+        </table></div>
+      </div>
+    </div>`;
+}
+
+function renderServers() {
+  document.getElementById("tab-servers").innerHTML = `
+    ${renderEmergencyBanner()}
+    <div class="card">
+      <div class="toolbar">
+        <h3 style="margin:0">多服务端管理</h3>
+        <div class="actions">
+          <button class="btn btn-warn" onclick="openEmergencySwitchModal()">⚡ 紧急更换节点</button>
+          <button class="btn" onclick="openServerModal()">+ 新增节点</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>节点 / 地址</th><th>状态</th><th>版本 / 协议</th><th>端口 / 跳跃 / 混淆</th><th>流量限额</th><th>会话</th><th>操作</th></tr>
+        ${cache.servers.map(s => `
+          <tr>
+            <td>
+              <b>${esc(s.name)}</b> ${s.group_tag ? `<span class="badge b-purp">${esc(s.group_tag)}</span>` : ""} ${s.enabled ? "" : '<span class="badge b-mute">已下架</span>'}
+              <div class="muted mono">
+                ${s.ipv4 ? `<span style="${s.enable_ipv4?'':'text-decoration:line-through;opacity:.5'}">${esc(s.ipv4)}</span>${s.enable_ipv4?'':' <span class="badge b-err">v4禁用</span>'}` : ""}
+                ${s.ipv6 ? `<br><span style="${s.enable_ipv6?'':'text-decoration:line-through;opacity:.5'}">[${esc(s.ipv6)}]</span>${s.enable_ipv6?'':' <span class="badge b-err">v6禁用</span>'}` : ""}
+              </div>
+            </td>
+            <td>
+              ${s.quota_locked ? '<span class="badge b-err">超额锁定</span>' : s.online ? '<span class="badge b-ok">在线</span>' : '<span class="badge b-mute">离线</span>'}
+              <div class="muted mono">${esc(s.service_status || "")}</div>
+              ${s.upgrade?.stage_status === 'active' ? `<span class="badge b-warn">双端口 :${s.upgrade.stage_port}${s.migration ? ` · ${s.migration.migrated_count}/${s.migration.eligible_total} 已切` : ""}</span>` : ""}
+            </td>
+            <td class="mono">${esc(s.version || "-")}<div class="muted">gen ${s.generation || 0} / wire v${s.wire_protocol || 0}</div></td>
+            <td class="mono">UDP ${s.port}<div class="muted">hop:${esc(s.hop_range || "无")} | ${s.look_mode==='quic' ? `<span class="badge b-ok">QUIC拟态</span> ${esc(s.look_name||'www.cloudflare.com')}` : esc(s.obfs_prefix)}</div></td>
+            <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted">${esc(s.quota_mode)} · 每月${s.quota_reset_day}日</div></td>
+            <td class="mono">${s.active_sessions}<div class="muted">流:${s.active_flows}</div></td>
+            <td>
+              <div class="actions">
+                <button class="btn btn-sm btn-ghost" onclick="showInstallCmd(${s.id})">接入命令</button>
+                <button class="btn btn-sm btn-warn" onclick="openEmergencySwitchModal(${s.id})">⚡ 迁移</button>
+                <button class="btn btn-sm btn-ghost" onclick="openServerModal(${s.id})">编辑</button>
+                <button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'restart')">重启</button>
+                <button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'reload_peers')">重载用户</button>
+                <button class="btn btn-sm btn-ghost" onclick="viewServerLogs(${s.id})">日志</button>
+                ${s.service_status === 'active'
+                  ? `<button class="btn btn-sm btn-warn" onclick="sendTask(${s.id},'stop')">停止</button>`
+                  : `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'start')">启动</button>`}
+                ${s.quota_locked ? `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'quota_unlock')">解锁</button>` : ""}
+                <button class="btn btn-sm btn-err" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删</button>
+              </div>
+            </td>
+          </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无节点，点击右上角新增节点</td></tr>'}
+      </table></div>
+    </div>`;
+}
+
+function openServerModal(id = null) {
+  const s = id ? cache.servers.find(x => x.id === id) : {
+    name:"", ipv4:"", ipv6:"", enable_ipv4:1, enable_ipv6:1, port:15300, hop_range:"15000-15999", obfs_prefix:"tls", look_mode:"", look_name:"www.cloudflare.com",
+    tun_addr:"10.9.0.1/24", interface:"eth0", enabled:1, sort_order:100,
+    quota_limit_gb:1000, quota_mode:"both", quota_reset_day:19, quota_units:1000, group_tag:"", notes:""
+  };
+  openModal(`
+    <h3>${id ? "编辑节点" : "新增节点"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="form-row">
+      <div class="form-group"><label>节点名称</label><input id="sv_name" value="${esc(s.name)}"></div>
+      <div class="form-group"><label>分组标签</label><input id="sv_tag" value="${esc(s.group_tag)}" placeholder="如 JP / HK / 备用"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>IPv4（可由 Agent 自动回填）</label><input id="sv_ip4" value="${esc(s.ipv4)}"></div>
+      <div class="form-group"><label>IPv6（无需加 []）</label><input id="sv_ip6" value="${esc(s.ipv6)}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>全局下发 IPv4</label><select id="sv_ev4"><option value="1" ${s.enable_ipv4!==0?'selected':''}>启用</option><option value="0" ${s.enable_ipv4===0?'selected':''}>禁用 IPv4</option></select></div>
+      <div class="form-group"><label>全局下发 IPv6</label><select id="sv_ev6"><option value="1" ${s.enable_ipv6!==0?'selected':''}>启用</option><option value="0" ${s.enable_ipv6===0?'selected':''}>禁用 IPv6</option></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>监听端口 (UDP)</label><input id="sv_port" type="number" value="${s.port}"></div>
+      <div class="form-group"><label>UDP 端口跳跃范围（留空关闭）</label><input id="sv_hop" value="${esc(s.hop_range)}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>伪装模式</label>
+        <select id="sv_look_mode" onchange="toggleServerLookUI()">
+          <option value="" ${(s.look_mode||'')!=='quic'?'selected':''}>传统混淆 (TLS / None / Off)</option>
+          <option value="quic" ${s.look_mode==='quic'?'selected':''}>QUIC 浏览器拟态 (Chrome, ≥312.25)</option>
+        </select>
+      </div>
+      <div class="form-group" id="sv_look_name_wrap" style="${s.look_mode==='quic'?'':'display:none'}"><label>拟态域名 (look-name / SNI)</label>
+        <input id="sv_look_name" value="${esc(s.look_name || 'www.cloudflare.com')}" placeholder="www.cloudflare.com">
+      </div>
+      <div class="form-group" id="sv_obfs_wrap" style="${s.look_mode==='quic'?'display:none':''}"><label>混淆前缀</label>
+        <select id="sv_obfs">
+          <option value="tls" ${s.obfs_prefix==='tls'?'selected':''}>tls（推荐）</option>
+          <option value="none" ${s.obfs_prefix==='none'?'selected':''}>none（混淆无前缀）</option>
+          <option value="off" ${s.obfs_prefix==='off'?'selected':''}>off（关闭混淆）</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>监控网卡 / TUN 网段</label>
+        <div style="display:flex;gap:6px"><input id="sv_iface" value="${esc(s.interface)}" placeholder="eth0"><input id="sv_tun" value="${esc(s.tun_addr)}"></div>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>每月限额 GB (0=不限额)</label><input id="sv_lim" type="number" value="${s.quota_limit_gb}"></div>
+      <div class="form-group"><label>计费方向 / 重置日 (1-28)</label>
+        <div style="display:flex;gap:6px">
+          <select id="sv_mode"><option value="both" ${s.quota_mode==='both'?'selected':''}>双向</option><option value="tx" ${s.quota_mode==='tx'?'selected':''}>仅出站</option><option value="rx" ${s.quota_mode==='rx'?'selected':''}>仅入站</option></select>
+          <input id="sv_rday" type="number" min="1" max="28" value="${s.quota_reset_day}">
+        </div>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>排序权重（越小越靠前）</label><input id="sv_sort" type="number" value="${s.sort_order}"></div>
+      <div class="form-group"><label>在订阅中启用</label><select id="sv_en"><option value="1" ${s.enabled?'selected':''}>启用</option><option value="0" ${!s.enabled?'selected':''}>维护下架</option></select></div>
+    </div>
+    <div class="form-group"><label>备注</label><input id="sv_notes" value="${esc(s.notes)}"></div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="sv_save_btn" onclick="saveServer(${id || 'null'})">保存</button>
+    </div>`);
+}
+function toggleServerLookUI() {
+  const isQuic = document.getElementById("sv_look_mode")?.value === "quic";
+  const lw = document.getElementById("sv_look_name_wrap");
+  const ow = document.getElementById("sv_obfs_wrap");
+  if (lw) lw.style.display = isQuic ? "" : "none";
+  if (ow) ow.style.display = isQuic ? "none" : "";
+}
+async function saveServer(id) {
+  const btn = document.getElementById("sv_save_btn");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  const body = {
+    name: document.getElementById("sv_name").value,
+    group_tag: document.getElementById("sv_tag").value,
+    ipv4: document.getElementById("sv_ip4").value,
+    ipv6: document.getElementById("sv_ip6").value,
+    enable_ipv4: document.getElementById("sv_ev4").value === "1",
+    enable_ipv6: document.getElementById("sv_ev6").value === "1",
+    port: Number(document.getElementById("sv_port").value),
+    hop_range: document.getElementById("sv_hop").value,
+    obfs_prefix: document.getElementById("sv_obfs").value,
+    look_mode: document.getElementById("sv_look_mode").value,
+    look_name: document.getElementById("sv_look_name").value.trim(),
+    interface: document.getElementById("sv_iface").value,
+    tun_addr: document.getElementById("sv_tun").value,
+    quota_limit_gb: Number(document.getElementById("sv_lim").value),
+    quota_mode: document.getElementById("sv_mode").value,
+    quota_reset_day: Number(document.getElementById("sv_rday").value),
+    sort_order: Number(document.getElementById("sv_sort").value),
+    enabled: document.getElementById("sv_en").value === "1",
+    notes: document.getElementById("sv_notes").value,
+  };
+  try {
+    const res = await api(id ? "/servers/" + id : "/servers", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
+    closeModal(); await refreshAll();
+    if (!id && res.install_cmd) {
+      const ck = regClip(res.install_cmd);
+      openModal(`<h3>节点已创建 · 一键接入命令</h3><p class="muted">在目标 VPS 上以 root 执行以下命令即可自动安装并接入面板：</p><textarea rows="4" readonly>${esc(res.install_cmd)}</textarea><div class="modal-foot"><button class="btn" onclick="copyClip('${ck}', '接入命令已复制')">复制命令</button><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+    } else toast("已保存节点");
+  } catch (e) { if (btn) btn.disabled = false; toast("失败: " + e.message); }
+}
+async function showInstallCmd(id) {
+  const res = await api(`/servers/${id}/install_cmd`);
+  const ck = regClip(res.install_cmd);
+  openModal(`<h3>节点一键接入命令</h3><p class="muted">在对应 VPS 上以 root 执行：</p><textarea rows="4" readonly>${esc(res.install_cmd)}</textarea><div class="modal-foot"><button class="btn" onclick="copyClip('${ck}', '已复制接入命令')">复制命令</button><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+}
+async function sendTask(sid, ttype, payload = {}) {
+  try {
+    const res = await api(`/servers/${sid}/task`, { method: "POST", body: JSON.stringify({ task_type: ttype, payload }) });
+    toast(`已下发任务 #${res.task_id} (${ttype})，Agent 将在 30 秒内执行`);
+    await refreshAll();
+  } catch (e) { toast("下发失败: " + e.message); }
+}
+async function viewServerLogs(sid) {
+  await sendTask(sid, "fetch_logs", { lines: 80 });
+  const r = await api(`/servers/${sid}/tasks`);
+  const rows = (r.tasks || []).map(t => `<div style="margin-bottom:10px"><div><b class="mono">${esc(t.task_type)}</b> <span class="badge ${t.status==='done'?'b-ok':t.status==='failed'?'b-err':'b-warn'}">${esc(t.status)}</span> <span class="muted mono">${esc(t.created_at)}</span></div>${t.output ? `<pre class="logbox">${esc(t.output)}</pre>` : ""}</div>`).join("");
+  openModal(`<h3>节点任务与日志 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3><p class="muted">新日志任务已入队，约 30 秒后重新打开即可看到最新日志。</p>${rows || '<div class="muted">暂无任务</div>'}`);
+}
+async function deleteServer(id, name) {
+  if (!confirm(`确定删除节点 "${name}"？`)) return;
+  await api("/servers/" + id, { method: "DELETE" }); toast("已删除节点"); await refreshAll();
+}
+
+function renderUsers() {
+  document.getElementById("tab-users").innerHTML = `
+    <div class="card">
+      <div class="toolbar">
+        <h3 style="margin:0">多用户管理（热重载 -peers，不影响他人）</h3>
+        <button class="btn" onclick="openUserModal()">+ 新增用户</button>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>用户名 / 内网 IP</th><th>状态</th><th>通道 / 客户端版本</th><th>本周期流量</th><th>到期</th><th>操作</th></tr>
+        ${cache.users.map(u => {
+          const prefLabel = formatPrefNode(u.preferred_node);
+          const ipTag = u.ip_mode === 'ipv4' ? '仅IPv4' : u.ip_mode === 'ipv6' ? '仅IPv6' : '';
+          const disCnt = (u.disabled_endpoints || []).length;
+          const devList = u.bound_devices || [];
+          const devBadge = u.max_devices > 0
+            ? `<span class="badge ${devList.length >= u.max_devices ? 'b-info' : 'b-mute'}" style="margin-top:2px">设备 ${devList.length}/${u.max_devices}</span> `
+            : "";
+          const rotBadge = u.pw_rotate_hours > 0 ? `<span class="badge b-purp" style="margin-top:2px">轮换 ${u.pw_rotate_hours}h</span> ` : "";
+          const graceBadge = u.has_prev_password ? `<span class="badge b-warn" style="margin-top:2px">宽限中</span> ` : "";
+          const meshBadge = Number(u.allow_mesh) === 1 ? `<span class="badge b-ok" style="margin-top:2px">Mesh组网</span> ` : "";
+          return `
+          <tr>
+            <td>
+              <b>${esc(u.username)}</b>
+              <div class="muted mono">TUN: ${esc(u.tun_ip)}</div>
+              ${prefLabel ? `<div class="muted" style="font-size:11px">首选: ${esc(prefLabel)}</div>` : ""}
+              ${meshBadge}${devBadge}${rotBadge}${graceBadge}${ipTag ? `<span class="badge b-warn" style="margin-top:2px">${ipTag}</span> ` : ""}${disCnt > 0 ? `<span class="badge b-err" style="margin-top:2px">禁用${disCnt}项</span>` : ""}
+            </td>
+            <td>
+              ${u.quota_exceeded ? '<span class="badge b-err">超额熔断</span>' : u.active ? '<span class="badge b-ok">正常</span>' : '<span class="badge b-mute">已禁用/过期</span>'}
+              ${u.active_sessions > 0 ? `<div style="margin-top:3px"><span class="badge b-ok">在线 (${u.active_sessions})</span></div>` : ""}
+              ${(u.active_inbounds || []).map(ib => `<div style="margin-top:3px"><span class="badge ${ib.family==='ipv6'?'b-purp':ib.family==='ipv4'?'b-info':ib.family==='v4+v6'?'b-warn':'b-mute'}" title="${ib.source==='reported'?'客户端上报':(ib.source==='inferred'?'单栈推断':'双栈待上报')}">${esc(ib.server_name)} · ${ib.family==='ipv4'?'IPv4':ib.family==='ipv6'?'IPv6':(ib.family||'在线')}</span></div>`).join("")}
+            </td>
+            <td><span class="badge ${u.channel==='canary'?'b-purp':u.channel==='pinned'?'b-warn':'b-info'}">${esc(u.channel)}</span><div class="muted mono">${esc(u.last_client_version || "未上报")}${u.last_client_gen ? ` (gen ${u.last_client_gen})` : ""}</div>${u.last_client_seen ? `<div class="muted mono" style="font-size:11px">${esc(u.last_client_seen.slice(5,16).replace("T"," "))}</div>` : ""}</td>
+            <td>${pctBar(u.quota_used_bytes, u.quota_limit_gb)}<div class="muted">每月${u.quota_reset_day}日重置</div></td>
+            <td class="mono muted">${esc(u.expires_at || "永久")}</td>
+            <td>
+              <div class="actions">
+                <button class="btn btn-sm" onclick="showUserLinks(${u.id})">链接与订阅</button>
+                <button class="btn btn-sm btn-ok" onclick="downloadUserZip(${u.id},'${esc(u.username)}')">导出安装包</button>
+                <button class="btn btn-sm btn-ghost" onclick="openUserDevicesModal(${u.id})">设备与轮换</button>
+                <button class="btn btn-sm btn-ghost" onclick="openUserModal(${u.id})">编辑</button>
+                <button class="btn btn-sm btn-ghost" onclick="resetUserTraffic(${u.id},'${esc(u.username)}')">清零</button>
+                <button class="btn btn-sm btn-warn" onclick="toggleUser(${u.id}, ${u.enabled ? 'false' : 'true'})">${u.enabled ? '禁用' : '启用'}</button>
+                ${u.username !== 'admin' ? `<button class="btn btn-sm btn-err" onclick="deleteUser(${u.id},'${esc(u.username)}')">删</button>` : ""}
+              </div>
+            </td>
+          </tr>`;
+        }).join("") || '<tr><td colspan="6" class="muted">暂无用户</td></tr>'}
+      </table></div>
+    </div>`;
+}
+
+function formatPrefNode(key) {
+  if (!key) return "";
+  const [sid, fam] = String(key).split(":");
+  const s = cache.servers.find(x => String(x.id) === String(sid));
+  if (!s) return key;
+  return fam === "ipv6" ? `${s.name}-v6 (IPv6)` : `${s.name} (IPv4)`;
+}
+
+function openUserModal(id = null) {
+  const u = id ? cache.users.find(x => x.id === id) : {
+    username:"", password:"", tun_ip:"", enabled:1, expires_at:"", quota_limit_gb:0, quota_reset_day:1,
+    channel:"stable", autostart:1, allowed_server_ids:[], preferred_node:"", ip_mode:"both", disabled_endpoints:[],
+    max_devices:1, pw_rotate_hours:0, allow_tailscale:0, allow_mesh:0, notes:""
+  };
+  const rotCur = Number(u.pw_rotate_hours || 0);
+  const rotOpts = [
+    [0, "关闭"],
+    [24, "每 24 小时（推荐高防）"],
+    [72, "每 3 天"],
+    [168, "每 7 天"],
+  ];
+  if (rotCur > 0 && !rotOpts.some(x => x[0] === rotCur)) rotOpts.push([rotCur, `自定义 (${rotCur} 小时)`]);
+  const disEps = u.disabled_endpoints || [];
+  const srvChecks = cache.servers.map(s => `<label><input type="checkbox" class="u_srv" value="${s.id}" ${(u.allowed_server_ids || []).includes(s.id) ? "checked" : ""}> ${esc(s.name)}</label>`).join("");
+  const prefOpts = ['<option value="">默认（按全局权重排序）</option>'];
+  for (const s of cache.servers) {
+    if (s.ipv4) {
+      const k = `${s.id}:ipv4`;
+      prefOpts.push(`<option value="${k}" ${u.preferred_node===k?'selected':''}>${esc(s.name)} (IPv4)${s.enable_ipv4===0?' [节点已禁]':''}</option>`);
+    }
+    if (s.ipv6) {
+      const k = `${s.id}:ipv6`;
+      prefOpts.push(`<option value="${k}" ${u.preferred_node===k?'selected':''}>${esc(s.name)}-v6 (IPv6)${s.enable_ipv6===0?' [节点已禁]':''}</option>`);
+    }
+  }
+  const epChecks = cache.servers.map(s => `
+    <div style="display:flex;align-items:center;gap:10px;padding:4px 0;font-size:12px">
+      <b style="min-width:110px">${esc(s.name)}</b>
+      ${s.ipv4 ? `<label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--text)"><input type="checkbox" style="width:auto" class="u_dis_ep" value="${s.id}:ipv4" ${disEps.includes(s.id+':ipv4')?'checked':''}> 禁用 IPv4</label>` : '<span class="muted">无v4</span>'}
+      ${s.ipv6 ? `<label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--text)"><input type="checkbox" style="width:auto" class="u_dis_ep" value="${s.id}:ipv6" ${disEps.includes(s.id+':ipv6')?'checked':''}> 禁用 IPv6</label>` : '<span class="muted">无v6</span>'}
+    </div>`).join("");
+  openModal(`
+    <h3>${id ? "编辑用户 · " + esc(u.username) : "新增用户"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="form-row">
+      <div class="form-group"><label>用户名（字母/数字/._-）</label><input id="u_name" value="${esc(u.username)}" ${id ? "disabled" : ""}></div>
+      <div class="form-group"><label>连接密码（新建留空自动生成）</label><input id="u_pw" value="${esc(u.password)}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>内网 IP（留空自动分配，填 none 仅走流模式）</label><input id="u_ip" value="${esc(u.tun_ip)}" placeholder="10.9.0.x 或 none"></div>
+      <div class="form-group"><label>更新通道</label>
+        <select id="u_ch">
+          <option value="stable" ${u.channel==='stable'?'selected':''}>stable（正式）</option>
+          <option value="canary" ${u.channel==='canary'?'selected':''}>canary（灰度）</option>
+          <option value="pinned" ${u.channel==='pinned'?'selected':''}>pinned（锁定不推客户端更新）</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>首选节点（订阅置顶，失败自动顺延备选）</label><select id="u_pref">${prefOpts.join("")}</select></div>
+      <div class="form-group"><label>IP 协议策略</label>
+        <select id="u_ipmode">
+          <option value="both" ${u.ip_mode==='both'?'selected':''}>双栈 (IPv4 + IPv6)</option>
+          <option value="ipv4" ${u.ip_mode==='ipv4'?'selected':''}>仅下发 IPv4</option>
+          <option value="ipv6" ${u.ip_mode==='ipv6'?'selected':''}>仅下发 IPv6</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>每月流量限额 GB (0=不限额)</label><input id="u_lim" type="number" value="${u.quota_limit_gb}"></div>
+      <div class="form-group"><label>每月重置日 (1-28) / 到期日</label>
+        <div style="display:flex;gap:6px"><input id="u_rday" type="number" min="1" max="28" value="${u.quota_reset_day}"><input id="u_exp" type="date" value="${esc((u.expires_at||"").slice(0,10))}"></div>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>云端开机启动指令 (autostart)</label><select id="u_as"><option value="1" ${u.autostart?'selected':''}>true（开启）</option><option value="0" ${!u.autostart?'selected':''}>false（关闭）</option></select></div>
+      <div class="form-group"><label>状态</label><select id="u_en"><option value="1" ${u.enabled?'selected':''}>启用</option><option value="0" ${!u.enabled?'selected':''}>禁用</option></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>允许绑定设备数（0=不限，推荐 1 防转发）</label><input id="u_maxdev" type="number" min="0" max="50" value="${Number(u.max_devices || 0)}"></div>
+      <div class="form-group"><label>允许下发 Tailscale 组网节点</label><select id="u_allow_ts"><option value="0" ${Number(u.allow_tailscale)!==1?'selected':''}>否（默认不下发）</option><option value="1" ${Number(u.allow_tailscale)===1?'selected':''}>是（下发组网节点）</option></select></div>
+      <div class="form-group"><label>允许 Tsubasa Mesh 组网</label><select id="u_allow_mesh"><option value="0" ${Number(u.allow_mesh)!==1?'selected':''}>否（默认关闭）</option><option value="1" ${Number(u.allow_mesh)===1?'selected':''}>是（允许加入 Mesh 内网）</option></select></div>
+      <div class="form-group"><label>密码自动轮换周期（含 6h 宽限期平滑续连）</label>
+        <select id="u_rot">${rotOpts.map(([v, lbl]) => `<option value="${v}" ${rotCur===v?'selected':''}>${esc(lbl)}</option>`).join("")}</select>
+      </div>
+    </div>
+    <div class="form-group"><label>可用节点（全不选 = 默认允许全部节点）</label><div class="checkbox-list">${srvChecks || '<span class="muted">暂无节点</span>'}</div></div>
+    <div class="form-group"><label>单独禁用指定节点的 IPv4 / IPv6（仅影响此用户）</label><div style="background:var(--card2);padding:8px 12px;border-radius:6px">${epChecks || '<span class="muted">暂无节点</span>'}</div></div>
+    <div class="form-group"><label>备注</label><input id="u_notes" value="${esc(u.notes)}"></div>
+    <div class="modal-foot">
+      ${id ? `<button class="btn btn-warn" style="margin-right:auto" onclick="resetUserCreds(${id})">重置密码与订阅Token</button>` : ""}
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="u_save_btn" onclick="saveUser(${id || 'null'})">保存</button>
+    </div>`);
+}
+async function saveUser(id) {
+  const btn = document.getElementById("u_save_btn");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  const allowed = Array.from(document.querySelectorAll(".u_srv:checked")).map(x => Number(x.value));
+  const disEps = Array.from(document.querySelectorAll(".u_dis_ep:checked")).map(x => x.value);
+  const body = {
+    username: document.getElementById("u_name").value,
+    password: document.getElementById("u_pw").value,
+    tun_ip: document.getElementById("u_ip").value,
+    channel: document.getElementById("u_ch").value,
+    preferred_node: document.getElementById("u_pref").value,
+    ip_mode: document.getElementById("u_ipmode").value,
+    disabled_endpoints: disEps,
+    quota_limit_gb: Number(document.getElementById("u_lim").value),
+    quota_reset_day: Number(document.getElementById("u_rday").value),
+    expires_at: document.getElementById("u_exp").value,
+    autostart: document.getElementById("u_as").value === "1",
+    allow_tailscale: document.getElementById("u_allow_ts") ? (document.getElementById("u_allow_ts").value === "1") : false,
+    allow_mesh: document.getElementById("u_allow_mesh") ? (document.getElementById("u_allow_mesh").value === "1") : false,
+    enabled: document.getElementById("u_en").value === "1",
+    max_devices: Math.max(0, Number(document.getElementById("u_maxdev").value || 0)),
+    pw_rotate_hours: Math.max(0, Number(document.getElementById("u_rot").value || 0)),
+    allowed_server_ids: allowed,
+    notes: document.getElementById("u_notes").value,
+  };
+  try {
+    await api(id ? "/users/" + id : "/users", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
+    closeModal(); toast("已保存用户（节点 Agent 将在 30 秒内热重载生效）"); await refreshAll();
+  } catch (e) { if (btn) btn.disabled = false; toast("失败: " + e.message); }
+}
+async function toggleUser(id, en) {
+  await api("/users/" + id, { method: "PUT", body: JSON.stringify({ enabled: en }) });
+  toast(en ? "已启用用户" : "已禁用用户"); await refreshAll();
+}
+async function resetUserCreds(id) {
+  if (!confirm("重置后该用户旧密码与旧订阅链接将立即失效，确定吗？")) return;
+  await api(`/users/${id}/reset_creds`, { method: "POST", body: JSON.stringify({ password: true, sub_token: true }) });
+  closeModal(); toast("已重置凭据"); await refreshAll();
+}
+async function resetUserTraffic(id, name) {
+  if (!confirm(`确定清零用户 "${name}" 本周期流量？`)) return;
+  await api(`/users/${id}/reset_traffic`, { method: "POST" }); toast("已清零流量"); await refreshAll();
+}
+async function deleteUser(id, name) {
+  if (!confirm(`确定删除用户 "${name}"？`)) return;
+  await api("/users/" + id, { method: "DELETE" }); toast("已删除用户"); await refreshAll();
+}
+function openUserDevicesModal(id) {
+  const u = cache.users.find(x => x.id === id);
+  if (!u) return;
+  const devs = u.bound_devices || [];
+  const rows = devs.map(d => {
+    const dk = regClip(d.id || "");
+    return `<tr>
+      <td class="mono">${esc(d.host || "-")}</td>
+      <td class="mono muted">${esc((d.id || "").slice(0, 16))}… <button class="btn btn-sm btn-ghost" style="padding:1px 5px" onclick="copyClip('${dk}','已复制设备ID')">复制</button></td>
+      <td><div class="mono">${d.manager_version ? `manager <b>${esc(d.manager_version)}</b>` : '<span class="muted">未上报</span>'}</div>${d.client_version ? `<div class="muted mono" style="font-size:11px">yamabiko ${esc(d.client_version)}</div>` : ""}</td>
+      <td>${(d.active_server_name || d.active_node) ? `<div><b>${esc(d.active_server_name || d.active_node)}</b> ${renderFamilyBadge(d.active_family, "reported")}</div>` : '<span class="muted">待上报</span>'}</td>
+      <td>${d.display_ip ? `<div class="mono">${esc(d.display_ip)}</div>${d.ip_region ? `<div class="muted" style="font-size:11px">${esc(d.ip_region)}</div>` : ""}` : '<span class="muted">待上报真实 IPv4</span>'}</td>
+      <td class="mono muted">${esc((d.bound_at || "").slice(5, 16).replace("T", " "))}</td>
+      <td class="mono muted">${esc((d.last_seen || "").slice(5, 16).replace("T", " "))}</td>
+      <td><button class="btn btn-sm btn-err" onclick="unbindDevice(${id},'${esc(d.id || "")}')">解绑</button></td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="8" class="muted">暂无已绑定设备（客户首次启动新版客户端后自动绑定）</td></tr>';
+
+  openModal(`
+    <h3>${esc(u.username)} · 设备绑定与密码轮换 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="alert alert-info">
+      允许设备数：<b>${u.max_devices > 0 ? u.max_devices + " 台" : "不限"}</b> ·
+      自动轮换：<b>${u.pw_rotate_hours > 0 ? "每 " + u.pw_rotate_hours + " 小时" : "关闭"}</b> ·
+      上次轮换：<span class="mono">${esc((u.pw_rotated_at || "-").replace("T", " "))}</span>
+      ${u.has_prev_password ? `<br><span style="color:#fcd34d">当前旧密码处于宽限期，截止 ${esc((u.prev_password_until || "").replace("T", " "))}（绑定设备全部同步后也会提前过期踢掉旧副本）</span>` : ""}
+    </div>
+    <div class="table-wrap" style="margin-bottom:12px"><table>
+      <tr><th>主机名</th><th>设备指纹</th><th>客户端版本</th><th>入站节点 / 协议</th><th>真实 IPv4 / 归属地</th><th>绑定时间</th><th>最近拉取</th><th>操作</th></tr>
+      ${rows}
+    </table></div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="btn btn-sm btn-ghost" onclick="rotateUserPw(${id}, 6)">平滑轮换密码 (6h宽限)</button>
+      <button class="btn btn-sm btn-warn" onclick="rotateUserPw(${id}, 0)">立即轮换 (无宽限踢旧)</button>
+      <button class="btn btn-sm btn-err" onclick="unbindDevice(${id}, '')">一键解绑全部并换密</button>
+    </div>`);
+}
+async function unbindDevice(id, deviceId) {
+  const tip = deviceId ? "确定解绑该设备并立即更换连接密码（踢掉旧设备）？" : "确定解绑全部设备并立即更换连接密码（踢掉旧设备）？";
+  if (!confirm(tip)) return;
+  try {
+    await api(`/users/${id}/unbind_devices`, { method: "POST", body: JSON.stringify({ device_id: deviceId, rotate_password: true }) });
+    toast("已解绑并立即轮换密码（30秒内热重载生效）");
+    await refreshAll();
+    openUserDevicesModal(id);
+  } catch (e) { toast("操作失败: " + e.message); }
+}
+async function rotateUserPw(id, graceHours) {
+  const tip = graceHours === 0 ? "立即轮换且不保留宽限期，旧密码设备将在 30 秒内断连，确定？" : `将生成新密码并保留旧密码 ${graceHours} 小时宽限期（已绑定设备自动续连），确定？`;
+  if (!confirm(tip)) return;
+  try {
+    await api(`/users/${id}/rotate_password`, { method: "POST", body: JSON.stringify({ grace_hours: graceHours }) });
+    toast(graceHours === 0 ? "已立即轮换密码" : `已轮换密码（旧密码保留 ${graceHours}h 宽限）`);
+    await refreshAll();
+    openUserDevicesModal(id);
+  } catch (e) { toast("操作失败: " + e.message); }
+}
+function downloadUserZip(id, username) {
+  toast(`正在为 ${username} 打包干净客户端 ZIP，请稍候...`);
+  window.location.href = `${API}/users/${id}/export_zip`;
+}
+async function showUserLinks(id) {
+  const data = await api(`/users/${id}/links`);
+  const subCk = regClip(data.sub_url);
+  const mfCk = regClip(data.manifest_url);
+  const allCk = regClip(data.all_links_text);
+  const tomlCk = regClip(data.toml_snippet);
+  const rows = (data.links || []).map(l => {
+    const lk = regClip(l.link);
+    return `
+    <div style="margin-bottom:8px">
+      <div style="font-size:12px;margin-bottom:3px"><b>${esc(l.label)}</b> <span class="badge b-info">${esc(l.family)}</span> <span class="muted mono">gen ${l.generation || "-"} · :${l.port}</span></div>
+      <div class="copy-row"><input readonly value="${esc(l.link)}"><button class="btn btn-sm" onclick="copyClip('${lk}', '已复制节点链接')">复制</button></div>
+    </div>`;
+  }).join("") || '<div class="muted">当前无可用节点</div>';
+
+  openModal(`
+    <h3>${esc(data.username)} · 节点链接与订阅 <span style="display:flex;gap:6px"><button class="btn btn-sm btn-ok" onclick="downloadUserZip(${id},'${esc(data.username)}')">导出客户一键包 (.zip)</button><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></span></h3>
+    ${data.user_active ? "" : '<div class="alert alert-warn">该用户当前已禁用、过期或超额，订阅暂不下发节点。</div>'}
+    <div class="form-group">
+      <label>专属订阅地址 (nodes.txt)</label>
+      <div class="copy-row"><input readonly value="${esc(data.sub_url)}"><button class="btn btn-sm" onclick="copyClip('${subCk}', '已复制订阅地址')">复制</button></div>
+    </div>
+    <div class="form-group">
+      <label>动态文件清单 (manifest.json)</label>
+      <div class="copy-row"><input readonly value="${esc(data.manifest_url)}"><button class="btn btn-sm btn-ghost" onclick="copyClip('${mfCk}', '已复制 manifest 地址')">复制</button></div>
+    </div>
+    <div class="form-group">
+      <label>单独节点链接（点击直接复制） <button class="btn btn-sm btn-ghost" style="margin-left:8px" onclick="copyClip('${allCk}', '已复制全部链接')">复制全部</button></label>
+      ${rows}
+    </div>
+    <div class="form-group">
+      <label>yamabiko-v2rayn.toml 配置片段 <button class="btn btn-sm btn-ghost" style="margin-left:8px" onclick="copyClip('${tomlCk}', '已复制 TOML')">复制</button></label>
+      <textarea rows="9" readonly>${esc(data.toml_snippet)}</textarea>
+    </div>`);
+}
+
+function renderTraffic() {
+  const tr = cache.traffic; if (!tr) return;
+  document.getElementById("tab-traffic").innerHTML = `
+    <div class="grid grid-2" style="margin-bottom:14px">
+      <div class="card">
+        <h3>节点整机账单流量</h3>
+        <div class="table-wrap"><table>
+          <tr><th>节点</th><th>周期</th><th>已用 / 限额</th><th>操作</th></tr>
+          ${(tr.servers || []).map(s => `
+            <tr>
+              <td><b>${esc(s.name)}</b></td>
+              <td class="mono muted">${esc(s.quota_cycle_key || "-")} (每月${s.quota_reset_day}日)</td>
+              <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted mono">rx:${fmtGB(s.quota_rx)} / tx:${fmtGB(s.quota_tx)}</div>${s.upgrade?.stage_status === 'active' ? `<div style="margin-top:3px"><span class="badge b-warn">新端口 :${s.upgrade.stage_port} 流量 ${fmtGB((s.upgrade.stage_bytes_up||0)+(s.upgrade.stage_bytes_down||0))}</span></div>` : ""}</td>
+              <td><button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'quota_reset')">清零</button></td>
+            </tr>`).join("") || '<tr><td colspan="4" class="muted">暂无数据</td></tr>'}
+        </table></div>
+      </div>
+      <div class="card">
+        <h3>用户流量排行</h3>
+        <div class="table-wrap"><table>
+          <tr><th>用户</th><th>本周期已用 / 限额</th><th>状态</th></tr>
+          ${(tr.users || []).map(u => `
+            <tr>
+              <td><b>${esc(u.username)}</b></td>
+              <td>${pctBar(u.quota_used_bytes, u.quota_limit_gb)}</td>
+              <td>${u.quota_exceeded ? '<span class="badge b-err">超额熔断</span>' : '<span class="badge b-ok">正常</span>'}</td>
+            </tr>`).join("") || '<tr><td colspan="3" class="muted">暂无数据</td></tr>'}
+        </table></div>
+      </div>
+    </div>
+    <div class="grid grid-2">
+      <div class="card">
+        <h3>用户 × 节点明细</h3>
+        <div class="table-wrap"><table>
+          <tr><th>用户</th><th>节点</th><th>周期</th><th>上行</th><th>下行</th><th>新端口流量</th><th>会话(主/新)</th></tr>
+          ${(tr.breakdown || []).map(b => {
+            const sb = Number(b.stage_bytes_up || 0) + Number(b.stage_bytes_down || 0);
+            const ss = Number(b.stage_sessions || 0);
+            return `<tr>
+              <td>${esc(b.username)}</td>
+              <td>${esc(b.server_name)} ${renderFamilyBadge(b.inbound_family, b.inbound_source)}</td>
+              <td class="mono muted">${esc(b.cycle_key)}</td>
+              <td class="mono">${fmtGB(b.bytes_up)}</td>
+              <td class="mono">${fmtGB(b.bytes_down)}</td>
+              <td class="mono">${sb > 0 ? `<span class="badge b-warn">${fmtGB(sb)}</span>` : '<span class="muted">-</span>'}</td>
+              <td class="mono">${b.sessions}${ss > 0 ? ` / <b style="color:#fbbf24">${ss}</b>` : ""}</td>
+            </tr>`;
+          }).join("") || '<tr><td colspan="7" class="muted">暂无明细</td></tr>'}
+        </table></div>
+      </div>
+      <div class="card">
+        <h3>历史周期归档</h3>
+        <div class="table-wrap"><table>
+          <tr><th>类型</th><th>名称</th><th>周期</th><th>rx</th><th>tx</th></tr>
+          ${(tr.history || []).map(h => `<tr><td><span class="badge b-mute">${esc(h.entity_type)}</span></td><td>${esc(h.entity_name)}</td><td class="mono">${esc(h.cycle_key)}</td><td class="mono">${fmtGB(h.bytes_rx)}</td><td class="mono">${fmtGB(h.bytes_tx)}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">暂无归档</td></tr>'}
+        </table></div>
+      </div>
+    </div>`;
+}
+
+function renderUpgrade() {
+  const gh = cache.dash?.github?.tsubasa || {};
+  const latestVer = gh.version || "";
+  const latestGen = gh.generation || 0;
+  const dist = cache.dash?.client_gen_dist || {};
+  document.getElementById("tab-upgrade").innerHTML = `
+    <div class="alert alert-info">
+      <b>双端口平滑升级机制：</b>同代版本可原地升级（含 SHA256 校验与自动回滚）；跨代升级面板会强制拦截原地覆盖，改为<b>双端口并行</b>。面板会<b>独立统计新旧端口流量</b>并记录已切换到新版本的用户；开启<b>自动关旧端口</b>后，当该节点下全部活跃用户切换完毕且旧端口 0 会话时，将自动关闭旧端口并保留新端口继续服务。
+    </div>
+    <div class="card" style="margin-bottom:14px">
+      <div class="toolbar">
+        <h3 style="margin:0">GitHub 最新版本：tsubasa v${esc(latestVer || "?")} (gen ${latestGen || "?"})</h3>
+        <button class="btn btn-sm btn-ghost" onclick="refreshAll(true)">重新检查 GitHub</button>
+      </div>
+      <div class="muted">当前客户端代数分布：${Object.entries(dist).map(([k,v]) => `<span class="badge b-info" style="margin-right:6px">${esc(k)}: ${v}</span>`).join("") || "暂无上报"}</div>
+    </div>
+    <div class="card">
+      <h3>各节点版本与升级操作</h3>
+      <div class="table-wrap"><table>
+        <tr><th>节点</th><th>当前版本</th><th>兼容性判断</th><th>双端口状态与流量</th><th>升级操作</th></tr>
+        ${cache.servers.map(s => {
+          const isMajor = latestGen && s.generation && latestGen !== s.generation;
+          const upToDate = latestVer && s.version === latestVer;
+          const upg = s.upgrade || {};
+          const mig = s.migration;
+          const defPort = s.suggested_stage_port || (s.port + 100);
+          const stageUp = Number(upg.stage_bytes_up || 0);
+          const stageDown = Number(upg.stage_bytes_down || 0);
+          const stageTotal = stageUp + stageDown;
+          const isStaging = upg.stage_status === 'active';
+          const migRow = isStaging && mig ? `
+            <tr style="background:rgba(245,158,11,.05)">
+              <td colspan="5" style="padding:10px 14px">
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                  <div>
+                    <span class="badge ${mig.all_migrated ? 'b-ok' : 'b-warn'}">用户切换进度：${mig.migrated_count} / ${mig.eligible_total}</span>
+                    <span class="badge b-info" style="margin-left:6px">新端口流量：${fmtGB(stageTotal)} (↑${fmtGB(stageUp)} / ↓${fmtGB(stageDown)})</span>
+                    <span class="badge b-mute" style="margin-left:6px">旧端口活跃会话：${mig.main_active_sessions}</span>
+                    <span class="badge b-mute" style="margin-left:6px">新端口活跃会话：${upg.stage_sessions || 0}</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <button class="btn btn-sm ${mig.auto_close_old_port ? 'btn-ok' : 'btn-ghost'}" onclick="toggleAutoCloseOldPort(${s.id}, ${mig.auto_close_old_port ? 'false' : 'true'})">自动关旧端口：${mig.auto_close_old_port ? '开' : '关'}</button>
+                  </div>
+                </div>
+                ${mig.auto_close_error ? `<div class="alert alert-warn" style="margin-bottom:8px">自动关闭旧端口上次失败：${esc(mig.auto_close_error)}（重新开启“自动关旧端口”可清除错误并重试）</div>` : ""}
+                <div class="checkbox-list">
+                  ${(mig.users || []).map(u => {
+                    const tStr = u.switched_at ? u.switched_at.slice(5, 16).replace("T", " ") : "";
+                    const viaStr = u.via === "stage_port" ? "新端口" : (u.via === "subscription" ? "订阅上报" : "");
+                    if (u.migrated) {
+                      return `<span class="badge b-ok" style="padding:5px 10px">✓ ${esc(u.username)} · ${esc(viaStr)} ${esc(tStr)}${u.client_version ? ` (v${esc(u.client_version)})` : ""}${u.stage_bytes > 0 ? ` · ${fmtGB(u.stage_bytes)}` : ""}${u.main_sessions > 0 ? ` [旧会话:${u.main_sessions}]` : ""}</span>`;
+                    }
+                    return `<span class="badge b-mute" style="padding:5px 10px">○ ${esc(u.username)} · 未切换${u.main_sessions > 0 ? ` [旧会话:${u.main_sessions}]` : ""}${u.client_version ? ` (v${esc(u.client_version)})` : ""}</span>`;
+                  }).join("") || '<span class="muted">该节点当前无活跃可分配用户（不会自动触发关端口）</span>'}
+                </div>
+              </td>
+            </tr>` : "";
+          return `
+          <tr>
+            <td><b>${esc(s.name)}</b><div class="muted mono">主端口 :${s.port}</div></td>
+            <td class="mono">${esc(s.version || "-")} (gen ${s.generation || 0})</td>
+            <td>${upToDate ? '<span class="badge b-ok">已是最新</span>' : isMajor ? `<span class="badge b-err">跨代 ${s.generation}→${latestGen}（需双端口）</span>` : '<span class="badge b-warn">同代可升级</span>'}</td>
+            <td>${isStaging ? `<span class="badge b-warn">并行中 :${upg.stage_port} (${esc(upg.stage_version)})</span><div class="muted mono" style="margin-top:3px">新端口 ${fmtGB(stageTotal)} · 会话 ${upg.stage_sessions || 0}</div>` : '<span class="muted">无</span>'}</td>
+            <td>
+              <div class="actions">
+                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="sendTask(${s.id},'upgrade_same_gen',{version:'${esc(latestVer)}'})">同代升级到 ${esc(latestVer)}</button>` : ""}
+                <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, '${esc(latestVer)}', '${esc(s.hop_range || "")}')">启动双端口灰度</button>
+                ${isStaging ? `<button class="btn btn-sm btn-ok" onclick="if(confirm('立即关闭旧端口 :${s.port} 并保留新端口 :${upg.stage_port}？已切换用户不受影响。'))sendTask(${s.id},'close_old_port')">关旧端口(留新)</button><button class="btn btn-sm btn-ghost" onclick="if(confirm('确认将新版本切回原主端口 :${s.port} 并关闭临时端口 :${upg.stage_port}？'))sendTask(${s.id},'finalize_major_upgrade')">切回原端口</button><button class="btn btn-sm btn-err" onclick="sendTask(${s.id},'abort_major_upgrade')">中止清理</button>` : ""}
+              </div>
+            </td>
+          </tr>${migRow}`;
+        }).join("") || '<tr><td colspan="5" class="muted">暂无节点</td></tr>'}
+      </table></div>
+    </div>`;
+}
+function openStageModal(sid, defPort, defVer, hopRange = "") {
+  openModal(`
+    <h3>启动双端口平滑升级 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="form-row">
+      <div class="form-group"><label>目标版本</label><input id="stg_ver" value="${esc(defVer)}"></div>
+      <div class="form-group"><label>新服务并行端口${hopRange ? `（建议避开跳跃范围 ${esc(hopRange)}）` : ""}</label><input id="stg_port" type="number" value="${defPort}"></div>
+    </div>
+    <div class="form-group">
+      <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer">
+        <input id="stg_autoclose" type="checkbox" checked style="width:auto">
+        全员切换完毕且旧端口 0 会话时，自动关闭旧服务端口并保留新端口
+      </label>
+    </div>
+    <p class="muted">将在新端口并行启动目标版本实例并自动放行 nftables 端口跳跃规则。面板独立统计新旧端口流量，并自动记录每位用户的切换状态。</p>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn btn-warn" onclick="sendTask(${sid},'stage_major_upgrade',{version:document.getElementById('stg_ver').value,stage_port:Number(document.getElementById('stg_port').value),auto_close_old_port:document.getElementById('stg_autoclose').checked});closeModal()">立即启动</button>
+    </div>`);
+}
+async function toggleAutoCloseOldPort(sid, enabled) {
+  try {
+    await api(`/servers/${sid}/upgrade_config`, { method: "POST", body: JSON.stringify({ auto_close_old_port: enabled }) });
+    toast(enabled ? "已开启自动关闭旧端口" : "已关闭自动关闭旧端口");
+    await refreshAll();
+  } catch (e) { toast("操作失败: " + e.message); }
+}
+
+function renderReleases() {
+  const rel = cache.releases || { files: [], deletes: [], canary_summary: { canary_users: [], pending_files: [], pending_count: 0 } };
+  const cs = rel.canary_summary || { canary_users: [], pending_files: [], pending_count: 0 };
+  const testerHtml = (cs.canary_users || []).map(u =>
+    `<span class="badge b-purp" style="margin-right:6px">${esc(u.username)} · yamabiko ${esc(u.last_client_version || "-")} / mgr ${esc(u.last_manager_version || "-")}</span>`
+  ).join("") || '<span class="muted">暂无 canary 通道用户（请在用户管理中将管理员切为 canary）</span>';
+  const pendingHtml = (cs.pending_files || []).length > 0
+    ? `<div class="card" style="margin-bottom:14px;border:1px solid rgba(168,85,247,.55);background:rgba(168,85,247,.08)">
+         <div class="toolbar" style="margin-bottom:8px">
+           <div>
+             <b style="color:#c084fc">🧪 有 ${cs.pending_files.length} 个新版正在管理员灰度验证中</b>
+             <div class="muted" style="font-size:12px;margin-top:2px">验证管理员客户端正常运行后，点击右侧按钮一键推送至所有正式用户（静默自动升级）。</div>
+           </div>
+           <button class="btn btn-ok" onclick="promoteAllCanary()">🚀 一键全量推送至正式版 (stable)</button>
+         </div>
+         <div style="margin-bottom:6px">灰度测试账号：${testerHtml}</div>
+         <div class="table-wrap"><table>
+           <tr><th>文件</th><th>正式版 (stable)</th><th>灰度新版 (canary)</th><th>大小</th><th>更新时间</th></tr>
+           ${cs.pending_files.map(pf => `<tr>
+             <td class="mono"><b>${esc(pf.rel_path)}</b></td>
+             <td class="mono muted">${esc(pf.stable_version || "无")} ${pf.stable_generation ? `(gen ${pf.stable_generation})` : ""}</td>
+             <td class="mono" style="color:#4ade80">${esc(pf.canary_version || "-")} ${pf.canary_generation ? `(gen ${pf.canary_generation})` : ""}</td>
+             <td class="mono">${fmtGB(pf.size)}</td>
+             <td class="mono muted">${esc((pf.updated_at || "").slice(5, 19).replace("T", " "))}</td>
+           </tr>`).join("")}
+         </table></div>
+       </div>`
+    : `<div class="alert alert-info" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+         <span>✅ 当前所有正式文件已同步；后续上传或拉取的新版将<b>默认先推送至灰度通道 (canary)</b> 供管理员验证。</span>
+         <div>${testerHtml}</div>
+       </div>`;
+  document.getElementById("tab-releases").innerHTML = `
+    ${pendingHtml}
+    <div class="card" style="margin-bottom:14px">
+      <div class="toolbar">
+        <h3 style="margin:0">客户端文件分发仓库（自动生成 manifest.json 与 SHA256）</h3>
+        <div class="actions">
+          <button class="btn btn-ghost" onclick="pullYamabiko('canary')">从 GitHub 拉最新 yamabiko 到 canary</button>
+          <button class="btn" onclick="openUploadModal()">+ 上传文件</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>通道</th><th>相对路径</th><th>版本 / 代数</th><th>大小</th><th>SHA256</th><th>更新时间</th><th>操作</th></tr>
+        ${(rel.files || []).map(f => `
+          <tr>
+            <td><span class="badge ${f.channel==='canary'?'b-purp':'b-info'}">${esc(f.channel)}</span></td>
+            <td class="mono"><b>${esc(f.rel_path)}</b></td>
+            <td class="mono">${esc(f.version || "-")} ${f.generation ? `(gen ${f.generation})` : ""}</td>
+            <td class="mono">${fmtGB(f.size)}</td>
+            <td class="mono muted">${esc(f.sha256.slice(0, 14))}…</td>
+            <td class="muted mono">${esc((f.updated_at||"").slice(5,19).replace("T"," "))}</td>
+            <td>
+              <div class="actions">
+                ${f.channel === 'canary' ? `<button class="btn btn-sm btn-ok" onclick="promoteFile('${esc(f.rel_path)}')">晋升 stable</button>` : ""}
+                <button class="btn btn-sm btn-err" onclick="deleteFile(${f.id})">删</button>
+              </div>
+            </td>
+          </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无文件</td></tr>'}
+      </table></div>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <h3 style="margin:0">待清理旧文件列表 (manifest.delete)</h3>
+        <div style="display:flex;gap:6px"><input id="del_rel" placeholder="如 Start-Yamabiko.bat" style="width:220px"><button class="btn btn-sm" onclick="addDeleteRule()">添加</button></div>
+      </div>
+      <div class="checkbox-list">
+        ${(rel.deletes || []).map(d => `<span class="badge b-warn" style="padding:5px 10px">${esc(d)} <a href="javascript:void(0)" style="color:#fff;margin-left:6px" onclick="removeDeleteRule('${esc(d)}')">×</a></span>`).join("") || '<span class="muted">无</span>'}
+      </div>
+    </div>`;
+}
+function openUploadModal() {
+  openModal(`
+    <h3>上传客户端文件 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="form-row">
+      <div class="form-group"><label>发布通道</label><select id="up_ch"><option value="canary" selected>canary（灰度 · 仅管理员先行验证，推荐）</option><option value="stable">stable（正式 · 直接全量推送）</option></select></div>
+      <div class="form-group"><label>版本号（yamabiko.exe 建议填写，如 310.34）</label><input id="up_ver" placeholder="留空则不限制"></div>
+    </div>
+    <div class="form-group"><label>目标相对路径（默认使用文件名）</label><input id="up_path" placeholder="如 manager.ps1 或 启动.bat"></div>
+    <div class="form-group"><label>选择文件</label><input id="up_file" type="file" onchange="if(!document.getElementById('up_path').value && this.files[0])document.getElementById('up_path').value=this.files[0].name"></div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="doUploadFile()">上传并计算 SHA256</button>
+    </div>`);
+}
+async function doUploadFile() {
+  const f = document.getElementById("up_file").files[0];
+  if (!f) return toast("请选择文件");
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const b64 = String(reader.result).split(",")[1];
+    try {
+      await api("/releases/upload", { method: "POST", body: JSON.stringify({
+        channel: document.getElementById("up_ch").value,
+        rel_path: document.getElementById("up_path").value || f.name,
+        version: document.getElementById("up_ver").value,
+        content_b64: b64,
+      })});
+      closeModal(); toast("上传成功"); await refreshAll();
+    } catch (e) { toast("上传失败: " + e.message); }
+  };
+  reader.readAsDataURL(f);
+}
+async function pullYamabiko(ch) {
+  toast("正在从 GitHub 拉取最新 yamabiko.exe，请稍候...");
+  try {
+    const r = await api("/releases/pull_yamabiko", { method: "POST", body: JSON.stringify({ channel: ch }) });
+    toast(`已拉取 v${r.release.version} 到 ${ch}`); await refreshAll();
+  } catch (e) { toast("拉取失败: " + e.message); }
+}
+async function promoteFile(rel) {
+  if (!confirm(`确定将 "${rel}" 推送到正式版 (stable) 并对所有用户生效？`)) return;
+  await api("/releases/promote", { method: "POST", body: JSON.stringify({ rel_path: rel }) });
+  toast("已推送至正式版 (stable)"); await refreshAll();
+}
+async function promoteAllCanary() {
+  if (!confirm("确认管理员测试已正常运行？即将把所有待发布灰度文件一键全量推送至正式版 (stable)，所有用户将在后台静默自动升级。")) return;
+  try {
+    const r = await api("/releases/promote_all", { method: "POST" });
+    toast(`已全量推送 ${r.count || 0} 个文件至正式版`);
+    await refreshAll();
+  } catch (e) {
+    toast("全量推送失败: " + e.message, "err");
+  }
+}
+async function deleteFile(id) {
+  if (!confirm("确定删除该分发文件？")) return;
+  await api("/releases/" + id, { method: "DELETE" }); toast("已删除"); await refreshAll();
+}
+async function addDeleteRule() {
+  const rel = document.getElementById("del_rel").value.trim(); if (!rel) return;
+  await api("/releases/deletes", { method: "POST", body: JSON.stringify({ rel_path: rel }) });
+  toast("已添加"); await refreshAll();
+}
+async function removeDeleteRule(rel) {
+  await api("/releases/deletes?rel_path=" + encodeURIComponent(rel), { method: "DELETE" });
+  await refreshAll();
+}
+
+function renderAudit() {
+  document.getElementById("tab-audit").innerHTML = `
+    <div class="grid grid-2">
+      <div class="card">
+        <h3>修改管理员密码</h3>
+        <div class="form-group"><label>新密码（至少 8 位）</label><input id="new_admin_pw" type="password"></div>
+        <button class="btn" onclick="changeAdminPw()">更新密码</button>
+      </div>
+      <div class="card">
+        <h3>最近审计日志</h3>
+        <div class="table-wrap"><table>
+          <tr><th>时间</th><th>动作</th><th>目标</th><th>详情</th></tr>
+          ${(cache.audit || []).slice(0, 40).map(a => `<tr><td class="mono muted">${esc((a.created_at||"").slice(5,19).replace("T"," "))}</td><td class="mono">${esc(a.action)}</td><td>${esc(a.target)}</td><td class="muted mono">${esc(a.detail)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">暂无记录</td></tr>'}
+        </table></div>
+      </div>
+    </div>`;
+}
+async function changeAdminPw() {
+  const pw = document.getElementById("new_admin_pw").value;
+  try {
+    await api("/settings/password", { method: "POST", body: JSON.stringify({ new_password: pw }) });
+    toast("密码已更新，请重新登录"); showLogin();
+  } catch (e) { toast("失败: " + e.message); }
+}
+
+(async function init() {
+  try { await api("/me"); showApp(); await refreshAll(); }
+  catch { showLogin(); }
+})();
+
+function renderTailscale() {
+  const list = cache.tailscale || [];
+  const rows = list.map(n => `
+    <tr>
+      <td><b>${esc(n.name)}</b><div class="muted" style="font-size:12px">${esc(n.tailnet_domain || n.control_url || "官方 Tailscale")}</div></td>
+      <td><code>${esc(n.auth_key_masked || "-")}</code></td>
+      <td><code>${esc(n.routes || "100.64.0.0/10")}</code>${n.exit_node ? `<div class="muted" style="font-size:12px">exit: ${esc(n.exit_node)}</div>` : ""}</td>
+      <td>${n.enabled ? '<span class="badge b-ok">启用</span>' : '<span class="badge b-mute">禁用</span>'} ${n.ephemeral ? '<span class="badge b-info">临时</span>' : ''} ${n.accept_routes ? '<span class="badge b-purp">接收路由</span>' : ''}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-sm" onclick='copyText(${JSON.stringify(n.link || "")}, "已复制 tailscale:// 链接")'>复制</button>
+        <button class="btn btn-sm" onclick="openTsModal(${n.id})">编辑</button>
+        <button class="btn btn-sm btn-err" onclick="deleteTsNode(${n.id}, ${JSON.stringify(n.name)})">删除</button>
+      </td>
+    </tr>
+  `).join("") || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">暂无 Tailscale 节点，点击右上角「新增节点」添加后会自动随订阅下发到 iOS 客户端。</td></tr>';
+
+  document.getElementById("tab-tailscale").innerHTML = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <div><h3 style="margin:0">Tailscale 组网节点</h3><div class="muted" style="font-size:12px;margin-top:4px">启用后的节点将以 <code>tailscale://</code> 下发到订阅中（默认仅管理员账号下发，其他用户可在「用户管理」中单独开启），iOS 客户端拉取后自动识别并内置入网，组网 IP 自动走该隧道分流。</div></div>
+        <button class="btn btn-pri" onclick="openTsModal()">+ 新增节点</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>名称 / Tailnet 域名</th><th>Auth Key</th><th>路由网段</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+    </div>
+  `;
+}
+
+function openTsModal(id = null) {
+  const n = id ? (cache.tailscale || []).find(x => x.id === id) : {
+    name: "backhome", auth_key: "", control_url: "", hostname: "", tailnet_domain: "",
+    routes: "100.64.0.0/10", exit_node: "", ephemeral: 1, accept_routes: 1, enabled: 1, sort_order: 100
+  };
+  if (!n) { toast("未找到该 Tailscale 节点", "err"); return; }
+  openModal(`
+    <h3>${id ? "编辑 Tailscale 节点" : "新增 Tailscale 节点"}</h3>
+    <div class="form-row">
+      <div class="form-group"><label>节点名称</label><input id="ts_name" value="${esc(n.name)}" placeholder="如 backhome"></div>
+      <div class="form-group"><label>Tailnet 域名（MagicDNS 后缀）</label><input id="ts_domain" value="${esc(n.tailnet_domain || "")}" placeholder="如 xxx.ts.net"></div>
+    </div>
+    <div class="form-group"><label>Auth Key（${id ? '留空保持不变' : '必填，如 tskey-auth-...'}）</label><input id="ts_ak" value="${id ? '' : esc(n.auth_key)}" placeholder="tskey-auth-..."></div>
+    <div class="form-row">
+      <div class="form-group"><label>路由网段（逗号分隔）</label><input id="ts_routes" value="${esc(n.routes || "100.64.0.0/10")}"></div>
+      <div class="form-group"><label>设备主机名（可选）</label><input id="ts_host" value="${esc(n.hostname || "")}" placeholder="yamabiko-ios"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>Control URL（Headscale 可选）</label><input id="ts_ctrl" value="${esc(n.control_url || "")}" placeholder="留空使用官方控制端"></div>
+      <div class="form-group"><label>Exit Node（可选）</label><input id="ts_exit" value="${esc(n.exit_node || "")}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>Ephemeral（临时节点）</label><select id="ts_eph"><option value="1" ${n.ephemeral?'selected':''}>是</option><option value="0" ${!n.ephemeral?'selected':''}>否</option></select></div>
+      <div class="form-group"><label>Accept Routes（接收子网路由）</label><select id="ts_ar"><option value="1" ${n.accept_routes?'selected':''}>是</option><option value="0" ${!n.accept_routes?'selected':''}>否</option></select></div>
+      <div class="form-group"><label>状态</label><select id="ts_en"><option value="1" ${n.enabled?'selected':''}>启用</option><option value="0" ${!n.enabled?'selected':''}>禁用</option></select></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="ts_save_btn" onclick="saveTsNode(${id || 'null'})">保存</button>
+    </div>`);
+}
+
+async function saveTsNode(id) {
+  const btn = document.getElementById("ts_save_btn");
+  if (btn && btn.disabled) return;
+  const name = document.getElementById("ts_name").value.trim();
+  const auth_key = document.getElementById("ts_ak").value.trim();
+  if (!name) { toast("请填写节点名称", "err"); return; }
+  if (!id && !auth_key) { toast("请填写 Auth Key", "err"); return; }
+  if (btn) btn.disabled = true;
+  const body = {
+    name,
+    tailnet_domain: document.getElementById("ts_domain").value.trim(),
+    auth_key,
+    routes: document.getElementById("ts_routes").value.trim() || "100.64.0.0/10",
+    hostname: document.getElementById("ts_host").value.trim(),
+    control_url: document.getElementById("ts_ctrl").value.trim(),
+    exit_node: document.getElementById("ts_exit").value.trim(),
+    ephemeral: document.getElementById("ts_eph").value === "1",
+    accept_routes: document.getElementById("ts_ar").value === "1",
+    enabled: document.getElementById("ts_en").value === "1",
+  };
+  try {
+    await api(id ? `/tailscale/${id}` : "/tailscale", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
+    closeModal();
+    toast(id ? "已更新 Tailscale 节点" : "已添加 Tailscale 节点");
+    await refreshAll();
+  } catch (e) {
+    toast(e.message || "保存失败", "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteTsNode(id, name) {
+  if (!confirm(`确定删除 Tailscale 节点「${name}」吗？`)) return;
+  try {
+    await api(`/tailscale/${id}`, { method: "DELETE" });
+    toast("已删除");
+    await refreshAll();
+  } catch (e) {
+    toast(e.message || "删除失败", "err");
+  }
+}
+
+function renderMesh() {
+  const m = cache.mesh || { initialized: false, nodes: [], raw: "" };
+  const nodes = m.nodes || [];
+  const users = cache.users || [];
+  const nodeRows = nodes.map(n => {
+    const isOut = (n.rights || "") === "out";
+    return `
+    <tr>
+      <td><b>${esc(n.name)}</b><div class="muted mono" style="font-size:12px">${esc(n.name)}.internal</div></td>
+      <td class="mono">${esc(n.ip || "-")}</td>
+      <td>${isOut ? '<span class="badge b-err">已失效 / 已踢出</span>' : `<span class="badge b-info">${esc(n.rights || "-")}</span>`}</td>
+      <td class="mono muted" style="font-size:12px">${esc(n.addrs || "-")}</td>
+      <td class="mono muted" style="font-size:12px">${esc(n.runs || "-")}</td>
+      <td>${isOut ? `<button class="btn btn-sm btn-warn" onclick="deleteMeshRecord('${esc(n.name)}')">删除记录</button>` : (n.name !== "de-oracle" ? `<button class="btn btn-sm btn-err" onclick="revokeMeshNode('${esc(n.name)}')">踢出</button>` : '<span class="badge b-ok">主控</span>')}</td>
+    </tr>
+  `; }).join("") || '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">暂无 Mesh 节点</td></tr>';
+
+  const userRows = users.map(u => {
+    const allowed = Number(u.allow_mesh) === 1;
+    return `
+      <tr>
+        <td><b>${esc(u.username)}</b></td>
+        <td>${allowed ? '<span class="badge b-ok">已开启</span>' : '<span class="badge b-mute">未开启（默认）</span>'}</td>
+        <td>
+          <div class="actions">
+            <button class="btn btn-sm ${allowed ? 'btn-warn' : 'btn-ok'}" onclick="toggleUserMesh(${u.id}, ${allowed ? 'false' : 'true'})">${allowed ? '关闭组网权限' : '开启组网权限'}</button>
+            ${allowed ? `<button class="btn btn-sm" onclick="generateMeshInvite(${u.id}, '${esc(u.username)}')">生成 24h 邀请码</button>` : '<span class="muted" style="font-size:12px">开启后可生成邀请码</span>'}
+          </div>
+        </td>
+      </tr>`;
+  }).join("");
+
+  document.getElementById("tab-mesh").innerHTML = `
+    <div class="card">
+      <div class="toolbar">
+        <div>
+          <h3 style="margin:0">Tsubasa v313.05 去中心化 Mesh 组网</h3>
+          <div class="muted" style="font-size:12px;margin-top:4px">状态：${m.initialized ? '<span class="badge b-ok">已启用</span>' : '<span class="badge b-err">未初始化</span>'} · 所有节点通过 <code>NAME.internal</code> 端到端加密直连/自动多跳中转${m.hidden_tombstones ? ` · 已清理 ${m.hidden_tombstones} 条失效记录` : ""}</div>
+        </div>
+        <button class="btn btn-sm btn-ghost" onclick="refreshAll()">刷新拓扑</button>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>节点名 / 域名</th><th>Mesh 内网 IP</th><th>权限</th><th>可达地址</th><th>运行版本</th><th>操作</th></tr>
+        ${nodeRows}
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">用户 Mesh 组网权限（默认仅 admin 开启）</h3>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">仅开启组网权限的用户可生成或通过订阅接口获取 <code>tsubasa-join:...</code> 一次性入网邀请码（有效期 24 小时）。</div>
+      <div class="table-wrap"><table>
+        <tr><th>用户名</th><th>Mesh 组网权限</th><th>操作</th></tr>
+        ${userRows}
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">临时单服务分享（1 天有效，不暴露整网）</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input id="mesh_share_thing" style="max-width:340px" placeholder="例如: de-oracle:8080 或 jp-aliyun:*">
+        <button class="btn" onclick="generateMeshShare()">生成单服务分享码</button>
+      </div>
+    </div>`;
+}
+
+async function toggleUserMesh(uid, allow) {
+  try {
+    await api("/users/" + uid, { method: "PUT", body: JSON.stringify({ allow_mesh: allow }) });
+    toast(allow ? "已开启该用户的 Mesh 组网权限" : "已关闭该用户的 Mesh 组网权限");
+    await refreshAll();
+  } catch (e) {
+    toast(e.message || "更新失败", "err");
+  }
+}
+
+async function generateMeshInvite(uid, username) {
+  try {
+    const r = await api("/mesh/invite", { method: "POST", body: JSON.stringify({ user_id: uid }) });
+    openModal(`
+      <h3>Mesh 一次性入网邀请码（${esc(username)}）</h3>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">权限：<code>${esc(r.rights)}</code> · 有效期 24 小时 · 仅限一台设备使用。粘贴到桌面端 <b>yamabiko → Machines</b> 或命令行 <code>yamabiko mesh join</code> 即可入网。</div>
+      <textarea readonly rows="4" style="width:100%;font-family:monospace;font-size:12px">${esc(r.invite)}</textarea>
+      <div class="modal-foot">
+        <button class="btn btn-ok" onclick='copyText(${JSON.stringify(r.invite)}, "已复制 Mesh 邀请码")'>复制邀请码</button>
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+      </div>`);
+  } catch (e) {
+    toast(e.message || "生成失败", "err");
+  }
+}
+
+async function generateMeshShare() {
+  const thing = (document.getElementById("mesh_share_thing")?.value || "").trim();
+  if (!thing) { toast("请输入分享目标，如 de-oracle:8080", "err"); return; }
+  try {
+    const r = await api("/mesh/share", { method: "POST", body: JSON.stringify({ thing }) });
+    openModal(`
+      <h3>单服务临时分享码（${esc(r.thing)}）</h3>
+      <textarea readonly rows="4" style="width:100%;font-family:monospace;font-size:12px">${esc(r.share)}</textarea>
+      <div class="modal-foot">
+        <button class="btn btn-ok" onclick='copyText(${JSON.stringify(r.share)}, "已复制分享码")'>复制分享码</button>
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+      </div>`);
+  } catch (e) {
+    toast(e.message || "生成失败", "err");
+  }
+}
+
+async function revokeMeshNode(name) {
+  if (!confirm(`确定将节点「${name}」踢出 Mesh 网络吗？`)) return;
+  try {
+    await api("/mesh/revoke", { method: "POST", body: JSON.stringify({ machine: name }) });
+    toast("已踢出节点 " + name);
+    await refreshAll();
+  } catch (e) {
+    toast(e.message || "操作失败", "err");
+  }
+}
+
+async function deleteMeshRecord(name) {
+  if (!confirm(`从面板列表删除「${name}」的失效/被踢出记录？\n\n只清理已撤销的旧记录，不影响同名在线设备；Mesh 协议会保留签名吊销凭据以防旧身份重放。`)) return;
+  try {
+    const r = await api("/mesh/delete", { method: "POST", body: JSON.stringify({ machine: name }) });
+    toast(`已清理 ${name} 的 ${r.deleted || 0} 条失效记录`);
+    await refreshAll();
+  } catch (e) {
+    toast(e.message || "清理失败", "err");
+  }
+}
+
+
+function renderEmergencyBanner() {
+  const list = cache.emergencySwitches || [];
+  if (!list.length) return "";
+  const actLabel = { keep_backup: "保留源节点热备", drain_kick: "已踢离源节点", disable_source: "源节点已下架" };
+  return list.map(sw => `
+    <div class="card" style="margin-bottom:14px;border:1px solid #d97706;background:rgba(217,119,6,.10)">
+      <div class="toolbar" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">
+        <div>
+          <b style="color:#fbbf24">⚡ 紧急切换生效中：${esc(sw.from_server_name)} → ${esc(sw.to_server_name)}</b>
+          <span class="badge b-warn" style="margin-left:6px">${esc(sw.target_endpoint || "")}</span>
+          <span class="badge b-info" style="margin-left:4px">${esc(actLabel[sw.source_action] || sw.source_action || "")}</span>
+        </div>
+        <div class="actions">
+          <button class="btn btn-sm btn-ok" onclick="rollbackEmergencySwitch('${esc(sw.id)}')">↩ 一键恢复原配置</button>
+          <button class="btn btn-sm btn-ghost" onclick="dismissEmergencySwitch('${esc(sw.id)}')">✓ 完成维护（保留现状）</button>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12px">
+        影响用户：<b>${esc((sw.affected_usernames || []).join(", ") || "无")}</b>
+        · 客户端快检：<b>${sw.fast_poll_minutes > 0 ? ("每 " + sw.fast_poll_minutes + " 分钟") : "保持默认"}</b>
+        ${sw.reason ? ` · 原因：${esc(sw.reason)}` : ""}
+        · 时间：<span class="mono">${esc((sw.created_at || "").slice(0, 19).replace("T", " "))}</span>
+      </div>
+    </div>`).join("");
+}
+
+function eswUserCanUseServer(u, sid) {
+  const arr = Array.isArray(u.allowed_server_ids) ? u.allowed_server_ids.map(Number) : [];
+  if (arr.length === 0) return true;
+  return arr.includes(Number(sid));
+}
+
+function refreshEmergencyModalChoices() {
+  const fromEl = document.getElementById("esw_from");
+  const toEl = document.getElementById("esw_to");
+  const box = document.getElementById("esw_users_box");
+  if (!fromEl || !toEl || !box) return;
+  const fromId = Number(fromEl.value || 0);
+  const prevTo = Number(toEl.value || 0);
+  const candidates = (cache.servers || []).filter(s => s.id !== fromId && s.enabled && !s.quota_locked);
+  toEl.innerHTML = candidates.map(s => {
+    const statusTxt = s.online ? `在线 · ${s.active_sessions}会话` : "离线";
+    const famTxt = [s.ipv4 && s.enable_ipv4 ? "v4" : "", s.ipv6 && s.enable_ipv6 ? "v6" : ""].filter(Boolean).join("/") || "无地址";
+    return `<option value="${s.id}">${esc(s.name)} (${statusTxt} · ${famTxt})</option>`;
+  }).join("") || '<option value="">无可用目标节点</option>';
+  if (candidates.some(s => s.id === prevTo)) toEl.value = String(prevTo);
+
+  const users = (cache.users || []).filter(u => u.enabled);
+  box.innerHTML = users.map(u => {
+    const isAdmin = (u.username || "").toLowerCase() === "admin";
+    const canUse = eswUserCanUseServer(u, fromId);
+    const allowedArr = Array.isArray(u.allowed_server_ids) ? u.allowed_server_ids.map(Number) : [];
+    const onlyThis = allowedArr.length === 1 && allowedArr[0] === fromId;
+    const checked = canUse && !isAdmin;
+    return `<label class="esw-user-row">
+      <div class="esw-user-left">
+        <input type="checkbox" class="esw_user_cb" value="${u.id}" ${checked ? "checked" : ""}>
+        <b>${esc(u.username)}</b>
+        ${isAdmin ? '<span class="badge b-purp">管理员</span>' : ""}
+        ${onlyThis ? '<span class="badge b-warn">仅此节点</span>' : (canUse ? '<span class="badge b-info">含此节点</span>' : '<span class="badge b-mute">不含此节点</span>')}
+      </div>
+      <span class="muted mono" style="font-size:11px;white-space:nowrap">首选: ${esc(formatPrefNode(u.preferred_node) || "默认")}</span>
+    </label>`;
+  }).join("") || '<div class="muted">暂无可用用户</div>';
+}
+
+function openEmergencySwitchModal(presetFromId = null) {
+  const servers = cache.servers || [];
+  if (servers.length < 2) {
+    toast("至少需要 2 个节点才能执行紧急切换", "err");
+    return;
+  }
+  let defaultFrom = presetFromId ? Number(presetFromId) : 0;
+  if (!defaultFrom) {
+    const sorted = [...servers].sort((a, b) => (b.active_sessions || 0) - (a.active_sessions || 0));
+    defaultFrom = sorted[0]?.id || servers[0].id;
+  }
+  const fromOpts = servers.map(s => `<option value="${s.id}" ${s.id === defaultFrom ? "selected" : ""}>${esc(s.name)} (${s.online ? "在线" : "离线"} · ${s.active_sessions}会话)</option>`).join("");
+  openModal(`
+    <h3>⚡ 紧急更换节点 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <p class="muted" style="margin-top:0">一键将受影响用户的首选与权限迁移到备用节点，并临时缩短客户端巡检间隔；维护完成后可一键还原。</p>
+    <div class="form-row">
+      <div class="form-group" style="margin-bottom:0"><label>源节点（需迁出）</label><select id="esw_from" onchange="refreshEmergencyModalChoices()">${fromOpts}</select></div>
+      <div class="form-group" style="margin-bottom:0"><label>目标节点（接管）</label><select id="esw_to"></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group" style="margin-bottom:0"><label>目标协议栈</label>
+        <select id="esw_family">
+          <option value="auto" selected>自动优先 IPv4</option>
+          <option value="ipv4">强制 IPv4</option>
+          <option value="ipv6">强制 IPv6</option>
+        </select>
+      </div>
+      <div class="form-group" style="margin-bottom:0"><label>客户端快检间隔</label>
+        <select id="esw_poll">
+          <option value="2" selected>每 2 分钟（推荐）</option>
+          <option value="1">每 1 分钟</option>
+          <option value="5">每 5 分钟</option>
+          <option value="0">不缩短</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>源节点处理策略</label>
+      <select id="esw_action">
+        <option value="keep_backup" selected>保留源节点作为热备（推荐，不踢现有连接，新拉取切目标节点）</option>
+        <option value="drain_kick">强制踢离源节点（移除源节点权限并热重载踢下线）</option>
+        <option value="disable_source">全局下架源节点（踢离并将源节点设为禁用）</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>受影响用户（默认勾选含源节点的非管理员用户）</label>
+      <div id="esw_users_box" class="esw-users-box"></div>
+    </div>
+    <div class="form-group">
+      <label class="esw-check-inline">
+        <input type="checkbox" id="esw_boost" checked>
+        <span>同时提升目标节点排序优先级（置前于源节点）</span>
+      </label>
+    </div>
+    <div class="form-group"><label>备注 / 原因（可选）</label><input id="esw_reason" placeholder="例如：宿主机 19:10 维护重启 / 线路波动"></div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn btn-warn" id="esw_go_btn" onclick="executeEmergencySwitch()">⚡ 立即切换</button>
+    </div>
+  `);
+  refreshEmergencyModalChoices();
+}
+
+async function executeEmergencySwitch() {
+  const btn = document.getElementById("esw_go_btn");
+  if (btn && btn.disabled) return;
+  const from_server_id = Number(document.getElementById("esw_from").value || 0);
+  const to_server_id = Number(document.getElementById("esw_to").value || 0);
+  const target_family = document.getElementById("esw_family").value;
+  const source_action = document.getElementById("esw_action").value;
+  const fast_poll_minutes = Number(document.getElementById("esw_poll").value || 0);
+  const boost_sort_order = !!document.getElementById("esw_boost").checked;
+  const reason = (document.getElementById("esw_reason").value || "").trim();
+  const user_ids = Array.from(document.querySelectorAll(".esw_user_cb:checked")).map(el => Number(el.value));
+  if (!from_server_id || !to_server_id) { toast("请选择有效的源节点和目标节点", "err"); return; }
+  if (!user_ids.length && source_action !== "disable_source") { toast("请至少勾选一名受影响用户", "err"); return; }
+  const actionHint = source_action === "keep_backup" ? "保留源节点热备" : (source_action === "drain_kick" ? "强制踢离源节点" : "全局下架源节点");
+  if (!confirm(`确定执行紧急切换？（${actionHint}，影响 ${user_ids.length} 名用户）`)) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/emergency_switch", {
+      method: "POST",
+      body: JSON.stringify({ from_server_id, to_server_id, target_family, user_ids, source_action, boost_sort_order, fast_poll_minutes, reason }),
+    });
+    closeModal();
+    toast(`紧急切换已生效：${res.switch.from_server_name} → ${res.switch.to_server_name}`);
+    await refreshAll();
+  } catch (e) {
+    toast("切换失败: " + e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function rollbackEmergencySwitch(id) {
+  if (!confirm("确定一键恢复该次紧急切换前的所有用户权限、首选节点与节点排序/状态？")) return;
+  try {
+    await api(`/emergency_switch/${encodeURIComponent(id)}/rollback`, { method: "POST" });
+    toast("已恢复原配置并下发节点重载");
+    await refreshAll();
+  } catch (e) {
+    toast("恢复失败: " + e.message, "err");
+  }
+}
+
+async function dismissEmergencySwitch(id) {
+  if (!confirm("确定结束维护状态并保留当前节点配置？")) return;
+  try {
+    await api(`/emergency_switch/${encodeURIComponent(id)}/dismiss`, { method: "POST" });
+    toast("已结束维护状态（保留当前配置）");
+    await refreshAll();
+  } catch (e) {
+    toast("操作失败: " + e.message, "err");
+  }
+}
+
+
+// ---- WebSocket Real-Time Updates ----
+let wsConn = null;
+let wsTimer = null;
+let wsRetryMs = 2000;
+let wsManualClose = false;
+let wsInitialUiHash = "";
+let wsRefreshing = false;
+let wsPendingRefresh = false;
+
+function setWsBadge(text, cls) {
+  const el = document.getElementById("wsBadge");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "badge " + cls;
+}
+
+function showUiUpdateBanner() {
+  const el = document.getElementById("uiUpdateBanner");
+  if (el) el.classList.remove("hidden");
+}
+
+function isUserEditingInTab() {
+  const pane = document.getElementById("tab-" + currentTab);
+  const ae = document.activeElement;
+  if (!pane || !ae || !pane.contains(ae)) return false;
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName);
+}
+
+async function scheduleLiveRefresh() {
+  if (wsRefreshing) {
+    wsPendingRefresh = true;
+    return;
+  }
+  if (document.getElementById("appView").classList.contains("hidden")) return;
+  if (isUserEditingInTab()) return;
+  wsRefreshing = true;
+  try {
+    await refreshAll(false);
+  } catch (e) {
+  } finally {
+    wsRefreshing = false;
+    if (wsPendingRefresh) {
+      wsPendingRefresh = false;
+      setTimeout(scheduleLiveRefresh, 400);
+    }
+  }
+}
+
+function disconnectPanelWs() {
+  wsManualClose = true;
+  if (wsTimer) { clearTimeout(wsTimer); wsTimer = null; }
+  if (wsConn) {
+    try { wsConn.close(); } catch (e) {}
+    wsConn = null;
+  }
+  setWsBadge("离线", "b-mute");
+}
+
+function connectPanelWs() {
+  wsManualClose = false;
+  if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) return;
+  if (wsTimer) { clearTimeout(wsTimer); wsTimer = null; }
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  const url = proto + location.host + API + "/ws";
+  setWsBadge("连接中", "b-warn");
+  try {
+    const ws = new WebSocket(url);
+    wsConn = ws;
+    ws.onopen = () => {
+      wsRetryMs = 2000;
+      setWsBadge("实时", "b-ok");
+    };
+    ws.onmessage = (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (!msg || !msg.type) return;
+      if (msg.ui_hash) {
+        if (!wsInitialUiHash) {
+          wsInitialUiHash = msg.ui_hash;
+        } else if (msg.ui_hash !== wsInitialUiHash) {
+          showUiUpdateBanner();
+        }
+      }
+      if (msg.type === "ui_updated") {
+        showUiUpdateBanner();
+      } else if (msg.type === "data_changed") {
+        scheduleLiveRefresh();
+      }
+    };
+    ws.onclose = () => {
+      wsConn = null;
+      if (wsManualClose || document.getElementById("appView").classList.contains("hidden")) {
+        setWsBadge("离线", "b-mute");
+        return;
+      }
+      setWsBadge("重连中", "b-warn");
+      const wait = wsRetryMs;
+      wsRetryMs = Math.min(15000, Math.round(wsRetryMs * 1.5));
+      wsTimer = setTimeout(connectPanelWs, wait);
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (e) {}
+    };
+  } catch (e) {
+    setWsBadge("离线", "b-mute");
+  }
+}
+
+</script>
+</body>
+</html>
