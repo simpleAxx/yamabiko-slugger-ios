@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.5] - 2026-12-28
+
+### Diagnostics and stability
+- Domain/IP routing diagnostics now accept an IPv4 literal (with optional port), evaluate
+  ordered `IP-CIDR`, `GEOIP`, imported direct-CIDR and final `MATCH` rules correctly, and
+  can reuse an observed domain's cached A records for IP-rule diagnosis.
+- iPhone manual connect/disconnect/node switch now marks the old tunnel teardown as planned,
+  waits up to 5 s for it to settle, refuses to start a new session on top of a still-closing
+  one, and records the underlying NSError domain/code for genuine unexpected disconnects.
+- Transient XPC/loopback cancellation during deliberate teardown stays in IPC diagnostics
+  instead of being appended to the user-visible Error Logs.
+- Mesh bridge adds opt-in core-log tracing for intercepted TCP SYNs, stream opens/failures
+  and UDP flow opens/failures to diagnose the remaining iPhone RustDesk reachability gap.
+
 ## [3.6.4] - 2026-12-28
 
 ### Reliability / iOS background connectivity

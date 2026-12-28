@@ -109,6 +109,7 @@ final class VPNManager {
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private var expectingTunnelStart: Bool = false
     @ObservationIgnored private var userInitiatedDisconnect: Bool = false
+    @ObservationIgnored private var plannedStopInProgress: Bool = false
     @ObservationIgnored private var lastRecordedIPCError: String?
     @ObservationIgnored private var currentIPCToken: String = ""
     @ObservationIgnored private var ipcChannel: String = "none"
@@ -249,18 +250,29 @@ final class VPNManager {
             // If a tunnel is already running (e.g. seamless node switch or policy switch),
             // cleanly stop and await `.disconnected` before starting the new configuration.
             if mgr.connection.status != .disconnected && mgr.connection.status != .invalid {
+                plannedStopInProgress = true
+                userInitiatedDisconnect = true
+                expectingTunnelStart = false
                 // An always-on demand rule would immediately relaunch the old profile.
                 // Disable it persistently before replacing the node configuration.
                 mgr.isOnDemandEnabled = false
                 try? await mgr.saveToPreferences()
                 try? await mgr.loadFromPreferences()
                 mgr.connection.stopVPNTunnel()
-                let deadline = Date().addingTimeInterval(3.0)
+                let deadline = Date().addingTimeInterval(5.0)
                 while Date() < deadline {
                     let st = mgr.connection.status
                     if st == .disconnected || st == .invalid { break }
                     try? await Task.sleep(for: .milliseconds(60))
                 }
+                let oldStatus = mgr.connection.status
+                plannedStopInProgress = false
+                expectingTunnelStart = false
+                guard oldStatus == .disconnected || oldStatus == .invalid else {
+                    showToast("旧 VPN 会话正在断开，请稍后重试")
+                    return
+                }
+                userInitiatedDisconnect = false
             }
 
             let proto = NETunnelProviderProtocol()
@@ -342,11 +354,13 @@ final class VPNManager {
             ipcTransportNote = ""
             lastDisconnectError = nil
             userInitiatedDisconnect = false
+            plannedStopInProgress = false
             expectingTunnelStart = true
             try mgr.connection.startVPNTunnel()
             syncStatusFromCachedManager()
         } catch {
             expectingTunnelStart = false
+            plannedStopInProgress = false
             let msg = Self.formatConnectionError(error.localizedDescription)
             recordError(msg)
             showToast(msg)
@@ -359,6 +373,7 @@ final class VPNManager {
         defer { isBusy = false }
 
         userInitiatedDisconnect = true
+        plannedStopInProgress = true
         expectingTunnelStart = false
         ipcError = nil
         lastRecordedIPCError = nil
@@ -1294,7 +1309,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.4"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.5"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1317,6 +1332,11 @@ final class VPNManager {
         lines.append("ActiveNode: \(activeNode?.name ?? "-") (\(activeNode?.server ?? "-"))")
         lines.append("MitM: enabled=\(config.mitm.enabled) hosts=\(config.mitm.hostnames.count) rewrites=\(config.mitm.rewrites.count)")
         lines.append("CustomRules: \(config.customRules.count)")
+        if let t = telemetry {
+            lines.append("Telemetry: running=\(t.running) transport=\(t.transport) engine=\(t.engineVersion) uptime=\(t.uptimeSeconds)s payload_up=\(t.stats.bytesUp) payload_down=\(t.stats.bytesDown) headroom_mb=\(String(format: "%.1f", t.memoryHeadroomMB))")
+            if !t.meshStatus.isEmpty { lines.append("Mesh: \(t.meshStatus)") }
+            if !t.meshPeers.isEmpty { lines.append("MeshPeers: \(t.meshPeers.joined(separator: " ; "))") }
+        }
         if let last = lastDisconnectError {
             lines.append("LastDisconnectError: \(last)")
         }
@@ -1346,7 +1366,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.4"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.5"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1459,14 +1479,9 @@ final class VPNManager {
 
     private func recordIPCErrorOnce(_ message: String) {
         ipcError = message
-        if lastRecordedIPCError != message {
-            lastRecordedIPCError = message
-            let ts = ISO8601DateFormatter().string(from: Date())
-            errorLogs.append("[\(ts)] \(message)")
-            if errorLogs.count > 250 {
-                errorLogs.removeFirst(errorLogs.count - 250)
-            }
-        }
+        // Transient XPC/loopback cancellation during deliberate connect/disconnect is
+        // kept in the dedicated IPC diagnostic fields, not appended to Error Logs.
+        lastRecordedIPCError = message
     }
 
     private func ingestTelemetrySample(_ snap: TelemetrySnapshot) {
@@ -1552,6 +1567,8 @@ final class VPNManager {
                 self.syncStatusFromCachedManager()
                 if self.vpnStatus == .connected {
                     self.expectingTunnelStart = false
+                    self.plannedStopInProgress = false
+                    self.userInitiatedDisconnect = false
                     try? await Task.sleep(for: .milliseconds(350))
                     guard self.vpnStatus == .connected else { return }
                     self.startTelemetryLoopIfNeeded()
@@ -1561,9 +1578,10 @@ final class VPNManager {
                     self.telemetryTask = nil
                     if self.vpnStatus == .disconnected {
                         self.resetMetricsBuffers()
-                        let unexpected = (self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting) && !self.userInitiatedDisconnect
+                        let unexpected = (self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting) && !self.userInitiatedDisconnect && !self.plannedStopInProgress
                         self.expectingTunnelStart = false
                         self.userInitiatedDisconnect = false
+                        self.plannedStopInProgress = false
                         if unexpected {
                             await self.surfaceLastDisconnectErrorIfAny()
                         }
@@ -1630,11 +1648,12 @@ final class VPNManager {
             }
         }
         guard let err else { return }
-        let msg = err.localizedDescription
+        let nsErr = err as NSError
+        let msg = nsErr.localizedDescription
         guard !msg.isEmpty else { return }
         let formatted = Self.formatConnectionError(msg)
         lastDisconnectError = formatted
-        recordError(formatted)
+        recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
         showToast(formatted)
     }
 

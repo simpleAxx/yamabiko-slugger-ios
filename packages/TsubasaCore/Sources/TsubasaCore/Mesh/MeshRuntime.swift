@@ -2581,6 +2581,7 @@ public final class MeshManager: @unchecked Sendable {
     private let bindInterfaceIndex: (@Sendable () -> UInt32?)?
     private let canUseDHTNow: (@Sendable () -> Bool)?
     private let onChanged: (@Sendable () -> Void)?
+    private let logger: (@Sendable (String) -> Void)?
 
     public init(
         rootURL: URL,
@@ -2588,6 +2589,7 @@ public final class MeshManager: @unchecked Sendable {
         findEnabled: Bool = true,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
+        logger: (@Sendable (String) -> Void)? = nil,
         onChanged: (@Sendable () -> Void)? = nil
     ) {
         self.store = MeshDirectoryStore(rootURL: rootURL)
@@ -2595,6 +2597,7 @@ public final class MeshManager: @unchecked Sendable {
         self.lock = OSAllocatedUnfairLock(initialState: State(findEnabled: findEnabled))
         self.bindInterfaceIndex = bindInterfaceIndex
         self.canUseDHTNow = canUseDHTNow
+        self.logger = logger
         self.onChanged = onChanged
     }
 
@@ -2666,6 +2669,7 @@ public final class MeshManager: @unchecked Sendable {
                     guard let self else { throw StreamError.closed }
                     return try self.openMeshDestinationStream(addr: addr)
                 },
+                logger: { [weak self] msg in self?.logger?("mesh-tcp: \(msg)") },
                 deliverToTUN: deliverToTUN
             )
             let prevUDP = st.udpBridge
@@ -2675,7 +2679,7 @@ public final class MeshManager: @unchecked Sendable {
                     return try self.openMeshDatagramStream(addr: addr)
                 },
                 deliverToTUN: deliverToTUN,
-                logger: { _ in }
+                logger: { [weak self] msg in self?.logger?(msg) }
             )
             return (prev, prevUDP)
         }
@@ -2717,6 +2721,15 @@ public final class MeshManager: @unchecked Sendable {
             passthrough.append(pkt)
         }
         if !meshPkts.isEmpty, let bridge {
+            for pkt in meshPkts where pkt.count >= 40 && pkt[pkt.startIndex + 9] == 6 {
+                let base = pkt.startIndex
+                let tcp = base + Int(pkt[base] & 0x0F) * 4
+                if tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 {
+                    let srcPort = (UInt16(pkt[tcp]) << 8) | UInt16(pkt[tcp + 1])
+                    let dstPort = (UInt16(pkt[tcp + 2]) << 8) | UInt16(pkt[tcp + 3])
+                    logger?("mesh-tcp: intercept SYN \(Self.ipv4String(bytes: pkt, offset: base + 12)):\(srcPort) -> \(Self.ipv4String(bytes: pkt, offset: base + 16)):\(dstPort)")
+                }
+            }
             _ = bridge.interceptOutbound(meshPkts, allowNewStreams: true)
         }
         if !meshPkts.isEmpty, let udpBridge {
@@ -3068,7 +3081,14 @@ public final class MeshManager: @unchecked Sendable {
             throw StreamError.unavailable
         }
         let what = behind ? addr : ":\(ep.port)"
-        return try rt.openStream(to: pid, what: what)
+        do {
+            let s = try rt.openStream(to: pid, what: what)
+            logger?("mesh-tcp: opened stream \(addr) as \(what)")
+            return s
+        } catch {
+            logger?("mesh-tcp: open \(addr) failed: \(error.localizedDescription)")
+            throw error
+        }
     }
 
     private func openMeshDatagramStream(addr: String) throws -> TsubasaStream {
@@ -3081,5 +3101,10 @@ public final class MeshManager: @unchecked Sendable {
         }
         let what = behind ? addr : "udp::\(ep.port)"
         return try rt.openStream(to: pid, what: what, timeoutSeconds: 4.0)
+    }
+
+    private static func ipv4String(bytes pkt: Data, offset: Int) -> String {
+        let s = pkt.startIndex + offset
+        return "\(pkt[s]).\(pkt[s + 1]).\(pkt[s + 2]).\(pkt[s + 3])"
     }
 }

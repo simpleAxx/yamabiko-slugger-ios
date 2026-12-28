@@ -27,6 +27,8 @@
         <key>NSExtensionPrincipalClass</key>
         <string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
     </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于通过 Tsubasa Mesh 转发到组网内设备的 RustDesk、文件与远程管理连接。</string>
     <key>UIRequiredDeviceCapabilities</key>
     <array>
         <string>arm64</string>

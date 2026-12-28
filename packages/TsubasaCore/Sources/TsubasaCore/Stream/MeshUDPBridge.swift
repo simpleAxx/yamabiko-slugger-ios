@@ -116,6 +116,7 @@ public final class MeshUDPBridge: @unchecked Sendable {
         do {
             stream = try openDatagramStream(addr)
         } catch {
+            logger("mesh-udp: open \(addr) failed: \(error.localizedDescription)")
             return
         }
 

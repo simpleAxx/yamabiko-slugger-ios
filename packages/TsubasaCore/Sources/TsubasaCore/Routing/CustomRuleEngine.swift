@@ -326,6 +326,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var blockCount: UInt64 = 0
         var recent: [NameDecision] = []
         var ipToDomain: [UInt32: String] = [:]
+        var domainToIPv4: [String: [UInt32]] = [:]
         var directIPs: Set<UInt32> = []
     }
 
@@ -569,13 +570,39 @@ public final class CustomRuleEngine: @unchecked Sendable {
         return nil
     }
 
-    /// Evaluates a domain strictly against imported custom rules and `MATCH` (zero built-in rule lists).
+    /// Evaluates a domain or IPv4 literal strictly against imported custom rules and `MATCH`
+    /// (zero built-in rule lists). For a domain previously observed with resolved addresses,
+    /// the cached A records are used so ordered `IP-CIDR` / `GEOIP` rules can be diagnosed too.
     public func evaluate(domain rawDomain: String) -> NameTryResult {
-        let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        let rawTrimmed = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Accept a literal IPv4 with an optional single :port, which is how users normally
+        // copy a target from a client. CIDR rules are IP rules, so they must be evaluated
+        // before the final MATCH fallback instead of treating the IP as a domain name.
+        var ipLiteral = rawTrimmed
+        if !ipLiteral.contains("/"), ipLiteral.filter({ $0 == ":" }).count == 1 {
+            let parts = ipLiteral.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count == 2, let port = UInt16(parts[1]), port > 0,
+               SplitRules.parseIPv4HostOrder(String(parts[0])) != nil {
+                ipLiteral = String(parts[0])
+            }
+        }
+        if let ip = SplitRules.parseIPv4HostOrder(ipLiteral) {
+            let normalizedIP = SplitRules.formatIPv4(ip)
+            if let hit = matchOrdered(domain: nil, realIP: ip) {
+                let by = hit.by == "match" ? "match (兜底)" : hit.by
+                return NameTryResult(name: normalizedIP, verdict: hit.action, matchedBy: by)
+            }
+            return NameTryResult(name: normalizedIP, verdict: "proxy", matchedBy: "未命中 IP/兜底规则（默认走代理）")
+        }
+        let host = rawTrimmed.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !host.isEmpty else {
             return NameTryResult(name: rawDomain, verdict: "invalid", matchedBy: "域名为空")
+        }
+        let observedIPv4 = tracker.withLock { $0.domainToIPv4[host] ?? [] }
+        if let ip = observedIPv4.first, let ordered = matchOrdered(domain: host, realIP: ip) {
+            let by = ordered.by == "match" ? "match (兜底)" : ordered.by
+            return NameTryResult(name: host, verdict: ordered.action, matchedBy: by)
         }
         if let custom = matchDomain(host) {
             return NameTryResult(name: host, verdict: custom.action, matchedBy: custom.by)
@@ -619,6 +646,10 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 if st.ipToDomain.count > 2048 {
                     st.ipToDomain.removeAll(keepingCapacity: true)
                 }
+                if st.domainToIPv4.count > 512, st.domainToIPv4[host] == nil {
+                    st.domainToIPv4.removeAll(keepingCapacity: true)
+                }
+                st.domainToIPv4[host] = Array(ipv4s.prefix(8))
                 if verdict == "direct" && st.directIPs.count > 4096 {
                     st.directIPs.removeAll(keepingCapacity: true)
                 }

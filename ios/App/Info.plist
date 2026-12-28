@@ -29,6 +29,8 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于通过 Tsubasa Mesh 直连局域网或组网内的其他设备，例如 RustDesk 远程桌面。</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>UIApplicationSceneManifest</key>

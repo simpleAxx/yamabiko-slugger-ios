@@ -343,7 +343,7 @@ struct RulesView: View {
                     }
 
                     HStack {
-                        TextField("输入域名测试规则匹配（如 google.com）", text: $testDomain)
+                        TextField("输入域名或 IPv4 测试分流（如 google.com / 8.8.8.8）", text: $testDomain)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .submitLabel(.search)
@@ -422,7 +422,7 @@ struct RulesView: View {
                         }
                     }
                 } header: {
-                    Text("域名分流诊断")
+                    Text("域名 / IP 分流诊断")
                 }
             }
             .environment(\.editMode, .constant(isReorderingRules ? .active : .inactive))

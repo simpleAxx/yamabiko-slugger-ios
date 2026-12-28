@@ -217,7 +217,8 @@ final class GoMeshBackend: @unchecked Sendable {
             // iOS is a consumer of this network. Public relays/direct endpoints are enough
             // to join; do not create background BitTorrent-DHT lookups for unknown peers.
             findEnabled: false,
-            bindInterfaceIndex: bindInterfaceIndex
+            bindInterfaceIndex: bindInterfaceIndex,
+            logger: { msg in logger(msg) }
         )
         let hasPersisted = mgr.store.primaryDir.isIn
 
