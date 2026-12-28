@@ -221,6 +221,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case domain
     case keyword
     case cidr
+    case cidr6
     case geoip
     case match
     case list
@@ -233,6 +234,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "精确域名 (domain)"
         case .keyword: return "关键词 (keyword)"
         case .cidr: return "IP 网段 (cidr)"
+        case .cidr6: return "IPv6 网段 (cidr6)"
         case .geoip: return "GeoIP 国家/组 (geoip)"
         case .match: return "兜底规则 (match)"
         case .list: return "规则列表 (list)"
@@ -245,6 +247,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "域名"
         case .keyword: return "关键词"
         case .cidr: return "CIDR"
+        case .cidr6: return "IPv6 CIDR"
         case .geoip: return "GeoIP"
         case .match: return "兜底"
         case .list: return "列表"
@@ -257,6 +260,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .domain: return "www.example.com"
         case .keyword: return "tracker"
         case .cidr: return "203.0.113.0/24"
+        case .cidr6: return "2001:db8::/32"
         case .geoip: return "CN / GOOGLE / PRIVATE"
         case .match: return "MATCH"
         case .list: return "https://.../rules.txt"

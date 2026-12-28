@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.6] - 2026-12-28
+
+### IPv6 IP-rule diagnostics
+- Added `IP-CIDR6` / `IP6-CIDR` preservation in Clash rule-list and module parsers and the
+  `cidr6` native rule kind, including compressed provider payload round-tripping.
+- Domain/IP diagnostic now accepts IPv6 literals (`2001:db8::1`, `[2001:db8::1]:443`), matches
+  ordered IPv6 CIDRs, imported IPv6 direct CIDRs and `GEOIP:PRIVATE` before final `MATCH`.
+  Packet routing remains the documented IPv4-only tunnel; this extends the rule/diagnostic
+  layer so IPv6 rules are visible and do not silently report as fallback.
+
 ## [3.6.5] - 2026-12-28
 
 ### Diagnostics and stability

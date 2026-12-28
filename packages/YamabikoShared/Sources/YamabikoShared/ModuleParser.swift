@@ -87,6 +87,9 @@ public enum ModuleParser {
                 } else if kindRaw == "IP-CIDR" {
                     let noRes = parts.dropFirst(3).contains { $0.lowercased() == "no-resolve" }
                     rules.append(RoutingRule(kind: .cidr, value: val, action: action, noResolve: noRes))
+                } else if kindRaw == "IP-CIDR6" || kindRaw == "IP6-CIDR" {
+                    let noRes = parts.dropFirst(3).contains { $0.lowercased() == "no-resolve" }
+                    rules.append(RoutingRule(kind: .cidr6, value: val, action: action, noResolve: noRes))
                 }
 
             case "url rewrite", "rewrite", "rewrite_local":

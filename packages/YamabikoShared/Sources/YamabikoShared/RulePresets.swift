@@ -176,6 +176,8 @@ public enum RulePresetImporter {
                 out.append(RulePackRule(enabled: true, kind: "keyword", value: val, action: action))
             case "IP-CIDR":
                 out.append(RulePackRule(enabled: true, kind: "cidr", value: val, action: action, noResolve: noRes ? true : nil))
+            case "IP-CIDR6", "IP6-CIDR":
+                out.append(RulePackRule(enabled: true, kind: "cidr6", value: val, action: action, noResolve: noRes ? true : nil))
             case "GEOIP":
                 out.append(RulePackRule(enabled: true, kind: "geoip", value: val.uppercased(), action: action, noResolve: noRes ? true : nil))
             default:
@@ -190,7 +192,7 @@ public enum RulePresetImporter {
     /// - `proxies` entries with `type: tailscale`
     /// - `proxy-groups` classification (`REJECT`, `DIRECT`, Tailscale targets)
     /// - `rule-providers` URLs
-    /// - Ordered `rules`: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `RULE-SET`, `IP-CIDR` (with `no-resolve`), `GEOIP`, `MATCH`
+    /// - Ordered `rules`: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `RULE-SET`, `IP-CIDR`/`IP-CIDR6` (with `no-resolve`), `GEOIP`, `MATCH`
     private static func parseClashYAML(_ text: String) -> RulePack? {
         var providers: [String: String] = [:]
         var rules: [RulePackRule] = []
@@ -359,6 +361,11 @@ public enum RulePresetImporter {
                 case "IP-CIDR":
                     rules.append(RulePackRule(enabled: true, kind: "cidr", value: val, action: action, noResolve: noRes ? true : nil))
                     if action == "direct" && !directCIDRs.contains(val) && val != "100.64.0.0/10" {
+                        directCIDRs.append(val)
+                    }
+                case "IP-CIDR6", "IP6-CIDR":
+                    rules.append(RulePackRule(enabled: true, kind: "cidr6", value: val, action: action, noResolve: noRes ? true : nil))
+                    if action == "direct" && !directCIDRs.contains(val) {
                         directCIDRs.append(val)
                     }
                 case "GEOIP":

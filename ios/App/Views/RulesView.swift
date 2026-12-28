@@ -343,7 +343,7 @@ struct RulesView: View {
                     }
 
                     HStack {
-                        TextField("输入域名或 IPv4 测试分流（如 google.com / 8.8.8.8）", text: $testDomain)
+                        TextField("输入域名或 IP 测试分流（如 google.com / 8.8.8.8 / 2001:db8::1）", text: $testDomain)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .submitLabel(.search)
@@ -583,7 +583,7 @@ private struct RuleEditorSheet: View {
                     Text("拦截 (block)").tag("block")
                     Text("Tailscale 组网").tag("tailscale")
                 }
-                if kind == .cidr || kind == .geoip {
+                if kind == .cidr || kind == .cidr6 || kind == .geoip {
                     Toggle("no-resolve（不主动解析域名）", isOn: $noResolve)
                 }
                 if existing == nil {
@@ -606,7 +606,7 @@ private struct RuleEditorSheet: View {
                             kind: kind,
                             value: clean,
                             action: action,
-                            noResolve: (kind == .cidr || kind == .geoip) ? noResolve : false
+                            noResolve: (kind == .cidr || kind == .cidr6 || kind == .geoip) ? noResolve : false
                         ), insertAtTop)
                         dismiss()
                     }

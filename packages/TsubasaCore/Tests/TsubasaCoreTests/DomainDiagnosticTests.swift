@@ -57,4 +57,39 @@ final class DomainDiagnosticTests: XCTestCase {
         XCTAssertEqual(r.verdict, "direct")
         XCTAssertEqual(r.matchedBy, "cidr:203.0.113.0/24")
     }
+
+    func testIPv6LiteralMatchesOrderedCIDR6AndBracketedPort() {
+        let e = engine([
+            CustomRuleEntry(kind: "IP-CIDR6", value: "2001:0DB8::/32", action: "proxy"),
+            CustomRuleEntry(kind: "IP-CIDR", value: "203.0.113.0/24", action: "direct"),
+            CustomRuleEntry(kind: "match", value: "MATCH", action: "block"),
+        ])
+        let r = e.evaluate(domain: "2001:db8::1")
+        XCTAssertEqual(r.name, "2001:db8::1")
+        XCTAssertEqual(r.verdict, "proxy")
+        XCTAssertEqual(r.matchedBy, "cidr:2001:db8::/32")
+        XCTAssertEqual(e.evaluate(domain: "[2001:db8::1]:443").matchedBy, "cidr:2001:db8::/32")
+        XCTAssertEqual(e.evaluate(domain: "2001:db9::1").verdict, "block")
+        XCTAssertEqual(e.evaluate(domain: "2001:db9::1").matchedBy, "match (兜底)")
+    }
+
+    func testIPv6GeoIPPrivateRulesAndCompressionPreserveCIDR6() throws {
+        let entries = [
+            CustomRuleEntry(kind: "geoip", value: "PRIVATE", action: "direct", noResolve: true),
+            CustomRuleEntry(kind: "ip-cidr6", value: "2001:db8:abcd::/48", action: "block"),
+            CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+        ]
+        let e = engine(entries)
+        XCTAssertEqual(e.evaluate(domain: "fd00::1234").matchedBy, "geoip:private")
+        XCTAssertEqual(e.evaluate(domain: "fd00::1234").verdict, "direct")
+        XCTAssertEqual(e.evaluate(domain: "2001:db8:abcd:1::9").matchedBy, "cidr:2001:db8:abcd::/48")
+        XCTAssertEqual(e.rulesCount, 3)
+
+        let payload = CustomRulePayload(rules: entries)
+        let decoded = try XCTUnwrap(CustomRuleEngine.decodeCompressed(XCTUnwrap(payload.encodeCompressed())))
+        XCTAssertEqual(decoded.rules.first(where: { $0.value.contains("2001:db8") })?.kind, "cidr6")
+        let round = CustomRuleEngine()
+        round.apply(payload: decoded)
+        XCTAssertEqual(round.evaluate(domain: "2001:db8:abcd::42").verdict, "block")
+    }
 }

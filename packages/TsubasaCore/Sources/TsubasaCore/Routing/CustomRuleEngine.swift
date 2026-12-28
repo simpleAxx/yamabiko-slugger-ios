@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 import os
+import Darwin
 
 public struct CustomRuleEntry: Codable, Equatable, Sendable {
     public var kind: String      // "domain" | "suffix" | "keyword" | "cidr" | "geoip" | "match"
@@ -100,6 +101,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "suffix", "domain-suffix": return "s"
         case "keyword", "domain-keyword": return "w"
         case "cidr", "ip-cidr": return "c"
+        case "cidr6", "ip-cidr6", "ip6-cidr": return "6"
         case "geoip": return "g"
         case "match", "final": return "m"
         default: return nil
@@ -112,6 +114,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "s": return "suffix"
         case "w": return "keyword"
         case "c": return "cidr"
+        case "6": return "cidr6"
         case "g": return "geoip"
         case "m": return "match"
         default: return nil
@@ -228,6 +231,58 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     }
 }
 
+/// Canonical IPv6 network used by the rule/diagnostic layer. The production TUN remains
+/// IPv4-only and refuses IPv6 at the packet layer; this type lets imported IP-CIDR6 rules
+/// be preserved, counted and explained by the diagnostic instead of silently falling to MATCH.
+public struct IPv6CIDR: Equatable, Hashable, Sendable {
+    public let network: [UInt8]
+    public let prefixLen: Int
+
+    public static func parse(_ raw: String) -> IPv6CIDR? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !s.hasPrefix("["), !s.contains("%") else { return nil }
+        let pieces = s.split(separator: "/", omittingEmptySubsequences: false)
+        guard pieces.count == 1 || pieces.count == 2 else { return nil }
+        guard var bytes = CustomRuleEngine.parseIPv6Bytes(String(pieces[0])), bytes.count == 16 else { return nil }
+        let prefix: Int
+        if pieces.count == 2 {
+            guard let p = Int(pieces[1]), (0...128).contains(p), String(p) == String(pieces[1]) else { return nil }
+            prefix = p
+        } else {
+            prefix = 128
+        }
+        // Normalize host bits exactly like IPv4CIDR(network:prefixLen:).
+        for i in 0..<16 {
+            let bitsHere = min(max(prefix - i * 8, 0), 8)
+            let mask: UInt8 = bitsHere == 0 ? 0 : (bitsHere == 8 ? 0xFF : UInt8(0xFF << (8 - bitsHere)))
+            bytes[i] &= mask
+        }
+        return IPv6CIDR(network: bytes, prefixLen: prefix)
+    }
+
+    public func contains(_ address: [UInt8]) -> Bool {
+        guard address.count == 16, network.count == 16 else { return false }
+        let whole = prefixLen / 8
+        if whole > 0, Array(address[0..<whole]) != Array(network[0..<whole]) { return false }
+        let rem = prefixLen % 8
+        if rem > 0 {
+            let mask = UInt8(0xFF << (8 - rem))
+            if (address[whole] & mask) != (network[whole] & mask) { return false }
+        }
+        return true
+    }
+
+    public var cidrString: String {
+        var addr = in6_addr()
+        for i in 0..<16 { withUnsafeMutableBytes(of: &addr) { $0[i] = network[i] } }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        _ = withUnsafePointer(to: &addr) { ptr in
+            inet_ntop(AF_INET6, ptr, &buf, socklen_t(buf.count))
+        }
+        return "\(String(cString: buf))/\(prefixLen)"
+    }
+}
+
 public struct NameDecision: Codable, Equatable, Identifiable, Sendable {
     public var id: String { "\(name)|\(timestamp)" }
     public let name: String
@@ -297,6 +352,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
     private struct IPRule {
         let priority: Int
         let cidr: IPv4CIDR?
+        let cidr6: IPv6CIDR?
         let geoip: String?
         let action: String
         let by: String
@@ -310,6 +366,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var ipRules: [IPRule] = []
         var matchRule: DomainRuleHit?
         var directCIDRs: [IPv4CIDR] = []
+        var directCIDR6: [IPv6CIDR] = []
         var geoipCNCIDRs: [IPv4CIDR] = []
         var geoipCNStarts: [UInt32] = []
         var geoipCNEnds: [UInt32] = []
@@ -346,6 +403,10 @@ public final class CustomRuleEngine: @unchecked Sendable {
         "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
     ].compactMap { CustomRuleEngine.parseCIDR($0) }
 
+    private static let privateIPv6CIDRs: [IPv6CIDR] = [
+        "::1/128", "fc00::/7", "fe80::/10",
+    ].compactMap { IPv6CIDR.parse($0) }
+
     private let lock = OSAllocatedUnfairLock(initialState: Snapshot())
     private let tracker = OSAllocatedUnfairLock(initialState: TrackerState())
 
@@ -365,6 +426,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
         for raw in payload.directCIDRs {
             if let cidr = Self.parseCIDR(raw) {
                 snap.directCIDRs.append(cidr)
+            } else if let cidr6 = IPv6CIDR.parse(raw) {
+                snap.directCIDR6.append(cidr6)
             }
         }
         if !payload.geoipCNPackedBase64.isEmpty {
@@ -410,10 +473,25 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     snap.ipRules.append(IPRule(
                         priority: priority,
                         cidr: cidr,
+                        cidr6: nil,
                         geoip: nil,
                         action: act,
                         by: "cidr:\(cidr.cidrString)",
                         noResolve: r.noResolve
+                    ))
+                    snap.totalRules += 1
+                } else if let cidr6 = IPv6CIDR.parse(r.value) {
+                    snap.ipRules.append(IPRule(
+                        priority: priority, cidr: nil, cidr6: cidr6, geoip: nil,
+                        action: act, by: "cidr:\(cidr6.cidrString)", noResolve: r.noResolve
+                    ))
+                    snap.totalRules += 1
+                }
+            case "cidr6", "ip-cidr6", "ip6-cidr", "ip-cidr-v6":
+                if let cidr6 = IPv6CIDR.parse(r.value) {
+                    snap.ipRules.append(IPRule(
+                        priority: priority, cidr: nil, cidr6: cidr6, geoip: nil,
+                        action: act, by: "cidr:\(cidr6.cidrString)", noResolve: r.noResolve
                     ))
                     snap.totalRules += 1
                 }
@@ -423,6 +501,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 snap.ipRules.append(IPRule(
                     priority: priority,
                     cidr: nil,
+                    cidr6: nil,
                     geoip: code,
                     action: act,
                     by: "geoip:\(code.lowercased())",
@@ -594,6 +673,14 @@ public final class CustomRuleEngine: @unchecked Sendable {
             }
             return NameTryResult(name: normalizedIP, verdict: "proxy", matchedBy: "未命中 IP/兜底规则（默认走代理）")
         }
+        if let ip6 = Self.parseIPv6Bytes(rawTrimmed) {
+            let normalizedIP = Self.formatIPv6(ip6)
+            if let hit = matchIPv6(ip6) {
+                let by = hit.by == "match" ? "match (兜底)" : hit.by
+                return NameTryResult(name: normalizedIP, verdict: hit.action, matchedBy: by)
+            }
+            return NameTryResult(name: normalizedIP, verdict: "proxy", matchedBy: "未命中 IP/兜底规则（默认走代理）")
+        }
         let host = rawTrimmed.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !host.isEmpty else {
@@ -627,6 +714,57 @@ public final class CustomRuleEngine: @unchecked Sendable {
             }
             return nil
         }
+    }
+
+    /// Evaluates a literal IPv6 address for diagnostics against ordered `IP-CIDR6`,
+    /// IPv6-aware `GEOIP:PRIVATE`, imported IPv6 direct networks and final MATCH.
+    public func matchIPv6(_ address: [UInt8]) -> (action: String, by: String)? {
+        guard address.count == 16 else { return nil }
+        return lock.withLock { snap in
+            for rule in snap.ipRules {
+                if let c = rule.cidr6, c.contains(address) {
+                    return (rule.action, rule.by)
+                }
+                if let g = rule.geoip, g == "PRIVATE" || g == "LAN" {
+                    if Self.privateIPv6CIDRs.contains(where: { $0.contains(address) }) {
+                        return (rule.action, rule.by)
+                    }
+                }
+            }
+            for c in snap.directCIDR6 where c.contains(address) {
+                return ("direct", "direct-cidr:\(c.cidrString)")
+            }
+            if let m = snap.matchRule { return (m.action, m.by) }
+            return nil
+        }
+    }
+
+    /// Parses an IPv6 literal (raw, bracketed or bracketed-with-port); a zone suffix is dropped
+    /// before comparison. CIDR strings are parsed separately by `IPv6CIDR.parse`.
+    static func parseIPv6Bytes(_ raw: String) -> [UInt8]? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("[") {
+            guard let close = s.firstIndex(of: "]") else { return nil }
+            let suffix = s[s.index(after: close)...]
+            guard suffix.isEmpty || (suffix.hasPrefix(":") && UInt16(suffix.dropFirst()) != nil) else { return nil }
+            s = String(s[s.index(after: s.startIndex)..<close])
+        }
+        if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
+        guard s.contains(":") else { return nil }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, s, &addr) == 1 else { return nil }
+        return withUnsafeBytes(of: &addr) { Array($0) }
+    }
+
+    private static func formatIPv6(_ bytes: [UInt8]) -> String {
+        guard bytes.count == 16 else { return "" }
+        var addr = in6_addr()
+        for i in 0..<16 { withUnsafeMutableBytes(of: &addr) { $0[i] = bytes[i] } }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        _ = withUnsafePointer(to: &addr) { ptr in
+            inet_ntop(AF_INET6, ptr, &buf, socklen_t(buf.count))
+        }
+        return String(cString: buf)
     }
 
     public func recordDecision(domain: String, verdict: String, by: String, ipv4s: [UInt32] = []) {
