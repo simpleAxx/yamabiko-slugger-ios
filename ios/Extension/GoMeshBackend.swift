@@ -267,8 +267,8 @@ final class GoMeshBackend: @unchecked Sendable {
             // to join; do not create background BitTorrent-DHT lookups for unknown peers.
             findEnabled: false,
             bindInterfaceIndex: bindInterfaceIndex,
-            onChanged: { [weak self] in self?.publishCIDRs() },
-            logger: { msg in logger(msg) }
+            logger: { msg in logger(msg) },
+            onChanged: { [weak self] in self?.publishCIDRs() }
         )
         let hasPersisted = mgr.store.primaryDir.isIn
 

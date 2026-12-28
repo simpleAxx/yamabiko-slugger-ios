@@ -237,6 +237,12 @@ public final class TsubasaStream: @unchecked Sendable {
         public let result: NonBlockingReadResult
         public let remainingReadBytes: Int
         public let availableWriteCapacity: Int
+
+        public init(result: NonBlockingReadResult, remainingReadBytes: Int, availableWriteCapacity: Int) {
+            self.result = result
+            self.remainingReadBytes = remainingReadBytes
+            self.availableWriteCapacity = availableWriteCapacity
+        }
     }
 
     private struct OutOfOrderSegment {
