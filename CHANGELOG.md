@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.8] - 2026-12-28
+
+### Mesh route classification diagnostics
+- The native Mesh interceptor is evaluated before domain/IP rules; no separate `tsubasa`
+  rule kind is needed or added. `10.212.37.224` should never enter the proxy rule engine.
+- Log every private TCP SYN candidate at the GoMeshBackend boundary (`mesh-route: TUN SYN
+  candidate ... active=true`) and when MeshManager sees a private destination but does not
+  classify it as a current inside IP (`mesh-route: private SYN not a current inside IP`).
+- Diagnostic upload refreshes and includes up to 16 RecentFlows with action/address/rule/bytes,
+  so a phone report can prove whether the HTTP request entered Mesh or the primary proxy path.
+
 ## [3.6.7] - 2026-12-28
 
 ### Persistent desired connection / automatic recovery

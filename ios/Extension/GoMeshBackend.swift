@@ -13,6 +13,7 @@ final class GoMeshBackend: @unchecked Sendable {
         var manager: MeshManager?
         var stopping: Bool = false
         var statusText: String = "未启动"
+        var logger: (@Sendable (String) -> Void)?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -31,6 +32,7 @@ final class GoMeshBackend: @unchecked Sendable {
         lock.withLock {
             $0.stopping = false
             $0.statusText = "正在校验权限并启动原生 Mesh..."
+            $0.logger = logger
         }
         ctrlQueue.async { [weak self] in
             self?.bootstrap(
@@ -73,7 +75,24 @@ final class GoMeshBackend: @unchecked Sendable {
     func interceptOutbound(_ packets: [Data]) -> [Data] {
         guard !packets.isEmpty else { return packets }
         guard let mgr = lock.withLock({ $0.manager }), mgr.isActive else { return packets }
-        return mgr.interceptTUNOutbound(packets)
+        // Trace private Mesh candidates before classification. This separates "the TUN
+        // delivered no such flow" from "MeshManager did not recognise the peer address".
+        let log = lock.withLock { $0.logger }
+        for pkt in packets where pkt.count >= 40 && (pkt[pkt.startIndex] >> 4) == 4 {
+            let base = pkt.startIndex
+            guard pkt[base + 9] == 6 else { continue }
+            let tcp = base + Int(pkt[base] & 0x0F) * 4
+            guard tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 else { continue }
+            let dst = [pkt[base + 16], pkt[base + 17], pkt[base + 18], pkt[base + 19]]
+            guard dst[0] == 10, dst[1] != 9 else { continue }
+            let dstPort = (UInt16(pkt[tcp + 2]) << 8) | UInt16(pkt[tcp + 3])
+            log?("mesh-route: TUN SYN candidate \(dst[0]).\(dst[1]).\(dst[2]).\(dst[3]):\(dstPort) active=\(mgr.isActive)")
+        }
+        let remaining = mgr.interceptTUNOutbound(packets)
+        if remaining.count != packets.count {
+            log?("mesh-route: MeshManager captured \(packets.count - remaining.count)/\(packets.count) packets")
+        }
+        return remaining
     }
 
     /// Resolves IPv4 UDP:53 DNS A queries for `NAME.internal` directly via `MeshManager`.

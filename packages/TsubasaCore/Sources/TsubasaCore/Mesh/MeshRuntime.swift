@@ -2717,6 +2717,13 @@ public final class MeshManager: @unchecked Sendable {
                     meshPkts.append(pkt)
                     continue
                 }
+                let b = dst.bytes
+                if b[0] == 10, b[1] != 9, pkt[pkt.startIndex + 9] == 6 {
+                    let tcp = pkt.startIndex + Int(pkt[pkt.startIndex] & 0x0F) * 4
+                    if tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 {
+                        logger?("mesh-route: private SYN not a current inside IP dst=\(dst.description)")
+                    }
+                }
             }
             passthrough.append(pkt)
         }
