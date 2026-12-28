@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-28
+
+### iOS Mesh routing + stream reliability aligned with upstream v3.5.0
+- Backported upstream `theslugger/yamabiko-slugger` v3.5.0 (`0d5e0f2`) stream reliability
+  fixes into `StreamConn` and `StreamBBR`: upload/download ACK queue separation, paced pure-ACK
+  reports, BBR `unheard` return-path accounting and FIFO expired-stream handling. These
+  address asymmetric downstream stalls where the server retransmits while the app has
+  received zero payload bytes.
+- Replaced the fork's broad `10.0.0.0/8` included route with upstream's exact active Mesh
+  inside `/32` routes, carved out of `10.0.0.0/8` excluded routes. NEIPv4 settings are
+  refreshed whenever Mesh inside CIDRs change, so Safari private-address traffic is actually
+  delivered to utun and intercepted before the proxy rule engine.
+
 ## [3.6.9] - 2026-12-28
 
 ### Persistent TUN/Mesh route trace

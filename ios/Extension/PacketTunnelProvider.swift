@@ -39,6 +39,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
     private var lastTSPhysIfName: String = ""
+    private var meshRoutes: [String] = []
+    private var activeSettingsConfig: TunnelConfig?
+    private var activeSettingsServerHost: String = ""
+    private var activeSettingsPeerHosts: [String] = []
+    private var activeSettingsIncludeFakeIP = false
+    private var activeSettingsTailscaleActive = false
+    private var activeSettingsTailscaleRoutes: [IPv4CIDR] = []
+    private var activeSettingsIncludeBypass = true
+    private var meshSettingsRefreshItem: DispatchWorkItem?
 
     public override func startTunnel(
         options: [String: NSObject]?,
@@ -256,6 +265,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     onPackets: { [weak self] pkts in
                         self?.writePacketsToFlow(pkts)
                     },
+                    onCIDRsChanged: { [weak self] cidrs in
+                        guard let self else { return }
+                        self.tunnelQueue.async {
+                            guard self.meshRoutes != cidrs else { return }
+                            self.meshRoutes = cidrs
+                            TunnelTraceLog.shared.record("route-refresh", "meshCIDRs=\(cidrs.joined(separator: ","))")
+                            self.scheduleMeshRouteRefresh()
+                        }
+                    },
                     logger: { [weak self] msg in
                         self?.engine.logExternal(msg)
                     }
@@ -273,6 +291,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 tailscaleActive: tsActive,
                 tailscaleRoutes: activeTailscaleCIDRs,
                 meshActive: meshActive,
+                meshRoutes: meshRoutes,
                 includeBypassCIDRs: config.isRuleMode,
                 remoteOverride: nil
             ) { [weak self] error in
@@ -294,6 +313,38 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// Upstream v3.5 approach: publish exact active `10.a.b.c/32` inside routes and refresh
+    /// NEIPv4 settings when Mesh membership changes. A broad precomputed 10/8 included route
+    /// was not reliably delivered to utun by iOS for Safari private-address connections.
+    private func scheduleMeshRouteRefresh() {
+        meshSettingsRefreshItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.stoppingLock.withLock({ $0 }),
+                  let cfg = self.activeSettingsConfig else { return }
+            self.applyNetworkSettings(
+                config: cfg,
+                serverHost: self.activeSettingsServerHost,
+                peerHosts: self.activeSettingsPeerHosts,
+                includeFakeIPRoute: self.activeSettingsIncludeFakeIP,
+                tailscaleActive: self.activeSettingsTailscaleActive,
+                tailscaleRoutes: self.activeSettingsTailscaleRoutes,
+                meshActive: !self.meshRoutes.isEmpty,
+                meshRoutes: self.meshRoutes,
+                includeBypassCIDRs: self.activeSettingsIncludeBypass,
+                remoteOverride: nil
+            ) { [weak self] error in
+                if let error {
+                    TunnelTraceLog.shared.record("route-refresh-fail", error.localizedDescription)
+                    self?.engine.logExternal("tunnel: Mesh route refresh failed: \(error.localizedDescription)")
+                } else {
+                    TunnelTraceLog.shared.record("route-refresh-ok", self?.meshRoutes.joined(separator: ",") ?? "")
+                }
+            }
+        }
+        meshSettingsRefreshItem = item
+        tunnelQueue.asyncAfter(deadline: .now() + .milliseconds(350), execute: item)
+    }
+
     private func applyNetworkSettings(
         config: TunnelConfig,
         serverHost: String,
@@ -302,10 +353,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         tailscaleActive: Bool,
         tailscaleRoutes: [IPv4CIDR] = [],
         meshActive: Bool = false,
+        meshRoutes: [String] = [],
         includeBypassCIDRs: Bool,
         remoteOverride: String?,
         completion: @escaping (Error?) -> Void
     ) {
+        activeSettingsConfig = config
+        activeSettingsServerHost = serverHost
+        activeSettingsPeerHosts = peerHosts
+        activeSettingsIncludeFakeIP = includeFakeIPRoute
+        activeSettingsTailscaleActive = tailscaleActive
+        activeSettingsTailscaleRoutes = tailscaleRoutes
+        activeSettingsIncludeBypass = includeBypassCIDRs
         let settings = buildNetworkSettings(
             config: config,
             serverHost: serverHost,
@@ -314,6 +373,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             tailscaleActive: tailscaleActive,
             tailscaleRoutes: tailscaleRoutes,
             meshActive: meshActive,
+            meshRoutes: meshRoutes,
             includeBypassCIDRs: includeBypassCIDRs,
             remoteOverride: remoteOverride
         )
@@ -332,6 +392,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     tailscaleActive: tailscaleActive,
                     tailscaleRoutes: tailscaleRoutes,
                     meshActive: meshActive,
+                    meshRoutes: meshRoutes,
                     includeBypassCIDRs: false,
                     remoteOverride: remoteOverride,
                     completion: completion
@@ -348,6 +409,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     tailscaleActive: tailscaleActive,
                     tailscaleRoutes: tailscaleRoutes,
                     meshActive: meshActive,
+                    meshRoutes: meshRoutes,
                     includeBypassCIDRs: includeBypassCIDRs,
                     remoteOverride: "10.9.0.1",
                     completion: completion
@@ -365,6 +427,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.info("stopTunnel reason=\(reason.rawValue)")
         engine.logExternal("tunnel: stopTunnel reason=\(reason.rawValue)")
         stoppingLock.withLock { $0 = true }
+        meshSettingsRefreshItem?.cancel()
+        meshSettingsRefreshItem = nil
+        activeSettingsConfig = nil
+        meshRoutes = []
         ipcServer?.stop()
         ipcServer = nil
         let oldInt = dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
@@ -683,6 +749,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         tailscaleActive: Bool = false,
         tailscaleRoutes: [IPv4CIDR] = [],
         meshActive: Bool = false,
+        meshRoutes: [String] = [],
         includeBypassCIDRs: Bool = true,
         remoteOverride: String? = nil
     ) -> NEPacketTunnelNetworkSettings {
@@ -712,8 +779,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         for tsCIDR in effectiveTSRoutes {
             includedV4.append(NEIPv4Route(destinationAddress: tsCIDR.addressString, subnetMask: tsCIDR.maskString))
         }
-        if meshActive {
-            includedV4.append(NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"))
+        // Upstream v3.5: advertise each active Mesh inside address as its own /32.
+        for cidr in meshRoutes {
+            let cp = cidr.split(separator: "/")
+            guard cp.count == 2, let pref = Int(cp[1]), pref > 0, pref <= 32,
+                  let net = ipv4HostOrder(String(cp[0])) else { continue }
+            includedV4.append(NEIPv4Route(destinationAddress: ipv4String(net), subnetMask: prefixToSubnetMask(pref)))
         }
         ipv4.includedRoutes = includedV4
         TunnelTraceLog.shared.record("route-config", "ipv4 included=" + includedV4.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }.joined(separator: ","))
@@ -728,10 +799,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             (0xA9FE_0000, 16), // 169.254.0.0/16
             (0xAC10_0000, 12), // 172.16.0.0/12
             (0xC0A8_0000, 16), // 192.168.0.0/16
+            (0xE000_0000, 4),  // 224.0.0.0/4 multicast (linkOnly)
         ]
         var exclusionsToSubtract: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
-        if meshActive {
-            exclusionsToSubtract.append((0x0A00_0000, 8))
+        // Carve only live Mesh /32 inside addresses out of 10/8 exclusions. The previous
+        // broad 10/8 included route made iOS treat private targets inconsistently.
+        for cidr in meshRoutes {
+            let cp = cidr.split(separator: "/")
+            guard cp.count == 2, let pref = Int(cp[1]), pref > 0, pref <= 32,
+                  let net = ipv4HostOrder(String(cp[0])) else { continue }
+            exclusionsToSubtract.append((net, pref))
         }
         for tsCIDR in effectiveTSRoutes {
             exclusionsToSubtract.append((tsCIDR.network, Int(tsCIDR.prefixLen)))

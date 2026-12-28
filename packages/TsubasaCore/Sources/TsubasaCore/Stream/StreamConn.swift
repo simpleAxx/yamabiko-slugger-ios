@@ -237,12 +237,6 @@ public final class TsubasaStream: @unchecked Sendable {
         public let result: NonBlockingReadResult
         public let remainingReadBytes: Int
         public let availableWriteCapacity: Int
-
-        public init(result: NonBlockingReadResult, remainingReadBytes: Int, availableWriteCapacity: Int) {
-            self.result = result
-            self.remainingReadBytes = remainingReadBytes
-            self.availableWriteCapacity = availableWriteCapacity
-        }
     }
 
     private struct OutOfOrderSegment {
@@ -1193,6 +1187,8 @@ public final class StreamConn: @unchecked Sendable {
     private var afDelay: Double = 0
     private var ackDue: ContinuousClock.Instant?
     private var ackNow: Bool = false
+    /// Pure-ACK report bytes emitted since the last paced data packet (`internal/stream/conn.go:spoken`, v313.33).
+    private var spoken: Int = 0
 
     private var connPeerMax: UInt64 = StreamConfig.protocolInitialConnWindow
     private var connTold: Bool = false
@@ -1289,6 +1285,9 @@ public final class StreamConn: @unchecked Sendable {
         var high: UInt64
     }
     private var forgotten: [UInt64: GoneStream] = [:]
+    /// FIFO expiry queue for forgotten closed streams (upstream PR #61, O(1) amortized eviction).
+    private var goneOrder: [UInt64] = []
+    private var goneHead: Int = 0
 
     private struct EarlyDatagram {
         let streamID: UInt64
@@ -2042,7 +2041,7 @@ public final class StreamConn: @unchecked Sendable {
                 repeating = false
             }
             elicitedNoAck += 1
-            if elicitedNoAck >= ackThresh {
+            if elicitedNoAck >= ackThresh && !reportsQueue() {
                 ackNow = true
             } else if ackDue == nil {
                 ackDue = now + streamDurationFromSeconds(ackDelay)
@@ -3515,6 +3514,7 @@ public final class StreamConn: @unchecked Sendable {
         let targetPath = pickSendPath(now: now, packetBytes: b.count + cfg.overhead)
         if frames.isEmpty {
             pn &-= 1
+            spoken &+= ownOffset + cfg.overhead
             emit(Data(b[0..<ownOffset]), filler: true, path: targetPath)
             return (true, false)
         }
@@ -3563,10 +3563,14 @@ public final class StreamConn: @unchecked Sendable {
             rate = max(rate, r.burstRate)
         }
         if rate > 0 {
-            let gap = Double(wire) / rate
+            let pacedBytes = wire + min(spoken, wire)
+            spoken = 0
+            let gap = Double(pacedBytes) / rate
             let floor = now - .milliseconds(2)
             if nextSend < floor { nextSend = floor }
             nextSend = nextSend + streamDurationFromSeconds(gap)
+        } else {
+            spoken = 0
         }
         return (true, true)
     }
@@ -3800,14 +3804,42 @@ public final class StreamConn: @unchecked Sendable {
             for item in removed { st.streams.removeValue(forKey: item.id) }
         }
         for item in removed {
-            forgotten[item.id] = GoneStream(at: now, high: item.high)
-        }
-        if forgotten.count > 1024 {
-            let cutoff = now - .seconds(60)
-            forgotten = forgotten.filter { $0.value.at >= cutoff }
+            forgetStream(id: item.id, high: item.high, now: now)
         }
         connConsumedBase &+= delta
         return true
+    }
+
+    /// Reports whether outbound traffic is queued longer than SRTT/4 (`internal/stream/conn.go:reportsQueue`, v313.33).
+    private func reportsQueue() -> Bool {
+        pv.outKnown && pv.srttNs > 0 && (pv.outNs - pv.outLeastNs) > (pv.srttNs / 4)
+    }
+
+    private func forgetStream(id: UInt64, high: UInt64, now: ContinuousClock.Instant) {
+        if forgotten[id] == nil {
+            goneOrder.append(id)
+        }
+        forgotten[id] = GoneStream(at: now, high: high)
+        // Upstream PR #61: FIFO expiry from head in O(1) amortized instead of full map scan.
+        if forgotten.count > 1024 {
+            let cutoff = now - .seconds(60)
+            while goneHead < goneOrder.count {
+                let oldestID = goneOrder[goneHead]
+                guard let g = forgotten[oldestID] else {
+                    goneHead += 1
+                    continue
+                }
+                if g.at >= cutoff {
+                    break
+                }
+                forgotten.removeValue(forKey: oldestID)
+                goneHead += 1
+            }
+            if goneHead > 256 && goneHead * 2 >= goneOrder.count {
+                goneOrder.removeFirst(goneHead)
+                goneHead = 0
+            }
+        }
     }
 
     private func lateData(id: UInt64, end: UInt64) {

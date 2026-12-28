@@ -138,6 +138,7 @@ public struct CCView: Sendable {
     public var outKnown: Bool = false
     public var atNs: Int64 = 0
     public var outNs: Int64 = 0
+    public var outLeastNs: Int64 = 0
     public var passes: Int = 0
     public var drops: Int = 0
 
@@ -368,6 +369,11 @@ final class CCRate {
     private var probeRTTMinNs: Int64 = 0
 
     private var roundMinRTTNs: Int64 = 0
+    // v313.33 return-path delay separation (`internal/cc/rate.go`)
+    private var tripNs: Int64 = 0
+    private var tripNowNs: Int64 = 0
+    private var backNs: Int64 = 0
+    private var backNowNs: Int64 = 0
     private var inflatedRound: Int = 0
     private var hold: Bool = false
     private var ceiling: Double = 0
@@ -584,11 +590,20 @@ final class CCRate {
     func onAck(
         now: ContinuousClock.Instant,
         delivered: UInt64,
-        rs: CCRateSample,
-        inflight: Int,
+        rs rawRS: CCRateSample,
+        inflight rawInflight: Int,
         besideActive: Bool = false,
         besideFull: Bool = false
     ) {
+        var rs = rawRS
+        let inflight = max(0, rawInflight - unheard())
+        let backSampleNs: Int64
+        if rs.outNs > 0 {
+            backSampleNs = max(rs.rttNs - rs.outNs, 0)
+            rs.rttNs -= backSampleNs
+        } else {
+            backSampleNs = 0
+        }
         if mode == .startup && !hold {
             if besideActive {
                 pacingGain = min(pacingGain, Self.besideGain)
@@ -600,6 +615,15 @@ final class CCRate {
         }
         if rs.outNs > 0 && (roundMinRTTNs == 0 || rs.outNs < roundMinRTTNs) {
             roundMinRTTNs = rs.outNs
+        }
+        if rs.rttNs > 0 {
+            if tripNowNs == 0 {
+                tripNowNs = rs.rttNs
+                backNowNs = backSampleNs
+            } else {
+                tripNowNs = min(tripNowNs, rs.rttNs)
+                backNowNs = min(backNowNs, backSampleNs)
+            }
         }
         if rs.outNs > 0 {
             if !qSeen || rs.queueNs < qRoundNs {
@@ -638,6 +662,11 @@ final class CCRate {
             }
             checkStartupQueue(appLimited: rs.appLimited)
             roundMinRTTNs = 0
+            if tripNowNs > 0 {
+                tripNs = tripNowNs
+                tripNowNs = 0
+                backNs = backNowNs
+            }
             let f = roundFate
             if mode == .startup {
                 topFate = CCPhaseFate(
@@ -723,7 +752,7 @@ final class CCRate {
                 advanceCycle(now: now, inflight: inflight)
             }
         case .probeRTT:
-            if probeRTTUntil == nil && inflight <= cwnd() {
+            if probeRTTUntil == nil && inflight <= out() {
                 probeRTTUntil = now.advanced(by: .nanoseconds(Self.probeRTTTimeNs))
                 probeRTTFrom = round
             } else if let until = probeRTTUntil, round > probeRTTFrom && now > until {
@@ -1115,6 +1144,18 @@ final class CCRate {
     }
 
     func cwnd() -> Int {
+        out() + unheard()
+    }
+
+    /// Bytes that have arrived at the peer while their ACK waits behind return-path traffic
+    /// (`internal/cc/rate.go:unheard`, v313.33).
+    func unheard() -> Int {
+        let curBw = bw.get()
+        guard curBw > 0 && backNs > 0 else { return 0 }
+        return Int(curBw * (Double(backNs) * 1e-9) * lossFactor())
+    }
+
+    func out() -> Int {
         if mode == .probeRTT {
             return max(Self.minCwndPackets * mss, bdpGain(0.5))
         }

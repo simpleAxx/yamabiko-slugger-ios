@@ -14,6 +14,8 @@ final class GoMeshBackend: @unchecked Sendable {
         var stopping: Bool = false
         var statusText: String = "未启动"
         var logger: (@Sendable (String) -> Void)?
+        var onCIDRsChanged: (@Sendable ([String]) -> Void)?
+        var lastCIDRs: [String] = []
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -26,6 +28,7 @@ final class GoMeshBackend: @unchecked Sendable {
         mtu: Int,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         onPackets: @escaping @Sendable ([Data]) -> Void,
+        onCIDRsChanged: (@Sendable ([String]) -> Void)? = nil,
         logger: @escaping @Sendable (String) -> Void
     ) {
         stop()
@@ -33,6 +36,8 @@ final class GoMeshBackend: @unchecked Sendable {
             $0.stopping = false
             $0.statusText = "正在校验权限并启动原生 Mesh..."
             $0.logger = logger
+            $0.onCIDRsChanged = onCIDRsChanged
+            $0.lastCIDRs = []
         }
         ctrlQueue.async { [weak self] in
             self?.bootstrap(
@@ -42,9 +47,25 @@ final class GoMeshBackend: @unchecked Sendable {
                 mtu: mtu,
                 bindInterfaceIndex: bindInterfaceIndex,
                 onPackets: onPackets,
+                onCIDRsChanged: onCIDRsChanged ?? { _ in },
                 logger: logger
             )
         }
+    }
+
+    /// Publishes exact current `10.a.b.c/32` inside routes whenever Mesh membership changes.
+    private func publishCIDRs() {
+        let snapInfo = lock.withLock { st -> (MeshManager?, (@Sendable ([String]) -> Void)?) in
+            (st.manager, st.onCIDRsChanged)
+        }
+        guard let mgr = snapInfo.0 else { return }
+        let cidrs = mgr.statusSnapshot().insideCIDRs.sorted()
+        let changed = lock.withLock { st -> Bool in
+            guard st.lastCIDRs != cidrs else { return false }
+            st.lastCIDRs = cidrs
+            return true
+        }
+        if changed { snapInfo.1?(cidrs) }
     }
 
     func stop() {
@@ -229,6 +250,7 @@ final class GoMeshBackend: @unchecked Sendable {
         mtu: Int,
         bindInterfaceIndex: (@Sendable () -> UInt32?)?,
         onPackets: @escaping @Sendable ([Data]) -> Void,
+        onCIDRsChanged: @escaping @Sendable ([String]) -> Void,
         logger: @escaping @Sendable (String) -> Void
     ) {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -245,6 +267,7 @@ final class GoMeshBackend: @unchecked Sendable {
             // to join; do not create background BitTorrent-DHT lookups for unknown peers.
             findEnabled: false,
             bindInterfaceIndex: bindInterfaceIndex,
+            onChanged: { [weak self] in self?.publishCIDRs() },
             logger: { msg in logger(msg) }
         )
         let hasPersisted = mgr.store.primaryDir.isIn
@@ -301,6 +324,7 @@ final class GoMeshBackend: @unchecked Sendable {
         let stoppedNow = lock.withLock { st -> Bool in
             if st.stopping { return true }
             st.manager = mgr
+            st.onCIDRsChanged = onCIDRsChanged
             st.statusText = "已启动 (Swift原生)，同步拓扑中..."
             return false
         }
@@ -309,6 +333,7 @@ final class GoMeshBackend: @unchecked Sendable {
             mgr.stop()
             return
         }
+        publishCIDRs()
         logger("mesh: native Swift Mesh attached to TUN (adapterIP=\(tunIP), mtu=\(mtu))")
     }
 
