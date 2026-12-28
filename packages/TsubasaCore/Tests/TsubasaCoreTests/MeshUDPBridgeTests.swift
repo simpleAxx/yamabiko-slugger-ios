@@ -13,7 +13,8 @@ final class MeshUDPBridgeTests: XCTestCase {
         var p = [UInt8](repeating: 0, count: total)
         p[0] = 0x45
         p[2] = UInt8(total >> 8); p[3] = UInt8(total & 0xFF)
-        p[4] = UInt8(fragmentOffset >> 8); p[5] = UInt8(fragmentOffset & 0xFF)
+        // IPv4 flags (3 bits) + fragment offset occupy bytes 6..7.
+        p[6] = UInt8(fragmentOffset >> 8); p[7] = UInt8(fragmentOffset & 0xFF)
         p[8] = 64; p[9] = protocolNumber
         p.replaceSubrange(12..<16, with: src)
         p.replaceSubrange(16..<20, with: dst)
