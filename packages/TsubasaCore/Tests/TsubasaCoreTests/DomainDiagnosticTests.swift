@@ -86,7 +86,7 @@ final class DomainDiagnosticTests: XCTestCase {
         XCTAssertEqual(e.rulesCount, 3)
 
         let payload = CustomRulePayload(rules: entries)
-        let decoded = try XCTUnwrap(CustomRuleEngine.decodeCompressed(XCTUnwrap(payload.encodeCompressed())))
+        let decoded = try XCTUnwrap(CustomRulePayload.decodeCompressed(XCTUnwrap(payload.encodeCompressed())))
         XCTAssertEqual(decoded.rules.first(where: { $0.value.contains("2001:db8") })?.kind, "cidr6")
         let round = CustomRuleEngine()
         round.apply(payload: decoded)
