@@ -74,10 +74,12 @@ final class GoMeshBackend: @unchecked Sendable {
     /// and returns remaining non-Mesh packets for normal proxy/direct routing.
     func interceptOutbound(_ packets: [Data]) -> [Data] {
         guard !packets.isEmpty else { return packets }
-        guard let mgr = lock.withLock({ $0.manager }), mgr.isActive else { return packets }
+        let snapshot = lock.withLock { ($0.manager, $0.logger) }
+        guard let mgr = snapshot.0 else { return packets }
+        let active = mgr.isActive
         // Trace private Mesh candidates before classification. This separates "the TUN
         // delivered no such flow" from "MeshManager did not recognise the peer address".
-        let log = lock.withLock { $0.logger }
+        let log = snapshot.1
         for pkt in packets where pkt.count >= 40 && (pkt[pkt.startIndex] >> 4) == 4 {
             let base = pkt.startIndex
             guard pkt[base + 9] == 6 else { continue }
@@ -85,11 +87,17 @@ final class GoMeshBackend: @unchecked Sendable {
             guard tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 else { continue }
             let dst = [pkt[base + 16], pkt[base + 17], pkt[base + 18], pkt[base + 19]]
             guard dst[0] == 10, dst[1] != 9 else { continue }
+            let srcPort = (UInt16(pkt[tcp]) << 8) | UInt16(pkt[tcp + 1])
             let dstPort = (UInt16(pkt[tcp + 2]) << 8) | UInt16(pkt[tcp + 3])
-            log?("mesh-route: TUN SYN candidate \(dst[0]).\(dst[1]).\(dst[2]).\(dst[3]):\(dstPort) active=\(mgr.isActive)")
+            let src = "\(pkt[base + 12]).\(pkt[base + 13]).\(pkt[base + 14]).\(pkt[base + 15]):\(srcPort)"
+            let msg = "TUN SYN candidate \(src) -> \(dst[0]).\(dst[1]).\(dst[2]).\(dst[3]):\(dstPort) active=\(active)"
+            TunnelTraceLog.shared.record("mesh-backend", msg)
+            log?("mesh-route: \(msg)")
         }
+        guard active else { return packets }
         let remaining = mgr.interceptTUNOutbound(packets)
         if remaining.count != packets.count {
+            TunnelTraceLog.shared.record("mesh-captured", "\(packets.count - remaining.count)/\(packets.count) packets")
             log?("mesh-route: MeshManager captured \(packets.count - remaining.count)/\(packets.count) packets")
         }
         return remaining

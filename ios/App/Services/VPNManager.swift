@@ -94,6 +94,7 @@ final class VPNManager {
     var errorLogs: [String] = []
     var probeResults: [String: NodeProbeResult] = [:]
     var flows: [FlowRecord] = []
+    var routeTrace: [String] = []
     var recentNames: [NameDecision] = []
     var namesStats: NamesSnapshot?
 
@@ -1332,7 +1333,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.8"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.9"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1366,6 +1367,10 @@ final class VPNManager {
                 lines.append("  \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive)")
             }
         }
+        if !routeTrace.isEmpty {
+            lines.append("RouteTrace:")
+            lines.append(contentsOf: routeTrace.map { "  \($0)" })
+        }
         if let last = lastDisconnectError {
             lines.append("LastDisconnectError: \(last)")
         }
@@ -1391,12 +1396,18 @@ final class VPNManager {
         uploadingLogs = true
         defer { uploadingLogs = false }
         do {
-            if vpnStatus == .connected { await refreshFlows() }
+            if vpnStatus == .connected {
+                await refreshFlows()
+                let trace = await queryTunnelIPC(cmd: "route-trace")
+                if let d = trace.data, let decoded = try? JSONDecoder().decode([String].self, from: d) {
+                    routeTrace = decoded
+                }
+            }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.8"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.9"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -2714,6 +2714,12 @@ public final class MeshManager: @unchecked Sendable {
             if pkt.count >= 20, (pkt[pkt.startIndex] >> 4) == 4 {
                 let dst = MeshIP(bytes: Data(pkt[(pkt.startIndex + 16)..<(pkt.startIndex + 20)]))!
                 if resolvePeer(forInsideIP: dst) != nil {
+                    if pkt[pkt.startIndex + 9] == 6 {
+                        let tcp = pkt.startIndex + Int(pkt[pkt.startIndex] & 0x0F) * 4
+                        if tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 {
+                            TunnelTraceLog.shared.record("mesh-classify", "MATCH dst=\(dst) port=\((UInt16(pkt[tcp + 2]) << 8) | UInt16(pkt[tcp + 3]))")
+                        }
+                    }
                     meshPkts.append(pkt)
                     continue
                 }
@@ -2721,7 +2727,9 @@ public final class MeshManager: @unchecked Sendable {
                 if b[0] == 10, b[1] != 9, pkt[pkt.startIndex + 9] == 6 {
                     let tcp = pkt.startIndex + Int(pkt[pkt.startIndex] & 0x0F) * 4
                     if tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 {
-                        logger?("mesh-route: private SYN not a current inside IP dst=\(dst.description)")
+                        let msg = "private SYN not a current inside IP dst=\(dst.description)"
+                        TunnelTraceLog.shared.record("mesh-classify", msg)
+                        logger?("mesh-route: \(msg)")
                     }
                 }
             }
@@ -3090,9 +3098,11 @@ public final class MeshManager: @unchecked Sendable {
         let what = behind ? addr : ":\(ep.port)"
         do {
             let s = try rt.openStream(to: pid, what: what)
+            TunnelTraceLog.shared.record("mesh-open-ok", "\(addr) as \(what)")
             logger?("mesh-tcp: opened stream \(addr) as \(what)")
             return s
         } catch {
+            TunnelTraceLog.shared.record("mesh-open-fail", "\(addr): \(error.localizedDescription)")
             logger?("mesh-tcp: open \(addr) failed: \(error.localizedDescription)")
             throw error
         }

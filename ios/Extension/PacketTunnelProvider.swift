@@ -442,6 +442,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {
                     completionHandler(try enc.encode(self.engine.flowsSnapshot()))
+                } else if cmd == "route-trace" {
+                    completionHandler(try enc.encode(TunnelTraceLog.shared.snapshot()))
                 } else if cmd == "names" {
                     completionHandler(try enc.encode(self.engine.namesSnapshot()))
                 } else if cmd.hasPrefix("try:") {
@@ -474,6 +476,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let proto = protocols[i].int32Value
                     if proto == AF_INET {
                         let pkt = packets[i]
+                        Self.tracePrivateSYN(pkt)
                         if let dnsReply = self.goMeshBackend.resolveInternalDNS(pkt) {
                             meshDNSReplies.append(dnsReply)
                         } else {
@@ -713,6 +716,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             includedV4.append(NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"))
         }
         ipv4.includedRoutes = includedV4
+        TunnelTraceLog.shared.record("route-config", "ipv4 included=" + includedV4.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }.joined(separator: ","))
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
         // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) and any active Tailscale subnet routes cleanly
@@ -805,6 +809,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         ipv4.excludedRoutes = excluded
+        let excludedMeshRange = excluded.filter { $0.destinationAddress.hasPrefix("10.") }.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }
+        TunnelTraceLog.shared.record("route-config", "ipv4 excludedCount=\(excluded.count) tenDot=\(excludedMeshRange.isEmpty ? "none" : excludedMeshRange.joined(separator: ","))")
         settings.ipv4Settings = ipv4
 
         // Claim IPv6 default route into utun and answer with instant ICMPv6 Unreachable (<1 ms)
@@ -913,6 +919,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func makeError(code: Int, message: String) -> NSError {
         NSError(domain: Self.extensionBundleID, code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// Persistent breadcrumb written at the first point where IPv4 packets leave utun,
+    /// independent from the generic ring used by chatty tunnel/Tailscale logs.
+    private static func tracePrivateSYN(_ pkt: Data) {
+        guard pkt.count >= 40, (pkt[pkt.startIndex] >> 4) == 4 else { return }
+        let base = pkt.startIndex
+        guard pkt[base + 9] == 6 else { return }
+        let dst0 = pkt[base + 16], dst1 = pkt[base + 17]
+        guard dst0 == 10, dst1 != 9 else { return }
+        let tcp = base + Int(pkt[base] & 0x0F) * 4
+        guard tcp + 14 <= pkt.endIndex, (pkt[tcp + 13] & 0x02) != 0 else { return }
+        let sport = (UInt16(pkt[tcp]) << 8) | UInt16(pkt[tcp + 1])
+        let dport = (UInt16(pkt[tcp + 2]) << 8) | UInt16(pkt[tcp + 3])
+        let txt = "SYN \(pkt[base + 12]).\(pkt[base + 13]).\(pkt[base + 14]).\(pkt[base + 15]):\(sport) -> \(dst0).\(dst1).\(pkt[base + 18]).\(pkt[base + 19]):\(dport) bytes=\(pkt.count)"
+        TunnelTraceLog.shared.record("tun-rx", txt)
     }
 
     private func makeErrorWithLogs(code: Int, message: String) -> NSError {

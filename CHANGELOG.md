@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.6.9] - 2026-12-28
+
+### Persistent TUN/Mesh route trace
+- Added bounded `TunnelTraceLog` (64 events + counters), independent of the chatty 120-line
+  core ring: raw private SYN at utun ingress, candidate at GoMeshBackend boundary (including
+  inactive state), MeshManager address match/mismatch, stream open success/failure and
+  actual ipv4 included/excluded routes.
+- Diagnostic upload requests `route-trace` via IPC and includes RouteTrace even after long
+  uptimes, preventing background Tailscale/tunnel logs from evicting the one HTTP SYN event.
+
 ## [3.6.8] - 2026-12-28
 
 ### Mesh route classification diagnostics
