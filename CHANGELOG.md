@@ -26,6 +26,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   action row in `NodesView` so Mesh can be reset cleanly without disconnecting the main VPN.
 - Refreshed active Mesh `/32` `NEIPv4Settings` routes on `PacketTunnelProvider.wake()`.
 
+### Abnormal continuous download, log spam & Mesh row layout fixes
+- Wired `reads310`, `reads312`, `owed`, and path-preserving `link.decodeWithPath` from
+  `TsubasaEngine` into `StreamConn` so multi-path `TALLY` reports include up to 400 stripes
+  and `fWays` instead of stalling under burst loss.
+- Added `StreamConn` circuit breakers against runaway backfill (`>= 2 MiB` with `0` open
+  streams), wedged receive buffer drops (`>= 128` drops over `>= 4s`), and unsolvable repair
+  stripes (`>= 16`), each sending `fGone` farewell and closing cleanly.
+- Re-sent rate-limited `fReset(stopped)` when late server `fStream` data arrives for closed
+  client streams, sent `fGone` farewell when rotating an idle `StreamConn`, raised iOS
+  receiver metadata caps (`65536` span / `1024` sets), called `StreamConn.rest()` on sleep,
+  and stopped 0-stream repair chatter from keeping the 25ms `fastTimer` awake.
+- Removed per-packet `MeshManager captured` log flood in `GoMeshBackend` (and only log
+  `TUN SYN candidate` to Core Logs when Mesh is inactive).
+- Stacked `HIGPill` latency badge and monospaced IP cleanly in a trailing `VStack` in
+  `NodesView.meshPeerRow` and locked `HIGPill` to a single line with `.fixedSize` so high
+  latencies never break layout.
+
 ## [3.8.1] - 2026-12-29
 
 ### Background Mesh disconnect fix

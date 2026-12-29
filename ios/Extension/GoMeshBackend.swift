@@ -125,15 +125,12 @@ final class GoMeshBackend: @unchecked Sendable {
             let src = "\(pkt[base + 12]).\(pkt[base + 13]).\(pkt[base + 14]).\(pkt[base + 15]):\(srcPort)"
             let msg = "TUN SYN candidate \(src) -> \(dst[0]).\(dst[1]).\(dst[2]).\(dst[3]):\(dstPort) active=\(active)"
             TunnelTraceLog.shared.record("mesh-backend", msg)
-            log?("mesh-route: \(msg)")
+            if !active {
+                log?("mesh-route: \(msg)")
+            }
         }
         guard active else { return packets }
-        let remaining = mgr.interceptTUNOutbound(packets)
-        if remaining.count != packets.count {
-            TunnelTraceLog.shared.record("mesh-captured", "\(packets.count - remaining.count)/\(packets.count) packets")
-            log?("mesh-route: MeshManager captured \(packets.count - remaining.count)/\(packets.count) packets")
-        }
-        return remaining
+        return mgr.interceptTUNOutbound(packets)
     }
 
     /// Resolves IPv4 UDP:53 DNS A queries for `NAME.internal` directly via `MeshManager`.

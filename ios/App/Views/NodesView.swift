@@ -329,14 +329,20 @@ struct NodesView: View {
                 title: peer.name,
                 subtitle: "\(peer.name).internal"
             ) {
-                HStack(spacing: 6) {
-                    if !peer.meta.isEmpty {
-                        HIGPill(text: peer.meta, color: badgeColor)
+                HStack(spacing: 8) {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        if !peer.meta.isEmpty {
+                            HIGPill(text: peer.meta, color: badgeColor)
+                        }
+                        if !peer.ip.isEmpty {
+                            Text(peer.ip)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     if !peer.ip.isEmpty {
-                        Text(peer.ip)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(.tertiary)

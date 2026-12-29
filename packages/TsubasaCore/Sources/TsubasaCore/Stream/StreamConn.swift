@@ -71,8 +71,8 @@ public struct StreamConfig: Sendable {
     /// `NEPacketTunnelProvider` Jetsam ceiling (6 MiB connWindow still sustains >200 Mbps @ 230ms RTT).
     public static let iosDefaultConnWindow: UInt64 = 6 << 20
     public static let iosDefaultStreamWindow: UInt64 = 4 << 20
-    public static let iosDefaultMaxRecvSpan: Int = 32768
-    public static let iosDefaultMaxRecvSets: Int = 512
+    public static let iosDefaultMaxRecvSpan: Int = 65536
+    public static let iosDefaultMaxRecvSets: Int = 1024
     public static let macDefaultMaxRecvSpan: Int = 1 << 18
     public static let macDefaultMaxRecvSets: Int = 1 << 12
     /// Byte-bounded datagram receive queue ceilings (`CapDatagramPacket`, v313.05).
@@ -1293,6 +1293,13 @@ public final class StreamConn: @unchecked Sendable {
     private var repairsIn: UInt64 = 0
     private var repairsLate: UInt64 = 0
     private var repairsOver: UInt64 = 0
+    // Deadlock & runaway-repair circuit-breaker state (owned strictly by `connQueue`)
+    private var recvCapDrops: Int = 0
+    private var recvCapDropSince: ContinuousClock.Instant? = nil
+    private var recvCapDropBase: UInt64 = 0
+    private var idleRepairBytes: UInt64 = 0
+    private var unsolvableStripes: Int = 0
+    private var lateResetSentAt: [UInt64: ContinuousClock.Instant] = [:]
 
     private struct GoneStream {
         let at: ContinuousClock.Instant
@@ -1413,6 +1420,8 @@ public final class StreamConn: @unchecked Sendable {
             self.rxFrames.removeAll(keepingCapacity: false)
             self.rebuiltFrames.removeAll(keepingCapacity: false)
             self.earlyDatagrams.removeAll(keepingCapacity: false)
+            self.lateResetSentAt.removeAll(keepingCapacity: false)
+            self.idleRepairBytes = 0
             let cutoff = now - .seconds(60)
             self.forgotten = self.forgotten.filter { $0.value.at >= cutoff }
             self.path.rest(now: now)
@@ -1991,7 +2000,13 @@ public final class StreamConn: @unchecked Sendable {
         }
 
         let body = rxFrames[nr..<rxFrames.count]
+        let prevBase = store.base
         recvAdvance(rxPN - below)
+        if store.base != prevBase {
+            recvCapDrops = 0
+            recvCapDropSince = nil
+            recvCapDropBase = store.base
+        }
 
         var eliciting = false
         var repairFrame: StreamWireFrame? = nil
@@ -2008,6 +2023,16 @@ public final class StreamConn: @unchecked Sendable {
             }
         }
         let isMember = (of != 0)
+        if openStreamCount > 0 {
+            idleRepairBytes = 0
+        } else if packet.count > 0 && (isMember || repairFrame != nil) {
+            idleRepairBytes &+= UInt64(packet.count)
+            if idleRepairBytes >= (2 << 20) {
+                cfg.log?("stream: runaway backfill with 0 open streams (\(idleRepairBytes) B) -> sending GONE and closing")
+                gone()
+                return
+            }
+        }
         let dup = store.got(rxPN)
         var gap = false
 
@@ -2015,6 +2040,15 @@ public final class StreamConn: @unchecked Sendable {
             if (isMember && (store.held > recvCap() || !setFits(first: of, last: rxPN)))
                 || (repairFrame != nil && !isMember && !setFits(first: repairFrame!.off, last: repairFrame!.off &+ repairFrame!.max))
             {
+                recvCapDrops += 1
+                if recvCapDropSince == nil || recvCapDropBase != store.base {
+                    recvCapDropSince = now
+                    recvCapDropBase = store.base
+                }
+                if recvCapDrops >= 128, let since = recvCapDropSince, durationSeconds(now - since) >= 4.0 {
+                    cfg.log?("stream: recv buffer wedged (drops=\(recvCapDrops) held=\(store.held) sets=\(sets.count) base=\(store.base)) -> sending GONE and closing")
+                    gone()
+                }
                 return
             }
             var keep: Data? = nil
@@ -2157,6 +2191,23 @@ public final class StreamConn: @unchecked Sendable {
                     if let notify { notifyByStream[f.id] = notify }
                 } else {
                     lateData(id: f.id, end: f.off &+ UInt64(f.data.count))
+                    if !f.data.isEmpty && cfg.client && (f.id & 1) == 1 {
+                        let shouldReset: Bool
+                        if let prevAt = lateResetSentAt[f.id], durationSeconds(now - prevAt) < 0.25 {
+                            shouldReset = false
+                        } else {
+                            shouldReset = true
+                        }
+                        if shouldReset {
+                            if lateResetSentAt.count >= 256 && lateResetSentAt[f.id] == nil {
+                                if let oldest = lateResetSentAt.min(by: { $0.value < $1.value })?.key {
+                                    lateResetSentAt.removeValue(forKey: oldest)
+                                }
+                            }
+                            lateResetSentAt[f.id] = now
+                            ctrl.append(CtrlFrame(type: .reset, id: f.id, code: StreamResetCode.stopped))
+                        }
+                    }
                 }
 
             case .open:
@@ -2335,6 +2386,13 @@ public final class StreamConn: @unchecked Sendable {
         }
         let maxReps = 2 * k + 8
         if set.span != span || set.k != k || set.uncut != f.uncut || f.data.count != set.e || set.repairs.count >= maxReps {
+            if set.repairs.count >= maxReps && !set.whole {
+                unsolvableStripes += 1
+                if unsolvableStripes >= 16 {
+                    cfg.log?("stream: unsolvable repair stripe at first=\(set.first) (repairs=\(set.repairs.count)) -> sending GONE and closing")
+                    gone()
+                }
+            }
             return
         }
         set.repairs.append(StreamRecvRepair(seed: f.seed, coded: f.data))

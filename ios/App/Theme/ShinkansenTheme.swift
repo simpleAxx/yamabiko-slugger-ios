@@ -265,6 +265,8 @@ struct HIGPill: View {
         Text(text)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.14)))

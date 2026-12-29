@@ -1342,4 +1342,80 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertGreaterThan(freshRelay, staleDirect)
         XCTAssertGreaterThan(staleDirect, staleRelay)
     }
+
+    func testStreamConnTriggersGoneOnRunawayBackfillWithZeroOpenStreams() throws {
+        let sentBox = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let closedSem = DispatchSemaphore(value: 0)
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                sentBox.withLock { $0.append(pkt) }
+                if StreamConn.isFarewell(pkt) {
+                    closedSem.signal()
+                }
+                return true
+            },
+            maxPacket: { 1200 },
+            initialRTTSeconds: 0.05,
+            initialMSS: 1200
+        ))
+        defer { conn.close() }
+
+        // Build ~1100B valid stream member packets targeting stream 1 (closed / never opened on client)
+        // with 0 open streams until total exceeds 2 MiB.
+        let payload = Data(repeating: 0xAB, count: 1000)
+        var batch: [Data] = []
+        let pktCount = (2 * 1024 * 1024) / 1000 + 200
+        batch.reserveCapacity(pktCount)
+        for i in 1...pktCount {
+            var b: [UInt8] = []
+            b.reserveCapacity(1040)
+            StreamWireCodec.appendUvarint(&b, UInt64(i))
+            StreamWireCodec.appendUvarint(&b, UInt64(i - 1))
+            StreamWireCodec.appendStream(&b, id: 1, off: UInt64((i - 1) * 1000), data: payload, fin: false)
+            StreamWireCodec.appendMember(&b, index: 0, off: 0)
+            batch.append(Data(b))
+        }
+        conn.receiveBatch(batch)
+
+        XCTAssertEqual(closedSem.wait(timeout: .now() + 5.0), .success, "Expected StreamConn to send fGone farewell on runaway backfill with 0 open streams")
+        XCTAssertTrue(conn.isClosed, "Expected StreamConn to close after triggering gone()")
+    }
+
+    func testStreamConnQueuesResetForLateDataOnClosedClientStream() throws {
+        let sentBox = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let resetSem = DispatchSemaphore(value: 0)
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                sentBox.withLock { $0.append(pkt) }
+                if let parsed = StreamWireCodec.parsePacket(pkt),
+                   parsed.frames.contains(where: { $0.type == .reset && $0.id == 1 && $0.code == StreamResetCode.stopped }) {
+                    resetSem.signal()
+                }
+                return true
+            },
+            maxPacket: { 1200 },
+            initialRTTSeconds: 0.05,
+            initialMSS: 1200
+        ))
+        defer { conn.close() }
+
+        // Open and immediately reset/close client stream id=1 so it is forgotten or absent.
+        let s = try conn.open(addr: "example.com:443")
+        XCTAssertEqual(s.id, 1)
+        s.reset(code: StreamResetCode.normal)
+
+        // Wait briefly for stream 1 to be reaped into `forgotten`.
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Inject inbound fStream payload for client-owned stream id=1 from the server.
+        var b: [UInt8] = []
+        StreamWireCodec.appendUvarint(&b, 1) // pn
+        StreamWireCodec.appendUvarint(&b, 0) // below
+        StreamWireCodec.appendStream(&b, id: 1, off: 0, data: Data(repeating: 0x42, count: 256), fin: false)
+        conn.receive(Data(b))
+
+        XCTAssertEqual(resetSem.wait(timeout: .now() + 3.0), .success, "Expected StreamConn to send fReset(stopped) for late server data on closed client stream")
+    }
 }

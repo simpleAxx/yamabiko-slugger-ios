@@ -622,6 +622,15 @@ public final class TsubasaEngine: @unchecked Sendable {
             reporting: { [weak self] again in
                 self?.reportStreamNow(again: again)
             },
+            owed: { [weak self] in
+                self?.stateLock.withLock { $0.link?.owedBytes() ?? 0 } ?? 0
+            },
+            reads310: { [weak self] in
+                self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap310) ?? false } ?? false
+            },
+            reads312: { [weak self] in
+                self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap312) ?? false } ?? false
+            },
             maxPacket: { [weak self] in
                 self?.maxStreamPacket() ?? 0
             },
@@ -634,23 +643,27 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         ))
 
-        let result: (conn: StreamConn?, toClose: StreamConn?, installedLink: TsubasaLink?) = stateLock.withLock { st in
+        let result: (conn: StreamConn?, toClose: StreamConn?, replacedToken: UInt32?, installedLink: TsubasaLink?, curTransport: ActiveTransport) = stateLock.withLock { st in
             guard st.running, st.transport.isDatagram, let curLink = st.link,
                   curLink.hasCapability(TsubasaCrypto.capStream),
                   st.config?.server == server else {
-                return (nil, candidate, nil)
+                return (nil, candidate, nil, nil, .none)
             }
             if let existing = st.activeStream, existing.server == server, existing.conn !== fast.cur?.conn, !existing.conn.isClosed {
-                return (existing.conn, candidate, nil)
+                return (existing.conn, candidate, nil, nil, .none)
             }
             let replaced = st.activeStream?.conn
+            let replacedToken = st.activeStream?.token
             st.activeStream = ActiveStreamConn(token: assignedToken, conn: candidate, server: server)
-            return (candidate, replaced, curLink)
+            return (candidate, replaced, replacedToken, curLink, st.transport)
         }
         if let installedLink = result.installedLink, let installedConn = result.conn {
             installedLink.onReport { [weak installedConn] in
                 installedConn?.wake()
             }
+        }
+        if let replacedToken = result.replacedToken, let curLink = result.installedLink, result.curTransport.isDatagram {
+            sendStreamFarewell(token: replacedToken, link: curLink, transport: result.curTransport, copies: 2)
         }
         result.toClose?.close()
         return result.conn
@@ -869,19 +882,22 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, and calibration to preserve battery.
     public func handleSleep() {
-        let (fastTimer, kaTimer, transport, calibrator) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?) in
-            guard st.running, !st.sleeping else { return (nil, nil, .none, nil) }
+        let (fastTimer, kaTimer, transport, calibrator, activeConn) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, StreamConn?) in
+            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil) }
             st.sleeping = true
             st.fastTimerSuspended = false
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
             st.fastTimer = nil
             st.keepaliveTimer = nil
-            return (ft, kt, st.transport, st.calibrator)
+            return (ft, kt, st.transport, st.calibrator, st.activeStream?.conn)
         }
         fastTimer?.cancel()
         kaTimer?.cancel()
         calibrator?.setPaused(true)
+        if let sc = activeConn, sc.openStreamCount == 0 {
+            sc.rest()
+        }
         if case .udp(let wire) = transport {
             wire.setSleeping(true)
         }
@@ -1711,7 +1727,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var answerMask: UInt32 = 0
         var maxPath0AckNum: UInt64 = 0
         var streamBytesDown: UInt64 = 0
-        var streamPackets: [Data] = []
+        var streamPackets: [(path: UInt8, data: Data)] = []
         var staleStreamTokens: [UInt32] = []
         var toDeliver: [Data] = []
         toDeliver.reserveCapacity(batch.count)
@@ -1721,7 +1737,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
 
         for wire in batch {
-            guard let events = try? link.decode(wire) else {
+            guard let (inboundPath, events) = try? link.decodeWithPath(wire) else {
                 continue
             }
             anyDecoded = true
@@ -1740,10 +1756,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                 case .stream(let token, let data):
                     if let active = activeStream, active.token == token, !active.conn.isClosed {
                         sawRealProgress = true
-                        sawData = true
+                        if active.conn.openStreamCount > 0 {
+                            sawData = true
+                        }
                         sawStreamFrame = true
                         streamBytesDown &+= UInt64(data.count)
-                        streamPackets.append(data)
+                        streamPackets.append((path: inboundPath, data: data))
                     } else if !StreamConn.isFarewell(data) && !staleStreamTokens.contains(token) {
                         staleStreamTokens.append(token)
                     }
