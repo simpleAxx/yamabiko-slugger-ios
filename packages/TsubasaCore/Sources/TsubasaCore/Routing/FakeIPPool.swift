@@ -34,7 +34,6 @@ public final class FakeIPPool: @unchecked Sendable {
         "*.googleapis.cn",
         "mtalk.google.com",
         "*.mtalk.google.com",
-        "+.ts.net",
     ]
 
     private struct State {

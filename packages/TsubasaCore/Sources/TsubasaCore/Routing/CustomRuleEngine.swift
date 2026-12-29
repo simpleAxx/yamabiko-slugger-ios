@@ -6,7 +6,7 @@ import Darwin
 public struct CustomRuleEntry: Codable, Equatable, Sendable {
     public var kind: String      // "domain" | "suffix" | "keyword" | "cidr" | "geoip" | "match"
     public var value: String
-    public var action: String    // "direct" | "proxy" | "block" | "tailscale"
+    public var action: String    // "direct" | "proxy" | "block"
     public var noResolve: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -38,14 +38,12 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     public var suppressHTTPS: Bool
     public var fakeIPEnabled: Bool
     public var fakeIPFilter: [String]
-    public var tailscaleSuffixes: [String]
     public var geoipCNPackedBase64: String
 
     enum CodingKeys: String, CodingKey {
         case rules, directCIDRs, domesticDNS, remoteDNS, suppressHTTPS
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
-        case tailscaleSuffixes = "tailscale_suffixes"
         case geoipCNPackedBase64 = "geoip_cn_b64"
     }
 
@@ -57,7 +55,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         suppressHTTPS: Bool = true,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
-        tailscaleSuffixes: [String] = [],
         geoipCNPackedBase64: String = ""
     ) {
         self.rules = rules
@@ -67,7 +64,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         self.suppressHTTPS = suppressHTTPS
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
-        self.tailscaleSuffixes = tailscaleSuffixes
         self.geoipCNPackedBase64 = geoipCNPackedBase64
     }
 
@@ -80,7 +76,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         suppressHTTPS = try c.decodeIfPresent(Bool.self, forKey: .suppressHTTPS) ?? true
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
-        tailscaleSuffixes = try c.decodeIfPresent([String].self, forKey: .tailscaleSuffixes) ?? []
         geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
     }
 
@@ -91,7 +86,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         var suppressHTTPS: Bool
         var fakeIPEnabled: Bool
         var fakeIPFilter: [String]
-        var tailscaleSuffixes: [String]
         var geoipCNPackedBase64: String
     }
 
@@ -126,7 +120,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "direct": return "d"
         case "proxy": return "p"
         case "block": return "b"
-        case "tailscale": return "t"
         default: return nil
         }
     }
@@ -136,7 +129,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "d": return "direct"
         case "p": return "proxy"
         case "b": return "block"
-        case "t": return "tailscale"
         default: return nil
         }
     }
@@ -152,7 +144,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             suppressHTTPS: suppressHTTPS,
             fakeIPEnabled: fakeIPEnabled,
             fakeIPFilter: fakeIPFilter,
-            tailscaleSuffixes: tailscaleSuffixes,
             geoipCNPackedBase64: geoipCNPackedBase64
         )
         guard let metaData = try? JSONEncoder().encode(meta),
@@ -225,7 +216,6 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             suppressHTTPS: meta.suppressHTTPS,
             fakeIPEnabled: meta.fakeIPEnabled,
             fakeIPFilter: meta.fakeIPFilter,
-            tailscaleSuffixes: meta.tailscaleSuffixes,
             geoipCNPackedBase64: meta.geoipCNPackedBase64
         )
     }
@@ -286,7 +276,7 @@ public struct IPv6CIDR: Equatable, Hashable, Sendable {
 public struct NameDecision: Codable, Equatable, Identifiable, Sendable {
     public var id: String { "\(name)|\(timestamp)" }
     public let name: String
-    public let verdict: String  // "direct" | "proxy" | "block" | "tailscale"
+    public let verdict: String  // "direct" | "proxy" | "block"
     public let by: String
     public let addrs: [String]
     public let timestamp: Double
@@ -795,7 +785,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     st.ipToDomain[ip] = host
                     if verdict == "direct" {
                         st.directIPs.insert(ip)
-                    } else if verdict == "proxy" || verdict == "block" || verdict == "tailscale" {
+                    } else if verdict == "proxy" || verdict == "block" {
                         st.directIPs.remove(ip)
                     }
                 }
@@ -819,14 +809,14 @@ public final class CustomRuleEngine: @unchecked Sendable {
     }
 
     /// Returns true if an outbound IPv4 TCP SYN in Tier 3 Hybrid Fast-Path must be
-    /// intercepted by Swift `LocalTCPBridge` (direct-rule, block, or tailscale IP).
-    /// Ordinary proxy flows return false and ride the Go Raw-IP Fast Path directly.
+    /// intercepted by Swift `LocalTCPBridge` (direct-rule or block IP).
+    /// Ordinary proxy flows return false and ride the native tunnel path directly.
     public func shouldInterceptIPv4InFastPath(_ ip: UInt32) -> Bool {
         if tracker.withLock({ $0.directIPs.contains(ip) }) {
             return true
         }
         if let hit = matchIPv4(ip) {
-            return hit.action == "direct" || hit.action == "block" || hit.action == "tailscale"
+            return hit.action == "direct" || hit.action == "block"
         }
         return false
     }
@@ -914,7 +904,6 @@ public final class CustomRuleEngine: @unchecked Sendable {
         case "direct", "allow", "pass", "bypass": return "direct"
         case "proxy", "tun", "tunnel", "global": return "proxy"
         case "block", "reject", "drop", "deny": return "block"
-        case "tailscale", "ts", "backhome": return "tailscale"
         default: return ""
         }
     }

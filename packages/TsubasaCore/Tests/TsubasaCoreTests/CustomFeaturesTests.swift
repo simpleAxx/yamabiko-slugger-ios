@@ -573,7 +573,6 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertTrue(pool.matchesFilter("foo.local"))
         XCTAssertTrue(pool.matchesFilter("time.asia.example"))
         XCTAssertTrue(pool.matchesFilter("stun.l.google"))
-        XCTAssertTrue(pool.matchesFilter("mybox.tailnet.ts.net"))
         XCTAssertFalse(pool.matchesFilter("www.example.com"))
 
         let ip1 = pool.allocate(domain: "www.example.com")
@@ -603,7 +602,7 @@ final class CustomFeaturesTests: XCTestCase {
         let engine = CustomRuleEngine()
         engine.apply(payload: CustomRulePayload(
             rules: [
-                CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true),
+                CustomRuleEntry(kind: "cidr", value: "198.51.100.0/24", action: "direct", noResolve: true),
                 CustomRuleEntry(kind: "suffix", value: "example.cn", action: "direct"),
                 CustomRuleEntry(kind: "suffix", value: "cn", action: "direct"),
                 CustomRuleEntry(kind: "suffix", value: "override.example.cn", action: "proxy"),
@@ -623,8 +622,8 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertFalse(engine.needsIPResolution(forDomain: "sub.example.cn"))
         XCTAssertTrue(engine.needsIPResolution(forDomain: "unknown.global.test"))
 
-        let tsIP = SplitRules.parseIPv4HostOrder("100.64.10.20")!
-        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: tsIP)?.action, "tailscale")
+        let noResolveIP = SplitRules.parseIPv4HostOrder("198.51.100.20")!
+        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: noResolveIP)?.action, "direct")
 
         let googleIP = SplitRules.parseIPv4HostOrder("142.250.190.14")!
         XCTAssertEqual(engine.matchOrdered(domain: "unknown.global.test", realIP: googleIP)?.by, "geoip:google")
@@ -634,25 +633,6 @@ final class CustomFeaturesTests: XCTestCase {
 
         // Final MATCH fallback
         XCTAssertEqual(engine.evaluate(domain: "completely-unlisted.example.org").verdict, "proxy")
-    }
-
-    func testTailscaleAutoRoutingHelpers() {
-        let defaultRoutes = TailscaleRouting.parseCIDRs([])
-        XCTAssertEqual(defaultRoutes.map(\.cidrString), ["100.64.0.0/10"])
-
-        let customRoutes = TailscaleRouting.parseCIDRs(["192.168.50.0/24", "100.64.0.0/10"])
-        XCTAssertEqual(customRoutes.count, 2)
-
-        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("100.64.1.2")!, routes: defaultRoutes))
-        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("100.100.20.30")!, routes: defaultRoutes))
-        XCTAssertTrue(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("192.168.50.10")!, routes: customRoutes))
-        XCTAssertFalse(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("1.1.1.1")!, routes: customRoutes))
-        XCTAssertFalse(TailscaleRouting.matchesIP(SplitRules.parseIPv4HostOrder("192.168.1.1")!, routes: customRoutes))
-
-        XCTAssertTrue(TailscaleRouting.matchesHost("box.demo.ts.net", suffixes: ["demo.ts.net"]))
-        XCTAssertTrue(TailscaleRouting.matchesHost("peer.ts.net", suffixes: []))
-        XCTAssertTrue(TailscaleRouting.matchesHost("nas.internal.mesh", suffixes: ["+.internal.mesh"]))
-        XCTAssertFalse(TailscaleRouting.matchesHost("example.com", suffixes: ["demo.ts.net"]))
     }
 
     func testExternalOnlyRulesWithoutBuiltins() {
@@ -679,8 +659,7 @@ final class CustomFeaturesTests: XCTestCase {
 
     func testCustomRulePayloadZlibCompressionAndSizeBudget() {
         var rules: [CustomRuleEntry] = []
-        rules.reserveCapacity(5020)
-        rules.append(CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true))
+        rules.reserveCapacity(5010)
         for i in 0..<5000 {
             rules.append(CustomRuleEntry(kind: "suffix", value: "rule-\(i % 4000).example.test", action: i % 3 == 0 ? "block" : (i % 2 == 0 ? "direct" : "proxy")))
         }
@@ -703,7 +682,6 @@ final class CustomFeaturesTests: XCTestCase {
             suppressHTTPS: true,
             fakeIPEnabled: true,
             fakeIPFilter: ["+.local", "*.lan"],
-            tailscaleSuffixes: ["demo.ts.net"],
             geoipCNPackedBase64: packedCN
         )
 
@@ -715,12 +693,10 @@ final class CustomFeaturesTests: XCTestCase {
         let decoded = CustomRulePayload.decodeCompressed(encoded)
         XCTAssertNotNil(decoded)
         guard let decoded else { return }
-        XCTAssertEqual(decoded.rules.count, 4003) // 1 tailscale cidr + 4000 deduped suffix + geoip + match
+        XCTAssertEqual(decoded.rules.count, 4002) // 4000 deduped suffix + geoip + match
         XCTAssertEqual(decoded.directCIDRs, payload.directCIDRs)
         XCTAssertEqual(decoded.fakeIPFilter, payload.fakeIPFilter)
-        XCTAssertEqual(decoded.tailscaleSuffixes, payload.tailscaleSuffixes)
         XCTAssertEqual(decoded.geoipCNPackedBase64, payload.geoipCNPackedBase64)
-        XCTAssertEqual(decoded.rules.first?.action, "tailscale")
         XCTAssertEqual(decoded.rules.last?.kind, "match")
     }
 
@@ -750,7 +726,6 @@ final class CustomFeaturesTests: XCTestCase {
                 throw StreamError.closed
             },
             openDirect: { _ in XCTFail("Should not dial direct for non-CN IP"); return DirectTCPEndpoint(addr: "127.0.0.1:1") },
-            openTailscale: nil,
             logger: nil
         )
         wait(for: [proxyDone], timeout: 5.0)
@@ -771,7 +746,6 @@ final class CustomFeaturesTests: XCTestCase {
                 directDone.fulfill()
                 return DirectTCPEndpoint(addr: "127.0.0.1:1")
             },
-            openTailscale: nil,
             logger: nil
         )
         wait(for: [directDone], timeout: 5.0)

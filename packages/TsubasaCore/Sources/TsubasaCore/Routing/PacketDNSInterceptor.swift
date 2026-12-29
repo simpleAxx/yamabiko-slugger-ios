@@ -63,10 +63,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     public let suppressHTTPSSVCB: Bool
     public let fakeIPEnabled: Bool
     public let selectiveFakeIPForFastPath: Bool
+    public let directModeOnly: Bool
     private let shouldFakeIPForMitM: (@Sendable (String) -> Bool)?
-    private let isTailscaleHost: (@Sendable (String) -> Bool)?
-    private let wakeTailscale: (@Sendable () -> Void)?
-    private let tailscaleLookup: (@Sendable (String) -> UInt32?)?
     private let sendToTunnel: @Sendable (Data) -> Void
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let bindDomesticSocket: (@Sendable (Int32) -> Void)?
@@ -82,10 +80,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         suppressHTTPSSVCB: Bool = true,
         fakeIPEnabled: Bool = false,
         selectiveFakeIPForFastPath: Bool = false,
+        directModeOnly: Bool = false,
         shouldFakeIPForMitM: (@Sendable (String) -> Bool)? = nil,
-        isTailscaleHost: (@Sendable (String) -> Bool)? = nil,
-        wakeTailscale: (@Sendable () -> Void)? = nil,
-        tailscaleLookup: (@Sendable (String) -> UInt32?)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void
@@ -98,10 +94,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.suppressHTTPSSVCB = suppressHTTPSSVCB
         self.fakeIPEnabled = fakeIPEnabled
         self.selectiveFakeIPForFastPath = selectiveFakeIPForFastPath
+        self.directModeOnly = directModeOnly
         self.shouldFakeIPForMitM = shouldFakeIPForMitM
-        self.isTailscaleHost = isTailscaleHost
-        self.wakeTailscale = wakeTailscale
-        self.tailscaleLookup = tailscaleLookup
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
@@ -198,7 +192,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         // Cache hit?
         let cKey = CacheKey(qname: question.qname, qtype: question.qtype)
         let now: ContinuousClock.Instant = .now
-        if !selectiveFakeIPForFastPath || (shouldFakeIPForMitM?(question.qname) != true && isTailscaleHost?(question.qname) != true) {
+        if !selectiveFakeIPForFastPath || shouldFakeIPForMitM?(question.qname) != true {
             if let cached = stateLock.withLock({ $0.cache[cKey] }), cached.expiresAt > now {
                 var resp = cached.dnsPayload
                 if resp.count >= 2 {
@@ -215,7 +209,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
         }
 
-        // Evaluate ordered custom rules first (block / tailscale) before FakeIP allocation.
+        // Evaluate ordered custom rules first (block) before FakeIP allocation.
         let customHit = CustomRuleEngine.shared.matchDomain(question.qname)
         if customHit?.action == "block" {
             CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "block", by: customHit?.by ?? "block")
@@ -227,50 +221,6 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 )
                 deliverToTUN([ipPkt])
             }
-            return
-        }
-
-        let isTS = (customHit?.action == "tailscale") || (isTailscaleHost?(question.qname) == true)
-        if isTS {
-            wakeTailscale?()
-            if question.qtype == 1,
-               let tsIP = tailscaleLookup?(question.qname),
-               let tsResp = Self.buildAResponse(for: dns, ipv4HostOrder: tsIP, ttl: 30) {
-                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "tailscale", by: customHit?.by ?? "tailscale-magicdns", ipv4s: [tsIP])
-                let ipPkt = Self.buildIPv4UDP(
-                    srcIP: virtualDNSIP, srcPort: 53,
-                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                    payload: tsResp
-                )
-                deliverToTUN([ipPkt])
-                return
-            }
-            if selectiveFakeIPForFastPath && question.qtype == 1 {
-                // Lazy Tailscale wake-up in progress: hand out a FakeIP (TTL 1) so LocalTCPBridge
-                // intercepts the TCP SYN and waits for tsnet to join cleanly.
-                let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
-                if let resp = Self.buildAResponse(for: dns, ipv4HostOrder: fakeIP, ttl: 1) {
-                    CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "tailscale", by: "tailscale-ondemand", ipv4s: [fakeIP])
-                    let ipPkt = Self.buildIPv4UDP(
-                        srcIP: virtualDNSIP, srcPort: 53,
-                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                        payload: resp
-                    )
-                    deliverToTUN([ipPkt])
-                    return
-                }
-            }
-        }
-
-        if question.qtype == 1, let tsIP = tailscaleLookup?(question.qname),
-           let tsResp = Self.buildAResponse(for: dns, ipv4HostOrder: tsIP, ttl: 30) {
-            CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "tailscale", by: "tailscale-magicdns", ipv4s: [tsIP])
-            let ipPkt = Self.buildIPv4UDP(
-                srcIP: virtualDNSIP, srcPort: 53,
-                dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                payload: tsResp
-            )
-            deliverToTUN([ipPkt])
             return
         }
 
@@ -345,6 +295,27 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 }
                 return
             }
+        }
+
+        // In Direct mode, resolve all non-blocked/non-MitM domains directly via domestic DNS.
+        if directModeOnly {
+            dnsQueue.async { [weak self] in
+                guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 1200) {
+                    let (_, ips) = Self.extractARecords(from: resp)
+                    if !ips.isEmpty {
+                        CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "direct", by: "direct-mode", ipv4s: ips)
+                    }
+                    self.cacheResponse(qname: question.qname, qtype: question.qtype, resp: resp)
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: self.virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: resp
+                    )
+                    self.deliverToTUN([ipPkt])
+                }
+            }
+            return
         }
 
         // Custom rule routing (proxy / direct) using real IP resolution.
@@ -668,7 +639,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         if qtype == 1 && !ips.isEmpty {
             let verdict = CustomRuleEngine.shared.evaluate(domain: qname)
             let isDom = ips.allSatisfy { CustomRuleEngine.shared.isKnownDirectIPv4($0) }
-            let effVerdict = (verdict.verdict == "block" || verdict.verdict == "direct" || verdict.verdict == "tailscale")
+            let effVerdict = (verdict.verdict == "block" || verdict.verdict == "direct")
                 ? verdict.verdict
                 : (isDom ? "direct" : "proxy")
             CustomRuleEngine.shared.recordDecision(domain: qname, verdict: effVerdict, by: verdict.matchedBy, ipv4s: ips)

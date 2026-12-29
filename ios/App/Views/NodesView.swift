@@ -162,8 +162,16 @@ struct NodesView: View {
                 if vpn.config.meshEnabled, let peers = vpn.telemetry?.meshPeers, !peers.isEmpty {
                     ForEach(peers, id: \.self) { entry in
                         let parts = entry.split(separator: "|", maxSplits: 1).map(String.init)
-                        let peerName = parts.first ?? entry
+                        let rawLabel = parts.first ?? entry
                         let peerIP = parts.count > 1 ? parts[1] : ""
+                        let (peerName, peerMeta): (String, String) = {
+                            if let openIdx = rawLabel.firstIndex(of: " ("), rawLabel.hasSuffix(")") {
+                                let name = String(rawLabel[..<openIdx])
+                                let meta = String(rawLabel[rawLabel.index(openIdx, offsetBy: 2)..<rawLabel.index(before: rawLabel.endIndex)])
+                                return (name, meta)
+                            }
+                            return (rawLabel, "")
+                        }()
                         Button {
                             if !peerIP.isEmpty {
                                 UIPasteboard.general.string = peerIP
@@ -172,9 +180,19 @@ struct NodesView: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(peerName)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(peerName)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        if !peerMeta.isEmpty {
+                                            Text(peerMeta)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(peerMeta.contains("直连") ? Color.green : Color.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill((peerMeta.contains("直连") ? Color.green : Color.orange).opacity(0.14)))
+                                        }
+                                    }
                                     Text("\(peerName).internal")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
@@ -195,77 +213,7 @@ struct NodesView: View {
             } header: {
                 Text("Tsubasa Mesh 组网")
             } footer: {
-                Text("由 serve-hub 按用户权限控制（默认仅管理员开启）。点击节点可一键复制 Mesh 内网 IP 用于 RustDesk 直连。")
-            }
-
-            if !vpn.config.tailscaleNodes.isEmpty {
-                Section {
-                    Picker("运行模式", selection: Binding(
-                        get: { vpn.config.tailscaleMode },
-                        set: { newMode in
-                            Task { await vpn.setTailscaleMode(newMode) }
-                        }
-                    )) {
-                        ForEach(TailscaleMode.allCases, id: \.self) { m in
-                            Text(m.title).tag(m)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(vpn.isBusy)
-
-                    ForEach($vpn.config.tailscaleNodes) { $ts in
-                        HStack(spacing: 10) {
-                            Toggle("", isOn: Binding(
-                                get: { ts.enabled },
-                                set: { val in
-                                    ts.enabled = val
-                                    if val { vpn.config.activeTailscaleID = ts.id }
-                                    vpn.saveConfigPublic()
-                                }
-                            ))
-                            .labelsHidden()
-                            .fixedSize()
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(ts.name)
-                                        .font(.body.weight(.semibold))
-                                    Text(ts.source.title)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.purple)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Color.purple.opacity(0.14)))
-                                }
-                                Text(ts.tailnetDomain.isEmpty ? ts.routes.joined(separator: ", ") : "\(ts.tailnetDomain) · \(ts.routes.joined(separator: ", "))")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if vpn.config.tailscaleMode == .off {
-                                    Text("已关闭（0 MB 内存）")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                } else if let live = vpn.telemetry?.tailscaleStatus, !live.isEmpty, vpn.config.activeTailscaleNode?.id == ts.id {
-                                    Text(live)
-                                        .font(.caption2)
-                                        .foregroundStyle(live.hasPrefix("已入网") ? .green : (live.hasPrefix("待命") ? .secondary : .orange))
-                                }
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                let tid = ts.id
-                                vpn.config.tailscaleNodes.removeAll { $0.id == tid }
-                                vpn.saveConfigPublic()
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Tailscale 组网（\(vpn.config.tailscaleNodes.count)）")
-                } footer: {
-                    Text(vpn.config.tailscaleMode.subtitle)
-                }
+                Text("由 serve-hub 按用户权限控制（默认仅管理员开启）。点击节点可一键复制 Mesh 内网 IP 用于远程直连。")
             }
 
             if !subNodes.isEmpty {

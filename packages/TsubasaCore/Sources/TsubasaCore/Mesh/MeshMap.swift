@@ -843,14 +843,19 @@ public final class MeshMap {
                 continue
             }
             for n in sortedNodes() {
-                if let w = n.by[inv.id], n.isIn, n.cert.by == inv.id {
+                if n.by[selfID] == nil, let w = n.by[inv.id], n.isIn, n.cert.by == inv.id {
                     var c = n.cert
                     c.can = w.cert.can.intersection(inv.cert.can.subtracting(.invited))
                     if c.at.isEmpty { c.at = inv.cert.at }
                     try? change(c, as: nil, now: now)
                 }
             }
-            if ended(inv.id, now: now) {
+            // Guard against settle()/tidy() re-revocation storms: if this node (or any
+            // signer already recorded on the invitation) has signed a revocation cert,
+            // do not re-sign it on every tick even when an owner-signed cert stays active.
+            let alreadyRevoked = (inv.by[selfID]?.cert.can.contains(.revoked) == true)
+                || inv.by.values.contains(where: { $0.cert.can.contains(.revoked) })
+            if ended(inv.id, now: now), !alreadyRevoked {
                 let rev = MeshCert(can: [.invited, .revoked], key: inv.cert.key, name: inv.cert.name)
                 try? change(rev, as: nil, now: now)
             }

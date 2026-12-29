@@ -32,6 +32,7 @@ final class VPNManager {
     private static let mainBundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
     private static let tunnelDescription = "Yamabiko"
     private static let desiredConnectedKey = "yamabiko.vpn.desiredConnected"
+    private static let lastLaunchedBuildKey = "yamabiko.app.lastLaunchedBuild"
 
     /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
     /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
@@ -115,6 +116,7 @@ final class VPNManager {
     @ObservationIgnored private var desiredConnected: Bool = false
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt: Int = 0
+    @ObservationIgnored private var pendingPostUpdateRecycle: Bool = false
     @ObservationIgnored private var lastRecordedIPCError: String?
     @ObservationIgnored private var currentIPCToken: String = ""
     @ObservationIgnored private var ipcChannel: String = "none"
@@ -141,6 +143,11 @@ final class VPNManager {
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
         self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
         self.desiredConnected = UserDefaults.standard.bool(forKey: Self.desiredConnectedKey)
+        let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        let prevBuild = UserDefaults.standard.string(forKey: Self.lastLaunchedBuildKey) ?? ""
+        if !curBuild.isEmpty && curBuild != prevBuild {
+            self.pendingPostUpdateRecycle = true
+        }
 
         loadConfigWithMigration()
         syncImportedRuleStatus()
@@ -248,8 +255,7 @@ final class VPNManager {
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
-            strictPrivacyDNS: config.strictPrivacyDNS,
-            engineMode: config.engineMode
+            strictPrivacyDNS: config.strictPrivacyDNS
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
@@ -259,32 +265,38 @@ final class VPNManager {
 
         do {
             let mgr = try await ensureManager()
-            // If a tunnel is already running (e.g. seamless node switch or policy switch),
+            // If a tunnel is already running (e.g. seamless node/policy switch or first connect after app update),
             // cleanly stop and await `.disconnected` before starting the new configuration.
-            if mgr.connection.status != .disconnected && mgr.connection.status != .invalid {
-                plannedStopInProgress = true
-                userInitiatedDisconnect = true
-                expectingTunnelStart = false
-                // An always-on demand rule would immediately relaunch the old profile.
-                // Disable it persistently before replacing the node configuration.
-                mgr.isOnDemandEnabled = false
-                try? await mgr.saveToPreferences()
-                try? await mgr.loadFromPreferences()
-                mgr.connection.stopVPNTunnel()
-                let deadline = Date().addingTimeInterval(5.0)
-                while Date() < deadline {
-                    let st = mgr.connection.status
-                    if st == .disconnected || st == .invalid { break }
-                    try? await Task.sleep(for: .milliseconds(60))
+            if pendingPostUpdateRecycle || (mgr.connection.status != .disconnected && mgr.connection.status != .invalid) {
+                let needsStop = mgr.connection.status != .disconnected && mgr.connection.status != .invalid
+                if needsStop {
+                    plannedStopInProgress = true
+                    userInitiatedDisconnect = true
+                    expectingTunnelStart = false
+                    // An always-on demand rule would immediately relaunch the old profile.
+                    // Disable it persistently before replacing the node configuration.
+                    mgr.isOnDemandEnabled = false
+                    try? await mgr.saveToPreferences()
+                    try? await mgr.loadFromPreferences()
+                    mgr.connection.stopVPNTunnel()
+                    let deadline = Date().addingTimeInterval(5.0)
+                    while Date() < deadline {
+                        let st = mgr.connection.status
+                        if st == .disconnected || st == .invalid { break }
+                        try? await Task.sleep(for: .milliseconds(60))
+                    }
+                    let oldStatus = mgr.connection.status
+                    plannedStopInProgress = false
+                    expectingTunnelStart = false
+                    guard oldStatus == .disconnected || oldStatus == .invalid else {
+                        showToast("旧 VPN 会话正在断开，请稍后重试")
+                        return
+                    }
+                    userInitiatedDisconnect = false
                 }
-                let oldStatus = mgr.connection.status
-                plannedStopInProgress = false
-                expectingTunnelStart = false
-                guard oldStatus == .disconnected || oldStatus == .invalid else {
-                    showToast("旧 VPN 会话正在断开，请稍后重试")
-                    return
+                if pendingPostUpdateRecycle {
+                    try? await Task.sleep(for: .milliseconds(250))
                 }
-                userInitiatedDisconnect = false
             }
 
             let proto = NETunnelProviderProtocol()
@@ -318,13 +330,6 @@ final class VPNManager {
             }
             if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
                 provCfg["custom_rules_z"] = compressed
-            }
-            if config.tailscaleMode != .off,
-               let tsNode = config.activeTailscaleNode,
-               !tsNode.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let tsData = try? JSONEncoder().encode(tsNode.toCoreConfig(mode: config.tailscaleMode)),
-               let tsJSON = String(data: tsData, encoding: .utf8) {
-                provCfg["tailscale_config"] = tsJSON
             }
             provCfg["mesh_enabled"] = config.meshEnabled
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -375,14 +380,18 @@ final class VPNManager {
         } catch {
             expectingTunnelStart = false
             plannedStopInProgress = false
+            let nsErr = error as NSError
             let msg = Self.formatConnectionError(error.localizedDescription)
-            if automatic {
+            if nsErr.domain == "NEVPNConnectionErrorDomain" && nsErr.code == 12 && reconnectAttempt == 0 && desiredConnected {
+                // Silent retry for transient post-update / extension handoff code 12 on first connect.
+                scheduleAutomaticReconnect()
+            } else if automatic {
                 lastDisconnectError = msg
             } else {
                 recordError(msg)
                 showToast(msg)
+                scheduleAutomaticReconnect()
             }
-            scheduleAutomaticReconnect()
         }
     }
 
@@ -428,17 +437,6 @@ final class VPNManager {
         }
     }
 
-    func setEngineMode(_ mode: TunnelEngineMode) async {
-        guard config.engineMode != mode else { return }
-        config.engineMode = mode
-        saveConfig()
-        showToast("已切换为\(mode.title)")
-
-        if isConnectedOrConnecting, let node = activeNode {
-            await connect(node: node)
-        }
-    }
-
     func setMeshEnabled(_ enabled: Bool) async {
         guard config.meshEnabled != enabled else { return }
         config.meshEnabled = enabled
@@ -446,31 +444,6 @@ final class VPNManager {
         showToast(enabled ? "Tsubasa Mesh 组网已开启" : "Tsubasa Mesh 组网已关闭")
         if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)
-        }
-    }
-
-    func setTailscaleMode(_ mode: TailscaleMode) async {
-        let prev = config.tailscaleMode
-        guard prev != mode else { return }
-        config.tailscaleMode = mode
-        saveConfig()
-        showToast("Tailscale 已设为\(mode.title)")
-
-        guard isConnectedOrConnecting else { return }
-        if prev == .off || mode == .off {
-            if let node = activeNode {
-                await connect(node: node)
-            }
-        } else if mode == .alwaysOn {
-            let res = await queryTunnelIPC(cmd: "ts:start")
-            if let data = res.data, let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) {
-                telemetry = snap
-            }
-        } else if mode == .onDemand {
-            let res = await queryTunnelIPC(cmd: "ts:stop")
-            if let data = res.data, let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) {
-                telemetry = snap
-            }
         }
     }
 
@@ -674,18 +647,7 @@ final class VPNManager {
                 throw NSError(domain: "YamabikoSub", code: 2, userInfo: [NSLocalizedDescriptionKey: "订阅未返回有效节点"])
             }
 
-            // Sync pushed Tailscale mesh nodes alongside manual ones
             var needReconnect = false
-            let prevTS = config.activeTailscaleNode
-            let manualTS = config.tailscaleNodes.filter { $0.source == .manual }
-            config.tailscaleNodes = parsed.tailscaleNodes + manualTS
-            if config.activeTailscaleNode == nil, let firstTS = config.tailscaleNodes.first(where: { $0.enabled }) {
-                config.activeTailscaleID = firstTS.id
-            }
-            if config.activeTailscaleNode != prevTS && isConnectedOrConnecting {
-                needReconnect = true
-            }
-
             let prevActive = activeNode
             let manualNodes = config.nodes.filter { $0.source == .manual }
             config.nodes = parsed.nodes + manualNodes
@@ -708,8 +670,7 @@ final class VPNManager {
             saveConfig()
             problem = nil
             if !silent {
-                let tsNote = parsed.tailscaleNodes.isEmpty ? "" : "（含 \(parsed.tailscaleNodes.count) 个 Tailscale 节点）"
-                showToast("已更新 \(parsed.nodes.count) 个订阅节点\(tsNote)")
+                showToast("已更新 \(parsed.nodes.count) 个订阅节点")
             }
             if needReconnect, let nextNode = activeNode {
                 showToast("检测到订阅配置变更，正在无缝重连…")
@@ -913,18 +874,6 @@ final class VPNManager {
                 config.customRules.append(contentsOf: mapped)
             }
         }
-        if let tsIncoming = pack.tailscaleNodes, !tsIncoming.isEmpty {
-            for ts in tsIncoming {
-                if let idx = config.tailscaleNodes.firstIndex(where: { $0.name.lowercased() == ts.name.lowercased() }) {
-                    config.tailscaleNodes[idx] = ts
-                } else {
-                    config.tailscaleNodes.append(ts)
-                }
-            }
-            if config.activeTailscaleID.isEmpty, let first = config.tailscaleNodes.first {
-                config.activeTailscaleID = first.id
-            }
-        }
         if let hosts = pack.mitmHostnames, !hosts.isEmpty {
             for h in hosts where !config.mitm.hostnames.contains(h) {
                 config.mitm.hostnames.append(h)
@@ -1039,22 +988,6 @@ final class VPNManager {
                 extraFakeIPFilter.append(uploadHost)
             }
         }
-        // Automatically inject active Tailscale mesh routes & MagicDNS suffix first if not overridden.
-        var tsSuffixes: [String] = []
-        if let ts = config.activeTailscaleNode {
-            let dom = ts.tailnetDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if !dom.isEmpty {
-                tsSuffixes.append(dom)
-                entries.append(CustomRuleEntry(kind: "suffix", value: dom, action: "tailscale"))
-            }
-            entries.append(CustomRuleEntry(kind: "cidr", value: "100.64.0.0/10", action: "tailscale", noResolve: true))
-            for r in ts.routes {
-                let cr = r.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cr.isEmpty && cr != "100.64.0.0/10" {
-                    entries.append(CustomRuleEntry(kind: "cidr", value: cr, action: "tailscale", noResolve: true))
-                }
-            }
-        }
         for mod in config.modules where mod.enabled {
             for r in mod.rules where r.enabled {
                 entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
@@ -1083,7 +1016,6 @@ final class VPNManager {
             suppressHTTPS: true,
             fakeIPEnabled: config.fakeIPEnabled,
             fakeIPFilter: extraFakeIPFilter,
-            tailscaleSuffixes: tsSuffixes,
             geoipCNPackedBase64: config.geoipCNPackedBase64
         )
     }
@@ -1333,7 +1265,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.7.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1407,7 +1339,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.7.1"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.0"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1611,6 +1543,13 @@ final class VPNManager {
                     self.plannedStopInProgress = false
                     self.userInitiatedDisconnect = false
                     self.reconnectAttempt = 0
+                    self.pendingPostUpdateRecycle = false
+                    self.problem = nil
+                    self.lastDisconnectError = nil
+                    let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+                    if !curBuild.isEmpty {
+                        UserDefaults.standard.set(curBuild, forKey: Self.lastLaunchedBuildKey)
+                    }
                     try? await Task.sleep(for: .milliseconds(350))
                     guard self.vpnStatus == .connected else { return }
                     self.startTelemetryLoopIfNeeded()
@@ -1695,11 +1634,18 @@ final class VPNManager {
         let msg = nsErr.localizedDescription
         guard !msg.isEmpty else { return }
         let formatted = Self.formatConnectionError(msg)
-        lastDisconnectError = formatted
-        recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
         if nsErr.domain == "NEVPNConnectionErrorDomain" && nsErr.code == 12 && desiredConnected {
+            if reconnectAttempt == 0 {
+                // Suppress transient post-update / extension handoff code 12 on the initial attempt;
+                // silently retry via scheduleAutomaticReconnect() and only surface if retries fail.
+                return
+            }
+            lastDisconnectError = formatted
+            recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
             showToast("VPN 会话被系统中断，正在自动恢复…")
         } else {
+            lastDisconnectError = formatted
+            recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
             showToast(formatted)
         }
     }

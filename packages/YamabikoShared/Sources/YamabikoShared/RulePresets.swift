@@ -34,7 +34,6 @@ public struct RulePack: Codable, Equatable, Sendable {
     public var rules: [RulePackRule]?
     public var mitmHostnames: [String]?
     public var rewrites: [RewriteRuleItem]?
-    public var tailscaleNodes: [TailscaleNodeConfig]?
 
     enum CodingKeys: String, CodingKey {
         case name, domesticCountry, ipv6Mode, splitMode, directCIDRs, rules, mitmHostnames, rewrites
@@ -42,7 +41,6 @@ public struct RulePack: Codable, Equatable, Sendable {
         case fakeIPFilter = "fake_ip_filter"
         case geoipCNURL = "geoip_cn_url"
         case geoipCNCIDRs = "geoip_cn_cidrs"
-        case tailscaleNodes = "tailscale_nodes"
     }
 
     public init(
@@ -57,8 +55,7 @@ public struct RulePack: Codable, Equatable, Sendable {
         geoipCNCIDRs: [String]? = nil,
         rules: [RulePackRule]? = nil,
         mitmHostnames: [String]? = nil,
-        rewrites: [RewriteRuleItem]? = nil,
-        tailscaleNodes: [TailscaleNodeConfig]? = nil
+        rewrites: [RewriteRuleItem]? = nil
     ) {
         self.name = name
         self.domesticCountry = domesticCountry
@@ -72,7 +69,6 @@ public struct RulePack: Codable, Equatable, Sendable {
         self.rules = rules
         self.mitmHostnames = mitmHostnames
         self.rewrites = rewrites
-        self.tailscaleNodes = tailscaleNodes
     }
 
     public init(from decoder: Decoder) throws {
@@ -92,7 +88,6 @@ public struct RulePack: Codable, Equatable, Sendable {
         mitmHostnames = try c.decodeIfPresent([String].self, forKey: .mitmHostnames)
             ?? (try ac.decodeIfPresent([String].self, forKey: .mitmHostnamesSnake))
         rewrites = try c.decodeIfPresent([RewriteRuleItem].self, forKey: .rewrites)
-        tailscaleNodes = try c.decodeIfPresent([TailscaleNodeConfig].self, forKey: .tailscaleNodes)
     }
 
     private enum AltCodingKeys: String, CodingKey {
@@ -114,7 +109,6 @@ public struct RulePack: Codable, Equatable, Sendable {
         try c.encodeIfPresent(rules, forKey: .rules)
         try c.encodeIfPresent(mitmHostnames, forKey: .mitmHostnames)
         try c.encodeIfPresent(rewrites, forKey: .rewrites)
-        try c.encodeIfPresent(tailscaleNodes, forKey: .tailscaleNodes)
     }
 }
 
@@ -187,10 +181,9 @@ public enum RulePresetImporter {
         return out
     }
 
-    /// Parses full Clash / Mihomo YAML (strictly ignoring non-Tailscale proxy credentials):
-    /// - `dns.enhanced-mode` & `dns.fake-ip-filter` & `dns.nameserver-policy` (`ts://` domain)
-    /// - `proxies` entries with `type: tailscale`
-    /// - `proxy-groups` classification (`REJECT`, `DIRECT`, Tailscale targets)
+    /// Parses full Clash / Mihomo YAML (strictly ignoring proxy credentials):
+    /// - `dns.enhanced-mode` & `dns.fake-ip-filter`
+    /// - `proxy-groups` classification (`REJECT`, `DIRECT`)
     /// - `rule-providers` URLs
     /// - Ordered `rules`: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `RULE-SET`, `IP-CIDR`/`IP-CIDR6` (with `no-resolve`), `GEOIP`, `MATCH`
     private static func parseClashYAML(_ text: String) -> RulePack? {
@@ -199,42 +192,13 @@ public enum RulePresetImporter {
         var directCIDRs: [String] = []
         var fakeIPEnabled: Bool?
         var fakeIPFilter: [String] = []
-        var tailscaleNames = Set<String>()
-        var tailscaleNodes: [TailscaleNodeConfig] = []
         var blockGroups = Set<String>()
-        var tsDomainByProxy: [String: String] = [:]
 
         var section = ""
         var dnsSub = ""
         var currentProvider = ""
-        var currentProxy: [String: String]?
         var currentGroupName = ""
         var groupMembers: [String: [String]] = [:]
-
-        func flushProxy() {
-            guard let p = currentProxy else { return }
-            defer { currentProxy = nil }
-            guard (p["type"] ?? "").lowercased() == "tailscale",
-                  let name = p["name"], !name.isEmpty,
-                  let ak = p["auth-key"], !ak.isEmpty else {
-                return
-            }
-            tailscaleNames.insert(name.lowercased())
-            tailscaleNodes.append(TailscaleNodeConfig(
-                id: "ts-yaml-\(name.lowercased().replacingOccurrences(of: " ", with: "_"))",
-                source: .manual,
-                enabled: true,
-                name: name,
-                authKey: ak,
-                controlURL: p["control-url"] ?? "",
-                hostname: p["hostname"] ?? "",
-                tailnetDomain: "",
-                routes: ["100.64.0.0/10"],
-                exitNode: p["exit-node"] ?? "",
-                ephemeral: (p["ephemeral"] ?? "true").lowercased() != "false",
-                acceptRoutes: (p["accept-routes"] ?? "true").lowercased() != "false"
-            ))
-        }
 
         let lines = text.components(separatedBy: .newlines)
         for raw in lines {
@@ -243,7 +207,6 @@ public enum RulePresetImporter {
             let indent = raw.prefix { $0 == " " }.count
 
             if indent == 0 && trimmed.hasSuffix(":") {
-                if section == "proxies" { flushProxy() }
                 section = String(trimmed.dropLast()).lowercased()
                 dnsSub = ""
                 currentProvider = ""
@@ -265,32 +228,6 @@ public enum RulePresetImporter {
                     if !pat.isEmpty && !fakeIPFilter.contains(pat) {
                         fakeIPFilter.append(pat)
                     }
-                } else if dnsSub == "nameserver-policy" && indent >= 4 && trimmed.contains(":") {
-                    let kv = splitKV(trimmed)
-                    let keyClean = stripQuotes(kv.key).trimmingCharacters(in: .whitespaces)
-                    let valClean = stripQuotes(kv.val).trimmingCharacters(in: .whitespaces)
-                    if valClean.lowercased().hasPrefix("ts://") {
-                        let proxyName = String(valClean.dropFirst(5)).lowercased()
-                        let dom = keyClean.hasPrefix("+.") ? String(keyClean.dropFirst(2)) : keyClean.trimmingCharacters(in: CharacterSet(charactersIn: "*."))
-                        if !dom.isEmpty { tsDomainByProxy[proxyName] = dom }
-                    }
-                }
-                continue
-            }
-
-            if section == "proxies" {
-                if trimmed.hasPrefix("-") {
-                    flushProxy()
-                    var obj: [String: String] = [:]
-                    let rest = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-                    if rest.contains(":") {
-                        let kv = splitKV(rest)
-                        obj[kv.key.lowercased()] = stripQuotes(kv.val)
-                    }
-                    currentProxy = obj
-                } else if currentProxy != nil && trimmed.contains(":") {
-                    let kv = splitKV(trimmed)
-                    currentProxy?[kv.key.lowercased()] = stripQuotes(kv.val)
                 }
                 continue
             }
@@ -338,14 +275,14 @@ public enum RulePresetImporter {
                 let val = parts[1]
 
                 if kind == "MATCH" || kind == "FINAL" {
-                    let action = mapPolicy(val, tailscaleNames: tailscaleNames, blockGroups: blockGroups)
+                    let action = mapPolicy(val, blockGroups: blockGroups)
                     rules.append(RulePackRule(enabled: true, kind: "match", value: "MATCH", action: action))
                     continue
                 }
 
                 let policy = parts.count >= 3 ? parts[2] : "proxy"
                 let noRes = parts.dropFirst(3).contains { $0.lowercased() == "no-resolve" }
-                let action = mapPolicy(policy, tailscaleNames: tailscaleNames, blockGroups: blockGroups)
+                let action = mapPolicy(policy, blockGroups: blockGroups)
 
                 switch kind {
                 case "DOMAIN-SUFFIX":
@@ -375,14 +312,6 @@ public enum RulePresetImporter {
                 }
             }
         }
-        if section == "proxies" { flushProxy() }
-
-        // Attach discovered MagicDNS suffix from `nameserver-policy` (`ts://proxyName`)
-        for i in tailscaleNodes.indices {
-            if let dom = tsDomainByProxy[tailscaleNodes[i].name.lowercased()], tailscaleNodes[i].tailnetDomain.isEmpty {
-                tailscaleNodes[i].tailnetDomain = dom
-            }
-        }
 
         guard !rules.isEmpty || !directCIDRs.isEmpty || !fakeIPFilter.isEmpty else { return nil }
         return RulePack(
@@ -393,16 +322,14 @@ public enum RulePresetImporter {
             fakeIPEnabled: fakeIPEnabled,
             fakeIPFilter: fakeIPFilter.isEmpty ? nil : fakeIPFilter,
             directCIDRs: directCIDRs.isEmpty ? nil : directCIDRs,
-            rules: rules.isEmpty ? nil : rules,
-            tailscaleNodes: tailscaleNodes.isEmpty ? nil : tailscaleNodes
+            rules: rules.isEmpty ? nil : rules
         )
     }
 
-    private static func mapPolicy(_ raw: String, tailscaleNames: Set<String>, blockGroups: Set<String>) -> String {
+    private static func mapPolicy(_ raw: String, blockGroups: Set<String>) -> String {
         let p = raw.trimmingCharacters(in: .whitespaces).lowercased()
         if p == "direct" { return "direct" }
         if p == "reject" || blockGroups.contains(p) || p.contains("广告") || p.contains("ad") { return "block" }
-        if tailscaleNames.contains(p) || p == "tailscale" || p == "backhome" { return "tailscale" }
         return "proxy"
     }
 

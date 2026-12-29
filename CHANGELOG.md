@@ -8,6 +8,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-29
+
+### Mesh `tidy()` gossip storm permanent fix
+- Updated `ops/tsubasa-panel/panel.py` so generated Mesh invites default to `open,leave,manage`
+  instead of `own` (no longer granting `admit` to normal client devices).
+- Hardened `MeshMap.tidy(now:)` to skip re-admitting nodes already signed by `selfID` and skip
+  re-revoking invitations already revoked by `selfID` or any existing signer, preventing
+  infinite re-revocation storms when owner-signed used invitations remain active.
+
+### Direct routing mode & post-update VPN session fix
+- Added `.direct` routing policy (`规则 / 全局 / 直连`) end-to-end across `RoutingPolicy`,
+  `TunnelConfig`, `TsubasaEngine`, `LocalTCPBridge`, `PacketDNSInterceptor`, and
+  `PacketTunnelProvider` so domestic/general traffic bypasses `utun` while keeping selective
+  FakeIP/MitM ad-blocking and active Mesh `/32` routes.
+- Fixed transient `NEVPNConnectionErrorDomain` code 12 toast/error banner on the first connect
+  after an app update by tracking `lastLaunchedBuildKey`, recycling stale tunnel sessions with
+  a brief delay, and quietly auto-reconnecting on initial transient failure.
+
+### Pure-Swift cleanup (Tailscale & legacy Go 312 removed)
+- Removed Tailscale integration, legacy Go 312 bridge, `third_party/tsnet-ios/`, and
+  `libtsnet.a` from the iOS project and GitHub Actions workflow, keeping only the pure-Swift
+  `TsubasaCore` engine (smaller IPA and faster CI builds).
+- Cleaned up `FakeIPPool` default filters by removing `+.ts.net`.
+
+### UI cleanup
+- Removed Japanese theme names/kana from `ShinkansenPalette` and `SettingsView`.
+- Removed `许可与致谢`, `传输内核`, Tailscale controls, and duplicate routing/upload buttons
+  across `DashboardView`, `NodesView`, `RulesView`, `ActivityView`, and `SettingsView`.
+- Moved custom rules and direct CIDRs into searchable/filterable secondary pages and made
+  recent domain decisions collapsible.
+
 ## [3.7.1] - 2026-12-29
 
 ### Force-quit backfill/repair stop

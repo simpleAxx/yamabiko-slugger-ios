@@ -4,7 +4,7 @@ import os
 
 /// Bounded, lock-protected diagnostic breadcrumbs for the iOS TUN → Mesh decision path.
 ///
-/// Unlike `RingLogger`, these events are not displaced by chatty tunnel/Tailscale logs.
+/// Unlike `RingLogger`, these events are not displaced by chatty tunnel logs.
 /// They are fetched on demand by diagnostic upload through the `route-trace` IPC command.
 public final class TunnelTraceLog: @unchecked Sendable {
     public static let shared = TunnelTraceLog()

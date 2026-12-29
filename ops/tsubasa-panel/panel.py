@@ -961,7 +961,7 @@ def mesh_get_status(conn=None, include_hidden=False):
     return {"initialized": True, "nodes": visible, "raw": out, "hidden_tombstones": len(all_nodes) - len(visible)}
 
 
-def mesh_generate_invite(rights="own"):
+def mesh_generate_invite(rights="open,leave,manage"):
     key = _read_mesh_owner_key()
     if not key:
         return False, "Mesh 未初始化或主密钥缺失"
@@ -1888,7 +1888,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 allow_m = (1 if is_adm else 0) if raw_m is None else (1 if int(raw_m or 0) != 0 else 0)
                 if not allow_m:
                     return self.send_json(403, {"error": "该用户未开启 Tsubasa Mesh 组网权限"})
-                rights = "own" if is_adm else "leave,open"
+                rights = "open,leave,manage" if is_adm else "leave,open"
                 ok_m, out_m = mesh_generate_invite(rights)
                 if not ok_m:
                     return self.send_json(500, {"error": out_m})
@@ -3192,7 +3192,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     allow_m = (1 if is_adm else 0) if raw_m is None else (1 if int(raw_m or 0) != 0 else 0)
                     if not allow_m:
                         return self.send_json(403, {"error": f"用户 {u['username']} 未开启 Mesh 组网权限，请先在用户管理中开启"})
-                    rights = (b.get("rights") or ("own" if is_adm else "leave,open")).strip()
+                    rights = (b.get("rights") or ("open,leave,manage" if is_adm else "leave,open")).strip()
+                    if rights == "own":
+                        rights = "open,leave,manage"
                     if not re.match(r"^[a-z,]+$", rights):
                         return self.send_json(400, {"error": "rights 参数格式非法"})
                     ok_m, out_m = mesh_generate_invite(rights)

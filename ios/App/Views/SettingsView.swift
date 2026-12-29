@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.7.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (b\(build))"
     }
@@ -16,57 +16,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                // Routing Policy
-                Section {
-                    Picker("分流策略", selection: Binding(
-                        get: { vpn.config.routingPolicy },
-                        set: { policy in
-                            themeHaptic += 1
-                            Task { await vpn.setRoutingPolicy(policy) }
-                        }
-                    )) {
-                        ForEach(RoutingPolicy.allCases, id: \.self) { policy in
-                            Text(policy.title).tag(policy)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(vpn.isBusy)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("外部规则状态")
-                            .font(.subheadline)
-                        Text("已导入 \(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP（已禁用内置规则）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("分流策略")
-                } footer: {
-                    Text(vpn.config.routingPolicy.subtitle)
-                }
-
-                // Tunnel Engine Mode
-                Section {
-                    Picker("传输内核", selection: Binding(
-                        get: { vpn.config.engineMode },
-                        set: { mode in
-                            themeHaptic += 1
-                            Task { await vpn.setEngineMode(mode) }
-                        }
-                    )) {
-                        ForEach(TunnelEngineMode.allCases, id: \.self) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(vpn.isBusy)
-                } header: {
-                    Text("传输内核")
-                } footer: {
-                    Text(vpn.config.engineMode.subtitle)
-                }
-
-                // Appearance & Shinkansen Theme
+                // Appearance & Theme Color
                 Section("外观与主题") {
                     Picker("显示模式", selection: Binding(
                         get: { vpn.config.look.appearance },
@@ -91,14 +41,9 @@ struct SettingsView: View {
                                         .fill(lineColor)
                                         .frame(width: 10, height: 10)
                                         .overlay(Circle().stroke(lineColor.opacity(0.28), lineWidth: 4))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(line.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(line.kana)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    Text(line.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
                                     Spacer(minLength: 0)
                                     if selected {
                                         Image(systemName: "checkmark")
@@ -123,20 +68,8 @@ struct SettingsView: View {
                     .padding(.vertical, 4)
                 }
 
-                // HTTPS MitM & URL Rewrite + Device Identity
-                Section("HTTPS 解密与设备身份") {
-                    NavigationLink {
-                        MitmRewriteView()
-                    } label: {
-                        HStack {
-                            Label("HTTPS 解密与 URL 重写", systemImage: "lock.rotation")
-                            Spacer()
-                            Text(vpn.config.mitm.enabled ? "已开启" : "未开启")
-                                .font(.caption)
-                                .foregroundStyle(vpn.config.mitm.enabled ? Color.green : Color.secondary)
-                        }
-                    }
-
+                // Device Identity
+                Section("设备信息") {
                     Button {
                         UIPasteboard.general.string = DeviceIdentity.deviceID
                         vpn.showToast("已复制设备指纹 X-Device-Id")
@@ -155,22 +88,8 @@ struct SettingsView: View {
                     }
                 }
 
-                // Diagnostics Section (Logs fetched strictly on-demand!)
+                // Diagnostic Upload Config (actual upload/viewing lives in Connection tab)
                 Section {
-                    NavigationLink {
-                        DiagnosticsLogsView()
-                    } label: {
-                        HStack {
-                            Label("诊断日志", systemImage: "doc.text.magnifyingglass")
-                            Spacer()
-                            if let count = vpn.telemetry?.logCount, count > 0 {
-                                Text("\(count) / \(vpn.logCap)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
                     TextField("错误日志上传 URL（可选）", text: Binding(
                         get: { vpn.config.errorUploadURL },
                         set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
@@ -185,47 +104,10 @@ struct SettingsView: View {
                     ))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-
-                    Button {
-                        Task { await vpn.uploadErrorLogs() }
-                    } label: {
-                        HStack {
-                            if vpn.uploadingLogs { ProgressView() }
-                            Text(vpn.uploadingLogs ? "上传中…" : "立即上传脱敏诊断日志")
-                        }
-                    }
-                    .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } header: {
-                    Text("运行诊断与日志上传")
-                }
-
-                // Legal & Attribution Section
-                Section("许可与致谢") {
-                    Text("Yamabiko（theslugger/yamabiko-slugger）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Link(
-                        "PolyForm Noncommercial License 1.0.0",
-                        destination: URL(string: "https://polyformproject.org/licenses/noncommercial/1.0.0")!
-                    )
-                    .font(.subheadline)
-
-                    Text("Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("中国 IPv4 路由规则：gaoyifan/china-operator-ip (MIT)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Link(
-                            "第三方许可声明（THIRD_PARTY_NOTICES.md）",
-                            destination: URL(string: "https://github.com/theslugger/yamabiko-slugger/blob/main/THIRD_PARTY_NOTICES.md")!
-                        )
-                        .font(.caption)
-                    }
+                    Text("诊断上传配置")
+                } footer: {
+                    Text("查看运行日志、导出报告或上传错误日志请前往「连接」页面。")
                 }
 
                 Section {
@@ -242,75 +124,6 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
             .sensoryFeedback(.selection, trigger: themeHaptic)
-        }
-    }
-}
-
-// MARK: - On-Demand Diagnostics Log Viewer
-
-private struct DiagnosticsLogsView: View {
-    @Environment(VPNManager.self) private var vpn
-
-    var body: some View {
-        Group {
-            if vpn.logs.isEmpty {
-                ContentUnavailableView(
-                    "暂无诊断日志",
-                    systemImage: "doc.text",
-                    description: Text(vpn.isConnectedOrConnecting ? "点击右上角刷新获取最新运行记录。" : "连接隧道后将在此记录运行状态。")
-                )
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(vpn.logs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.primary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
-                            }
-                        }
-                        .padding(14)
-                    }
-                    .onAppear {
-                        if !vpn.logs.isEmpty {
-                            proxy.scrollTo(vpn.logs.count - 1, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-        }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("诊断日志")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    if !vpn.logs.isEmpty {
-                        UIPasteboard.general.string = vpn.logs.joined(separator: "\n")
-                        vpn.showToast("已复制 \(vpn.logs.count) 条日志")
-                    }
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .disabled(vpn.logs.isEmpty)
-
-                Button {
-                    Task { await vpn.refreshLogs() }
-                } label: {
-                    if vpn.isLoadingLogs {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .disabled(!vpn.isConnectedOrConnecting || vpn.isLoadingLogs)
-            }
-        }
-        .task {
-            await vpn.refreshLogs()
         }
     }
 }

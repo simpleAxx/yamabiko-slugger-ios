@@ -44,7 +44,6 @@ public final class MitMEngine: @unchecked Sendable {
         flowID: UInt64,
         openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
-        openTailscale: TailscaleTCPDialer? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false
     ) -> any TCPStreamEndpoint {
@@ -56,7 +55,6 @@ public final class MitMEngine: @unchecked Sendable {
             flowID: flowID,
             openUpstream: openUpstream,
             openDirect: openDirect,
-            openTailscale: openTailscale,
             enforceCustomRules: enforceCustomRules,
             defaultDirect: defaultDirect,
             logger: logger
@@ -90,7 +88,6 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let flowID: UInt64
     private let openUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
-    private let openTailscale: TailscaleTCPDialer?
     private let enforceCustomRules: Bool
     private let defaultDirect: Bool
     private let logger: (@Sendable (String) -> Void)?
@@ -127,7 +124,6 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         flowID: UInt64,
         openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
-        openTailscale: TailscaleTCPDialer? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil
@@ -138,7 +134,6 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.flowID = flowID
         self.openUpstream = openUpstream
         self.openDirect = openDirect
-        self.openTailscale = openTailscale
         self.enforceCustomRules = enforceCustomRules
         self.defaultDirect = defaultDirect
         self.logger = logger ?? engine?.logger
@@ -216,20 +211,6 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                                 logger?("rule block \(sni) (\(hit.by))")
                                 finishOutError(.closed)
                                 upstream.reset(code: 0)
-                                return data.count
-                            }
-                            if hit.action == "tailscale", !wantsMitM, let openTailscale,
-                               let ts = try? openTailscale(dstAddr) {
-                                mode = .directPassthrough(ts)
-                                directEndpoint = ts
-                                sniffBuf.removeAll(keepingCapacity: false)
-                                let obs = observer
-                                lock.unlock()
-                                FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "tailscale", ruleTag: hit.by)
-                                logger?("rule tailscale \(sni) (\(hit.by))")
-                                ts.setEventObserver(obs)
-                                _ = ts.writeNonBlocking(snap)
-                                upstream.close()
                                 return data.count
                             }
                             if hit.action == "direct", !wantsMitM, let openDirect {

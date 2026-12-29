@@ -171,11 +171,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let remoteDNSIP: UInt32
     private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
-    private let openTailscale: TailscaleTCPDialer?
-    private let tailscaleCIDRs: [IPv4CIDR]
-    private let tailscaleSuffixes: [String]
     private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
     private let enforceCustomRules: Bool
+    private let defaultDirect: Bool
     private let hybridFastPath: Bool
     private let hasPlainHTTPRewrites: Bool
     private let logger: (@Sendable (String) -> Void)?
@@ -212,11 +210,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
         mitmEngine: MitMEngine? = nil,
         openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
-        openTailscale: TailscaleTCPDialer? = nil,
-        tailscaleCIDRs: [IPv4CIDR] = [],
-        tailscaleSuffixes: [String] = [],
         resolveDomesticIPv4: (@Sendable (String) -> UInt32?)? = nil,
         enforceCustomRules: Bool = false,
+        defaultDirect: Bool = false,
         hybridFastPath: Bool = false,
         hasPlainHTTPRewrites: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil,
@@ -230,11 +226,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.mitmEngine = mitmEngine
         self.openStream = openStream
         self.openDirect = openDirect
-        self.openTailscale = openTailscale
-        self.tailscaleCIDRs = tailscaleCIDRs
-        self.tailscaleSuffixes = tailscaleSuffixes
         self.resolveDomesticIPv4 = resolveDomesticIPv4
         self.enforceCustomRules = enforceCustomRules
+        self.defaultDirect = defaultDirect
         self.hybridFastPath = hybridFastPath
         self.hasPlainHTTPRewrites = hasPlainHTTPRewrites
         self.logger = logger
@@ -287,9 +281,6 @@ public final class LocalTCPBridge: @unchecked Sendable {
         }
         let vdns = virtualDNSIPLock.withLock { $0 }
         if vdns != 0 && dstIP == vdns && dstPort == 53 {
-            return true
-        }
-        if openTailscale != nil && TailscaleRouting.matchesIP(dstIP, routes: tailscaleCIDRs) {
             return true
         }
         if hasPlainHTTPRewrites && dstPort == 80 {
@@ -398,17 +389,6 @@ public final class LocalTCPBridge: @unchecked Sendable {
         rescheduleTimer()
     }
 
-    private func matchesAutoTailscale(targetIP: UInt32, isFake: Bool, host: String) -> Bool {
-        guard openTailscale != nil else { return false }
-        if !isFake && TailscaleRouting.matchesIP(targetIP, routes: tailscaleCIDRs) {
-            return true
-        }
-        if !host.isEmpty && TailscaleRouting.matchesHost(host, suffixes: tailscaleSuffixes) {
-            return true
-        }
-        return false
-    }
-
     private func handleSYN(key: FlowKey, seg: ParsedTCP, now: ContinuousClock.Instant, out: inout [Data]) {
         if let existing = conns[key] {
             if existing.state == .synReceived && existing.rcvNxt == seg.seq &+ 1 {
@@ -456,29 +436,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
             return
         }
 
-        let autoTS = matchesAutoTailscale(targetIP: targetIP, isFake: isFake, host: resolvedHost)
         let flowID: UInt64
         let stream: any TCPStreamEndpoint
-        if (autoTS || customHit?.action == "tailscale"), !wantsMitM, let openTailscale {
-            let tsDialAddr = (!isFake && TailscaleRouting.matchesIP(targetIP, routes: tailscaleCIDRs)) ? targetAddr : effectiveAddr
-            let tsTag = customHit?.by ?? "tailscale-auto"
-            do {
-                let tsStream = try openTailscale(tsDialAddr)
-                flowID = FlowTracker.shared.open(addr: tsDialAddr, host: resolvedHost, action: "tailscale")
-                FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "tailscale", ruleTag: tsTag)
-                logger?("tailscale tcp \(tsDialAddr) (\(tsTag))")
-                stream = tsStream
-            } catch {
-                logger?("tailscale failed \(tsDialAddr): \(error.localizedDescription)")
-                activeKeysLock.withLock { _ = $0.remove(key) }
-                out.append(buildRawRST(
-                    srcIP: key.dstIP, srcPort: key.dstPort,
-                    dstIP: key.srcIP, dstPort: key.srcPort,
-                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
-                ))
-                return
-            }
-        } else if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM
+        if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM && !defaultDirect
             && CustomRuleEngine.shared.needsIPResolution(forDomain: resolvedHost) {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "resolving")
             stream = GeoIPRoutingEndpoint(
@@ -489,39 +449,40 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 resolveIPv4: resolveDomesticIPv4,
                 openStream: openStream,
                 openDirect: openDirect,
-                openTailscale: openTailscale,
-                tailscaleCIDRs: tailscaleCIDRs,
                 logger: logger
             )
-        } else if (customHit?.action == "direct" || (customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
+        } else if (defaultDirect || customHit?.action == "direct" || (customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
                   !wantsMitM, let openDirect {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
-            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by ?? "direct-ip")
-            logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? "direct-ip"))")
+            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by ?? (defaultDirect ? "direct-mode" : "direct-ip"))
+            logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? (defaultDirect ? "direct-mode" : "direct-ip")))")
             stream = openDirect(effectiveAddr)
         } else {
             let rawStream: any TCPStreamEndpoint
-            do {
-                rawStream = try openStream(effectiveAddr)
-            } catch {
-                activeKeysLock.withLock { _ = $0.remove(key) }
-                out.append(buildRawRST(
-                    srcIP: key.dstIP, srcPort: key.dstPort,
-                    dstIP: key.srcIP, dstPort: key.srcPort,
-                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
-                ))
-                return
+            if defaultDirect, let openDirect {
+                rawStream = openDirect(effectiveAddr)
+            } else {
+                do {
+                    rawStream = try openStream(effectiveAddr)
+                } catch {
+                    activeKeysLock.withLock { _ = $0.remove(key) }
+                    out.append(buildRawRST(
+                        srcIP: key.dstIP, srcPort: key.dstPort,
+                        dstIP: key.srcIP, dstPort: key.srcPort,
+                        seq: 0, ack: seg.seq &+ 1, ackFlag: true
+                    ))
+                    return
+                }
             }
-            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "proxy")
-            let defaultDirectForMitM = wantsMitM && (customHit?.action == "direct")
+            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: defaultDirect ? "direct" : "proxy")
+            let defaultDirectForMitM = wantsMitM && (defaultDirect || customHit?.action == "direct")
             if let mitm = mitmEngine, mitm.isActive {
                 stream = mitm.wrap(
                     stream: rawStream,
                     dstAddr: effectiveAddr,
                     flowID: flowID,
-                    openUpstream: openStream,
+                    openUpstream: defaultDirect ? { addr in openDirect?(addr) ?? (try openStream(addr)) } : openStream,
                     openDirect: openDirect,
-                    openTailscale: openTailscale,
                     enforceCustomRules: enforceCustomRules,
                     defaultDirect: defaultDirectForMitM
                 )
@@ -531,9 +492,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     upstream: rawStream,
                     dstAddr: effectiveAddr,
                     flowID: flowID,
-                    openUpstream: openStream,
+                    openUpstream: defaultDirect ? { addr in openDirect?(addr) ?? (try openStream(addr)) } : openStream,
                     openDirect: openDirect,
-                    openTailscale: openTailscale,
                     enforceCustomRules: true,
                     defaultDirect: defaultDirectForMitM,
                     logger: logger

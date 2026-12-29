@@ -87,11 +87,6 @@ struct ActivityView: View {
                     } else {
                         Menu {
                             Button {
-                                Task { await vpn.uploadErrorLogs() }
-                            } label: {
-                                Label("上传错误日志", systemImage: "icloud.and.arrow.up")
-                            }
-                            Button {
                                 UIPasteboard.general.string = vpn.buildDiagnosticReportText()
                                 vpn.showToast("已复制脱敏诊断报告")
                             } label: {

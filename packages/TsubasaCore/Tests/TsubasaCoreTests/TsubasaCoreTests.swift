@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.7.1-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.0-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1253,5 +1253,62 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertTrue(IPv4CIDR.subtract(tenDotEight, excluding: tenDotEight).isEmpty)
         let lan192 = IPv4CIDR(network: 0xC0A8_0000, prefixLen: 16)
         XCTAssertEqual(IPv4CIDR.subtract(lan192, excluding: carveOuts), [lan192])
+    }
+
+    func testTunnelConfigRoutingPolicyModes() {
+        let pskHex = String(repeating: "01", count: TsubasaCrypto.pskSize)
+        let ruleCfg = TunnelConfig(server: "127.0.0.1:15300", pskHex: pskHex, routingPolicy: "rule")
+        XCTAssertTrue(ruleCfg.isRuleMode)
+        XCTAssertFalse(ruleCfg.isDirectMode)
+        XCTAssertFalse(ruleCfg.isGlobalMode)
+
+        let directCfg = TunnelConfig(server: "127.0.0.1:15300", pskHex: pskHex, routingPolicy: "direct")
+        XCTAssertTrue(directCfg.isDirectMode)
+        XCTAssertFalse(directCfg.isRuleMode)
+        XCTAssertFalse(directCfg.isGlobalMode)
+
+        let globalCfg = TunnelConfig(server: "127.0.0.1:15300", pskHex: pskHex, routingPolicy: "global")
+        XCTAssertTrue(globalCfg.isGlobalMode)
+        XCTAssertFalse(globalCfg.isRuleMode)
+        XCTAssertFalse(globalCfg.isDirectMode)
+    }
+
+    func testMeshMapTidyDoesNotLoopOnOwnerSignedUsedInvitation() throws {
+        let owner = MeshOwner()
+        let selfKey = MeshKey()
+        let invKey = MeshKey()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let selfCert = MeshCert(
+            rank: 1,
+            serial: UInt32(t0.timeIntervalSince1970),
+            can: .own,
+            key: selfKey.publicKey,
+            by: .zero,
+            name: "admit-node"
+        )
+        let invCert = MeshCert(
+            rank: 2,
+            serial: UInt32(t0.timeIntervalSince1970),
+            can: MeshRights.own.union(.invited),
+            key: invKey.publicKey,
+            by: .zero,
+            name: "invitation"
+        )
+        let selfRaw = try owner.sign(cert: selfCert)
+        let invRaw = try owner.sign(cert: invCert)
+        let map = try MeshMap.create(network: owner.network, key: selfKey, certs: [selfRaw, invRaw], now: t0)
+
+        // Advance well past invitation expiry so tidy() wants to revoke it.
+        let expiredAt = t0.addingTimeInterval(MeshCert.invitedForSeconds + 3600)
+        _ = map.due(now: expiredAt, roomTo: { _ in 1200 })
+        let signedAfterFirst = map.signed
+        XCTAssertLessThanOrEqual(signedAfterFirst, 1)
+
+        // Repeated ticks must NOT re-sign revocations against the active owner-signed invitation.
+        for i in 1...5 {
+            _ = map.due(now: expiredAt.addingTimeInterval(Double(i) * 2.0), roomTo: { _ in 1200 })
+        }
+        XCTAssertEqual(map.signed, signedAfterFirst, "tidy() must not loop re-signing revocations")
     }
 }

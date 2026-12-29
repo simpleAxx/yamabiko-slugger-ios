@@ -23,9 +23,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }()
 
     private let engine = TsubasaEngine()
-    private let goYamabikoBackend = GoYamabikoBackend()
     private let goMeshBackend = GoMeshBackend()
-    private let tsBackend = TsnetBackend()
     private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
     private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
@@ -38,14 +36,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var nwPathMonitor: NWPathMonitor?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
-    private var lastTSPhysIfName: String = ""
     private var meshRoutes: [String] = []
     private var activeSettingsConfig: TunnelConfig?
     private var activeSettingsServerHost: String = ""
     private var activeSettingsPeerHosts: [String] = []
     private var activeSettingsIncludeFakeIP = false
-    private var activeSettingsTailscaleActive = false
-    private var activeSettingsTailscaleRoutes: [IPv4CIDR] = []
     private var activeSettingsIncludeBypass = true
     private var meshSettingsRefreshItem: DispatchWorkItem?
 
@@ -81,57 +76,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             CustomRuleEngine.shared.reset()
         }
-        let useFakeIP = config.isRuleMode && customPayload.fakeIPEnabled
+        let useFakeIP = (config.isRuleMode || config.isDirectMode) && customPayload.fakeIPEnabled
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
-        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP)")
-        if config.isRuleMode {
+        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
+        if config.isRuleMode || config.isDirectMode {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
             }
-            engine.setDirectDialer(directDialer, enforceCustomRules: true)
+            engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: config.isDirectMode)
         } else {
-            engine.setDirectDialer(nil, enforceCustomRules: false)
+            engine.setDirectDialer(nil, enforceCustomRules: false, defaultDirect: false)
         }
-
-        // Load optional Tailscale mesh node config pushed from panel or imported manually.
-        // Defaults to `on_demand` (0 MiB RAM at startup & during speedtests; wakes automatically on first access).
-        var tsStarted = false
-        var activeTailscaleCIDRs: [IPv4CIDR] = []
-        var activeTailscaleSuffixes: [String] = []
-        if let tsJSON = proto.providerConfiguration?["tailscale_config"] as? String,
-           let tsData = tsJSON.data(using: .utf8),
-           let tsCfg = try? decoder.decode(TailscaleConfig.self, from: tsData),
-           tsCfg.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "off",
-           !tsCfg.authKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            let tsDir = caches.appendingPathComponent("tsnet", isDirectory: true).path
-            lastTSPhysIfName = ""
-            syncTailscalePhysicalInterface(from: nil)
-            do {
-                try tsBackend.configure(config: tsCfg, stateDir: tsDir) { [weak self] msg in
-                    self?.engine.logExternal(msg)
-                }
-                tsStarted = true
-                activeTailscaleCIDRs = TailscaleRouting.parseCIDRs(tsCfg.routes, alwaysIncludeCGNAT: true)
-                let dom = tsCfg.tailnetDomain.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !dom.isEmpty {
-                    activeTailscaleSuffixes.append(dom)
-                }
-                engine.setTailscaleBackend(tsBackend, routes: tsCfg.routes, suffixes: activeTailscaleSuffixes)
-                engine.logExternal("tailscale: mode=\(tsCfg.mode) auto-routes=\(activeTailscaleCIDRs.map(\.cidrString).joined(separator: ","))")
-            } catch {
-                tsBackend.stop()
-                engine.setTailscaleBackend(nil)
-                engine.logExternal("tailscale: configure error: \(error.localizedDescription)")
-            }
-        } else {
-            tsBackend.stop()
-            engine.setTailscaleBackend(nil)
-        }
-        let tsActive = tsStarted
-        let tsSuffixesSnapshot = activeTailscaleSuffixes
 
         // Load selective HTTPS MitM, URL/Body rewrites & JS scripts (prefer zlib-compressed `mitm_config_z`).
         if let mitmZ = proto.providerConfiguration?["mitm_config_z"] as? String,
@@ -175,47 +131,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             prevInt?.stop()
 
-            let useGo312 = (config.engineMode.lowercased() == "go312")
-                && (config.transport.lowercased() != "tcp")
-                && (config.look.lowercased() != "tls")
-            // Use selective FakeIP (MitM/rewrite/module hostnames only) on both Swift and Go312 engines
-            // so all non-MitM domestic domains receive real IPs and bypass utun via excludedRoutes.
+            // Use selective FakeIP (MitM/rewrite/module hostnames only) so non-MitM domestic
+            // domains receive real IPs and bypass utun via excludedRoutes (or native routes in Direct mode).
             let useSelectiveFastPath = useFakeIP
-            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath)")
-            if config.isRuleMode {
+            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode)")
+            if config.isRuleMode || config.isDirectMode {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
-                let tsLookup: (@Sendable (String) -> UInt32?)?
-                let isTSHost: (@Sendable (String) -> Bool)?
-                let wakeTS: (@Sendable () -> Void)?
-                if tsActive {
-                    tsLookup = { [weak self] (host: String) -> UInt32? in
-                        self?.tsBackend.lookupIPv4(host: host)
-                    }
-                    isTSHost = { (host: String) -> Bool in
-                        TailscaleRouting.matchesHost(host, suffixes: tsSuffixesSnapshot)
-                    }
-                    wakeTS = { [weak self] in
-                        self?.tsBackend.ensureStartedAsync()
-                    }
-                } else {
-                    tsLookup = nil
-                    isTSHost = nil
-                    wakeTS = nil
-                }
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    strictPrivacyDNS: config.strictPrivacyDNS,
+                    strictPrivacyDNS: config.isDirectMode ? false : config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
+                    directModeOnly: config.isDirectMode,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
-                    isTailscaleHost: isTSHost,
-                    wakeTailscale: wakeTS,
-                    tailscaleLookup: tsLookup,
                     sendToTunnel: { [weak self] (pkt: Data) in
                         self?.engine.pushPackets([pkt])
                     },
@@ -232,7 +165,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             do {
-                self.engine.setProxyBackend(useGo312 ? self.goYamabikoBackend : nil)
                 try self.engine.start(config: config) { [weak self] packets in
                     guard let self else { return }
                     let interceptor = self.dnsInterceptorLock.withLock { $0 }
@@ -245,7 +177,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.makeErrorWithLogs(code: 1002, message: error.localizedDescription))
                 return
             }
-            let meshActive = !useGo312 && meshEnabledCfg && !meshInviteURL.isEmpty
+            let meshActive = meshEnabledCfg && !meshInviteURL.isEmpty
             self.engine.setMeshStatusProvider { [weak self] in
                 guard let self else { return ("", []) }
                 let info = self.goMeshBackend.telemetryInfo()
@@ -288,8 +220,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 serverHost: endpoint.host,
                 peerHosts: peerHosts,
                 includeFakeIPRoute: useFakeIP,
-                tailscaleActive: tsActive,
-                tailscaleRoutes: activeTailscaleCIDRs,
                 meshActive: meshActive,
                 meshRoutes: meshRoutes,
                 includeBypassCIDRs: config.isRuleMode,
@@ -326,8 +256,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 serverHost: self.activeSettingsServerHost,
                 peerHosts: self.activeSettingsPeerHosts,
                 includeFakeIPRoute: self.activeSettingsIncludeFakeIP,
-                tailscaleActive: self.activeSettingsTailscaleActive,
-                tailscaleRoutes: self.activeSettingsTailscaleRoutes,
                 meshActive: !self.meshRoutes.isEmpty,
                 meshRoutes: self.meshRoutes,
                 includeBypassCIDRs: self.activeSettingsIncludeBypass,
@@ -350,8 +278,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         serverHost: String,
         peerHosts: [String],
         includeFakeIPRoute: Bool,
-        tailscaleActive: Bool,
-        tailscaleRoutes: [IPv4CIDR] = [],
         meshActive: Bool = false,
         meshRoutes: [String] = [],
         includeBypassCIDRs: Bool,
@@ -362,16 +288,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         activeSettingsServerHost = serverHost
         activeSettingsPeerHosts = peerHosts
         activeSettingsIncludeFakeIP = includeFakeIPRoute
-        activeSettingsTailscaleActive = tailscaleActive
-        activeSettingsTailscaleRoutes = tailscaleRoutes
         activeSettingsIncludeBypass = includeBypassCIDRs
         let settings = buildNetworkSettings(
             config: config,
             serverHost: serverHost,
             peerHosts: peerHosts,
             includeFakeIPRoute: includeFakeIPRoute,
-            tailscaleActive: tailscaleActive,
-            tailscaleRoutes: tailscaleRoutes,
             meshActive: meshActive,
             meshRoutes: meshRoutes,
             includeBypassCIDRs: includeBypassCIDRs,
@@ -389,8 +311,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     serverHost: serverHost,
                     peerHosts: peerHosts,
                     includeFakeIPRoute: includeFakeIPRoute,
-                    tailscaleActive: tailscaleActive,
-                    tailscaleRoutes: tailscaleRoutes,
                     meshActive: meshActive,
                     meshRoutes: meshRoutes,
                     includeBypassCIDRs: false,
@@ -406,8 +326,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     serverHost: serverHost,
                     peerHosts: peerHosts,
                     includeFakeIPRoute: includeFakeIPRoute,
-                    tailscaleActive: tailscaleActive,
-                    tailscaleRoutes: tailscaleRoutes,
                     meshActive: meshActive,
                     meshRoutes: meshRoutes,
                     includeBypassCIDRs: includeBypassCIDRs,
@@ -439,10 +357,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return old
         }
         oldInt?.stop()
-        tsBackend.stop()
-        engine.setTailscaleBackend(nil)
-        engine.setProxyBackend(nil)
-        goYamabikoBackend.stop()
         goMeshBackend.stop()
         engine.setDomesticDNSResolver(nil)
         pathObservation?.invalidate()
@@ -619,9 +533,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .filter { $0.type != .other && $0.type != .loopback }
                     .map { "\($0.name):\($0.type)" }
                     .joined(separator: ",")
-                if path.status == .satisfied {
-                    self.syncTailscalePhysicalInterface(from: path)
-                }
                 let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
@@ -654,7 +565,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    // MARK: - Physical Egress Interface Binding for Embedded Tailscale (`tsnet`)
+    // MARK: - Physical Egress Interface Detection for Mesh Socket Binding
 
     private func isPhysicalInterfaceName(_ name: String) -> Bool {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -730,15 +641,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    private func syncTailscalePhysicalInterface(from path: Network.NWPath? = nil) {
-        guard let phys = detectPhysicalInterface(from: path) else { return }
-        if phys.name != lastTSPhysIfName {
-            lastTSPhysIfName = phys.name
-            tsBackend.setDefaultInterface(name: phys.name, index: phys.index)
-            engine.logExternal("tailscale: physical egress \(phys.name) (idx=\(phys.index))")
-        }
-    }
-
     // MARK: - Virtual Interface & Routing Settings
 
     private func buildNetworkSettings(
@@ -746,8 +648,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         serverHost: String,
         peerHosts: [String] = [],
         includeFakeIPRoute: Bool = false,
-        tailscaleActive: Bool = false,
-        tailscaleRoutes: [IPv4CIDR] = [],
         meshActive: Bool = false,
         meshRoutes: [String] = [],
         includeBypassCIDRs: Bool = true,
@@ -764,20 +664,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteOverride ?? serverHost)
         settings.mtu = NSNumber(value: mtu)
 
-        let effectiveTSRoutes: [IPv4CIDR] = tailscaleActive
-            ? (tailscaleRoutes.isEmpty ? [TailscaleRouting.cgnatCIDR] : tailscaleRoutes)
-            : []
-
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
-        var includedV4: [NEIPv4Route] = [
-            NEIPv4Route.default(),
-            NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask),
-        ]
+        var includedV4: [NEIPv4Route] = []
+        if !config.isDirectMode {
+            includedV4.append(NEIPv4Route.default())
+        }
+        includedV4.append(NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask))
         if includeFakeIPRoute {
             includedV4.append(NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.255.0.0"))
-        }
-        for tsCIDR in effectiveTSRoutes {
-            includedV4.append(NEIPv4Route(destinationAddress: tsCIDR.addressString, subnetMask: tsCIDR.maskString))
         }
         // Upstream v3.5: advertise each active Mesh inside address as its own /32.
         for cidr in meshRoutes {
@@ -787,12 +681,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             includedV4.append(NEIPv4Route(destinationAddress: ipv4String(net), subnetMask: prefixToSubnetMask(pref)))
         }
         ipv4.includedRoutes = includedV4
-        TunnelTraceLog.shared.record("route-config", "ipv4 included=" + includedV4.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }.joined(separator: ","))
+        TunnelTraceLog.shared.record("route-config", "mode=\(config.routingPolicy) ipv4 included=" + includedV4.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }.joined(separator: ","))
+
+        if config.isDirectMode {
+            ipv4.excludedRoutes = []
+            settings.ipv4Settings = ipv4
+            // Do not claim IPv6 default route in Direct mode.
+            let dns = NEDNSSettings(servers: [SplitRules.virtualDNSIP(for: config.tunAddr)])
+            dns.matchDomains = [""]
+            if !meshRoutes.isEmpty {
+                dns.searchDomains = ["internal"]
+            }
+            settings.dnsSettings = dns
+            return settings
+        }
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
-        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24), active Mesh `/32` routes, Tailscale subnet
-        // routes, and FakeIP cleanly out of ALL excluded blocks (both private LANs AND imported direct
-        // rules / GeoIP bypass CIDRs) so iOS `NEIPv4Settings` NEVER re-excludes a Mesh or TUN target.
+        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24), active Mesh `/32` routes, and FakeIP cleanly
+        // out of ALL excluded blocks (both private LANs AND imported direct rules / GeoIP bypass CIDRs)
+        // so iOS `NEIPv4Settings` NEVER re-excludes a Mesh or TUN target.
         let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
         let privateLANs: [IPv4CIDR] = [
             IPv4CIDR(network: 0x7F00_0000, prefixLen: 8),  // 127.0.0.0/8
@@ -812,9 +719,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard cp.count == 2, let pref = Int(cp[1]), pref > 0, pref <= 32,
                   let net = ipv4HostOrder(String(cp[0])) else { continue }
             protectedIncludedCIDRs.append(IPv4CIDR(network: net, prefixLen: UInt8(pref)))
-        }
-        for tsCIDR in effectiveTSRoutes {
-            protectedIncludedCIDRs.append(tsCIDR)
         }
         var excluded: [NEIPv4Route] = []
         for lan in privateLANs {
@@ -854,7 +758,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             if includeBypassCIDRs {
                 // Add user-explicit direct CIDRs first so they are never dropped by route-budget caps,
-                // while carving out protected tunNet / Mesh / Tailscale / FakeIP routes.
+                // while carving out protected tunNet / Mesh / FakeIP routes.
                 for cidr in CustomRuleEngine.shared.directCIDRs {
                     guard cidr.prefixLen >= 8 else { continue }
                     appendCarvedExcluded(cidr)
@@ -965,7 +869,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Persistent breadcrumb written at the first point where IPv4 packets leave utun,
-    /// independent from the generic ring used by chatty tunnel/Tailscale logs.
+    /// independent from the generic ring used by chatty tunnel logs.
     private static func tracePrivateSYN(_ pkt: Data) {
         guard pkt.count >= 40, (pkt[pkt.startIndex] >> 4) == 4 else { return }
         let base = pkt.startIndex

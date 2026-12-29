@@ -34,12 +34,20 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var keepalive: String
     public var dns: [String]
     public var maxWire: Int
-    public var routingPolicy: String    // "rule" | "global"
+    public var routingPolicy: String    // "rule" | "global" | "direct"
     public var strictPrivacyDNS: Bool
-    public var engineMode: String       // "swift" | "go312"
 
     public var isRuleMode: Bool {
-        routingPolicy.lowercased() != "global"
+        routingPolicy.lowercased() == "rule"
+    }
+
+    public var isDirectMode: Bool {
+        routingPolicy.lowercased() == "direct"
+    }
+
+    public var isGlobalMode: Bool {
+        let p = routingPolicy.lowercased()
+        return p != "rule" && p != "direct"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -72,7 +80,6 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
-        case engineMode = "engine_mode"
     }
 
     public init(
@@ -104,8 +111,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
-        strictPrivacyDNS: Bool = false,
-        engineMode: String = "swift"
+        strictPrivacyDNS: Bool = false
     ) {
         self.name = name
         self.server = server
@@ -136,7 +142,6 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
-        self.engineMode = engineMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -170,7 +175,6 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
-        engineMode = try c.decodeIfPresent(String.self, forKey: .engineMode) ?? "swift"
     }
 }
 
@@ -179,7 +183,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), engineMode: \(engineMode))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
     }
 }
 
@@ -379,7 +383,6 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var logCount: Int
     public var logCap: Int
     public var pqSecured: Bool = false
-    public var tailscaleStatus: String = ""
     public var meshStatus: String = ""
     public var meshPeers: [String] = []
 
@@ -396,7 +399,6 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case logCount = "log_count"
         case logCap = "log_cap"
         case pqSecured = "pq_secured"
-        case tailscaleStatus = "tailscale_status"
         case meshStatus = "mesh_status"
         case meshPeers = "mesh_peers"
     }
@@ -414,7 +416,6 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCount: Int,
         logCap: Int,
         pqSecured: Bool = false,
-        tailscaleStatus: String = "",
         meshStatus: String = "",
         meshPeers: [String] = []
     ) {
@@ -430,7 +431,6 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.logCount = logCount
         self.logCap = logCap
         self.pqSecured = pqSecured
-        self.tailscaleStatus = tailscaleStatus
         self.meshStatus = meshStatus
         self.meshPeers = meshPeers
     }
@@ -449,7 +449,6 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCount = try c.decode(Int.self, forKey: .logCount)
         logCap = try c.decode(Int.self, forKey: .logCap)
         pqSecured = try c.decodeIfPresent(Bool.self, forKey: .pqSecured) ?? false
-        tailscaleStatus = try c.decodeIfPresent(String.self, forKey: .tailscaleStatus) ?? ""
         meshStatus = try c.decodeIfPresent(String.self, forKey: .meshStatus) ?? ""
         meshPeers = try c.decodeIfPresent([String].self, forKey: .meshPeers) ?? []
     }

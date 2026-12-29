@@ -4,7 +4,7 @@ import Foundation
 /// Non-blocking TCP endpoint used in FakeIP mode when an ordered rule set contains IP-based rules
 /// (such as `GEOIP,CN`, `GEOIP,GOOGLE`, or `IP-CIDR` without `no-resolve`) before `MATCH`.
 /// Resolves the domain's real IPv4 asynchronously on a background queue, runs `matchOrdered`,
-/// and seamlessly attaches the chosen `direct` / `proxy` / `tailscale` / `block` backend.
+/// and seamlessly attaches the chosen `direct` / `proxy` / `block` backend.
 final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let domain: String
     private let port: UInt16
@@ -13,8 +13,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let resolveIPv4: (@Sendable (String) -> UInt32?)?
     private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
-    private let openTailscale: TailscaleTCPDialer?
-    private let tailscaleCIDRs: [IPv4CIDR]
     private let logger: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
@@ -34,8 +32,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         resolveIPv4: (@Sendable (String) -> UInt32?)?,
         openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer?,
-        openTailscale: TailscaleTCPDialer?,
-        tailscaleCIDRs: [IPv4CIDR] = [],
         logger: (@Sendable (String) -> Void)?
     ) {
         self.domain = domain
@@ -45,8 +41,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.resolveIPv4 = resolveIPv4
         self.openStream = openStream
         self.openDirect = openDirect
-        self.openTailscale = openTailscale
-        self.tailscaleCIDRs = tailscaleCIDRs
         self.logger = logger
         startResolution()
     }
@@ -55,34 +49,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             let realIP = self.resolveIPv4?(self.domain)
-            if let openTailscale = self.openTailscale,
-               let realIP,
-               TailscaleRouting.matchesIP(realIP, routes: self.tailscaleCIDRs) {
-                let tsAddr = "\(SplitRules.formatIPv4(realIP)):\(self.port)"
-                guard let ts = try? openTailscale(tsAddr) else {
-                    self.logger?("tailscale auto dial failed \(tsAddr)")
-                    self.fail()
-                    return
-                }
-                FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "tailscale", ruleTag: "tailscale-auto")
-                self.logger?("tailscale auto tcp \(tsAddr) (\(self.domain))")
-                self.lock.lock()
-                if self.closed {
-                    self.lock.unlock()
-                    ts.close()
-                    return
-                }
-                self.resolved = ts
-                let buf = self.pendingOut
-                self.pendingOut.removeAll(keepingCapacity: false)
-                let doCloseWrite = self.pendingCloseWrite
-                let obs = self.observer
-                self.lock.unlock()
-                ts.setEventObserver(obs)
-                if !buf.isEmpty { _ = ts.writeNonBlocking(buf) }
-                if doCloseWrite { ts.closeWrite() }
-                return
-            }
             let directAddr = realIP.map { "\(SplitRules.formatIPv4($0)):\(self.port)" } ?? "\(self.domain):\(self.port)"
             let proxyAddr = "\(self.domain):\(self.port)"
 
@@ -111,17 +77,6 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 self.logger?("rule block \(self.domain) (\(tag))")
                 self.fail()
                 return
-            case "tailscale":
-                if let openTailscale = self.openTailscale,
-                   let ts = try? openTailscale(proxyAddr) {
-                    FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "tailscale", ruleTag: tag)
-                    self.logger?("rule tailscale \(self.domain) (\(tag))")
-                    endpoint = ts
-                } else {
-                    self.logger?("rule tailscale dial failed \(self.domain)")
-                    self.fail()
-                    return
-                }
             case "direct":
                 if let openDirect = self.openDirect {
                     FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: "direct", ruleTag: tag)

@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.7.1-swift"
+    public static let engineVersion = "3.8.0-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -93,7 +93,6 @@ public final class TsubasaEngine: @unchecked Sendable {
     private struct CoreState {
         var running: Bool = false
         var sleeping: Bool = false
-        var usingProxyBackend: Bool = false
         var config: TunnelConfig?
         var endpoint: ServerEndpoint?
         var psk: Data?
@@ -179,20 +178,11 @@ public final class TsubasaEngine: @unchecked Sendable {
     private struct DirectDialerBox: Sendable {
         var dialer: DirectTCPDialer?
         var enforceCustomRules: Bool = false
-    }
-
-    private struct TailscaleBox: Sendable {
-        var backend: (any TailscaleBackend)?
-        var routes: [IPv4CIDR] = []
-        var suffixes: [String] = []
+        var defaultDirect: Bool = false
     }
 
     private struct DNSResolverBox: Sendable {
         var resolver: (@Sendable (String) -> UInt32?)?
-    }
-
-    private struct ProxyBackendBox: Sendable {
-        var backend: (any ProxyTunnelBackend)?
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
@@ -205,9 +195,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let fakeTCPDialerLock = OSAllocatedUnfairLock(initialState: FakeTCPDialerBox())
     private let mitmLock = OSAllocatedUnfairLock(initialState: MitMBox())
     private let directDialerLock = OSAllocatedUnfairLock(initialState: DirectDialerBox())
-    private let tailscaleLock = OSAllocatedUnfairLock(initialState: TailscaleBox())
     private let dnsResolverLock = OSAllocatedUnfairLock(initialState: DNSResolverBox())
-    private let proxyBackendLock = OSAllocatedUnfairLock(initialState: ProxyBackendBox())
     private let fallbackStreamPath = PathEstimator()
 
     public init(fakeTCPDialer: FakeTCPDialer? = nil) {
@@ -218,49 +206,16 @@ public final class TsubasaEngine: @unchecked Sendable {
         fakeTCPDialerLock.withLock { $0.dialer = dialer }
     }
 
-    public func setDirectDialer(_ dialer: DirectTCPDialer?, enforceCustomRules: Bool) {
+    public func setDirectDialer(_ dialer: DirectTCPDialer?, enforceCustomRules: Bool, defaultDirect: Bool = false) {
         directDialerLock.withLock {
             $0.dialer = dialer
             $0.enforceCustomRules = enforceCustomRules
-        }
-    }
-
-    public func setTailscaleBackend(
-        _ backend: (any TailscaleBackend)?,
-        routes: [String] = ["100.64.0.0/10"],
-        suffixes: [String] = []
-    ) {
-        if let backend {
-            let parsedRoutes = TailscaleRouting.parseCIDRs(routes, alwaysIncludeCGNAT: true)
-            let normSuffixes = suffixes
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-                .filter { !$0.isEmpty }
-            tailscaleLock.withLock {
-                $0.backend = backend
-                $0.routes = parsedRoutes
-                $0.suffixes = normSuffixes
-            }
-        } else {
-            tailscaleLock.withLock {
-                $0.backend = nil
-                $0.routes = []
-                $0.suffixes = []
-            }
+            $0.defaultDirect = defaultDirect
         }
     }
 
     public func setDomesticDNSResolver(_ resolver: (@Sendable (String) -> UInt32?)?) {
         dnsResolverLock.withLock { $0.resolver = resolver }
-    }
-
-    public func setProxyBackend(_ backend: (any ProxyTunnelBackend)?) {
-        proxyBackendLock.withLock { $0.backend = backend }
-    }
-
-    public var isUsingFastPathProxyBackend: Bool {
-        let usingProxy = stateLock.withLock { $0.running && $0.usingProxyBackend }
-        guard usingProxy else { return false }
-        return proxyBackendLock.withLock { $0.backend?.supportsRawIPFastPath ?? false }
     }
 
     public func shouldFakeIPForMitM(host: String) -> Bool {
@@ -379,77 +334,43 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
 
-        // Only activate embedded Go yamabiko@v1.312.25 engine when explicitly selected (`engineMode == "go312"`).
-        // Default `swift` mode keeps Go heap at 0 MB and uses the Darwin-tuned Pure Swift engine.
-        if cfg.engineMode.lowercased() == "go312", mode != "tcp", lookLower != "tls", let goBackend = proxyBackendLock.withLock({ $0.backend }) {
-            do {
-                let mitmEng = mitmLock.withLock { $0.engine }
-                let allowHTTP3 = !(mitmEng?.mitmReady == true)
-                try goBackend.start(
-                    config: cfg,
-                    allowHTTP3: allowHTTP3,
-                    deliverPackets: { [weak self] pkts in
-                        self?.deliverFromBridge(pkts)
-                    },
-                    logger: { [weak self] msg in
-                        self?.logger.log(msg)
-                    }
-                )
-                let vdnsIP = cfg.isRuleMode ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0) : 0
-                let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
-                let directCfg = directDialerLock.withLock { $0 }
-                let tsBox = tailscaleLock.withLock { $0 }
-                let dnsResolver = dnsResolverLock.withLock { $0.resolver }
-                let tsDialer: TailscaleTCPDialer? = tsBox.backend.map { be in
-                    { (addr: String) throws -> any TCPStreamEndpoint in
-                        try be.dialTCP(addr: addr)
+        // Direct mode: run local TCP bridge (MitM/ad-block/rewrite -> direct dial) without requiring a remote proxy session.
+        if cfg.isDirectMode {
+            let vdnsIP = SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0
+            let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
+            let directCfg = directDialerLock.withLock { $0 }
+            let dnsResolver = dnsResolverLock.withLock { $0.resolver }
+            let bridge = LocalTCPBridge(
+                tunMTU: cfg.tunMTU,
+                virtualDNSIP: vdnsIP,
+                remoteDNSIP: remoteDNSIP,
+                mitmEngine: mitmLock.withLock { $0.engine },
+                openStream: { addr in
+                    if let d = directCfg.dialer { return d(addr) }
+                    throw StreamError.unavailable
+                },
+                openDirect: directCfg.dialer,
+                resolveDomesticIPv4: dnsResolver,
+                enforceCustomRules: directCfg.enforceCustomRules,
+                defaultDirect: true,
+                logger: { [weak self] msg in
+                    self?.logger.log(msg)
+                },
+                deliverToTUN: { [weak self] pkts in
+                    self?.deliverFromBridge(pkts)
+                },
+                onByteCount: { [weak self] up, down in
+                    self?.stateLock.withLock { st in
+                        st.bytesUp &+= up
+                        st.bytesDown &+= down
                     }
                 }
-                let isFastPath = goBackend.supportsRawIPFastPath
-                let bridge = LocalTCPBridge(
-                    tunMTU: cfg.tunMTU,
-                    virtualDNSIP: vdnsIP,
-                    remoteDNSIP: remoteDNSIP,
-                    mitmEngine: mitmEng,
-                    openStream: { [weak self] addr in
-                        guard let self,
-                              let be = self.proxyBackendLock.withLock({ $0.backend }) else {
-                            throw StreamError.closed
-                        }
-                        return try be.dialTCP(addr: addr)
-                    },
-                    openDirect: directCfg.dialer,
-                    openTailscale: tsDialer,
-                    tailscaleCIDRs: tsBox.routes,
-                    tailscaleSuffixes: tsBox.suffixes,
-                    resolveDomesticIPv4: dnsResolver,
-                    enforceCustomRules: directCfg.enforceCustomRules,
-                    hybridFastPath: isFastPath,
-                    hasPlainHTTPRewrites: !(mitmEng?.rewriter.isEmpty ?? true),
-                    logger: { [weak self] msg in
-                        self?.logger.log(msg)
-                    },
-                    deliverToTUN: { [weak self] pkts in
-                        self?.deliverFromBridge(pkts)
-                    },
-                    onByteCount: { [weak self] up, down in
-                        self?.stateLock.withLock { st in
-                            st.bytesUp &+= up
-                            st.bytesDown &+= down
-                        }
-                    }
-                )
-                stateLock.withLock { st in
-                    st.usingProxyBackend = true
-                    st.tcpBridge = bridge
-                }
-                let trTag = isFastPath ? "udp+312-fast" : "udp+312"
-                logger.log("--- connected \(cfg.server) (transport=\(trTag) \(obfsDesc) paths=\(cfg.paths) mtu=\(cfg.tunMTU) h3=\(allowHTTP3 ? "on" : "off") engine=\(goBackend.engineVersionString())) ---")
-                return
-            } catch {
-                goBackend.stop()
-                logger.log("go312 backend failed (\(error.localizedDescription)) -> falling back to swift engine")
+            )
+            stateLock.withLock { st in
+                st.tcpBridge = bridge
             }
+            logger.log("--- started in DIRECT mode (local MitM/ad-block & Mesh active, zero proxy traffic) ---")
+            return
         }
 
         logger.log("--- connecting \(cfg.server) (transport=\(mode) \(obfsDesc) pq=\(cfg.pqEnabled ? "on" : "off") hop=\(cfg.portHop) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=swift) ---")
@@ -561,14 +482,12 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     public func stop() {
-        let (oldTransport, oldLink, fastTimer, kaTimer, oldCalib, oldStreamConn, oldStreamToken, oldBridge, wasProxy) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, DispatchSourceTimer?, DispatchSourceTimer?, SizeWindowCalibrator?, StreamConn?, UInt32?, LocalTCPBridge?, Bool) in
+        let (oldTransport, oldLink, fastTimer, kaTimer, oldCalib, oldStreamConn, oldStreamToken, oldBridge) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, DispatchSourceTimer?, DispatchSourceTimer?, SizeWindowCalibrator?, StreamConn?, UInt32?, LocalTCPBridge?) in
             st.running = false
             st.sleeping = false
             st.reconnecting = false
             st.udpRecoveryProbing = false
             st.fastTimerSuspended = false
-            let wp = st.usingProxyBackend
-            st.usingProxyBackend = false
             let tr = st.transport
             let lnk = st.link
             let ft = st.fastTimer
@@ -585,12 +504,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fastTimer = nil
             st.keepaliveTimer = nil
             st.staleStreamFarewellAt.removeAll()
-            return (tr, lnk, ft, kt, cal, sc, stTok, br, wp)
+            return (tr, lnk, ft, kt, cal, sc, stTok, br)
         }
         oldBridge?.stop()
-        if wasProxy {
-            proxyBackendLock.withLock { $0.backend }?.stop()
-        }
         if oldTransport.isDatagram, let lnk = oldLink, let token = oldStreamToken {
             sendStreamFarewell(token: token, link: lnk, transport: oldTransport, copies: 3)
         }
@@ -608,15 +524,21 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    /// Updates routing policy (`"rule"` vs `"global"`) live without restarting the tunnel,
+    /// Updates routing policy (`"rule"`, `"global"`, or `"direct"`) live without restarting the tunnel,
     /// keeping `LocalTCPBridge.virtualDNSIP` (for TCP:53 fallback) in sync across live toggles and reconnects.
     public func setRoutingPolicy(_ policy: String) {
-        let isRule = policy.lowercased() != "global"
-        let normalized = isRule ? "rule" : "global"
+        let lower = policy.lowercased()
+        let normalized: String
+        switch lower {
+        case "global": normalized = "global"
+        case "direct": normalized = "direct"
+        default: normalized = "rule"
+        }
+        let needsVirtualDNS = (normalized != "global")
         let (bridge, vdnsIP) = stateLock.withLock { st -> (LocalTCPBridge?, UInt32) in
             st.config?.routingPolicy = normalized
             let tunAddr = st.config?.tunAddr ?? "10.9.0.42/24"
-            let ip = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
+            let ip = needsVirtualDNS ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
             return (st.tcpBridge, ip)
         }
         bridge?.setVirtualDNSIP(vdnsIP)
@@ -810,9 +732,9 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
     public func pushPackets(_ packets: [Data]) {
         guard !packets.isEmpty else { return }
-        let (bridge, streamsAvail, isProxy) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
+        let (bridge, streamsAvail, isDirectMode) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
             guard st.running else { return (nil, false, false) }
-            if st.usingProxyBackend {
+            if st.config?.isDirectMode == true {
                 return (st.tcpBridge, true, true)
             }
             let avail: Bool
@@ -829,44 +751,13 @@ public final class TsubasaEngine: @unchecked Sendable {
         var forward: [Data]
         if let bridge {
             forward = bridge.interceptOutbound(packets, allowNewStreams: streamsAvail)
-            if forward.isEmpty { return }
+            if forward.isEmpty || isDirectMode { return }
         } else {
             forward = packets
+            if isDirectMode { return }
         }
 
-        if isProxy {
-            if let goBackend = proxyBackendLock.withLock({ $0.backend }) {
-                if goBackend.supportsRawIPFastPath {
-                    // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams (also forces QUIC/UDP:443
-                    // fallback on MitM domains) and Tailscale mesh non-TCP datagrams before feeding Go.
-                    let tsDropRoutes = tailscaleLock.withLock { $0.backend != nil ? $0.routes : [] }
-                    let filtered = forward.filter { pkt in
-                        guard pkt.count >= 20 else { return true }
-                        let s = pkt.startIndex
-                        guard (pkt[s] >> 4) == 4 else { return true }
-                        let dstIP = (UInt32(pkt[s + 16]) << 24)
-                            | (UInt32(pkt[s + 17]) << 16)
-                            | (UInt32(pkt[s + 18]) << 8)
-                            | UInt32(pkt[s + 19])
-                        if FakeIPPool.isFakeIP(dstIP) { return false }
-                        if !tsDropRoutes.isEmpty && TailscaleRouting.matchesIP(dstIP, routes: tsDropRoutes) { return false }
-                        return true
-                    }
-                    if !filtered.isEmpty {
-                        goBackend.pushPackets(filtered)
-                    }
-                } else {
-                    for pkt in forward {
-                        self.handleProxyBackendUDPPacket(pkt, backend: goBackend)
-                    }
-                }
-            }
-            return
-        }
-
-        // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams and private Tailscale mesh non-TCP datagrams
-        // so they never leak into the remote tunnel.
-        let tsDropRoutes = tailscaleLock.withLock { $0.backend != nil ? $0.routes : [] }
+        // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams so they never leak into the remote tunnel.
         forward = forward.filter { pkt in
             guard pkt.count >= 20 else { return true }
             let b0 = pkt[pkt.startIndex]
@@ -876,7 +767,6 @@ public final class TsubasaEngine: @unchecked Sendable {
                 | (UInt32(pkt[pkt.startIndex + 18]) << 8)
                 | UInt32(pkt[pkt.startIndex + 19])
             if FakeIPPool.isFakeIP(dstIP) { return false }
-            if !tsDropRoutes.isEmpty && TailscaleRouting.matchesIP(dstIP, routes: tsDropRoutes) { return false }
             return true
         }
         if forward.isEmpty { return }
@@ -960,91 +850,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         header[11] = UInt8(csum & 0xFF)
     }
 
-    private func handleProxyBackendUDPPacket(_ pkt: Data, backend: any ProxyTunnelBackend) {
-        guard pkt.count >= 28 else { return }
-        let s = pkt.startIndex
-        let verIHL = pkt[s]
-        guard (verIHL >> 4) == 4, pkt[s + 9] == 17 else { return }
-        let ihl = Int(verIHL & 0x0F) * 4
-        guard pkt.count >= ihl + 8 else { return }
-        let dstPort = (UInt16(pkt[s + ihl + 2]) << 8) | UInt16(pkt[s + ihl + 3])
-        guard dstPort == 53 else { return }
-        let srcPort = (UInt16(pkt[s + ihl]) << 8) | UInt16(pkt[s + ihl + 1])
-        let srcIP = [pkt[s + 12], pkt[s + 13], pkt[s + 14], pkt[s + 15]]
-        let dstIP = [pkt[s + 16], pkt[s + 17], pkt[s + 18], pkt[s + 19]]
-        let udpLen = Int((UInt16(pkt[s + ihl + 4]) << 8) | UInt16(pkt[s + ihl + 5]))
-        let dnsStart = s + ihl + 8
-        let dnsLen = min(max(0, udpLen - 8), pkt.endIndex - dnsStart)
-        guard dnsLen >= 12 else { return }
-        let dnsQuery = Data(pkt[dnsStart..<(dnsStart + dnsLen)])
-        let serverAddr = "\(dstIP[0]).\(dstIP[1]).\(dstIP[2]).\(dstIP[3]):53"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak backend] in
-            guard let self, let backend else { return }
-            guard let resp = backend.queryDNS(server: serverAddr, query: dnsQuery, timeoutMs: 4000),
-                  !resp.isEmpty else { return }
-            let udpTotal = 8 + resp.count
-            let ipTotal = 20 + udpTotal
-            guard ipTotal <= 4096 else { return }
-            var ipHdr: [UInt8] = [
-                0x45, 0x00,
-                UInt8(ipTotal >> 8), UInt8(ipTotal & 0xFF),
-                0x00, 0x00, 0x40, 0x00,
-                64, 17, 0x00, 0x00,
-                dstIP[0], dstIP[1], dstIP[2], dstIP[3],
-                srcIP[0], srcIP[1], srcIP[2], srcIP[3],
-            ]
-            Self.ipv4HeaderChecksum(&ipHdr)
-            var reply = Data(capacity: ipTotal)
-            reply.append(contentsOf: ipHdr)
-            reply.append(UInt8(dstPort >> 8))
-            reply.append(UInt8(dstPort & 0xFF))
-            reply.append(UInt8(srcPort >> 8))
-            reply.append(UInt8(srcPort & 0xFF))
-            reply.append(UInt8(udpTotal >> 8))
-            reply.append(UInt8(udpTotal & 0xFF))
-            reply.append(0)
-            reply.append(0)
-            reply.append(resp)
-            self.deliverLock.withLock { $0.callback }?([reply])
-        }
-    }
-
     public func handleNetworkPathChange() {
-        let (isProxy, cfg) = stateLock.withLock { st -> (Bool, TunnelConfig?) in
-            guard st.running && !st.sleeping else { return (false, nil) }
-            return (st.usingProxyBackend, st.config)
-        }
-        if isProxy, let cfg, let goBackend = proxyBackendLock.withLock({ $0.backend }) {
-            logger.log("network path changed -> restarting go312 backend")
-            reconnectQueue.async { [weak self, weak goBackend] in
-                guard let self, let goBackend else { return }
-                let stillRunning = self.stateLock.withLock { $0.running && $0.usingProxyBackend }
-                guard stillRunning else { return }
-                goBackend.stop()
-                Thread.sleep(forTimeInterval: 0.25)
-                let stillNow = self.stateLock.withLock { $0.running && $0.usingProxyBackend }
-                guard stillNow else { return }
-                let allowHTTP3 = !(self.mitmLock.withLock { $0.engine?.mitmReady == true })
-                do {
-                    try goBackend.start(
-                        config: cfg,
-                        allowHTTP3: allowHTTP3,
-                        deliverPackets: { [weak self] pkts in
-                            self?.deliverFromBridge(pkts)
-                        },
-                        logger: { [weak self] msg in
-                            self?.logger.log(msg)
-                        }
-                    )
-                    self.logger.log("go312 backend restarted after path change")
-                } catch {
-                    self.logger.log("go312 restart failed: \(error.localizedDescription)")
-                }
-            }
-            return
-        }
         let shouldStart = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping else { return false }
+            guard st.running && !st.sleeping && st.config?.isDirectMode != true else { return false }
             st.pathGeneration &+= 1
             if st.reconnecting {
                 st.pendingPathChange = true
@@ -1053,7 +861,6 @@ public final class TsubasaEngine: @unchecked Sendable {
             return true
         }
         guard shouldStart else {
-            logger.log("network path changed during reconnect -> interrupting stale attempt")
             return
         }
         logger.log("network path changed -> make-before-break reconnect")
@@ -1062,11 +869,6 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, and calibration to preserve battery.
     public func handleSleep() {
-        let isProxy = stateLock.withLock { $0.usingProxyBackend }
-        if isProxy {
-            stateLock.withLock { $0.sleeping = true }
-            return
-        }
         let (fastTimer, kaTimer, transport, calibrator) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?) in
             guard st.running, !st.sleeping else { return (nil, nil, .none, nil) }
             st.sleeping = true
@@ -1088,11 +890,6 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     /// Apple NE `wake()` hook: resumes timers, port hopping, and sends an immediate keepalive probe.
     public func handleWake() {
-        let isProxy = stateLock.withLock { $0.usingProxyBackend }
-        if isProxy {
-            stateLock.withLock { $0.sleeping = false }
-            return
-        }
         let (resumed, link, transport, calibrator) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?) in
             guard st.running, st.sleeping else { return (false, nil, .none, nil) }
             st.sleeping = false
@@ -1141,59 +938,39 @@ public final class TsubasaEngine: @unchecked Sendable {
     public func telemetrySnapshot() -> TelemetrySnapshot {
         let logMeta = logger.meta()
         let headroom = Self.finite(currentProcessMemoryHeadroomMB())
-        let tsStatus = tailscaleLock.withLock { $0.backend?.statusSummary() ?? "" }
         let meshInfo = meshStatusLock.withLock { $0 }?() ?? ("", [])
 
-        let proxySnap = stateLock.withLock { st -> (Bool, Bool, String, Int, UInt64, UInt64) in
-            (st.running, st.usingProxyBackend, st.config?.name ?? "", st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0, st.bytesUp, st.bytesDown)
-        }
-        if proxySnap.0 && proxySnap.1 {
-            let goTel = proxyBackendLock.withLock { $0.backend?.telemetry() }
-            let rawStats = goTel?.stats ?? TunnelStatsSnapshot()
-            let mergedStats = TunnelStatsSnapshot(
-                rttMs: Self.finite(rawStats.rttMs),
-                minRttMs: Self.finite(rawStats.minRttMs),
-                btlBwMbps: Self.finite(rawStats.btlBwMbps),
-                lossPct: Self.finite(rawStats.lossPct),
-                maxWire: rawStats.maxWire,
-                delivered: rawStats.delivered,
-                recovered: rawStats.recovered,
-                bytesUp: max(rawStats.bytesUp, proxySnap.4),
-                bytesDown: max(rawStats.bytesDown, proxySnap.5),
-                harqNacks: rawStats.harqNacks,
-                harqAnswered: rawStats.harqAnswered
-            )
-            let isFast = proxyBackendLock.withLock { $0.backend?.supportsRawIPFastPath ?? false }
-            return TelemetrySnapshot(
-                running: true,
-                active: (goTel?.active.isEmpty == false) ? goTel!.active : proxySnap.2,
-                transport: isFast ? "udp+312f" : "udp+312",
-                uptimeSeconds: proxySnap.3,
-                engineVersion: isFast ? "3.6.3-go312-fast" : "3.5.0-go312",
-                memoryHeadroomMB: headroom,
-                stats: mergedStats,
-                paths: goTel?.paths ?? [],
-                logSeq: logMeta.seq,
-                logCount: logMeta.count,
-                logCap: logMeta.cap,
-                pqSecured: goTel?.secured ?? false,
-                tailscaleStatus: tsStatus,
-                meshStatus: meshInfo.0,
-                meshPeers: meshInfo.1
-            )
-        }
-
-        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?, Double) in
+        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?, Double, Bool) in
             let up = st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0
+            let isDirect = st.config?.isDirectMode == true
             let trName: String
-            if case .udp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
+            if isDirect {
+                trName = "direct"
+            } else if case .udp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
                 trName = "udp+bbr"
             } else if case .faketcp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
                 trName = "faketcp+bbr"
             } else {
                 trName = st.transport.name
             }
-            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.activeStream?.conn, st.streamRTTMs)
+            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.activeStream?.conn, st.streamRTTMs, isDirect)
+        }
+        if snap.0 && snap.9 {
+            return TelemetrySnapshot(
+                running: true,
+                active: "直连模式",
+                transport: "direct",
+                uptimeSeconds: snap.3,
+                engineVersion: Self.engineVersion,
+                memoryHeadroomMB: headroom,
+                stats: TunnelStatsSnapshot(bytesUp: snap.5, bytesDown: snap.6),
+                paths: [],
+                logSeq: logMeta.seq,
+                logCount: logMeta.count,
+                logCap: logMeta.cap,
+                meshStatus: meshInfo.0,
+                meshPeers: meshInfo.1
+            )
         }
         guard snap.0, let link = snap.4 else {
             return TelemetrySnapshot(
@@ -1208,7 +985,6 @@ public final class TsubasaEngine: @unchecked Sendable {
                 logSeq: logMeta.seq,
                 logCount: logMeta.count,
                 logCap: logMeta.cap,
-                tailscaleStatus: tsStatus,
                 meshStatus: meshInfo.0,
                 meshPeers: meshInfo.1
             )
@@ -1253,7 +1029,6 @@ public final class TsubasaEngine: @unchecked Sendable {
             logCount: logMeta.count,
             logCap: logMeta.cap,
             pqSecured: link.isSecured,
-            tailscaleStatus: tsStatus,
             meshStatus: meshInfo.0,
             meshPeers: meshInfo.1
         )
@@ -1402,13 +1177,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
-                    let tsBox = tailscaleLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
-                    let tsDialer: TailscaleTCPDialer? = tsBox.backend.map { be in
-                        { (addr: String) throws -> any TCPStreamEndpoint in
-                            try be.dialTCP(addr: addr)
-                        }
-                    }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
@@ -1419,11 +1188,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
-                        openTailscale: tsDialer,
-                        tailscaleCIDRs: tsBox.routes,
-                        tailscaleSuffixes: tsBox.suffixes,
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
+                        defaultDirect: directCfg.defaultDirect,
                         logger: { [weak self] msg in
                             self?.logger.log(msg)
                         },
@@ -1614,13 +1381,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     existingBridge.setVirtualDNSIP(vdnsIP)
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
-                    let tsBox = tailscaleLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
-                    let tsDialer: TailscaleTCPDialer? = tsBox.backend.map { be in
-                        { (addr: String) throws -> any TCPStreamEndpoint in
-                            try be.dialTCP(addr: addr)
-                        }
-                    }
                     st.tcpBridge = LocalTCPBridge(
                         tunMTU: cfg.tunMTU,
                         virtualDNSIP: vdnsIP,
@@ -1631,11 +1392,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
-                        openTailscale: tsDialer,
-                        tailscaleCIDRs: tsBox.routes,
-                        tailscaleSuffixes: tsBox.suffixes,
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
+                        defaultDirect: directCfg.defaultDirect,
                         logger: { [weak self] msg in
                             self?.logger.log(msg)
                         },
