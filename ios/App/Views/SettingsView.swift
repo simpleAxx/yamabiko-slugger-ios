@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.1"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (b\(build))"
     }
@@ -52,7 +52,7 @@ struct SettingsView: View {
                                     }
                                 }
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
+                                .frame(minHeight: 44)
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(selected ? lineColor.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground))
@@ -70,40 +70,38 @@ struct SettingsView: View {
 
                 // Device Identity
                 Section("设备信息") {
-                    Button {
+                    HIGActionRow(
+                        title: "设备指纹",
+                        icon: "iphone",
+                        iconColor: .gray,
+                        trailingText: String(DeviceIdentity.deviceID.prefix(14)) + "…",
+                        trailingIcon: "doc.on.doc"
+                    ) {
                         UIPasteboard.general.string = DeviceIdentity.deviceID
                         vpn.showToast("已复制设备指纹 X-Device-Id")
-                    } label: {
-                        HStack {
-                            Text("设备指纹")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text(String(DeviceIdentity.deviceID.prefix(16)) + "…")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
                     }
                 }
 
                 // Diagnostic Upload Config (actual upload/viewing lives in Connection tab)
                 Section {
-                    TextField("错误日志上传 URL（可选）", text: Binding(
-                        get: { vpn.config.errorUploadURL },
-                        set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
-                    ))
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    HIGTextFieldRow(icon: "icloud.and.arrow.up", iconColor: .blue) {
+                        TextField("错误日志上传 URL（可选）", text: Binding(
+                            get: { vpn.config.errorUploadURL },
+                            set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
+                        ))
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
 
-                    SecureField("Authorization 请求头（可选）", text: Binding(
-                        get: { vpn.config.errorUploadAuth },
-                        set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    HIGTextFieldRow(icon: "key.fill", iconColor: .orange) {
+                        SecureField("Authorization 请求头（可选）", text: Binding(
+                            get: { vpn.config.errorUploadAuth },
+                            set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
+                        ))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
                 } header: {
                     Text("诊断上传配置")
                 } footer: {

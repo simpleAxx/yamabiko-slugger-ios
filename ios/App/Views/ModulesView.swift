@@ -15,35 +15,37 @@ struct ModulesView: View {
     }
 
     var body: some View {
-        Form {
+        List {
             if needsMitMWarn {
                 Section {
                     NavigationLink {
                         MitmRewriteView()
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("已启用模块需要 HTTPS 解密 (MitM)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("请开启 MitM 并安装信任根证书，点击前往配置。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        HIGRow(
+                            icon: "exclamationmark.triangle.fill",
+                            iconColor: .orange,
+                            title: "需要开启 HTTPS 解密",
+                            subtitle: "请开启 MitM 并安装信任根证书"
+                        )
                     }
                 }
             }
 
             Section {
-                TextField("https://.../module.sgmodule", text: $moduleURL)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
+                HIGTextFieldRow(icon: "link", iconColor: .purple) {
+                    TextField("https://.../module.sgmodule", text: $moduleURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                }
 
-                Button {
+                HIGActionRow(
+                    title: installing ? "正在安装…" : "从 URL 安装模块",
+                    icon: "square.and.arrow.down",
+                    iconColor: .purple,
+                    isLoading: installing
+                ) {
                     let target = moduleURL.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !target.isEmpty else { return }
                     installing = true
@@ -52,15 +54,14 @@ struct ModulesView: View {
                         installing = false
                         moduleURL = ""
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        if installing { ProgressView() } else { Image(systemName: "square.and.arrow.down") }
-                        Text(installing ? "正在安装模块与脚本…" : "从 URL 安装模块 (.sgmodule / .plugin)")
-                    }
                 }
                 .disabled(installing || moduleURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                Button {
+                HIGActionRow(
+                    title: "从剪贴板导入模块",
+                    icon: "doc.on.clipboard",
+                    iconColor: .blue
+                ) {
                     if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         installing = true
                         Task {
@@ -70,21 +71,19 @@ struct ModulesView: View {
                     } else {
                         vpn.showToast("剪贴板为空")
                     }
-                } label: {
-                    Label("从剪贴板导入模块", systemImage: "doc.on.clipboard")
                 }
                 .disabled(installing)
 
-                Button {
+                HIGActionRow(
+                    title: refreshing ? "更新中…" : "更新全部远程模块",
+                    icon: "arrow.clockwise",
+                    iconColor: .teal,
+                    isLoading: refreshing
+                ) {
                     refreshing = true
                     Task {
                         await vpn.refreshAllModules()
                         refreshing = false
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if refreshing { ProgressView() } else { Image(systemName: "arrow.clockwise") }
-                        Text(refreshing ? "更新中…" : "更新全部远程模块")
                     }
                 }
                 .disabled(refreshing || !vpn.config.modules.contains(where: { !$0.sourceURL.isEmpty }))
@@ -103,7 +102,7 @@ struct ModulesView: View {
                     )
                 } else {
                     ForEach(vpn.config.modules) { mod in
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
                             Toggle("", isOn: Binding(
                                 get: { mod.enabled },
                                 set: { vpn.toggleModule(id: mod.id, enabled: $0) }
@@ -116,27 +115,32 @@ struct ModulesView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(mod.name)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.body)
                                         .foregroundStyle(mod.enabled ? .primary : .secondary)
                                         .lineLimit(1)
                                     if !mod.desc.isEmpty {
                                         Text(mod.desc)
-                                            .font(.caption)
+                                            .font(.footnote)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(2)
                                     }
                                     HStack(spacing: 6) {
-                                        if !mod.rules.isEmpty { pill("规则 \(mod.rules.count)", .blue) }
-                                        if !mod.rewrites.isEmpty { pill("重写 \(mod.rewrites.count)", .orange) }
-                                        if !mod.bodyRewrites.isEmpty { pill("响应体 \(mod.bodyRewrites.count)", .purple) }
-                                        if !mod.scripts.isEmpty { pill("脚本 \(mod.scripts.count)", .pink) }
-                                        if !mod.mitmHostnames.isEmpty { pill("MitM \(mod.mitmHostnames.count)", .green) }
+                                        if !mod.rules.isEmpty { HIGPill(text: "规则 \(mod.rules.count)", color: .blue) }
+                                        if !mod.rewrites.isEmpty { HIGPill(text: "重写 \(mod.rewrites.count)", color: .orange) }
+                                        if !mod.bodyRewrites.isEmpty { HIGPill(text: "响应体 \(mod.bodyRewrites.count)", color: .purple) }
+                                        if !mod.scripts.isEmpty { HIGPill(text: "脚本 \(mod.scripts.count)", color: .pink) }
+                                        if !mod.mitmHostnames.isEmpty { HIGPill(text: "MitM \(mod.mitmHostnames.count)", color: .green) }
                                     }
                                 }
-                                Spacer()
+                                .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
                             }
                             .buttonStyle(.plain)
                         }
+                        .frame(minHeight: 30)
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 vpn.deleteModule(id: mod.id)
@@ -148,6 +152,7 @@ struct ModulesView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("模块")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -163,15 +168,6 @@ struct ModulesView: View {
             ModuleDetailSheet(module: mod)
         }
     }
-
-    private func pill(_ text: String, _ color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(color.opacity(0.14)))
-    }
 }
 
 private struct ModuleDetailSheet: View {
@@ -184,7 +180,7 @@ private struct ModuleDetailSheet: View {
                 Section("基本信息") {
                     LabeledContent("名称", value: module.name)
                     if !module.author.isEmpty { LabeledContent("作者", value: module.author) }
-                    if !module.desc.isEmpty { Text(module.desc).font(.caption).foregroundStyle(.secondary) }
+                    if !module.desc.isEmpty { Text(module.desc).font(.footnote).foregroundStyle(.secondary) }
                     if !module.sourceURL.isEmpty {
                         Text(module.sourceURL).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                     }
@@ -240,6 +236,7 @@ private struct ModuleDetailSheet: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle(module.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

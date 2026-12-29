@@ -35,17 +35,21 @@ struct RulesView: View {
     var body: some View {
         @Bindable var vpn = vpn
         NavigationStack {
-            Form {
+            List {
+                // Ad-block & Enhancement
                 Section {
                     NavigationLink {
                         ModulesView()
                     } label: {
-                        HStack {
-                            Label("模块管理（去广告 / 脚本）", systemImage: "puzzlepiece.extension")
-                            Spacer()
-                            let en = vpn.config.modules.filter(\.enabled).count
+                        let en = vpn.config.modules.filter(\.enabled).count
+                        HIGRow(
+                            icon: "puzzlepiece.extension",
+                            iconColor: .purple,
+                            title: "模块管理",
+                            subtitle: "去广告、重写与脚本增强"
+                        ) {
                             Text(vpn.config.modules.isEmpty ? "未安装" : "\(en)/\(vpn.config.modules.count) 已启用")
-                                .font(.caption)
+                                .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(en > 0 ? Color.purple : Color.secondary)
                         }
                     }
@@ -53,111 +57,125 @@ struct RulesView: View {
                     NavigationLink {
                         MitmRewriteView()
                     } label: {
-                        HStack {
-                            Label("HTTPS 解密与 URL 重写", systemImage: "lock.rotation")
-                            Spacer()
+                        HIGRow(
+                            icon: "lock.rotation",
+                            iconColor: .green,
+                            title: "HTTPS 解密与重写"
+                        ) {
                             Text(vpn.config.mitm.enabled ? "已启用" : "未启用")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(vpn.config.mitm.enabled ? Color.green : Color.secondary)
                         }
                     }
 
-                    Toggle("启用 FakeIP (198.18.0.0/16)", isOn: $vpn.config.fakeIPEnabled)
+                    HStack(spacing: 12) {
+                        HIGIconBadge(systemName: "network.badge.shield.half.filled", color: .blue)
+                        Toggle(isOn: $vpn.config.fakeIPEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("启用 FakeIP")
+                                    .font(.body)
+                                Text("198.18.0.0/16")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         .onChange(of: vpn.config.fakeIPEnabled) { _, _ in vpn.saveConfigPublic() }
+                        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                    }
+                    .frame(minHeight: 30)
                 } header: {
                     Text("去广告与增强")
                 } footer: {
                     Text("分流模式（规则 / 全局 / 直连）请在「运行」首页切换。开启 FakeIP 可在规则或直连模式下先执行 HTTPS 去广告与重写。")
                 }
 
+                // Rule Subscription & Import
                 Section {
-                    TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .onSubmit { vpn.saveConfigPublic() }
+                    HIGTextFieldRow(icon: "link", iconColor: .blue) {
+                        TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit { vpn.saveConfigPublic() }
+                    }
 
-                    HStack(spacing: 12) {
-                        Button {
-                            vpn.saveConfigPublic()
-                            let target = vpn.config.rulePackURL
-                            Task { await vpn.importRulePackFromURL(target) }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if vpn.isUpdatingRules { ProgressView() } else { Image(systemName: "square.and.arrow.down") }
-                                Text(vpn.isUpdatingRules ? "同步中…" : "同步规则")
-                            }
-                        }
-                        .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    HIGActionRow(
+                        title: vpn.isUpdatingRules ? "同步中…" : "同步规则",
+                        icon: "square.and.arrow.down",
+                        iconColor: accent,
+                        isLoading: vpn.isUpdatingRules
+                    ) {
+                        vpn.saveConfigPublic()
+                        let target = vpn.config.rulePackURL
+                        Task { await vpn.importRulePackFromURL(target) }
+                    }
+                    .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                        Spacer()
-
-                        Button {
-                            if let text = UIPasteboard.general.string, !text.isEmpty {
-                                if let pack = RulePresetImporter.parse(text: text) {
-                                    vpn.applyRulePack(pack, replaceRules: true)
-                                } else {
-                                    vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
-                                    vpn.showToast(vpn.problem ?? "")
-                                }
+                    HIGActionRow(
+                        title: "从剪贴板导入",
+                        icon: "doc.on.clipboard",
+                        iconColor: .blue
+                    ) {
+                        if let text = UIPasteboard.general.string, !text.isEmpty {
+                            if let pack = RulePresetImporter.parse(text: text) {
+                                vpn.applyRulePack(pack, replaceRules: true)
                             } else {
-                                vpn.showToast("剪贴板为空")
+                                vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
+                                vpn.showToast(vpn.problem ?? "")
                             }
-                        } label: {
-                            Label("剪贴板导入", systemImage: "doc.on.clipboard")
+                        } else {
+                            vpn.showToast("剪贴板为空")
                         }
                     }
-                    .buttonStyle(.borderless)
 
-                    HStack(spacing: 12) {
-                        Button {
-                            Task { await vpn.refreshCustomRuleLists(silent: false) }
-                        } label: {
-                            Label("刷新远程列表", systemImage: "arrow.clockwise")
-                        }
-
-                        Spacer()
-
-                        Button(role: .destructive) {
-                            vpn.clearAllImportedRules()
-                        } label: {
-                            Label("清空全部", systemImage: "trash")
-                        }
+                    HIGActionRow(
+                        title: "刷新远程列表",
+                        icon: "arrow.clockwise",
+                        iconColor: .teal
+                    ) {
+                        Task { await vpn.refreshCustomRuleLists(silent: false) }
                     }
-                    .buttonStyle(.borderless)
+
+                    HIGActionRow(
+                        title: "清空全部规则",
+                        icon: "trash",
+                        iconColor: .red,
+                        role: .destructive
+                    ) {
+                        vpn.clearAllImportedRules()
+                    }
                 } header: {
-                    Text("规则订阅与导入")
+                    Text("规则订阅")
                 } footer: {
                     Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。")
                 }
 
+                // Rule Details
                 Section("规则明细") {
                     NavigationLink {
                         CustomRulesListView()
                     } label: {
-                        HStack {
-                            Label("自定义规则", systemImage: "list.bullet.indent")
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("\(vpn.config.customRules.count) 条")
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(.primary)
-                                if !vpn.config.customRules.isEmpty {
-                                    Text(ruleBreakdown)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                        HIGRow(
+                            icon: "list.bullet.indent",
+                            iconColor: .indigo,
+                            title: "自定义规则",
+                            subtitle: vpn.config.customRules.isEmpty ? nil : ruleBreakdown
+                        ) {
+                            Text("\(vpn.config.customRules.count) 条")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
 
                     NavigationLink {
                         DirectCIDRsView()
                     } label: {
-                        HStack {
-                            Label("直连网段", systemImage: "network")
-                            Spacer()
+                        HIGRow(
+                            icon: "network",
+                            iconColor: .teal,
+                            title: "直连网段"
+                        ) {
                             Text("\(vpn.config.directCIDRs.count) 个")
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -165,97 +183,109 @@ struct RulesView: View {
                     }
                 }
 
+                // Routing Diagnostics
                 Section {
                     if vpn.isConnectedOrConnecting, let st = vpn.namesStats {
-                        HStack {
-                            Text("生效规则 \(st.rulesCount) 条")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.green)
-                            Spacer()
-                            Text("直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        HIGRow(
+                            icon: "checkmark.seal.fill",
+                            iconColor: .green,
+                            title: "生效规则 \(st.rulesCount) 条",
+                            subtitle: "直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)"
+                        )
                     }
 
-                    HStack {
-                        TextField("输入域名或 IP 测试（如 google.com / 8.8.8.8）", text: $testDomain)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.search)
-                            .onSubmit { runDomainTest() }
-                        Button {
-                            runDomainTest()
-                        } label: {
-                            if testingDomain {
-                                ProgressView()
-                            } else {
-                                Text("测试").fontWeight(.semibold)
+                    HIGTextFieldRow(icon: "magnifyingglass", iconColor: .orange) {
+                        HStack(spacing: 8) {
+                            TextField("输入域名或 IP 测试", text: $testDomain)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.search)
+                                .onSubmit { runDomainTest() }
+                            Button {
+                                runDomainTest()
+                            } label: {
+                                if testingDomain {
+                                    ProgressView()
+                                        .scaleEffect(0.85)
+                                } else {
+                                    Text("测试")
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(accent)
+                                }
                             }
+                            .buttonStyle(.borderless)
+                            .disabled(testingDomain || testDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
-                        .buttonStyle(.borderless)
-                        .disabled(testingDomain || testDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
                     if let res = testResult {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text(res.name)
-                                    .font(.caption.monospaced().weight(.semibold))
+                                    .font(.subheadline.monospaced().weight(.semibold))
+                                    .lineLimit(1)
                                 Spacer()
-                                Text(ruleActionLabel(res.verdict))
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(ruleActionColor(res.verdict, accent: accent).opacity(0.16))
-                                    .foregroundStyle(ruleActionColor(res.verdict, accent: accent))
-                                    .clipShape(Capsule())
+                                HIGPill(
+                                    text: ruleActionLabel(res.verdict),
+                                    color: ruleActionColor(res.verdict, accent: accent)
+                                )
                             }
                             Text(res.matchedBy)
-                                .font(.caption)
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                        .padding(.vertical, 2)
                     }
 
                     if vpn.isConnectedOrConnecting {
-                        DisclosureGroup("最近域名决策（\(vpn.recentNames.count)）", isExpanded: $showRecentNames) {
-                            HStack {
-                                TextField("筛选域名", text: $nameSearch)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                Button {
-                                    Task { await vpn.refreshNames() }
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
-                                }
-                                .buttonStyle(.borderless)
+                        HIGCollapsibleHeaderRow(
+                            icon: "clock.arrow.circlepath",
+                            iconColor: .gray,
+                            title: "最近域名决策",
+                            badgeText: "\(vpn.recentNames.count)",
+                            isExpanded: showRecentNames
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                showRecentNames.toggle()
                             }
+                        }
+
+                        if showRecentNames {
+                            HIGTextFieldRow(icon: "line.3.horizontal.decrease.circle", iconColor: .gray) {
+                                HStack(spacing: 8) {
+                                    TextField("筛选域名", text: $nameSearch)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    HIGTrailingIconButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新域名决策") {
+                                        Task { await vpn.refreshNames() }
+                                    }
+                                }
+                            }
+
                             ForEach(Array(filteredNames.prefix(40))) { item in
-                                HStack {
+                                HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.name)
-                                            .font(.caption.monospaced())
+                                            .font(.subheadline.monospacedDigit())
                                             .lineLimit(1)
                                         Text(item.by.isEmpty ? item.addrs.joined(separator: ", ") : item.by)
-                                            .font(.caption2)
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 6)
                                     Menu {
                                         Button("直连 (direct)") { addQuickRule(domain: item.name, action: "direct") }
                                         Button("代理 (proxy)") { addQuickRule(domain: item.name, action: "proxy") }
                                         Button("拦截 (block)") { addQuickRule(domain: item.name, action: "block") }
                                     } label: {
-                                        Text(ruleActionLabel(item.verdict))
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(ruleActionColor(item.verdict, accent: accent).opacity(0.15))
-                                            .foregroundStyle(ruleActionColor(item.verdict, accent: accent))
-                                            .clipShape(Capsule())
+                                        HIGPill(
+                                            text: ruleActionLabel(item.verdict),
+                                            color: ruleActionColor(item.verdict, accent: accent)
+                                        )
                                     }
                                 }
+                                .padding(.vertical, 2)
                             }
                         }
                     }
@@ -263,7 +293,9 @@ struct RulesView: View {
                     Text("分流诊断")
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("规则")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if vpn.isConnectedOrConnecting {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -356,7 +388,7 @@ private struct CustomRulesListView: View {
                 } else {
                     ForEach(filteredRules) { rule in
                         let fullIdx = vpn.config.customRules.firstIndex(where: { $0.id == rule.id })
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
                             if !isReordering {
                                 Toggle("", isOn: Binding(
                                     get: { rule.enabled },
@@ -378,18 +410,13 @@ private struct CustomRulesListView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rule.value)
-                                        .font(.subheadline.weight(.medium))
+                                        .font(.body)
                                         .foregroundStyle(rule.enabled ? .primary : .secondary)
                                         .lineLimit(1)
                                     HStack(spacing: 6) {
-                                        Text(rule.kind.shortTitle)
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color(uiColor: .tertiarySystemGroupedBackground))
-                                            .clipShape(Capsule())
+                                        HIGPill(text: rule.kind.shortTitle, color: .secondary)
                                         Text("→ \(ruleActionLabel(rule.action))")
-                                            .font(.caption2.weight(.medium))
+                                            .font(.caption2.weight(.semibold))
                                             .foregroundStyle(ruleActionColor(rule.action, accent: accent))
                                         if rule.noResolve {
                                             Text("no-resolve")
@@ -398,39 +425,31 @@ private struct CustomRulesListView: View {
                                         }
                                     }
                                 }
-                                Spacer()
+                                .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                                Spacer(minLength: 4)
                             }
                             .buttonStyle(.plain)
 
                             if isReordering, let idx = fullIdx, searchText.isEmpty, actionFilter == "all" {
-                                HStack(spacing: 6) {
-                                    Button {
+                                HStack(spacing: 4) {
+                                    HIGTrailingIconButton(systemName: "arrow.up.to.line", color: accent, accessibilityLabel: "置顶") {
                                         moveRuleToTop(id: rule.id)
-                                    } label: {
-                                        Image(systemName: "arrow.up.to.line").font(.caption.weight(.semibold))
                                     }
-                                    .buttonStyle(.borderless)
                                     .disabled(idx == 0)
 
-                                    Button {
+                                    HIGTrailingIconButton(systemName: "chevron.up", color: accent, accessibilityLabel: "上移") {
                                         moveRule(id: rule.id, offset: -1)
-                                    } label: {
-                                        Image(systemName: "chevron.up").font(.caption.weight(.semibold))
                                     }
-                                    .buttonStyle(.borderless)
                                     .disabled(idx == 0)
 
-                                    Button {
+                                    HIGTrailingIconButton(systemName: "chevron.down", color: accent, accessibilityLabel: "下移") {
                                         moveRule(id: rule.id, offset: 1)
-                                    } label: {
-                                        Image(systemName: "chevron.down").font(.caption.weight(.semibold))
                                     }
-                                    .buttonStyle(.borderless)
                                     .disabled(idx >= vpn.config.customRules.count - 1)
                                 }
-                                .foregroundStyle(accent)
                             }
                         }
+                        .frame(minHeight: 30)
                         .contextMenu {
                             if let idx = fullIdx {
                                 if idx > 0 {
@@ -471,6 +490,7 @@ private struct CustomRulesListView: View {
                 Text("共 \(filteredRules.count) / \(vpn.config.customRules.count) 条")
             }
         }
+        .listStyle(.insetGrouped)
         .searchable(text: $searchText, prompt: "搜索域名、IP 或规则类型")
         .environment(\.editMode, .constant(isReordering && searchText.isEmpty && actionFilter == "all" ? .active : .inactive))
         .navigationTitle("自定义规则")
@@ -558,32 +578,39 @@ private struct DirectCIDRsView: View {
     var body: some View {
         List {
             Section {
-                HStack {
-                    TextField("新增直连网段，如 192.168.0.0/16", text: $newDirectCIDR)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { addDirectCIDR() }
-                    Button("添加") { addDirectCIDR() }
-                        .buttonStyle(.borderless)
-                        .disabled(newDirectCIDR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .teal) {
+                    HStack(spacing: 8) {
+                        TextField("新增直连网段，如 192.168.0.0/16", text: $newDirectCIDR)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onSubmit { addDirectCIDR() }
+                        Button("添加") { addDirectCIDR() }
+                            .buttonStyle(.borderless)
+                            .fontWeight(.semibold)
+                            .disabled(newDirectCIDR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
             }
 
             Section("已配置网段（\(filteredCIDRs.count)）") {
                 ForEach(filteredCIDRs, id: \.self) { cidr in
-                    Text(cidr)
-                        .font(.subheadline.monospacedDigit())
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                vpn.config.directCIDRs.removeAll { $0 == cidr }
-                                vpn.saveConfigPublic()
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
+                    HIGRow(
+                        icon: "network",
+                        iconColor: .teal,
+                        title: cidr
+                    )
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            vpn.config.directCIDRs.removeAll { $0 == cidr }
+                            vpn.saveConfigPublic()
+                        } label: {
+                            Label("删除", systemImage: "trash")
                         }
+                    }
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .searchable(text: $searchText, prompt: "搜索网段")
         .navigationTitle("直连网段")
         .navigationBarTitleDisplayMode(.inline)

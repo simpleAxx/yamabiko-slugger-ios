@@ -8,6 +8,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-29
+
+### Background Mesh disconnect fix
+- Reweighted `MeshRuntime.sessionPreferenceScore` so a fresh session (`lastRX < 12s`) always
+  outranks a stale direct session, preventing outbound traffic from black-holing into dead
+  direct pinholes after iOS cellular/Wi-Fi sleep.
+- Updated `MeshRuntime.setDeviceSleeping(false)` to rebind `MeshDoor` and refresh local
+  IPv6/LAN addresses after sleeps `>= 15s`, immediately probe active sessions with
+  `ask()` + `keepalive()`, retire closed/idle talks with `fGone` + `halves` rotation, and
+  invoke `astray()` on remaining active talks.
+- Replaced the never-decremented `TalkBox.openStreamCount` check in the idle talk reaper
+  with `StreamConn.openStreamCount`, retired talks and rotated `halves` when all sessions
+  drop or talks close, pruned stale direct sessions superseded by fresh relays, and allowed
+  relay fallback dialing whenever no fresh session exists.
+- Added fatal POSIX send error auto-rebind in `MeshDoor.send()`, stale-token `fGone`
+  replies in `processSessionInner`, physical IPv4/global-IPv6 address signature tracking in
+  `PacketTunnelProvider.NWPathMonitor`, and `defaultAction: "mesh"` labeling in
+  `MeshManager.attachTUN` / `LocalTCPBridge`.
+
+### Apple HIG UI overhaul & collapsible lists
+- Introduced reusable Apple Settings HIG components in `ShinkansenTheme.swift` (`HIGIconBadge`
+  29×29 pt, `HIGRow`, `HIGActionRow`, `HIGCollapsibleHeaderRow`, `HIGTextFieldRow`,
+  `HIGTrailingIconButton`, `HIGPill`) with uniform icon sizing, `.insetGrouped` style,
+  card corner radii, and text-aligned separators across `DashboardView`, `NodesView`,
+  `RulesView`, `ActivityView`, `SettingsView`, `ModulesView`, and `MitmRewriteView`.
+- Converted `组网设备`, `订阅节点`, and `手动节点` in `NodesView` into persistent
+  collapsible lists (`@AppStorage`) with auto-expansion during search.
+
 ## [3.8.0] - 2026-12-29
 
 ### Mesh `tidy()` gossip storm permanent fix

@@ -527,7 +527,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .filter { $0.type != .other && $0.type != .loopback }
                     .map { "\($0.name):\($0.type)" }
                     .joined(separator: ",")
-                let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
+                let addrs = self.currentPhysicalAddressSignature()
+                let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)|\(addrs)"
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
@@ -568,6 +569,50 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if n.hasPrefix(p) { return false }
         }
         return true
+    }
+
+    /// Returns a stable sorted signature of active physical interface IPv4/global-IPv6 addresses
+    /// so silent 5G/Wi-Fi address rotations trigger `handleNetworkPathChange()`.
+    private func currentPhysicalAddressSignature() -> String {
+        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrsPtr) == 0, let first = ifaddrsPtr else { return "" }
+        defer { freeifaddrs(first) }
+
+        var entries: [String] = []
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let addr = cur {
+            defer { cur = addr.pointee.ifa_next }
+            let flags = Int32(addr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let namePtr = addr.pointee.ifa_name,
+                  let sa = addr.pointee.ifa_addr else {
+                continue
+            }
+            let name = String(cString: namePtr)
+            guard isPhysicalInterfaceName(name) else { continue }
+            let family = Int32(sa.pointee.sa_family)
+            if family == AF_INET {
+                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(buf.count)) != nil {
+                    let ip = String(cString: buf)
+                    if !ip.hasPrefix("169.254.") && ip != "0.0.0.0" {
+                        entries.append("\(name)=\(ip)")
+                    }
+                }
+            } else if family == AF_INET6 {
+                var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let b0 = withUnsafeBytes(of: &sin6.sin6_addr) { $0[0] }
+                guard (b0 & 0xE0) == 0x20 else { continue } // global unicast 2000::/3 only
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(buf.count)) != nil {
+                    entries.append("\(name)=\(String(cString: buf))")
+                }
+            }
+        }
+        return entries.sorted().joined(separator: ",")
     }
 
     private func detectPhysicalInterface(from path: Network.NWPath? = nil) -> (name: String, index: UInt32)? {

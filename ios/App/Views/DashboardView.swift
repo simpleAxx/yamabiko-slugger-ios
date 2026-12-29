@@ -18,17 +18,18 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     heroCard
                     if let prob = (vpn.problem?.isEmpty == false ? vpn.problem : vpn.ipcError), !prob.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(.red)
                                 Text(prob)
-                                    .font(.caption)
+                                    .font(.footnote)
                                     .foregroundStyle(.primary)
-                                Spacer()
+                                Spacer(minLength: 4)
                                 Button {
                                     if vpn.problem != nil {
                                         vpn.problem = nil
@@ -39,17 +40,18 @@ struct DashboardView: View {
                                     Image(systemName: "xmark")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
                                 }
                             }
                             if let url = vpn.buildDiagnosticReportURL() {
                                 ShareLink(item: url) {
                                     Label("导出诊断报告 (.txt)", systemImage: "square.and.arrow.up")
-                                        .font(.caption.weight(.medium))
+                                        .font(.footnote.weight(.medium))
                                 }
                             }
                         }
-                        .padding(12)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(0.10)))
+                        .padding(14)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.red.opacity(0.10)))
                     }
                     routingPolicyCard
                     scorecardCard
@@ -59,7 +61,7 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 28)
+                .padding(.bottom, 24)
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Yamabiko")
@@ -298,7 +300,7 @@ struct DashboardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color(uiColor: .tertiarySystemGroupedBackground))
             )
         }
@@ -324,7 +326,7 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(tinted ? Color.green.opacity(0.12) : Color(uiColor: .tertiarySystemGroupedBackground))
         )
     }
@@ -448,7 +450,7 @@ struct DashboardView: View {
                 }
                 .frame(height: 88)
             } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color(uiColor: .tertiarySystemGroupedBackground))
                     .frame(height: 68)
                     .overlay {
@@ -510,7 +512,7 @@ struct DashboardView: View {
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .yamabikoContentCard(cornerRadius: 18)
+        .yamabikoContentCard(cornerRadius: 16)
     }
 
     // MARK: - 5. Multi-Path Tracks Card

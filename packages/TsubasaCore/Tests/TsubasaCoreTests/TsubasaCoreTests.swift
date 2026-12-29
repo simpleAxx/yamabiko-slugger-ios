@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.0-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.1-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1311,5 +1311,35 @@ final class TsubasaCoreTests: XCTestCase {
             _ = map.due(now: expiredAt.addingTimeInterval(Double(i) * 2.0), roomTo: { _ in 1200 })
         }
         XCTAssertEqual(map.signed, signedAfterFirst, "tidy() must not loop re-signing revocations")
+    }
+
+    func testMeshSessionScoringPrefersFreshRelayOverStaleDirect() {
+        let freshDirect = MeshRuntime.sessionPreferenceScore(
+            isDirect: true,
+            peerHasSaidHave: true,
+            lastRXAge: 2.0,
+            matchesInitiator: true
+        )
+        let freshRelay = MeshRuntime.sessionPreferenceScore(
+            isDirect: false,
+            peerHasSaidHave: true,
+            lastRXAge: 2.0,
+            matchesInitiator: true
+        )
+        let staleDirect = MeshRuntime.sessionPreferenceScore(
+            isDirect: true,
+            peerHasSaidHave: true,
+            lastRXAge: 20.0,
+            matchesInitiator: true
+        )
+        let staleRelay = MeshRuntime.sessionPreferenceScore(
+            isDirect: false,
+            peerHasSaidHave: true,
+            lastRXAge: 20.0,
+            matchesInitiator: true
+        )
+        XCTAssertGreaterThan(freshDirect, freshRelay)
+        XCTAssertGreaterThan(freshRelay, staleDirect)
+        XCTAssertGreaterThan(staleDirect, staleRelay)
     }
 }

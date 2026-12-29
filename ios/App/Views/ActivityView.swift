@@ -44,6 +44,7 @@ struct ActivityView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
+                .background(Color(uiColor: .systemGroupedBackground))
 
                 if section == 0 {
                     flowsList
@@ -53,7 +54,9 @@ struct ActivityView: View {
                     errorsList
                 }
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("连接与日志")
+            .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: section == 0 ? "搜索域名、地址或动作" : "筛选关键词")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -120,53 +123,48 @@ struct ActivityView: View {
     private var flowsList: some View {
         List {
             if !vpn.isConnectedOrConnecting {
-                Text("隧道未连接，连接后将自动刷新实时连接。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                ContentUnavailableView(
+                    "隧道未连接",
+                    systemImage: "wifi.slash",
+                    description: Text("连接后将自动刷新实时连接。")
+                )
             } else if filteredFlows.isEmpty {
-                Text("暂无活跃或最近连接。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                ContentUnavailableView(
+                    "暂无连接",
+                    systemImage: "list.bullet.rectangle",
+                    description: Text("当前没有活跃或最近的连接记录。")
+                )
             } else {
                 ForEach(filteredFlows) { flow in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(flow.host.isEmpty ? flow.addr : flow.host)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                Text(badgeText(for: flow))
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(badgeColor(for: flow).opacity(0.16))
-                                    .foregroundStyle(badgeColor(for: flow))
-                                    .clipShape(Capsule())
-                                if !flow.host.isEmpty {
-                                    Text(flow.addr)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                if !flow.isActive {
-                                    Text("已结束")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
+                    let color = badgeColor(for: flow)
+                    let subtitleParts: [String] = {
+                        var items: [String] = []
+                        if !flow.host.isEmpty { items.append(flow.addr) }
+                        if !flow.isActive { items.append("已结束") }
+                        return items
+                    }()
+                    HIGRow(
+                        icon: badgeIcon(for: flow),
+                        iconColor: color,
+                        title: flow.host.isEmpty ? flow.addr : flow.host,
+                        subtitle: subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
+                    ) {
+                        HStack(spacing: 8) {
+                            HIGPill(text: badgeText(for: flow), color: color)
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text("↓ \(Formatters.bytes(flow.bytesDown))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                Text("↑ \(Formatters.bytes(flow.bytesUp))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("↓ \(Formatters.bytes(flow.bytesDown))")
-                                .font(.caption.monospacedDigit())
-                            Text("↑ \(Formatters.bytes(flow.bytesUp))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .refreshable {
             await vpn.refreshFlows()
         }
@@ -186,6 +184,7 @@ struct ActivityView: View {
                             .multilineTextAlignment(.center)
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .padding(32)
             } else {
                 Text(filteredLogs.joined(separator: "\n"))
@@ -193,6 +192,17 @@ struct ActivityView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 20)
             }
         }
         .refreshable {
@@ -204,31 +214,38 @@ struct ActivityView: View {
     private var errorsList: some View {
         List {
             Section {
-                Button {
+                HIGActionRow(
+                    title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏错误日志",
+                    icon: "icloud.and.arrow.up",
+                    iconColor: .blue,
+                    isLoading: vpn.uploadingLogs
+                ) {
                     Task { await vpn.uploadErrorLogs() }
-                } label: {
-                    HStack {
-                        if vpn.uploadingLogs { ProgressView() } else { Image(systemName: "icloud.and.arrow.up") }
-                        Text(vpn.uploadingLogs ? "正在上传…" : "上传脱敏错误日志")
-                    }
                 }
                 .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if let reportURL = vpn.buildDiagnosticReportURL() {
                     ShareLink(item: reportURL) {
-                        Label("导出 / 分享诊断报告 (.txt)", systemImage: "square.and.arrow.up")
+                        HIGRow(
+                            icon: "square.and.arrow.up",
+                            iconColor: .indigo,
+                            title: "导出诊断报告 (.txt)"
+                        ) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
 
                 if let last = vpn.lastDisconnectError, !last.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("最近一次 VPN 断开原因")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
-                        Text(last)
-                            .font(.caption2.monospaced())
-                            .textSelection(.enabled)
-                    }
+                    HIGRow(
+                        icon: "exclamationmark.triangle.fill",
+                        iconColor: .red,
+                        title: "最近一次 VPN 断开原因",
+                        subtitle: last,
+                        titleColor: .red
+                    )
                 }
             } footer: {
                 Text("上传或导出前会自动脱敏所有密码与私钥。")
@@ -248,22 +265,38 @@ struct ActivityView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
     }
 
     private func badgeText(for flow: FlowRecord) -> String {
         switch flow.action {
+        case "mesh": return "组网"
         case "mitm": return "MitM"
         case "rewrite": return flow.ruleTag.isEmpty ? "重写" : "重写:\(flow.ruleTag)"
         case "direct": return "直连"
+        case "block": return "拦截"
         default: return "代理"
+        }
+    }
+
+    private func badgeIcon(for flow: FlowRecord) -> String {
+        switch flow.action {
+        case "mesh": return "network"
+        case "mitm": return "lock.open"
+        case "rewrite": return "wand.and.stars"
+        case "direct": return "arrow.right"
+        case "block": return "hand.raised.fill"
+        default: return "arrow.up.right"
         }
     }
 
     private func badgeColor(for flow: FlowRecord) -> Color {
         switch flow.action {
+        case "mesh": return .cyan
         case "mitm": return .purple
         case "rewrite": return .orange
         case "direct": return .green
+        case "block": return .red
         default: return accent
         }
     }

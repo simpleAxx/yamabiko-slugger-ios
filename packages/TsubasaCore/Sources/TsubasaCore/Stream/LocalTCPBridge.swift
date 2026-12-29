@@ -174,6 +174,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
     private let enforceCustomRules: Bool
     private let defaultDirect: Bool
+    private let defaultAction: String
     private let hybridFastPath: Bool
     private let hasPlainHTTPRewrites: Bool
     private let logger: (@Sendable (String) -> Void)?
@@ -213,6 +214,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         resolveDomesticIPv4: (@Sendable (String) -> UInt32?)? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false,
+        defaultAction: String = "proxy",
         hybridFastPath: Bool = false,
         hasPlainHTTPRewrites: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil,
@@ -229,6 +231,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.resolveDomesticIPv4 = resolveDomesticIPv4
         self.enforceCustomRules = enforceCustomRules
         self.defaultDirect = defaultDirect
+        self.defaultAction = defaultAction
         self.hybridFastPath = hybridFastPath
         self.hasPlainHTTPRewrites = hasPlainHTTPRewrites
         self.logger = logger
@@ -474,7 +477,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     return
                 }
             }
-            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: defaultDirect ? "direct" : "proxy")
+            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: defaultDirect ? "direct" : defaultAction)
             let defaultDirectForMitM = wantsMitM && (defaultDirect || customHit?.action == "direct")
             let effectiveOpenUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
             if defaultDirect, let openDirect {

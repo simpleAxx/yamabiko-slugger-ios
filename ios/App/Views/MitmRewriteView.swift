@@ -17,12 +17,23 @@ struct MitmRewriteView: View {
 
     var body: some View {
         @Bindable var vpn = vpn
-        Form {
+        List {
             Section {
-                Toggle("启用 HTTPS 解密 (MitM)", isOn: $vpn.config.mitm.enabled)
-                    .onChange(of: vpn.config.mitm.enabled) { _, _ in vpn.saveConfigPublic() }
-                Toggle("忽略上游服务器证书校验", isOn: $vpn.config.mitm.skipVerify)
-                    .onChange(of: vpn.config.mitm.skipVerify) { _, _ in vpn.saveConfigPublic() }
+                HStack(spacing: 12) {
+                    HIGIconBadge(systemName: "lock.rotation", color: .green)
+                    Toggle("启用 HTTPS 解密 (MitM)", isOn: $vpn.config.mitm.enabled)
+                        .onChange(of: vpn.config.mitm.enabled) { _, _ in vpn.saveConfigPublic() }
+                        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                }
+                .frame(minHeight: 30)
+
+                HStack(spacing: 12) {
+                    HIGIconBadge(systemName: "checkmark.shield", color: .orange)
+                    Toggle("忽略上游服务器证书校验", isOn: $vpn.config.mitm.skipVerify)
+                        .onChange(of: vpn.config.mitm.skipVerify) { _, _ in vpn.saveConfigPublic() }
+                        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                }
+                .frame(minHeight: 30)
             } header: {
                 Text("HTTPS 解密 (MitM)")
             } footer: {
@@ -31,69 +42,88 @@ struct MitmRewriteView: View {
 
             Section {
                 if vpn.config.mitm.hasCA {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("根证书已就绪", systemImage: "checkmark.seal.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-                        if !vpn.config.mitm.caFingerprint.isEmpty {
-                            Text("SHA256: \(String(vpn.config.mitm.caFingerprint.prefix(24)))…")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    HIGRow(
+                        icon: "checkmark.seal.fill",
+                        iconColor: .green,
+                        title: "根证书已就绪",
+                        subtitle: vpn.config.mitm.caFingerprint.isEmpty
+                            ? nil
+                            : "SHA256: \(String(vpn.config.mitm.caFingerprint.prefix(24)))…"
+                    )
                 } else {
-                    Text("尚未生成 MitM 根证书，点击下方按钮可自动生成并通过 Safari 安装到本机。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    HIGRow(
+                        icon: "exclamationmark.shield",
+                        iconColor: .orange,
+                        title: "尚未生成根证书",
+                        subtitle: "点击下方按钮自动生成并通过 Safari 安装"
+                    )
                 }
 
-                Button {
+                HIGActionRow(
+                    title: installingCA ? "正在启动安装…" : "一键安装根证书（Safari）",
+                    icon: "arrow.down.circle.fill",
+                    iconColor: accent,
+                    isLoading: installingCA
+                ) {
                     installingCA = true
                     Task {
                         await vpn.installMitMCAInSafari()
                         installingCA = false
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        if installingCA { ProgressView() } else { Image(systemName: "arrow.down.circle.fill") }
-                        Text(installingCA ? "正在启动安装…" : "一键安装根证书到本机（Safari）")
-                            .fontWeight(.semibold)
-                    }
-                    .foregroundStyle(accent)
                 }
                 .disabled(installingCA || generatingCA)
 
-                Button {
+                HIGActionRow(
+                    title: "打开系统设置",
+                    subtitle: "安装描述文件并开启完全信任",
+                    icon: "gear",
+                    iconColor: .gray,
+                    showChevron: true
+                ) {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
-                } label: {
-                    Label("打开系统设置（安装并信任描述文件）", systemImage: "gear")
                 }
 
                 if vpn.config.mitm.hasCA {
                     if let mcURL = vpn.buildMitMMobileConfigURL() {
                         ShareLink(item: mcURL) {
-                            Label("导出描述文件 (.mobileconfig)", systemImage: "square.and.arrow.up")
+                            HIGRow(
+                                icon: "square.and.arrow.up",
+                                iconColor: .blue,
+                                title: "导出描述文件 (.mobileconfig)"
+                            ) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                     }
                     if let pemURL = vpn.buildMitMCertPEMURL() {
                         ShareLink(item: pemURL) {
-                            Label("导出根证书 (.pem)", systemImage: "doc.badge.arrow.up")
+                            HIGRow(
+                                icon: "doc.badge.arrow.up",
+                                iconColor: .indigo,
+                                title: "导出根证书 (.pem)"
+                            ) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                     }
                 }
 
-                Button {
+                HIGActionRow(
+                    title: vpn.config.mitm.hasCA ? "重新生成根证书" : "仅生成新的根证书",
+                    icon: "arrow.triangle.2.circlepath",
+                    iconColor: .teal,
+                    isLoading: generatingCA
+                ) {
                     generatingCA = true
                     Task {
                         await vpn.generateMitMCA()
                         generatingCA = false
-                    }
-                } label: {
-                    HStack {
-                        if generatingCA { ProgressView() }
-                        Text(vpn.config.mitm.hasCA ? "重新生成根证书" : "仅生成新的根证书")
                     }
                 }
                 .disabled(generatingCA || installingCA)
@@ -105,8 +135,7 @@ struct MitmRewriteView: View {
 
             Section {
                 ForEach(vpn.config.mitm.hostnames, id: \.self) { host in
-                    Text(host)
-                        .font(.subheadline.monospaced())
+                    HIGRow(icon: "globe", iconColor: .green, title: host)
                         .swipeActions {
                             Button(role: .destructive) {
                                 vpn.config.mitm.hostnames.removeAll { $0 == host }
@@ -116,14 +145,17 @@ struct MitmRewriteView: View {
                             }
                         }
                 }
-                HStack {
-                    TextField("*.example.com 或 -exclude.example.com", text: $newHostname)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { addHostname() }
-                    Button("添加") { addHostname() }
-                        .buttonStyle(.borderless)
-                        .disabled(newHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .green) {
+                    HStack(spacing: 8) {
+                        TextField("*.example.com 或 -exclude.example.com", text: $newHostname)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onSubmit { addHostname() }
+                        Button("添加") { addHostname() }
+                            .buttonStyle(.borderless)
+                            .fontWeight(.semibold)
+                            .disabled(newHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
             } header: {
                 Text("解密域名白名单 (\(vpn.config.mitm.hostnames.count))")
@@ -133,7 +165,7 @@ struct MitmRewriteView: View {
 
             Section {
                 ForEach($vpn.config.mitm.rewrites) { $item in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Toggle("", isOn: Binding(
                             get: { item.enabled },
                             set: { val in
@@ -149,28 +181,25 @@ struct MitmRewriteView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.pattern)
-                                    .font(.caption.monospaced())
+                                    .font(.subheadline.monospacedDigit())
                                     .foregroundStyle(item.enabled ? .primary : .secondary)
                                     .lineLimit(1)
                                 HStack(spacing: 6) {
-                                    Text(item.kind.title)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color(uiColor: .tertiarySystemGroupedBackground))
-                                        .clipShape(Capsule())
+                                    HIGPill(text: item.kind.title, color: .orange)
                                     if !item.replacement.isEmpty {
                                         Text(item.replacement)
-                                            .font(.caption2)
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }
                                 }
                             }
-                            Spacer()
+                            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                            Spacer(minLength: 4)
                         }
                         .buttonStyle(.plain)
                     }
+                    .frame(minHeight: 30)
                     .swipeActions {
                         Button(role: .destructive) {
                             let tid = item.id
@@ -182,13 +211,19 @@ struct MitmRewriteView: View {
                     }
                 }
 
-                Button {
+                HIGActionRow(
+                    title: "添加重写规则",
+                    icon: "plus.circle",
+                    iconColor: .orange
+                ) {
                     showingAddRewrite = true
-                } label: {
-                    Label("添加重写规则", systemImage: "plus.circle")
                 }
 
-                Button {
+                HIGActionRow(
+                    title: "从剪贴板批量导入重写规则",
+                    icon: "doc.on.clipboard",
+                    iconColor: .blue
+                ) {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
                         let parsed = RulePresetImporter.parseRewriteLines(text)
                         if parsed.isEmpty {
@@ -201,8 +236,6 @@ struct MitmRewriteView: View {
                     } else {
                         vpn.showToast("剪贴板为空")
                     }
-                } label: {
-                    Label("从剪贴板批量导入重写规则", systemImage: "doc.on.clipboard")
                 }
             } header: {
                 Text("URL 重写与请求拦截 (\(vpn.config.mitm.rewrites.count))")
@@ -210,6 +243,7 @@ struct MitmRewriteView: View {
                 Text("明文 HTTP 直接生效；HTTPS 需开启上方 MitM 并信任根证书。支持全部 10 种动作：reject / reject-200 / reject-img / reject-dict / reject-array / 302 / 307 / url / header-replace / header-del。")
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("HTTPS 解密与重写")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
