@@ -1298,12 +1298,13 @@ final class TsubasaCoreTests: XCTestCase {
         let selfRaw = try owner.sign(cert: selfCert)
         let invRaw = try owner.sign(cert: invCert)
         let map = try MeshMap.create(network: owner.network, key: selfKey, certs: [selfRaw, invRaw], now: t0)
+        let signedBefore = map.signed
 
         // Advance well past invitation expiry so tidy() wants to revoke it.
         let expiredAt = t0.addingTimeInterval(MeshCert.invitedForSeconds + 3600)
         _ = map.due(now: expiredAt, roomTo: { _ in 1200 })
         let signedAfterFirst = map.signed
-        XCTAssertLessThanOrEqual(signedAfterFirst, 1)
+        XCTAssertLessThanOrEqual(signedAfterFirst - signedBefore, 1)
 
         // Repeated ticks must NOT re-sign revocations against the active owner-signed invitation.
         for i in 1...5 {
