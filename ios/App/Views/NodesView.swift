@@ -165,9 +165,9 @@ struct NodesView: View {
                         let rawLabel = parts.first ?? entry
                         let peerIP = parts.count > 1 ? parts[1] : ""
                         let (peerName, peerMeta): (String, String) = {
-                            if let openIdx = rawLabel.firstIndex(of: " ("), rawLabel.hasSuffix(")") {
-                                let name = String(rawLabel[..<openIdx])
-                                let meta = String(rawLabel[rawLabel.index(openIdx, offsetBy: 2)..<rawLabel.index(before: rawLabel.endIndex)])
+                            if let openRange = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
+                                let name = String(rawLabel[..<openRange.lowerBound])
+                                let meta = String(rawLabel[openRange.upperBound..<rawLabel.index(before: rawLabel.endIndex)])
                                 return (name, meta)
                             }
                             return (rawLabel, "")
