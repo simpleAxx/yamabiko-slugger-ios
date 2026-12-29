@@ -1,6 +1,20 @@
 import Foundation
 import TsubasaCore
 
+public enum NodeType: String, Codable, CaseIterable, Equatable, Sendable {
+    case tsubasa
+    case socks5
+    case http
+
+    public var title: String {
+        switch self {
+        case .tsubasa: return "Tsubasa"
+        case .socks5: return "SOCKS5"
+        case .http: return "HTTP"
+        }
+    }
+}
+
 public enum NodeSource: String, Codable, Equatable, Sendable {
     case subscription
     case manual
@@ -330,6 +344,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var reorder: Bool
     public var keepalive: String
     public var dns: [String]
+    public var nodeType: NodeType
+    public var proxyUsername: String
+    public var exitSpec: String // "" | "mesh:<NAME or BY>NAME>" | "proxy:<nodeID>"
 
     enum CodingKeys: String, CodingKey {
         case id, source, name, server, password
@@ -353,6 +370,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case fecTarget = "fec_target"
         case fecHARQ = "fec_harq"
         case reorder, keepalive, dns
+        case nodeType = "node_type"
+        case proxyUsername = "proxy_username"
+        case exitSpec = "exit_spec"
     }
 
     public static func emptyTemplate(source: NodeSource = .manual) -> NodeConfig {
@@ -414,7 +434,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         fecHARQ: Bool = true,
         reorder: Bool = true,
         keepalive: String = "15s",
-        dns: [String] = ["1.1.1.1", "8.8.8.8"]
+        dns: [String] = ["1.1.1.1", "8.8.8.8"],
+        nodeType: NodeType = .tsubasa,
+        proxyUsername: String = "",
+        exitSpec: String = ""
     ) {
         self.id = id
         self.source = source
@@ -443,6 +466,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.reorder = reorder
         self.keepalive = keepalive
         self.dns = dns
+        self.nodeType = nodeType
+        self.proxyUsername = proxyUsername
+        self.exitSpec = exitSpec
     }
 
     public init(from decoder: Decoder) throws {
@@ -476,9 +502,14 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         reorder = try c.decodeIfPresent(Bool.self, forKey: .reorder) ?? true
         keepalive = try c.decodeIfPresent(String.self, forKey: .keepalive) ?? "15s"
         dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
+        nodeType = try c.decodeIfPresent(NodeType.self, forKey: .nodeType) ?? .tsubasa
+        proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
+        exitSpec = try c.decodeIfPresent(String.self, forKey: .exitSpec) ?? ""
     }
 
     public var obfsDisplayName: String {
+        if nodeType == .socks5 { return "SOCKS5 代理" }
+        if nodeType == .http { return "HTTP 代理" }
         switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "quic": return "QUIC 浏览器拟态 (Chrome)"
         case "tls": return "TLS 浏览器拟态 (Chrome)"
@@ -494,6 +525,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var obfsShortName: String {
+        if nodeType == .socks5 { return "SOCKS5" }
+        if nodeType == .http { return "HTTP" }
         switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "quic": return "Chrome QUIC"
         case "tls": return "Chrome TLS"
@@ -510,6 +543,22 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
 
     /// Lossless `tsubasa://` share URI interoperable across iOS and macOS Yamabiko clients.
     public var shareURI: String {
+        if nodeType == .socks5 || nodeType == .http {
+            var comps = URLComponents()
+            comps.scheme = nodeType.rawValue
+            if let ep = ServerEndpoint.parse(server) {
+                comps.host = ep.host
+                comps.port = Int(ep.port)
+            } else {
+                comps.host = server
+            }
+            if !proxyUsername.isEmpty {
+                comps.user = proxyUsername
+                if !password.isEmpty { comps.password = password }
+            }
+            if !name.isEmpty { comps.fragment = name }
+            return comps.string ?? "\(nodeType.rawValue)://\(server)"
+        }
         var comps = URLComponents()
         comps.scheme = "tsubasa"
         var items: [URLQueryItem] = []
@@ -587,6 +636,27 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
         }
         var n = NodeConfig.emptyTemplate()
+
+        let lower = s.lowercased()
+        if lower.hasPrefix("socks5://") || lower.hasPrefix("socks5h://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let comps = URLComponents(string: s),
+                  let host = comps.host, !host.isEmpty else {
+                throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的代理链接，请检查主机与端口"])
+            }
+            let isSOCKS = lower.hasPrefix("socks5")
+            let port = comps.port ?? (isSOCKS ? 1080 : (lower.hasPrefix("https://") ? 443 : 8080))
+            let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            n.nodeType = isSOCKS ? .socks5 : .http
+            n.server = cleanHost.contains(":") ? "[\(cleanHost)]:\(port)" : "\(cleanHost):\(port)"
+            n.proxyUsername = comps.user ?? ""
+            n.password = comps.password ?? ""
+            n.pqEnabled = false
+            n.obfsEnabled = false
+            let fragName = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let custom = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+            n.name = !custom.isEmpty ? custom : (!fragName.isEmpty ? fragName : "\(n.nodeType.title)-\(cleanHost)")
+            return n
+        }
 
         if s.lowercased().hasPrefix("tsubasa://") {
             guard let comps = URLComponents(string: s),
@@ -711,7 +781,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         pskHex: String,
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        standaloneProxy: UpstreamProxyConfig? = nil,
+        chainedProxy: UpstreamProxyConfig? = nil,
+        meshExitSpec: String = ""
     ) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
@@ -748,7 +821,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             dns: dns,
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
-            strictPrivacyDNS: strictPrivacyDNS
+            strictPrivacyDNS: strictPrivacyDNS,
+            standaloneProxy: standaloneProxy,
+            chainedProxy: chainedProxy,
+            meshExitSpec: meshExitSpec
         )
     }
 }

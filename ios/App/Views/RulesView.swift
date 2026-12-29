@@ -89,64 +89,24 @@ struct RulesView: View {
                     Text("分流模式（规则 / 全局 / 直连）请在「运行」首页切换。开启 FakeIP 可在规则或直连模式下先执行 HTTPS 去广告与重写。")
                 }
 
-                // Rule Subscription & Import
+                // Rule Subscription & Import (URL hidden in secondary page for privacy)
                 Section {
-                    HIGTextFieldRow(icon: "link", iconColor: .blue) {
-                        TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.done)
-                            .onSubmit { vpn.saveConfigPublic() }
-                    }
-
-                    HIGActionRow(
-                        title: vpn.isUpdatingRules ? "同步中…" : "同步规则",
-                        icon: "square.and.arrow.down",
-                        iconColor: accent,
-                        isLoading: vpn.isUpdatingRules
-                    ) {
-                        vpn.saveConfigPublic()
-                        let target = vpn.config.rulePackURL
-                        Task { await vpn.importRulePackFromURL(target) }
-                    }
-                    .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    HIGActionRow(
-                        title: "从剪贴板导入",
-                        icon: "doc.on.clipboard",
-                        iconColor: .blue
-                    ) {
-                        if let text = UIPasteboard.general.string, !text.isEmpty {
-                            if let pack = RulePresetImporter.parse(text: text) {
-                                vpn.applyRulePack(pack, replaceRules: true)
-                            } else {
-                                vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
-                                vpn.showToast(vpn.problem ?? "")
-                            }
-                        } else {
-                            vpn.showToast("剪贴板为空")
+                    NavigationLink {
+                        RuleSubscriptionView()
+                    } label: {
+                        HIGRow(
+                            icon: "square.and.arrow.down",
+                            iconColor: accent,
+                            title: "规则订阅与导入",
+                            subtitle: "导入远程规则集、剪贴板规则或刷新列表"
+                        ) {
+                            Text(vpn.config.customRules.isEmpty ? "未导入" : "\(vpn.config.customRules.count) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
-
-                    HIGActionRow(
-                        title: "刷新远程列表",
-                        icon: "arrow.clockwise",
-                        iconColor: .teal
-                    ) {
-                        Task { await vpn.refreshCustomRuleLists(silent: false) }
-                    }
-
-                    HIGActionRow(
-                        title: "清空全部规则",
-                        icon: "trash",
-                        iconColor: .red,
-                        role: .destructive
-                    ) {
-                        vpn.clearAllImportedRules()
-                    }
                 } header: {
-                    Text("规则订阅")
+                    Text("规则源")
                 } footer: {
                     Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。")
                 }
@@ -293,7 +253,7 @@ struct RulesView: View {
                     Text("分流诊断")
                 }
             }
-            .listStyle(.insetGrouped)
+            .yamabikoCompactList()
             .navigationTitle("规则")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -330,6 +290,85 @@ struct RulesView: View {
         vpn.config.customRules.insert(RoutingRule(kind: .suffix, value: clean, action: action), at: 0)
         vpn.saveConfigPublic()
         vpn.showToast("已添加到顶部：\(clean) → \(ruleActionLabel(action))")
+    }
+}
+
+// MARK: - Secondary Page: Rule Subscription & Import
+
+private struct RuleSubscriptionView: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var accent: Color {
+        vpn.currentLine.accentColor(for: colorScheme)
+    }
+
+    var body: some View {
+        @Bindable var vpn = vpn
+        List {
+            Section {
+                HIGTextFieldRow(icon: "link", iconColor: .blue) {
+                    TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
+                        .font(.subheadline)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit { vpn.saveConfigPublic() }
+                }
+
+                HIGActionRow(
+                    title: vpn.isUpdatingRules ? "同步中…" : "同步规则",
+                    icon: "square.and.arrow.down",
+                    iconColor: accent,
+                    isLoading: vpn.isUpdatingRules
+                ) {
+                    vpn.saveConfigPublic()
+                    let target = vpn.config.rulePackURL
+                    Task { await vpn.importRulePackFromURL(target) }
+                }
+                .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                HIGActionRow(
+                    title: "从剪贴板导入",
+                    icon: "doc.on.clipboard",
+                    iconColor: .blue
+                ) {
+                    if let text = UIPasteboard.general.string, !text.isEmpty {
+                        if let pack = RulePresetImporter.parse(text: text) {
+                            vpn.applyRulePack(pack, replaceRules: true)
+                        } else {
+                            vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
+                            vpn.showToast(vpn.problem ?? "")
+                        }
+                    } else {
+                        vpn.showToast("剪贴板为空")
+                    }
+                }
+
+                HIGActionRow(
+                    title: "刷新远程列表",
+                    icon: "arrow.clockwise",
+                    iconColor: .teal
+                ) {
+                    Task { await vpn.refreshCustomRuleLists(silent: false) }
+                }
+
+                HIGActionRow(
+                    title: "清空全部规则",
+                    icon: "trash",
+                    iconColor: .red,
+                    role: .destructive
+                ) {
+                    vpn.clearAllImportedRules()
+                }
+            } footer: {
+                Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。")
+            }
+        }
+        .yamabikoCompactList()
+        .navigationTitle("规则订阅与导入")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -490,7 +529,7 @@ private struct CustomRulesListView: View {
                 Text("共 \(filteredRules.count) / \(vpn.config.customRules.count) 条")
             }
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
         .searchable(text: $searchText, prompt: "搜索域名、IP 或规则类型")
         .environment(\.editMode, .constant(isReordering && searchText.isEmpty && actionFilter == "all" ? .active : .inactive))
         .navigationTitle("自定义规则")
@@ -610,7 +649,7 @@ private struct DirectCIDRsView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
         .searchable(text: $searchText, prompt: "搜索网段")
         .navigationTitle("直连网段")
         .navigationBarTitleDisplayMode(.inline)

@@ -6,15 +6,17 @@ struct NodesView: View {
     @Environment(VPNManager.self) private var vpn
     @Environment(\.colorScheme) private var colorScheme
 
-    @AppStorage("nodes.meshExpanded") private var meshExpanded = false
-    @AppStorage("nodes.subExpanded") private var subExpanded = false
-    @AppStorage("nodes.manualExpanded") private var manualExpanded = false
+    @AppStorage("nodes.meshExpanded") private var meshExpanded = true
+    @AppStorage("nodes.subExpanded") private var subExpanded = true
+    @AppStorage("nodes.manualExpanded") private var manualExpanded = true
 
     @State private var showImportSheet = false
-    @State private var editingNode: NodeConfig?
+    @State private var showSubSheet = false
     @State private var showNewNodeSheet = false
+    @State private var showNewProxySheet = false
+    @State private var editingNode: NodeConfig?
+    @State private var exitPickerNode: NodeConfig?
     @State private var searchText = ""
-    @State private var reconnectingMesh = false
 
     private var trimmedSearch: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -53,7 +55,9 @@ struct NodesView: View {
     private func filtered(_ list: [NodeConfig]) -> [NodeConfig] {
         guard isSearching else { return list }
         return list.filter {
-            $0.name.lowercased().contains(trimmedSearch) || $0.server.lowercased().contains(trimmedSearch)
+            $0.name.lowercased().contains(trimmedSearch)
+                || $0.server.lowercased().contains(trimmedSearch)
+                || $0.obfsShortName.lowercased().contains(trimmedSearch)
         }
     }
 
@@ -62,10 +66,34 @@ struct NodesView: View {
             nodeListView
                 .navigationTitle("节点")
                 .navigationBarTitleDisplayMode(.large)
-                .searchable(text: $searchText, prompt: "搜索节点名、地址或组网设备")
+                .searchable(text: $searchText, prompt: "搜索节点名、代理或组网设备")
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            Task { await vpn.probeAllNodes() }
+                        } label: {
+                            if vpn.probingNodes {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "speedometer")
+                            }
+                        }
+                        .disabled(vpn.probingNodes || vpn.config.nodes.isEmpty)
+                        .accessibilityLabel("全部测延迟")
+
                         Menu {
+                            Button {
+                                showSubSheet = true
+                            } label: {
+                                Label("订阅管理", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            Button {
+                                showNewProxySheet = true
+                            } label: {
+                                Label("添加自定义代理 (SOCKS5 / HTTP)", systemImage: "network.badge.shield.half.filled")
+                            }
+                            Divider()
                             Button {
                                 if let clip = UIPasteboard.general.string, !clip.isEmpty {
                                     vpn.importLinks(from: clip)
@@ -78,19 +106,22 @@ struct NodesView: View {
                             Button {
                                 showImportSheet = true
                             } label: {
-                                Label("导入 tsubasa:// 链接", systemImage: "link.badge.plus")
+                                Label("导入节点链接", systemImage: "link.badge.plus")
                             }
                             Button {
                                 showNewNodeSheet = true
                             } label: {
-                                Label("手动添加节点", systemImage: "plus")
+                                Label("手动添加 Tsubasa 节点", systemImage: "plus")
                             }
                         } label: {
                             Image(systemName: "plus")
                                 .font(.body.weight(.semibold))
                         }
-                        .accessibilityLabel("添加节点")
+                        .accessibilityLabel("添加节点与订阅")
                     }
+                }
+                .sheet(isPresented: $showSubSheet) {
+                    SubscriptionManageSheet()
                 }
                 .sheet(isPresented: $showImportSheet) {
                     ImportNodeSheet()
@@ -98,148 +129,107 @@ struct NodesView: View {
                 .sheet(isPresented: $showNewNodeSheet) {
                     NodeEditorSheet(initialNode: nil)
                 }
+                .sheet(isPresented: $showNewProxySheet) {
+                    ProxyEditorSheet(initialNode: nil)
+                }
                 .sheet(item: $editingNode) { node in
-                    NodeEditorSheet(initialNode: node)
+                    if node.nodeType == .socks5 || node.nodeType == .http {
+                        ProxyEditorSheet(initialNode: node)
+                    } else {
+                        NodeEditorSheet(initialNode: node)
+                    }
+                }
+                .sheet(item: $exitPickerNode) { node in
+                    NodeExitPickerSheet(node: node, meshPeers: allMeshPeers)
                 }
         }
     }
 
     private var nodeListView: some View {
-        @Bindable var vpn = vpn
         let subActiveName = subNodes.first(where: { $0.id == vpn.activeNode?.id })?.name
         let manualActiveName = manualNodes.first(where: { $0.id == vpn.activeNode?.id })?.name
         let meshIsExpanded = meshExpanded || isSearching
         let subIsExpanded = subExpanded || isSearching
         let manualIsExpanded = manualExpanded || isSearching
+        let hasSubURL = !vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return List {
-            // Subscription
+            // Tsubasa Mesh (Shadowrocket-style collapsible group; no reconnect button)
             Section {
-                HIGTextFieldRow(icon: "link", iconColor: .blue) {
-                    TextField("https://.../nodes.txt", text: $vpn.config.subscriptionURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .onSubmit { vpn.saveConfigPublic() }
-                }
-
-                HIGActionRow(
-                    title: vpn.refreshingSub ? "拉取中…" : "更新订阅",
-                    icon: "arrow.clockwise",
-                    iconColor: accent,
-                    isLoading: vpn.refreshingSub
+                CompactGroupHeader(
+                    title: "Mesh 组网",
+                    subtitle: meshStatusSubtitle,
+                    countText: vpn.config.meshEnabled && !filteredMeshPeers.isEmpty ? "\(filteredMeshPeers.count)" : (vpn.config.meshEnabled ? "开" : "关"),
+                    isExpanded: meshIsExpanded
                 ) {
-                    vpn.saveConfigPublic()
-                    Task { await vpn.refreshSubscription(silent: false) }
-                }
-                .disabled(vpn.refreshingSub || vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                HIGActionRow(
-                    title: vpn.probingNodes ? "测速中…" : "全部测延迟",
-                    icon: "speedometer",
-                    iconColor: .orange,
-                    isLoading: vpn.probingNodes
-                ) {
-                    Task { await vpn.probeAllNodes() }
-                }
-                .disabled(vpn.probingNodes || vpn.config.nodes.isEmpty)
-            } header: {
-                Text("订阅")
-            } footer: {
-                if !vpn.config.lastSubscriptionUpdate.isEmpty {
-                    Text("上次更新：\(vpn.config.lastSubscriptionUpdate) · 检查周期：每 \(vpn.config.checkIntervalHours) 小时")
-                } else {
-                    Text("填入专属订阅地址后自动上报本机 X-Device-Id 与版本信息；重新拉取保留手动节点。")
-                }
-            }
-
-            // Tsubasa Mesh (Collapsible)
-            Section {
-                HStack(spacing: 12) {
-                    HIGIconBadge(systemName: "network", color: .cyan)
-                    Toggle(isOn: Binding(
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        meshExpanded.toggle()
+                    }
+                } trailing: {
+                    Toggle("", isOn: Binding(
                         get: { vpn.config.meshEnabled },
-                        set: { val in
-                            Task { await vpn.setMeshEnabled(val) }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("启用 Mesh 组网")
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                            Text(meshStatusSubtitle)
-                                .font(.footnote)
-                                .foregroundStyle(meshStatusColor)
-                                .lineLimit(2)
-                        }
-                    }
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                        set: { val in Task { await vpn.setMeshEnabled(val) } }
+                    ))
+                    .labelsHidden()
+                    .scaleEffect(0.82)
+                    .disabled(vpn.isBusy)
                 }
-                .frame(minHeight: 30)
-                .disabled(vpn.isBusy)
+                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
 
-                if vpn.config.meshEnabled && vpn.isConnectedOrConnecting {
-                    HIGActionRow(
-                        title: reconnectingMesh ? "正在重连组网…" : "重连组网",
-                        icon: "arrow.triangle.2.circlepath",
-                        iconColor: .cyan,
-                        isLoading: reconnectingMesh
-                    ) {
-                        reconnectingMesh = true
-                        Task {
-                            await vpn.reconnectMesh()
-                            reconnectingMesh = false
-                        }
-                    }
-                    .disabled(reconnectingMesh || vpn.isBusy)
-                }
-
-                if vpn.config.meshEnabled, !filteredMeshPeers.isEmpty {
-                    HIGCollapsibleHeaderRow(
-                        icon: "macbook.and.iphone",
-                        iconColor: .cyan,
-                        title: "组网设备",
-                        subtitle: meshIsExpanded ? "点击设备可复制内网 IP" : "点击展开查看内网地址与延迟",
-                        badgeText: "\(filteredMeshPeers.count) 台",
-                        isExpanded: meshIsExpanded
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            meshExpanded.toggle()
-                        }
-                    }
-
-                    if meshIsExpanded {
+                if vpn.config.meshEnabled && meshIsExpanded {
+                    if filteredMeshPeers.isEmpty {
+                        Text(vpn.isConnectedOrConnecting ? "同步组网设备中…" : "连接 VPN 后自动入网并显示设备")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 34, bottom: 6, trailing: 14))
+                    } else {
                         ForEach(filteredMeshPeers) { peer in
                             meshPeerRow(peer)
+                                .listRowInsets(EdgeInsets(top: 5, leading: 26, bottom: 5, trailing: 14))
                         }
                     }
                 }
-            } header: {
-                Text("Tsubasa Mesh 组网")
-            } footer: {
-                Text("由 serve-hub 按用户权限控制（默认仅管理员开启）。点击设备可一键复制 Mesh 内网 IP 用于远程直连。")
             }
 
-            // Subscription Nodes (Collapsible)
-            if !subNodes.isEmpty {
+            // Subscription Nodes (Shadowrocket-style collapsible group)
+            if !subNodes.isEmpty || hasSubURL {
                 Section {
-                    HIGCollapsibleHeaderRow(
-                        icon: "globe.asia.australia.fill",
-                        iconColor: .indigo,
+                    CompactGroupHeader(
                         title: "订阅节点",
                         subtitle: subActiveName.map { "当前：\($0)" },
-                        badgeText: "\(subNodes.count)",
+                        countText: "\(subNodes.count)",
                         isExpanded: subIsExpanded
                     ) {
-                        withAnimation(.easeInOut(duration: 0.22)) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
                             subExpanded.toggle()
                         }
+                    } trailing: {
+                        if hasSubURL {
+                            Button {
+                                Task { await vpn.refreshSubscription(silent: false) }
+                            } label: {
+                                if vpn.refreshingSub {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 24, height: 24)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(vpn.refreshingSub)
+                            .accessibilityLabel("更新订阅")
+                        }
                     }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
 
                     if subIsExpanded {
                         ForEach(subNodes) { node in
                             nodeRow(node)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 14))
                         }
                         .onDelete { offsets in
                             for idx in offsets {
@@ -247,30 +237,28 @@ struct NodesView: View {
                             }
                         }
                     }
-                } header: {
-                    Text("订阅节点")
                 }
             }
 
-            // Manual Nodes (Collapsible)
+            // Manual & Custom Proxy Nodes (Shadowrocket-style collapsible group)
             if !manualNodes.isEmpty {
                 Section {
-                    HIGCollapsibleHeaderRow(
-                        icon: "server.rack",
-                        iconColor: .teal,
-                        title: "手动节点",
+                    CompactGroupHeader(
+                        title: "手动与自定义代理",
                         subtitle: manualActiveName.map { "当前：\($0)" },
-                        badgeText: "\(manualNodes.count)",
+                        countText: "\(manualNodes.count)",
                         isExpanded: manualIsExpanded
                     ) {
-                        withAnimation(.easeInOut(duration: 0.22)) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
                             manualExpanded.toggle()
                         }
                     }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
 
                     if manualIsExpanded {
                         ForEach(manualNodes) { node in
                             nodeRow(node)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 14))
                         }
                         .onDelete { offsets in
                             for idx in offsets {
@@ -278,8 +266,6 @@ struct NodesView: View {
                             }
                         }
                     }
-                } header: {
-                    Text("手动节点")
                 }
             }
 
@@ -288,34 +274,27 @@ struct NodesView: View {
                     ContentUnavailableView {
                         Label(isSearching ? "无匹配结果" : "还没有节点", systemImage: isSearching ? "magnifyingglass" : "point.3.connected.trianglepath.dotted")
                     } description: {
-                        Text(isSearching ? "换个关键词试试。" : "填写上方订阅地址拉取，或点击右上角 + 导入节点链接。")
+                        Text(isSearching ? "换个关键词试试。" : "点击右上角 + 添加订阅、自定义代理或导入节点链接。")
                     }
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
     }
 
     private var meshStatusSubtitle: String {
         if !vpn.config.meshEnabled {
-            return "已关闭（0 MB 内存）"
+            return "已关闭"
         }
         if let status = vpn.telemetry?.meshStatus, !status.isEmpty {
             return status
         }
-        return vpn.isConnectedOrConnecting ? "正在同步 Mesh 状态…" : "连接 VPN 后按面板权限自动入网"
-    }
-
-    private var meshStatusColor: Color {
-        guard vpn.config.meshEnabled, let status = vpn.telemetry?.meshStatus else { return .secondary }
-        if status.hasPrefix("已入网") { return .green }
-        if status.contains("403") || status.contains("失败") { return .orange }
-        return .secondary
+        return vpn.isConnectedOrConnecting ? "正在同步状态…" : "连接 VPN 后自动入网"
     }
 
     private func meshPeerRow(_ peer: MeshPeerItem) -> some View {
         let isDirect = peer.meta.contains("直连")
-        let badgeColor: Color = isDirect ? .green : .orange
+        let badgeColor: Color = peer.meta.contains("离线") ? .secondary : (isDirect ? .green : .orange)
 
         return Button {
             if !peer.ip.isEmpty {
@@ -323,35 +302,48 @@ struct NodesView: View {
                 vpn.showToast("已复制 \(peer.name) 内网 IP: \(peer.ip)")
             }
         } label: {
-            HIGRow(
-                icon: meshPeerIcon(for: peer.name),
-                iconColor: badgeColor,
-                title: peer.name,
-                subtitle: "\(peer.name).internal"
-            ) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .trailing, spacing: 3) {
-                        if !peer.meta.isEmpty {
-                            HIGPill(text: peer.meta, color: badgeColor)
-                        }
-                        if !peer.ip.isEmpty {
-                            Text(peer.ip)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
+            HStack(spacing: 10) {
+                HIGIconBadge(systemName: meshPeerIcon(for: peer.name), color: badgeColor)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(peer.name)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
                     if !peer.ip.isEmpty {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(.tertiary)
+                        Text(peer.ip)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                }
+                .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+
+                Spacer(minLength: 6)
+
+                if !peer.meta.isEmpty {
+                    HIGPill(text: peer.meta, color: badgeColor)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if !peer.ip.isEmpty {
+                Button {
+                    UIPasteboard.general.string = peer.ip
+                    vpn.showToast("已复制 \(peer.name) 内网 IP")
+                } label: {
+                    Label("复制内网 IP", systemImage: "doc.on.doc")
+                }
+            }
+            Button {
+                UIPasteboard.general.string = "\(peer.name).internal"
+                vpn.showToast("已复制 \(peer.name).internal")
+            } label: {
+                Label("复制内网域名", systemImage: "network")
+            }
+        }
     }
 
     private func meshPeerIcon(for name: String) -> String {
@@ -368,40 +360,42 @@ struct NodesView: View {
     private func nodeRow(_ node: NodeConfig) -> some View {
         let isSelected = vpn.activeNode?.id == node.id
         let probe = vpn.probeResults[node.id]
+        let exitLabel = vpn.exitDisplayLabel(for: node)
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             Button {
                 Task { await vpn.switchNode(node) }
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20, weight: .medium))
+                        .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(isSelected ? accent : .secondary.opacity(0.45))
-                        .frame(width: 29, height: 29)
+                        .frame(width: 22, height: 22)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(node.name)
-                                .font(.body.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            HIGPill(text: node.obfsShortName, color: accent)
-                            if node.pqEnabled {
+                        Text(node.name)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 4) {
+                            HIGPill(text: node.obfsShortName, color: node.nodeType == .tsubasa ? accent : .indigo)
+                            if node.pqEnabled && node.nodeType == .tsubasa {
                                 HIGPill(text: "PQ", color: .secondary)
                             }
+                            if let exitLabel {
+                                HIGPill(text: exitLabel, color: .cyan)
+                            }
                         }
-                        Text(node.server)
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                     .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+
+                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            Spacer(minLength: 4)
 
             if let probe {
                 Button {
@@ -410,26 +404,26 @@ struct NodesView: View {
                     Text(probe.ok ? "\(probe.rttMs)ms" : probe.message)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.green : Color.orange) : Color.red)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("重新测试延迟")
             }
-
-            HIGTrailingIconButton(systemName: "doc.on.doc", accessibilityLabel: "复制节点链接") {
-                UIPasteboard.general.string = node.shareURI
-                vpn.showToast("已复制「\(node.name)」链接")
-            }
-
-            HIGTrailingIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "编辑节点") {
-                editingNode = node
-            }
         }
-        .frame(minHeight: 30)
+        .frame(minHeight: 28)
         .contextMenu {
             Button {
                 Task { await vpn.probeSingleNode(node) }
             } label: {
                 Label("测试延迟", systemImage: "speedometer")
+            }
+            if node.nodeType == .tsubasa {
+                Button {
+                    exitPickerNode = node
+                } label: {
+                    Label("设置出口 (Mesh / 代理)", systemImage: "arrow.triangle.branch")
+                }
             }
             Button {
                 UIPasteboard.general.string = node.shareURI
@@ -442,11 +436,17 @@ struct NodesView: View {
             } label: {
                 Label("编辑节点", systemImage: "slider.horizontal.3")
             }
+            Divider()
+            Button(role: .destructive) {
+                vpn.deleteNode(node)
+            } label: {
+                Label("删除节点", systemImage: "trash")
+            }
         }
     }
 
-    private struct MeshPeerItem: Identifiable {
-        let id: String
+    struct MeshPeerItem: Identifiable {
+        let id: String // Stable peerName so RTT changes never recreate rows or reset scroll position!
         let name: String
         let meta: String
         let ip: String
@@ -464,11 +464,278 @@ struct NodesView: View {
             }
             return (rawLabel, "")
         }()
-        return MeshPeerItem(id: entry, name: peerName, meta: peerMeta, ip: peerIP)
+        return MeshPeerItem(id: peerName, name: peerName, meta: peerMeta, ip: peerIP)
     }
 }
 
-// MARK: - Import tsubasa:// Sheet
+// MARK: - Subscription Management Sheet (Moved into + menu for privacy & cleanliness)
+
+private struct SubscriptionManageSheet: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var accent: Color {
+        vpn.currentLine.accentColor(for: colorScheme)
+    }
+
+    var body: some View {
+        @Bindable var vpn = vpn
+        NavigationStack {
+            Form {
+                Section {
+                    HIGTextFieldRow(icon: "link", iconColor: .blue) {
+                        TextField("https://.../nodes.txt", text: $vpn.config.subscriptionURL)
+                            .font(.subheadline)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit { vpn.saveConfigPublic() }
+                    }
+
+                    HIGActionRow(
+                        title: vpn.refreshingSub ? "拉取中…" : "立即更新订阅",
+                        icon: "arrow.clockwise",
+                        iconColor: accent,
+                        isLoading: vpn.refreshingSub
+                    ) {
+                        vpn.saveConfigPublic()
+                        Task {
+                            await vpn.refreshSubscription(silent: false)
+                            if vpn.problem == nil {
+                                dismiss()
+                            }
+                        }
+                    }
+                    .disabled(vpn.refreshingSub || vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } footer: {
+                    if !vpn.config.lastSubscriptionUpdate.isEmpty {
+                        Text("上次更新：\(vpn.config.lastSubscriptionUpdate) · 检查周期：每 \(vpn.config.checkIntervalHours) 小时")
+                    } else {
+                        Text("填入专属订阅地址后自动同步；重新拉取保留手动节点与自定义代理。")
+                    }
+                }
+            }
+            .navigationTitle("订阅管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        vpn.saveConfigPublic()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Node Exit Picker Sheet (Mesh / Custom Proxy Chaining)
+
+private struct NodeExitPickerSheet: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.dismiss) private var dismiss
+
+    let node: NodeConfig
+    let meshPeers: [NodesView.MeshPeerItem]
+
+    private var customProxyNodes: [NodeConfig] {
+        vpn.config.nodes.filter { $0.nodeType == .socks5 || $0.nodeType == .http }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("当前节点") {
+                    Text(node.name)
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                Section("出口模式") {
+                    exitRow(title: "直连出口（默认）", subtitle: "直接由当前节点出网", spec: "", icon: "arrow.up.right.circle", color: .green)
+                }
+
+                Section {
+                    if meshPeers.isEmpty {
+                        Text("连接 VPN 并启用 Mesh 组网后可选择组网设备作为出口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(meshPeers) { peer in
+                            exitRow(
+                                title: peer.name,
+                                subtitle: peer.ip.isEmpty ? "\(peer.name).internal" : peer.ip,
+                                spec: "mesh:\(peer.name)",
+                                icon: "network",
+                                color: .cyan
+                            )
+                        }
+                    }
+                } header: {
+                    Text("Mesh 组网出口")
+                }
+
+                Section {
+                    if customProxyNodes.isEmpty {
+                        Text("可在「节点」右上角 + 添加 SOCKS5 / HTTP 自定义代理")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(customProxyNodes) { pNode in
+                            exitRow(
+                                title: pNode.name,
+                                subtitle: "\(pNode.obfsShortName) · \(pNode.server)",
+                                spec: "proxy:\(pNode.id)",
+                                icon: "arrow.triangle.branch",
+                                color: .indigo
+                            )
+                        }
+                    }
+                } header: {
+                    Text("自定义代理出口（链式）")
+                }
+            }
+            .yamabikoCompactList()
+            .navigationTitle("设置出口")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func exitRow(title: String, subtitle: String, spec: String, icon: String, color: Color) -> some View {
+        let selected = node.exitSpec == spec
+        return Button {
+            Task {
+                await vpn.setNodeExit(node, exitSpec: spec)
+                dismiss()
+            }
+        } label: {
+            HIGRow(icon: icon, iconColor: color, title: title, subtitle: subtitle) {
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.tint)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Custom Proxy (SOCKS5 / HTTP) Editor Sheet
+
+private struct ProxyEditorSheet: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.dismiss) private var dismiss
+
+    let initialNode: NodeConfig?
+
+    @State private var name: String
+    @State private var nodeType: NodeType
+    @State private var server: String
+    @State private var username: String
+    @State private var password: String
+    @State private var showPassword = false
+    @State private var errorMsg: String?
+
+    init(initialNode: NodeConfig?) {
+        self.initialNode = initialNode
+        _name = State(initialValue: initialNode?.name ?? "")
+        let initialType = (initialNode?.nodeType == .http) ? NodeType.http : NodeType.socks5
+        _nodeType = State(initialValue: initialType)
+        _server = State(initialValue: initialNode?.server ?? "")
+        _username = State(initialValue: initialNode?.proxyUsername ?? "")
+        _password = State(initialValue: initialNode?.password ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("代理信息") {
+                    Picker("协议", selection: $nodeType) {
+                        Text("SOCKS5").tag(NodeType.socks5)
+                        Text("HTTP CONNECT").tag(NodeType.http)
+                    }
+                    TextField("名称（如 落地 SOCKS5）", text: $name)
+                    TextField("地址（主机或 IP:端口）", text: $server)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section("认证（可选）") {
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        Group {
+                            if showPassword {
+                                TextField("密码", text: $password)
+                            } else {
+                                SecureField("密码", text: $password)
+                            }
+                        }
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                        HIGTrailingIconButton(
+                            systemName: showPassword ? "eye.slash" : "eye",
+                            accessibilityLabel: showPassword ? "隐藏密码" : "显示密码"
+                        ) {
+                            showPassword.toggle()
+                        }
+                    }
+                }
+
+                if let errorMsg {
+                    Section {
+                        Text(errorMsg)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(initialNode == nil ? "添加自定义代理" : "编辑自定义代理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        var draft = initialNode ?? NodeConfig.emptyTemplate(source: .manual)
+                        draft.nodeType = nodeType
+                        draft.name = name
+                        draft.server = server
+                        draft.proxyUsername = username
+                        draft.password = password
+                        draft.pqEnabled = false
+                        draft.obfsEnabled = false
+                        draft.look = ""
+                        draft.exitSpec = ""
+                        do {
+                            try vpn.saveNode(draft)
+                            dismiss()
+                        } catch {
+                            errorMsg = error.localizedDescription
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Import Link Sheet (tsubasa://, socks5://, http://)
 
 private struct ImportNodeSheet: View {
     @Environment(VPNManager.self) private var vpn
@@ -500,7 +767,7 @@ private struct ImportNodeSheet: View {
                         .font(.caption.weight(.semibold))
                     }
                 } footer: {
-                    Text("支持 tsubasa://密钥@主机:端口?look=quic&sni=域名 或 obfs=quic&hop=15000-15999#名称")
+                    Text("支持 tsubasa://、socks5://、http:// 链接格式。")
                 }
 
                 Section("备注名称（可选）") {
@@ -538,7 +805,7 @@ private struct ImportNodeSheet: View {
     }
 }
 
-// MARK: - Add / Edit Node Sheet
+// MARK: - Add / Edit Tsubasa Node Sheet
 
 private struct NodeEditorSheet: View {
     @Environment(VPNManager.self) private var vpn

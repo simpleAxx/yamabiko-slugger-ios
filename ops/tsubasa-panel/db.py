@@ -283,6 +283,19 @@ def init_db():
                     last_seen TEXT DEFAULT '',
                     UNIQUE(user_id, device_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS custom_proxies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    protocol TEXT NOT NULL DEFAULT 'socks5',
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    username TEXT DEFAULT '',
+                    password TEXT DEFAULT '',
+                    enabled INTEGER DEFAULT 1,
+                    notes TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
             """)
 
             # Idempotent schema migrations for existing databases
@@ -313,6 +326,9 @@ def init_db():
             _ensure_col("servers", "look_mode", "TEXT DEFAULT ''")
             _ensure_col("servers", "look_name", "TEXT DEFAULT ''")
             _ensure_col("servers", "outbound_policy", "TEXT DEFAULT 'auto'")
+            _ensure_col("servers", "exit_mode", "TEXT DEFAULT 'direct'")
+            _ensure_col("servers", "exit_mesh_node", "TEXT DEFAULT ''")
+            _ensure_col("servers", "exit_proxy_id", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_prev_raw_up", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_prev_raw_down", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_up", "INTEGER DEFAULT 0")

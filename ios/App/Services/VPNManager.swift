@@ -215,6 +215,131 @@ final class VPNManager {
         }
     }
 
+    private func resolveProxyAndExit(for node: NodeConfig) -> (standalone: UpstreamProxyConfig?, chained: UpstreamProxyConfig?, meshExitSpec: String) {
+        if node.nodeType == .socks5 || node.nodeType == .http {
+            guard let ep = ServerEndpoint.parse(node.server) else {
+                return (nil, nil, "")
+            }
+            let sp = UpstreamProxyConfig(
+                protocol: node.nodeType.rawValue,
+                host: ep.host,
+                port: ep.port,
+                username: node.proxyUsername,
+                password: node.password
+            )
+            return (sp, nil, "")
+        }
+        let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if spec.lowercased().hasPrefix("mesh:") {
+            let meshName = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (nil, nil, meshName)
+        }
+        if spec.lowercased().hasPrefix("proxy:") {
+            let targetID = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pNode = config.nodes.first(where: { $0.id == targetID && ($0.nodeType == .socks5 || $0.nodeType == .http) }),
+               let ep = ServerEndpoint.parse(pNode.server) {
+                let cp = UpstreamProxyConfig(
+                    protocol: pNode.nodeType.rawValue,
+                    host: ep.host,
+                    port: ep.port,
+                    username: pNode.proxyUsername,
+                    password: pNode.password
+                )
+                return (nil, cp, "")
+            }
+        }
+        return (nil, nil, "")
+    }
+
+    func exitDisplayLabel(for node: NodeConfig) -> String? {
+        if node.nodeType == .socks5 || node.nodeType == .http { return nil }
+        let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if spec.lowercased().hasPrefix("mesh:") {
+            let m = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return m.isEmpty ? nil : "组网:\(m)"
+        }
+        if spec.lowercased().hasPrefix("proxy:") {
+            let tid = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pNode = config.nodes.first(where: { $0.id == tid }) {
+                return "代理:\(pNode.name)"
+            }
+        }
+        return nil
+    }
+
+    private func buildTunnelConfig(for node: NodeConfig) async -> (config: TunnelConfig?, error: String?) {
+        let server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ServerEndpoint.parse(server) != nil else {
+            return (nil, "服务器地址无效，请检查 主机:端口")
+        }
+        let isStandaloneProxy = (node.nodeType == .socks5 || node.nodeType == .http)
+        if !isStandaloneProxy {
+            guard !password.isEmpty else {
+                return (nil, "请先填写连接密钥")
+            }
+            do {
+                _ = try ConfigParsers.parsePortRange(node.portHop)
+            } catch {
+                return (nil, error.localizedDescription)
+            }
+        }
+
+        let pskHex = isStandaloneProxy ? "" : await derivePSKHexCached(password: password)
+        let resolved = resolveProxyAndExit(for: node)
+        let cfg = node.toTunnelConfig(
+            pskHex: pskHex,
+            deviceTunAddr: config.deviceTunAddr,
+            routingPolicy: config.routingPolicy,
+            strictPrivacyDNS: config.strictPrivacyDNS,
+            standaloneProxy: resolved.standalone,
+            chainedProxy: resolved.chained,
+            meshExitSpec: resolved.meshExitSpec
+        )
+        return (cfg, nil)
+    }
+
+    private func tryHotSwitch(to node: NodeConfig) async -> Bool {
+        guard vpnStatus == .connected, !pendingPostUpdateRecycle, !isBusy else { return false }
+        isBusy = true
+        defer { isBusy = false }
+
+        let built = await buildTunnelConfig(for: node)
+        guard let tunnelCfg = built.config else {
+            if let msg = built.error { showToast(msg) }
+            return false
+        }
+        guard let payloadData = try? JSONEncoder().encode(tunnelCfg) else { return false }
+        let b64 = payloadData.base64EncodedString()
+        let res = await queryTunnelIPC(cmd: "switch:\(b64)", timeoutSeconds: 8.0)
+        guard let data = res.data,
+              let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) else {
+            return false
+        }
+        config.activeID = node.id
+        saveConfig()
+        resetMetricsBuffers()
+        telemetry = snap
+        problem = nil
+        ipcError = nil
+        lastRecordedIPCError = nil
+        return true
+    }
+
+    func setNodeExit(_ node: NodeConfig, exitSpec: String) async {
+        guard let idx = config.nodes.firstIndex(where: { $0.id == node.id }) else { return }
+        config.nodes[idx].exitSpec = exitSpec
+        let updated = config.nodes[idx]
+        saveConfig()
+        let label = exitDisplayLabel(for: updated) ?? "直连出口"
+        showToast("已设置「\(updated.name)」出口：\(label)")
+        if updated.id == config.activeID && vpnStatus == .connected {
+            if !(await tryHotSwitch(to: updated)) {
+                await connect(node: updated)
+            }
+        }
+    }
+
     func connect(node: NodeConfig, automatic: Bool = false) async {
         guard !isBusy else { return }
         if !automatic {
@@ -222,20 +347,9 @@ final class VPNManager {
             reconnectTask = nil
             reconnectAttempt = 0
         }
-        let server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ServerEndpoint.parse(server) != nil else {
-            showToast("服务器地址无效，请检查 主机:端口")
-            return
-        }
-        guard !password.isEmpty else {
-            showToast("请先填写连接密钥")
-            return
-        }
-        do {
-            _ = try ConfigParsers.parsePortRange(node.portHop)
-        } catch {
-            showToast(error.localizedDescription)
+        let built = await buildTunnelConfig(for: node)
+        guard let tunnelCfg = built.config else {
+            if let msg = built.error { showToast(msg) }
             return
         }
 
@@ -248,15 +362,6 @@ final class VPNManager {
             saveConfig()
         }
 
-        // Derive 64 MiB Argon2id PSK safely off the MainActor (never inside 50 MiB extension!)
-        let pskHex = await derivePSKHexCached(password: password)
-
-        let tunnelCfg = node.toTunnelConfig(
-            pskHex: pskHex,
-            deviceTunAddr: config.deviceTunAddr,
-            routingPolicy: config.routingPolicy,
-            strictPrivacyDNS: config.strictPrivacyDNS
-        )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
             showToast("无法序列化隧道配置")
@@ -432,7 +537,10 @@ final class VPNManager {
         saveConfig()
         showToast("已切换为\(policy.title)")
 
-        if isConnectedOrConnecting, let node = activeNode {
+        if vpnStatus == .connected, let node = activeNode {
+            if await tryHotSwitch(to: node) { return }
+            await connect(node: node)
+        } else if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)
         }
     }
@@ -463,12 +571,19 @@ final class VPNManager {
         }
     }
 
-    /// Selects a node and seamlessly switches the active VPN tunnel if already connected.
+    /// Selects a node and seamlessly hot-switches inside the running VPN tunnel when connected.
     func switchNode(_ node: NodeConfig) async {
         let wasDifferent = config.activeID != node.id
         config.activeID = node.id
         saveConfig()
-        if wasDifferent && isConnectedOrConnecting {
+        if wasDifferent && vpnStatus == .connected {
+            if await tryHotSwitch(to: node) {
+                showToast("已无感切换到「\(node.name)」")
+                return
+            }
+            showToast("正在切换到「\(node.name)」…")
+            await connect(node: node)
+        } else if wasDifferent && isConnectedOrConnecting {
             showToast("正在切换到「\(node.name)」…")
             await connect(node: node)
         } else {
@@ -516,6 +631,7 @@ final class VPNManager {
         var node = rawNode
         node.server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
         node.password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.proxyUsername = node.proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         node.name = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
         node.tunAddr = node.tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         node.tcpSNI = node.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -526,22 +642,30 @@ final class VPNManager {
         guard ServerEndpoint.parse(node.server) != nil else {
             throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "服务器地址必须为 主机:端口"])
         }
-        guard !node.password.isEmpty else {
-            throw NSError(domain: "Yamabiko", code: 11, userInfo: [NSLocalizedDescriptionKey: "请填写连接密钥"])
-        }
-        if !node.look.isEmpty {
-            let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
-            guard !cover.isEmpty else {
-                throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
+        let isStandaloneProxy = (node.nodeType == .socks5 || node.nodeType == .http)
+        if !isStandaloneProxy {
+            guard !node.password.isEmpty else {
+                throw NSError(domain: "Yamabiko", code: 11, userInfo: [NSLocalizedDescriptionKey: "请填写连接密钥"])
             }
-            node.lookName = cover
-            node.tcpSNI = cover
+            if !node.look.isEmpty {
+                let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
+                guard !cover.isEmpty else {
+                    throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
+                }
+                node.lookName = cover
+                node.tcpSNI = cover
+                node.obfsEnabled = false
+            }
+            guard node.fakeTCPPort >= 0 && node.fakeTCPPort <= 65535 else {
+                throw NSError(domain: "Yamabiko", code: 13, userInfo: [NSLocalizedDescriptionKey: "Fake-TCP 端口必须为 0-65535"])
+            }
+            _ = try ConfigParsers.parsePortRange(node.portHop)
+        } else {
+            node.pqEnabled = false
             node.obfsEnabled = false
+            node.look = ""
+            node.exitSpec = ""
         }
-        guard node.fakeTCPPort >= 0 && node.fakeTCPPort <= 65535 else {
-            throw NSError(domain: "Yamabiko", code: 13, userInfo: [NSLocalizedDescriptionKey: "Fake-TCP 端口必须为 0-65535"])
-        }
-        _ = try ConfigParsers.parsePortRange(node.portHop)
         if node.name.isEmpty {
             node.name = ServerEndpoint.parse(node.server)?.host ?? node.server
         }
@@ -703,7 +827,8 @@ final class VPNManager {
         var added = 0
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.lowercased().hasPrefix("tsubasa://") else { continue }
+            let low = line.lowercased()
+            guard low.hasPrefix("tsubasa://") || low.hasPrefix("socks5://") || low.hasPrefix("socks5h://") || low.hasPrefix("http://") || low.hasPrefix("https://") else { continue }
             if var node = try? NodeConfig.parseImport(line) {
                 node.source = .manual
                 config.nodes.append(node)
@@ -715,7 +840,7 @@ final class VPNManager {
             saveConfig()
             showToast("已导入 \(added) 个节点")
         } else {
-            problem = "剪贴板未解析出有效的 tsubasa:// 节点"
+            problem = "剪贴板未解析出有效的 tsubasa:// / socks5:// / http:// 节点"
         }
     }
 
@@ -737,9 +862,10 @@ final class VPNManager {
             probeResults[node.id] = NodeProbeResult(ok: false, rttMs: 0, message: "地址无效")
             return
         }
+        let isProxy = (node.nodeType == .socks5 || node.nodeType == .http)
         let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
         let mode = node.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let pskHex = (mode == "tcp" || mode == "tls" || password.isEmpty)
+        let pskHex = (isProxy || mode == "tcp" || mode == "tls" || password.isEmpty)
             ? ""
             : await derivePSKHexCached(password: password)
         let res = await Self.probeNode(node, pskHex: pskHex)
@@ -756,6 +882,7 @@ final class VPNManager {
         var derivedByPassword: [String: String] = [:]
         var uniquePasswords = Set<String>()
         for n in nodes {
+            if n.nodeType == .socks5 || n.nodeType == .http { continue }
             let mode = n.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if mode == "tcp" || mode == "tls" { continue }
             let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -777,12 +904,15 @@ final class VPNManager {
                 probeResults[nid] = res
             }
         }
-        showToast("已完成 \(nodes.count) 个节点真实握手测速")
+        showToast("已完成 \(nodes.count) 个节点测速")
     }
 
     private static func probeNode(_ node: NodeConfig, pskHex: String) async -> NodeProbeResult {
         guard let ep = ServerEndpoint.parse(node.server) else {
             return NodeProbeResult(ok: false, rttMs: 0, message: "地址无效")
+        }
+        if node.nodeType == .socks5 || node.nodeType == .http {
+            return await probeTCPEndpoint(host: ep.host, port: ep.port)
         }
         let mode = node.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if mode == "tcp" || mode == "tls" {
@@ -1711,10 +1841,10 @@ final class VPNManager {
         return "连接失败：\(raw)"
     }
 
-    private func queryTunnelIPC(cmd: String) async -> (data: Data?, error: String?, via: String) {
+    private func queryTunnelIPC(cmd: String, timeoutSeconds: Double = 2.5) async -> (data: Data?, error: String?, via: String) {
         var xpcErr = "session unavailable"
         if let session = manager?.connection as? NETunnelProviderSession {
-            let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: 2.5)
+            let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: timeoutSeconds)
             if let data = xpc.data {
                 ipcChannel = "xpc"
                 ipcTransportNote = ""
@@ -1724,7 +1854,7 @@ final class VPNManager {
         }
 
         if !currentIPCToken.isEmpty {
-            let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken)
+            let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken, timeoutSeconds: timeoutSeconds)
             if let data = lb.data {
                 ipcChannel = "loopback"
                 ipcTransportNote = "XPC failed (\(xpcErr)); using loopback IPC"
@@ -1739,8 +1869,10 @@ final class VPNManager {
         return (nil, "XPC: \(xpcErr) | Loopback: no token", "none")
     }
 
-    private func fetchLoopbackIPC(cmd: String, token: String) async -> (data: Data?, error: String?) {
+    private func fetchLoopbackIPC(cmd: String, token: String, timeoutSeconds: Double = 2.0) async -> (data: Data?, error: String?) {
         let url: URL?
+        var method = "GET"
+        var bodyData: Data?
         if cmd == "logs" {
             url = URL(string: "http://127.0.0.1:19876/logs")
         } else if cmd == "flows" {
@@ -1749,6 +1881,12 @@ final class VPNManager {
             url = URL(string: "http://127.0.0.1:19876/names")
         } else if cmd == "mesh:reconnect" {
             url = URL(string: "http://127.0.0.1:19876/mesh-reconnect")
+        } else if cmd.hasPrefix("switch:") {
+            url = URL(string: "http://127.0.0.1:19876/switch")
+            method = "POST"
+            let b64 = String(cmd.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            bodyData = Data(base64Encoded: b64)
+            guard bodyData != nil else { return (nil, "invalid switch payload") }
         } else if cmd.hasPrefix("try:") {
             let domain = String(cmd.dropFirst(4))
             var comps = URLComponents(string: "http://127.0.0.1:19876/try")
@@ -1761,13 +1899,18 @@ final class VPNManager {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 2.0
-        cfg.timeoutIntervalForResource = 2.0
+        cfg.timeoutIntervalForRequest = timeoutSeconds
+        cfg.timeoutIntervalForResource = timeoutSeconds
         let session = URLSession(configuration: cfg)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+        req.httpMethod = method
         req.setValue(token, forHTTPHeaderField: "X-IPC-Token")
+        if let bodyData {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+        }
         do {
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0

@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.8.5-swift"
+    public static let engineVersion = "3.8.6-swift"
 
     /// Official `tsubasa 313.70` QUIC-look browser datagram ceiling (`mimic.DefaultShape.Datagram`).
     public static let lookQUICMaxWire = 1250
@@ -225,6 +225,28 @@ public final class TsubasaEngine: @unchecked Sendable {
         dnsResolverLock.withLock { $0.resolver = resolver }
     }
 
+    private let meshExitOpenerLock = OSAllocatedUnfairLock<(@Sendable (String) throws -> any TCPStreamEndpoint)?>(initialState: nil)
+
+    public func setMeshExitOpener(_ opener: (@Sendable (String) throws -> any TCPStreamEndpoint)?) {
+        meshExitOpenerLock.withLock { $0 = opener }
+    }
+
+    private func openConfiguredProxyStream(addr: String) throws -> any TCPStreamEndpoint {
+        let cfg = stateLock.withLock { $0.config }
+        if let cfg, !cfg.meshExitSpec.isEmpty, let opener = meshExitOpenerLock.withLock({ $0 }) {
+            return try opener(addr)
+        }
+        if let cp = cfg?.chainedProxy {
+            let tunnelStream = try openStream(addr: cp.endpointString)
+            return UpstreamProxyTCPEndpoint(proxy: cp, targetAddr: addr, underlying: tunnelStream)
+        }
+        if let sp = cfg?.standaloneProxy {
+            let direct = DirectTCPEndpoint(addr: sp.endpointString)
+            return UpstreamProxyTCPEndpoint(proxy: sp, targetAddr: addr, underlying: direct)
+        }
+        return try openStream(addr: addr)
+    }
+
     public func shouldFakeIPForMitM(host: String) -> Bool {
         let eng = mitmLock.withLock { $0.engine }
         guard let eng else { return false }
@@ -266,6 +288,61 @@ public final class TsubasaEngine: @unchecked Sendable {
         stop()
 
         let cfg = normalized(rawConfig)
+        if cfg.standaloneProxy != nil || cfg.isDirectMode {
+            deliverLock.withLock { $0.callback = deliverPackets }
+            stateLock.withLock { st in
+                st.config = cfg
+                st.running = true
+                st.sleeping = false
+                st.bytesUp = 0
+                st.bytesDown = 0
+                st.startedAt = Date()
+            }
+            let vdnsIP = SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0
+            let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
+            let directCfg = directDialerLock.withLock { $0 }
+            let dnsResolver = dnsResolverLock.withLock { $0.resolver }
+            let isDirect = cfg.isDirectMode && cfg.standaloneProxy == nil
+            let bridge = LocalTCPBridge(
+                tunMTU: cfg.tunMTU,
+                virtualDNSIP: vdnsIP,
+                remoteDNSIP: remoteDNSIP,
+                mitmEngine: mitmLock.withLock { $0.engine },
+                openStream: { [weak self] addr in
+                    guard let self else { throw StreamError.closed }
+                    if isDirect {
+                        if let d = directCfg.dialer { return d(addr) }
+                        throw StreamError.unavailable
+                    }
+                    return try self.openConfiguredProxyStream(addr: addr)
+                },
+                openDirect: directCfg.dialer,
+                resolveDomesticIPv4: dnsResolver,
+                enforceCustomRules: directCfg.enforceCustomRules,
+                defaultDirect: isDirect,
+                logger: { [weak self] msg in
+                    self?.logger.log(msg)
+                },
+                deliverToTUN: { [weak self] pkts in
+                    self?.deliverFromBridge(pkts)
+                },
+                onByteCount: { [weak self] up, down in
+                    self?.stateLock.withLock { st in
+                        st.bytesUp &+= up
+                        st.bytesDown &+= down
+                    }
+                }
+            )
+            stateLock.withLock { st in
+                st.tcpBridge = bridge
+            }
+            if let sp = cfg.standaloneProxy {
+                logger.log("--- started in \(sp.protocol.uppercased()) proxy mode (\(sp.endpointString)) ---")
+            } else {
+                logger.log("--- started in DIRECT mode (local MitM/ad-block & Mesh active, zero proxy traffic) ---")
+            }
+            return
+        }
         guard let endpoint = ServerEndpoint.parse(cfg.server) else {
             throw TsubasaEngineError.invalidConfig("服务器地址无效: \(cfg.server)")
         }
@@ -787,9 +864,9 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
     public func pushPackets(_ packets: [Data]) {
         guard !packets.isEmpty else { return }
-        let (bridge, streamsAvail, isDirectMode) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
+        let (bridge, streamsAvail, isBridgeOnly) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
             guard st.running else { return (nil, false, false) }
-            if st.config?.isDirectMode == true {
+            if st.config?.isDirectMode == true || st.config?.standaloneProxy != nil {
                 return (st.tcpBridge, true, true)
             }
             let avail: Bool
@@ -806,10 +883,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         var forward: [Data]
         if let bridge {
             forward = bridge.interceptOutbound(packets, allowNewStreams: streamsAvail)
-            if forward.isEmpty || isDirectMode { return }
+            if forward.isEmpty || isBridgeOnly { return }
         } else {
             forward = packets
-            if isDirectMode { return }
+            if isBridgeOnly { return }
         }
 
         // Drop unroutable FakeIP (198.18.0.0/16) non-TCP datagrams so they never leak into the remote tunnel.
@@ -1063,7 +1140,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     public func handleNetworkPathChange() {
         ResolvedAddress.clearCache()
         let shouldStart = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping && st.config?.isDirectMode != true else { return false }
+            guard st.running && !st.sleeping && st.config?.isDirectMode != true && st.config?.standaloneProxy == nil else { return false }
             st.pathGeneration &+= 1
             if st.reconnecting {
                 st.pendingPathChange = true
@@ -1171,12 +1248,15 @@ public final class TsubasaEngine: @unchecked Sendable {
         let headroom = Self.finite(currentProcessMemoryHeadroomMB())
         let meshInfo = meshStatusLock.withLock { $0 }?() ?? ("", [])
 
-        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?, Double, Bool) in
+        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?, Double, Bool, String?) in
             let up = st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0
-            let isDirect = st.config?.isDirectMode == true
+            let standaloneProto = st.config?.standaloneProxy?.protocol
+            let isDirect = st.config?.isDirectMode == true && standaloneProto == nil
             let trName: String
             if isDirect {
                 trName = "direct"
+            } else if let sp = standaloneProto {
+                trName = sp
             } else if case .udp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
                 trName = "udp+bbr"
             } else if case .faketcp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
@@ -1184,13 +1264,13 @@ public final class TsubasaEngine: @unchecked Sendable {
             } else {
                 trName = st.transport.name
             }
-            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.activeStream?.conn, st.streamRTTMs, isDirect)
+            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.activeStream?.conn, st.streamRTTMs, isDirect, standaloneProto)
         }
-        if snap.0 && snap.9 {
+        if snap.0 && (snap.9 || snap.10 != nil) {
             return TelemetrySnapshot(
                 running: true,
-                active: "直连模式",
-                transport: "direct",
+                active: snap.9 ? "直连模式" : snap.1,
+                transport: snap.9 ? "direct" : (snap.10 ?? "proxy"),
                 uptimeSeconds: snap.3,
                 engineVersion: Self.engineVersion,
                 memoryHeadroomMB: headroom,
@@ -1418,7 +1498,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         mitmEngine: mitmLock.withLock { $0.engine },
                         openStream: { [weak self] addr in
                             guard let self else { throw StreamError.closed }
-                            return try self.openStream(addr: addr)
+                            return try self.openConfiguredProxyStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
                         resolveDomesticIPv4: dnsResolver,
@@ -1622,7 +1702,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         mitmEngine: mitmLock.withLock { $0.engine },
                         openStream: { [weak self] addr in
                             guard let self else { throw StreamError.closed }
-                            return try self.openStream(addr: addr)
+                            return try self.openConfiguredProxyStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
                         resolveDomesticIPv4: dnsResolver,

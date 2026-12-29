@@ -21,12 +21,6 @@ struct ActivityView: View {
         }
     }
 
-    private var filteredLogs: [String] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return vpn.logs }
-        return vpn.logs.filter { $0.lowercased().contains(q) }
-    }
-
     private var filteredErrors: [String] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return vpn.errorLogs }
@@ -38,26 +32,23 @@ struct ActivityView: View {
             VStack(spacing: 0) {
                 Picker("视图", selection: $section) {
                     Text("连接 (\(vpn.flows.count))").tag(0)
-                    Text("日志 (\(vpn.logs.count))").tag(1)
-                    Text("错误 (\(vpn.errorLogs.count))").tag(2)
+                    Text("错误 (\(vpn.errorLogs.count))").tag(1)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.vertical, 8)
                 .background(Color(uiColor: .systemGroupedBackground))
 
                 if section == 0 {
                     flowsList
-                } else if section == 1 {
-                    logsList
                 } else {
                     errorsList
                 }
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("连接与日志")
+            .navigationTitle("连接")
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText, prompt: section == 0 ? "搜索域名、地址或动作" : "筛选关键词")
+            .searchable(text: $searchText, prompt: section == 0 ? "搜索域名、地址或动作" : "筛选错误关键词")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if section == 0 {
@@ -67,26 +58,6 @@ struct ActivityView: View {
                             Image(systemName: "arrow.clockwise")
                         }
                         .disabled(!vpn.isConnectedOrConnecting)
-                    } else if section == 1 {
-                        HStack(spacing: 12) {
-                            Button {
-                                Task { await vpn.refreshLogs() }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .disabled(!vpn.isConnectedOrConnecting)
-
-                            Menu {
-                                Button {
-                                    UIPasteboard.general.string = vpn.logs.joined(separator: "\n")
-                                    vpn.showToast("已复制全部日志")
-                                } label: {
-                                    Label("复制全部日志", systemImage: "doc.on.doc")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                        }
                     } else {
                         Menu {
                             Button {
@@ -107,13 +78,9 @@ struct ActivityView: View {
                 }
             }
             .task(id: "\(vpn.isConnectedOrConnecting)-\(section)") {
-                guard vpn.isConnectedOrConnecting else { return }
+                guard vpn.isConnectedOrConnecting, section == 0 else { return }
                 while !Task.isCancelled {
-                    if section == 0 {
-                        await vpn.refreshFlows()
-                    } else if section == 1 {
-                        await vpn.refreshLogs()
-                    }
+                    await vpn.refreshFlows()
                     try? await Task.sleep(for: .seconds(2))
                 }
             }
@@ -149,11 +116,11 @@ struct ActivityView: View {
                         title: flow.host.isEmpty ? flow.addr : flow.host,
                         subtitle: subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
                     ) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             HIGPill(text: badgeText(for: flow), color: color)
                             VStack(alignment: .trailing, spacing: 1) {
                                 Text("↓ \(Formatters.bytes(flow.bytesDown))")
-                                    .font(.caption.monospacedDigit())
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.primary)
                                 Text("↑ \(Formatters.bytes(flow.bytesUp))")
                                     .font(.caption2.monospacedDigit())
@@ -161,84 +128,20 @@ struct ActivityView: View {
                             }
                         }
                     }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
         .refreshable {
             await vpn.refreshFlows()
         }
     }
 
-    private var logsList: some View {
-        ScrollView {
-            if filteredLogs.isEmpty {
-                VStack(spacing: 8) {
-                    Text(vpn.isConnectedOrConnecting ? "暂无新日志…" : "连接 VPN 后将自动同步核心日志。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if let ipcErr = vpn.ipcError, !ipcErr.isEmpty {
-                        Text(ipcErr)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(32)
-            } else {
-                Text(filteredLogs.joined(separator: "\n"))
-                    .font(.system(.caption2, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                    .padding(.bottom, 20)
-            }
-        }
-        .refreshable {
-            await vpn.refreshLogs()
-        }
-        .background(Color(uiColor: .systemGroupedBackground))
-    }
-
     private var errorsList: some View {
         List {
-            Section {
-                HIGActionRow(
-                    title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏错误日志",
-                    icon: "icloud.and.arrow.up",
-                    iconColor: .blue,
-                    isLoading: vpn.uploadingLogs
-                ) {
-                    Task { await vpn.uploadErrorLogs() }
-                }
-                .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if let reportURL = vpn.buildDiagnosticReportURL() {
-                    ShareLink(item: reportURL) {
-                        HIGRow(
-                            icon: "square.and.arrow.up",
-                            iconColor: .indigo,
-                            title: "导出诊断报告 (.txt)"
-                        ) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                }
-
-                if let last = vpn.lastDisconnectError, !last.isEmpty {
+            if let last = vpn.lastDisconnectError, !last.isEmpty {
+                Section {
                     HIGRow(
                         icon: "exclamationmark.triangle.fill",
                         iconColor: .red,
@@ -247,8 +150,6 @@ struct ActivityView: View {
                         titleColor: .red
                     )
                 }
-            } footer: {
-                Text("上传或导出前会自动脱敏所有密码与私钥。")
             }
 
             Section("历史错误日志 (\(filteredErrors.count))") {
@@ -265,7 +166,7 @@ struct ActivityView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
     }
 
     private func badgeText(for flow: FlowRecord) -> String {
@@ -298,6 +199,86 @@ struct ActivityView: View {
         case "direct": return .green
         case "block": return .red
         default: return accent
+        }
+    }
+}
+
+/// Core runtime logs detail view pushed exclusively from Settings (no upload button inside).
+struct LogsDetailView: View {
+    @Environment(VPNManager.self) private var vpn
+    @State private var searchText = ""
+
+    private var filteredLogs: [String] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return vpn.logs }
+        return vpn.logs.filter { $0.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        ScrollView {
+            if filteredLogs.isEmpty {
+                VStack(spacing: 8) {
+                    Text(vpn.isConnectedOrConnecting ? "暂无新日志…" : "连接 VPN 后将自动同步核心日志。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if let ipcErr = vpn.ipcError, !ipcErr.isEmpty {
+                        Text(ipcErr)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(32)
+            } else {
+                Text(filteredLogs.joined(separator: "\n"))
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            }
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .searchable(text: $searchText, prompt: "筛选日志关键词")
+        .navigationTitle("运行日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await vpn.refreshLogs() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(!vpn.isConnectedOrConnecting)
+
+                Button {
+                    UIPasteboard.general.string = vpn.logs.joined(separator: "\n")
+                    vpn.showToast("已复制全部日志")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .disabled(vpn.logs.isEmpty)
+            }
+        }
+        .refreshable {
+            await vpn.refreshLogs()
+        }
+        .task(id: vpn.isConnectedOrConnecting) {
+            guard vpn.isConnectedOrConnecting else { return }
+            while !Task.isCancelled {
+                await vpn.refreshLogs()
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 }

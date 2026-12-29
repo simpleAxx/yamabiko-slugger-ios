@@ -98,8 +98,8 @@ struct DashboardView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    Text(vpn.activeNode?.server ?? "前往「节点」导入链接或手动添加")
-                        .font(.footnote.monospaced())
+                    Text(heroNodeSummary)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -163,6 +163,19 @@ struct DashboardView: View {
             .disabled(vpn.isBusy)
         }
         .yamabikoContentCard()
+    }
+
+    private var heroNodeSummary: String {
+        guard let node = vpn.activeNode else {
+            return "前往「节点」导入链接或添加节点"
+        }
+        if let exitLabel = vpn.exitDisplayLabel(for: node) {
+            return "\(node.obfsShortName) · 出口 → \(exitLabel)"
+        }
+        if node.nodeType == .socks5 || node.nodeType == .http {
+            return "\(node.obfsDisplayName) · 独立出口"
+        }
+        return "\(node.obfsShortName) · 出口直连"
     }
 
     private var heroButtonTitle: String {

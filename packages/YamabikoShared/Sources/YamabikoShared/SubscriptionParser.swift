@@ -72,7 +72,9 @@ public enum SubscriptionParser {
                 continue
             }
 
-            if line.lowercased().hasPrefix("tsubasa://"), var node = try? NodeConfig.parseImport(line) {
+            let lowLine = line.lowercased()
+            if (lowLine.hasPrefix("tsubasa://") || lowLine.hasPrefix("socks5://") || lowLine.hasPrefix("http://")),
+               var node = try? NodeConfig.parseImport(line) {
                 node.source = .subscription
                 if !res.tunAddr.isEmpty && node.tunAddr.isEmpty {
                     node.tunAddr = res.tunAddr

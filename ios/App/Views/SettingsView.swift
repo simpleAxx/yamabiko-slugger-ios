@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.4"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.6"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (b\(build))"
     }
@@ -28,7 +28,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                         ForEach(ShinkansenLine.all) { line in
                             let selected = vpn.config.look.line == line.id
                             let lineColor = line.accentColor(for: colorScheme)
@@ -39,33 +39,89 @@ struct SettingsView: View {
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(lineColor)
-                                        .frame(width: 10, height: 10)
-                                        .overlay(Circle().stroke(lineColor.opacity(0.28), lineWidth: 4))
+                                        .frame(width: 9, height: 9)
+                                        .overlay(Circle().stroke(lineColor.opacity(0.28), lineWidth: 3))
                                     Text(line.name)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(.primary)
                                     Spacer(minLength: 0)
                                     if selected {
                                         Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
+                                            .font(.caption2.weight(.bold))
                                             .foregroundStyle(lineColor)
                                     }
                                 }
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 36)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .fill(selected ? lineColor.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground))
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .strokeBorder(selected ? lineColor : Color.clear, lineWidth: 1.2)
                                 )
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
+                }
+
+                // Logs & Diagnostics
+                Section {
+                    NavigationLink {
+                        LogsDetailView()
+                    } label: {
+                        HIGRow(
+                            icon: "doc.text.magnifyingglass",
+                            iconColor: .teal,
+                            title: "运行日志"
+                        ) {
+                            Text("\(vpn.logs.count) 行")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HIGActionRow(
+                        title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏错误日志",
+                        icon: "icloud.and.arrow.up",
+                        iconColor: .blue,
+                        isLoading: vpn.uploadingLogs
+                    ) {
+                        Task { await vpn.uploadErrorLogs() }
+                    }
+                    .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let reportURL = vpn.buildDiagnosticReportURL() {
+                        ShareLink(item: reportURL) {
+                            HIGRow(
+                                icon: "square.and.arrow.up",
+                                iconColor: .indigo,
+                                title: "导出诊断报告 (.txt)"
+                            ) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+
+                    NavigationLink {
+                        DiagnosticUploadConfigView()
+                    } label: {
+                        HIGRow(
+                            icon: "gearshape.2",
+                            iconColor: .orange,
+                            title: "诊断上传配置",
+                            subtitle: vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置" : "已配置上传地址"
+                        )
+                    }
+                } header: {
+                    Text("日志与诊断")
+                } footer: {
+                    Text("上传或导出前会自动脱敏所有密码与私钥。")
                 }
 
                 // Device Identity
@@ -82,32 +138,6 @@ struct SettingsView: View {
                     }
                 }
 
-                // Diagnostic Upload Config (actual upload/viewing lives in Connection tab)
-                Section {
-                    HIGTextFieldRow(icon: "icloud.and.arrow.up", iconColor: .blue) {
-                        TextField("错误日志上传 URL（可选）", text: Binding(
-                            get: { vpn.config.errorUploadURL },
-                            set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
-                        ))
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    }
-
-                    HIGTextFieldRow(icon: "key.fill", iconColor: .orange) {
-                        SecureField("Authorization 请求头（可选）", text: Binding(
-                            get: { vpn.config.errorUploadAuth },
-                            set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
-                        ))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    }
-                } header: {
-                    Text("诊断上传配置")
-                } footer: {
-                    Text("查看运行日志、导出报告或上传错误日志请前往「连接」页面。")
-                }
-
                 Section {
                     EmptyView()
                 } footer: {
@@ -115,13 +145,49 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .font(.footnote)
                         .foregroundStyle(.tertiary)
-                        .padding(.top, 8)
+                        .padding(.top, 6)
                 }
             }
-            .listStyle(.insetGrouped)
+            .yamabikoCompactList()
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
             .sensoryFeedback(.selection, trigger: themeHaptic)
         }
+    }
+}
+
+private struct DiagnosticUploadConfigView: View {
+    @Environment(VPNManager.self) private var vpn
+
+    var body: some View {
+        List {
+            Section {
+                HIGTextFieldRow(icon: "icloud.and.arrow.up", iconColor: .blue) {
+                    TextField("错误日志上传 URL（可选）", text: Binding(
+                        get: { vpn.config.errorUploadURL },
+                        set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
+                    ))
+                    .font(.subheadline)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                }
+
+                HIGTextFieldRow(icon: "key.fill", iconColor: .orange) {
+                    SecureField("Authorization 请求头（可选）", text: Binding(
+                        get: { vpn.config.errorUploadAuth },
+                        set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
+                    ))
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                }
+            } footer: {
+                Text("仅在手动点击「上传脱敏错误日志」时才会向此地址发送脱敏诊断信息。")
+            }
+        }
+        .yamabikoCompactList()
+        .navigationTitle("诊断上传配置")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

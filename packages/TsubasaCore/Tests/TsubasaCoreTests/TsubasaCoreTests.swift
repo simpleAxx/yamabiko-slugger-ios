@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.5-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.6-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1656,5 +1656,132 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(SiteChooser.siteNames.count, 29)
         XCTAssertTrue(SiteChooser.siteNames.contains("www.dell.com"))
         XCTAssertEqual(MeshDHTNode.bootstrapFallbackIPs.count, 5)
+    }
+
+    func testUpstreamProxyTCPEndpointFramingAndHandshakes() throws {
+        // Static frame builders
+        XCTAssertEqual(UpstreamProxyTCPEndpoint.buildSOCKS5Greeting(hasAuth: false), Data([0x05, 0x01, 0x00]))
+        XCTAssertEqual(UpstreamProxyTCPEndpoint.buildSOCKS5Greeting(hasAuth: true), Data([0x05, 0x02, 0x00, 0x02]))
+        XCTAssertEqual(
+            UpstreamProxyTCPEndpoint.buildSOCKS5Auth(username: "u1", password: "p2"),
+            Data([0x01, 0x02, 0x75, 0x31, 0x02, 0x70, 0x32])
+        )
+        XCTAssertEqual(
+            UpstreamProxyTCPEndpoint.buildSOCKS5Connect(host: "1.2.3.4", port: 443),
+            Data([0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xBB])
+        )
+        let domainReq = UpstreamProxyTCPEndpoint.buildSOCKS5Connect(host: "a.io", port: 80)
+        XCTAssertEqual(domainReq, Data([0x05, 0x01, 0x00, 0x03, 4, 0x61, 0x2e, 0x69, 0x6f, 0x00, 0x50]))
+
+        let httpReq = String(data: UpstreamProxyTCPEndpoint.buildHTTPConnectRequest(
+            host: "example.com", port: 443, username: "bob", password: "pw"
+        ), encoding: .utf8) ?? ""
+        XCTAssertTrue(httpReq.hasPrefix("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"))
+        XCTAssertTrue(httpReq.contains("Proxy-Authorization: Basic \(Data("bob:pw".utf8).base64EncodedString())\r\n"))
+
+        // Mock underlying TCPStreamEndpoint for handshake verification
+        final class MockUnderlyingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
+            private let lock = NSLock()
+            private var observer: (@Sendable () -> Void)?
+            private var rx = Data()
+            var written: [Data] = []
+            var resetCode: UInt8?
+            var closed = false
+
+            func pushFromServer(_ data: Data) {
+                lock.lock()
+                rx.append(data)
+                let obs = observer
+                lock.unlock()
+                obs?()
+            }
+
+            var availableWriteCapacity: Int { 65536 }
+            func setEventObserver(_ handler: (@Sendable () -> Void)?) {
+                lock.lock()
+                observer = handler
+                lock.unlock()
+            }
+            func writeNonBlocking(_ data: Data) -> Int {
+                lock.lock()
+                written.append(data)
+                lock.unlock()
+                return data.count
+            }
+            func readChunkAndState(maxBytes: Int = 32768) -> TsubasaStream.ReadAndStateResult {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !rx.isEmpty else {
+                    return .init(result: .wouldBlock, remainingReadBytes: 0, availableWriteCapacity: 65536)
+                }
+                let take = min(maxBytes, rx.count)
+                let out = Data(rx.prefix(take))
+                rx.removeFirst(take)
+                return .init(result: .data(out), remainingReadBytes: rx.count, availableWriteCapacity: 65536)
+            }
+            func closeWrite() {}
+            func close() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+            func reset(code: UInt8) {
+                lock.lock()
+                resetCode = code
+                closed = true
+                lock.unlock()
+            }
+        }
+
+        // SOCKS5 auth + connect + buffered payload flush
+        let mockS5 = MockUnderlyingEndpoint()
+        let s5Cfg = UpstreamProxyConfig(protocol: "socks5", host: "127.0.0.1", port: 1080, username: "u", password: "p")
+        let s5EP = UpstreamProxyTCPEndpoint(proxy: s5Cfg, targetAddr: "example.com:443", underlying: mockS5)
+        XCTAssertEqual(mockS5.written.count, 1)
+        XCTAssertEqual(mockS5.written[0], Data([0x05, 0x02, 0x00, 0x02]))
+        XCTAssertEqual(s5EP.writeNonBlocking(Data("hello".utf8)), 5)
+        mockS5.pushFromServer(Data([0x05, 0x02]))
+        XCTAssertEqual(mockS5.written[1], UpstreamProxyTCPEndpoint.buildSOCKS5Auth(username: "u", password: "p"))
+        mockS5.pushFromServer(Data([0x01, 0x00]))
+        XCTAssertEqual(mockS5.written[2], UpstreamProxyTCPEndpoint.buildSOCKS5Connect(host: "example.com", port: 443))
+        mockS5.pushFromServer(Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) + Data("world".utf8))
+        XCTAssertEqual(mockS5.written[3], Data("hello".utf8))
+        if case .data(let got) = s5EP.readChunkAndState(maxBytes: 1024).result {
+            XCTAssertEqual(got, Data("world".utf8))
+        } else {
+            XCTFail("Expected trailing SOCKS5 data 'world'")
+        }
+        s5EP.reset(code: 7)
+        XCTAssertEqual(mockS5.resetCode, 7)
+
+        // HTTP CONNECT + trailing data + TunnelConfig backward compatibility
+        let mockHTTP = MockUnderlyingEndpoint()
+        let httpCfg = UpstreamProxyConfig(protocol: "http", host: "127.0.0.1", port: 8080)
+        let httpEP = UpstreamProxyTCPEndpoint(proxy: httpCfg, targetAddr: "1.1.1.1:443", underlying: mockHTTP)
+        XCTAssertEqual(httpEP.writeNonBlocking(Data("ping".utf8)), 4)
+        mockHTTP.pushFromServer(Data("HTTP/1.1 200 Connection Established\r\n\r\npong".utf8))
+        XCTAssertEqual(mockHTTP.written.last, Data("ping".utf8))
+        if case .data(let got) = httpEP.readChunkAndState(maxBytes: 1024).result {
+            XCTAssertEqual(got, Data("pong".utf8))
+        } else {
+            XCTFail("Expected trailing HTTP CONNECT data 'pong'")
+        }
+        httpEP.close()
+        XCTAssertTrue(mockHTTP.closed)
+
+        let legacyJSON = #"{"name":"legacy","server":"1.2.3.4:443","psk_hex":"0000000000000000000000000000000000000000000000000000000000000000"}"#
+        let decodedLegacy = try JSONDecoder().decode(TunnelConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.standaloneProxy)
+        XCTAssertNil(decodedLegacy.chainedProxy)
+        XCTAssertEqual(decodedLegacy.meshExitSpec, "")
+
+        var fullCfg = decodedLegacy
+        fullCfg.standaloneProxy = s5Cfg
+        fullCfg.chainedProxy = httpCfg
+        fullCfg.meshExitSpec = "jp-cloud"
+        let roundTripped = try JSONDecoder().decode(TunnelConfig.self, from: JSONEncoder().encode(fullCfg))
+        XCTAssertEqual(roundTripped.standaloneProxy, s5Cfg)
+        XCTAssertEqual(roundTripped.chainedProxy, httpCfg)
+        XCTAssertEqual(roundTripped.meshExitSpec, "jp-cloud")
     }
 }

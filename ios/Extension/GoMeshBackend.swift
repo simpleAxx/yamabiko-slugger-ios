@@ -16,6 +16,7 @@ final class GoMeshBackend: @unchecked Sendable {
         var logger: (@Sendable (String) -> Void)?
         var onCIDRsChanged: (@Sendable ([String]) -> Void)?
         var lastCIDRs: [String] = []
+        var desiredExit: String = ""
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -55,10 +56,13 @@ final class GoMeshBackend: @unchecked Sendable {
 
     /// Publishes exact current `10.a.b.c/32` inside routes whenever Mesh membership changes.
     private func publishCIDRs() {
-        let snapInfo = lock.withLock { st -> (MeshManager?, (@Sendable ([String]) -> Void)?) in
-            (st.manager, st.onCIDRsChanged)
+        let snapInfo = lock.withLock { st -> (MeshManager?, (@Sendable ([String]) -> Void)?, String) in
+            (st.manager, st.onCIDRsChanged, st.desiredExit)
         }
         guard let mgr = snapInfo.0 else { return }
+        if !snapInfo.2.isEmpty && mgr.statusSnapshot().activeExit != snapInfo.2 {
+            try? mgr.selectExit(snapInfo.2)
+        }
         let cidrs = mgr.statusSnapshot().insideCIDRs.sorted()
         let changed = lock.withLock { st -> Bool in
             guard st.lastCIDRs != cidrs else { return false }
@@ -66,6 +70,42 @@ final class GoMeshBackend: @unchecked Sendable {
             return true
         }
         if changed { snapInfo.1?(cidrs) }
+    }
+
+    private static func normalizeExitSpec(_ spec: String) -> String {
+        var s = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("mesh:") {
+            s = String(s.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !s.isEmpty else { return "" }
+        if !s.lowercased().hasSuffix(".internal") {
+            s += ".internal"
+        }
+        return s
+    }
+
+    func setExit(_ spec: String) {
+        let norm = Self.normalizeExitSpec(spec)
+        let (mgr, log) = lock.withLock { st -> (MeshManager?, (@Sendable (String) -> Void)?) in
+            st.desiredExit = norm
+            return (st.manager, st.logger)
+        }
+        guard let mgr else { return }
+        do {
+            try mgr.selectExit(norm)
+            log?("mesh: exit set to \(norm.isEmpty ? "direct" : norm)")
+        } catch {
+            log?("mesh: defer exit '\(norm)' until map syncs (\(error.localizedDescription))")
+        }
+    }
+
+    func openExitStream(addr: String) throws -> TsubasaStream {
+        let (mgr, desired) = lock.withLock { ($0.manager, $0.desiredExit) }
+        guard let mgr else { throw StreamError.unavailable }
+        if !desired.isEmpty && mgr.statusSnapshot().activeExit != desired {
+            try mgr.selectExit(desired)
+        }
+        return try mgr.openExitStream(addr: addr)
     }
 
     func stop() {
@@ -303,6 +343,10 @@ final class GoMeshBackend: @unchecked Sendable {
                 mgr.stop()
                 return
             }
+            let pendingExit = lock.withLock { $0.desiredExit }
+            if !pendingExit.isEmpty {
+                try? mgr.selectExit(pendingExit)
+            }
             publishCIDRs()
             logger("mesh: native Swift Mesh fast-started from persisted identity (adapterIP=\(tunIP), mtu=\(mtu))")
 
@@ -386,6 +430,10 @@ final class GoMeshBackend: @unchecked Sendable {
             mgr.detachTUN()
             mgr.stop()
             return
+        }
+        let pendingExit = lock.withLock { $0.desiredExit }
+        if !pendingExit.isEmpty {
+            try? mgr.selectExit(pendingExit)
         }
         publishCIDRs()
         logger("mesh: native Swift Mesh attached to TUN (adapterIP=\(tunIP), mtu=\(mtu))")

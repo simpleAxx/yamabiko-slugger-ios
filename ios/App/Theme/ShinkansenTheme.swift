@@ -36,7 +36,7 @@ extension View {
     /// Clean opaque grouped content card surface following Apple iOS HIG.
     func yamabikoContentCard(cornerRadius: CGFloat = 16) -> some View {
         self
-            .padding(16)
+            .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color(uiColor: .secondarySystemGroupedBackground))
@@ -46,11 +46,19 @@ extension View {
                     .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
             )
     }
+
+    /// Compact inset-grouped list styling inspired by Shadowrocket density.
+    func yamabikoCompactList() -> some View {
+        self
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(.compact)
+            .environment(\.defaultMinListRowHeight, 36)
+    }
 }
 
 // MARK: - Apple iOS Settings HIG Reusable List Components
 
-/// Standard Apple Settings 29×29 pt rounded-square SF Symbol badge.
+/// Compact SF Symbol badge (24×24 pt) for high-density rows.
 struct HIGIconBadge: View {
     let systemName: String
     let color: Color
@@ -58,16 +66,16 @@ struct HIGIconBadge: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(color)
-                .frame(width: 29, height: 29)
+                .frame(width: 24, height: 24)
             if isLoading {
                 ProgressView()
                     .tint(.white)
-                    .scaleEffect(0.72)
+                    .scaleEffect(0.62)
             } else {
                 Image(systemName: systemName)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
             }
         }
@@ -75,7 +83,7 @@ struct HIGIconBadge: View {
     }
 }
 
-/// Standard Apple Settings row with 29×29 icon badge, aligned title/subtitle, and separator aligned to text leading edge.
+/// Compact row with 24×24 icon badge, aligned title/subtitle, and separator aligned to text leading edge.
 struct HIGRow<Trailing: View>: View {
     let icon: String
     let iconColor: Color
@@ -86,28 +94,28 @@ struct HIGRow<Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             HIGIconBadge(systemName: icon, color: iconColor, isLoading: isLoading)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.body)
+                    .font(.subheadline)
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.footnote)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             trailing()
         }
-        .frame(minHeight: 30)
+        .frame(minHeight: 24)
     }
 }
 
@@ -220,19 +228,86 @@ struct HIGCollapsibleHeaderRow: View {
     }
 }
 
-/// Input row with 29×29 icon badge and separator aligned to the text field leading edge.
+/// Shadowrocket-style compact collapsible group header with leading rotating chevron.
+struct CompactGroupHeader<Trailing: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var countText: String? = nil
+    let isExpanded: Bool
+    let action: () -> Void
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: action) {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 14)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let countText, !countText.isEmpty {
+                        Text(countText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            trailing()
+        }
+        .frame(minHeight: 24)
+    }
+}
+
+extension CompactGroupHeader where Trailing == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        countText: String? = nil,
+        isExpanded: Bool,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.countText = countText
+        self.isExpanded = isExpanded
+        self.action = action
+        self.trailing = { EmptyView() }
+    }
+}
+
+/// Input row with 24×24 icon badge and separator aligned to the text field leading edge.
 struct HIGTextFieldRow<Content: View>: View {
     let icon: String
     let iconColor: Color
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             HIGIconBadge(systemName: icon, color: iconColor)
             content()
                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
         }
-        .frame(minHeight: 30)
+        .frame(minHeight: 24)
     }
 }
 
@@ -246,9 +321,9 @@ struct HIGTrailingIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 15, weight: .regular))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(color)
-                .frame(width: 28, height: 28)
+                .frame(width: 26, height: 26)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)

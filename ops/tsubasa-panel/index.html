@@ -272,7 +272,7 @@ function switchTab(t) {
   renderTab(t);
 }
 async function refreshAll(forceGh = false) {
-  const [dash, servers, users, traffic, releases, audit, tsData, meshData] = await Promise.all([
+  const [dash, servers, users, traffic, releases, audit, tsData, meshData, proxyData] = await Promise.all([
     api("/dashboard" + (forceGh ? "?refresh=1" : "")),
     api("/servers"),
     api("/users"),
@@ -281,9 +281,11 @@ async function refreshAll(forceGh = false) {
     api("/audit"),
     api("/tailscale").catch(() => ({ nodes: [] })),
     api("/mesh").catch(() => ({ initialized: false, nodes: [] })),
+    api("/proxies").catch(() => ({ proxies: [] })),
   ]);
   cache.tailscale = (tsData && tsData.nodes) || [];
   cache.mesh = meshData || { initialized: false, nodes: [] };
+  cache.proxies = (proxyData && proxyData.proxies) || [];
   cache.dash = dash;
   cache.servers = servers.servers || [];
   cache.users = users.users || [];
@@ -292,9 +294,16 @@ async function refreshAll(forceGh = false) {
   cache.audit = audit.logs || [];
   cache.emergencySwitches = (dash && dash.emergency_switches) || [];
   cache.emergencyHistory = (dash && dash.emergency_history) || [];
-  renderTab(currentTab);
+  renderTab(currentTab, true);
 }
-function renderTab(t) {
+function renderTab(t, preserveScroll = false) {
+  const pane = document.getElementById("tab-" + t);
+  let savedWinX = 0, savedWinY = 0, savedWraps = [];
+  if (preserveScroll && pane) {
+    savedWinX = window.scrollX;
+    savedWinY = window.scrollY;
+    savedWraps = Array.from(pane.querySelectorAll(".table-wrap")).map(el => ({ l: el.scrollLeft, t: el.scrollTop }));
+  }
   if (t === "dash") renderDash();
   else if (t === "servers") renderServers();
   else if (t === "users") renderUsers();
@@ -304,6 +313,18 @@ function renderTab(t) {
   else if (t === "tailscale") renderTailscale();
   else if (t === "mesh") renderMesh();
   else if (t === "audit") renderAudit();
+  if (preserveScroll && pane) {
+    const newWraps = pane.querySelectorAll(".table-wrap");
+    savedWraps.forEach((s, i) => {
+      if (newWraps[i]) {
+        newWraps[i].scrollLeft = s.l;
+        newWraps[i].scrollTop = s.t;
+      }
+    });
+    if (window.scrollX !== savedWinX || window.scrollY !== savedWinY) {
+      window.scrollTo(savedWinX, savedWinY);
+    }
+  }
 }
 
 function renderFamilyBadge(fam, src) {
@@ -404,7 +425,7 @@ function renderServers() {
               ${s.upgrade?.stage_status === 'active' ? `<span class="badge b-warn">双端口 :${s.upgrade.stage_port}${s.migration ? ` · ${s.migration.migrated_count}/${s.migration.eligible_total} 已切` : ""}</span>` : ""}
             </td>
             <td class="mono">${esc(s.version || "-")}<div class="muted">gen ${s.generation || 0} / wire v${s.wire_protocol || 0}</div></td>
-            <td class="mono">UDP ${s.port}<div class="muted">hop:${esc(s.hop_range || "无")} | ${s.look_mode==='quic' ? `<span class="badge b-ok">QUIC拟态</span> ${esc(s.look_name||'www.cloudflare.com')}` : esc(s.obfs_prefix)}${outboundPolicyBadge(s.outbound_policy)}</div></td>
+            <td class="mono">UDP ${s.port}<div class="muted">hop:${esc(s.hop_range || "无")} | ${s.look_mode==='quic' ? `<span class="badge b-ok">QUIC拟态</span> ${esc(s.look_name||'www.cloudflare.com')}` : esc(s.obfs_prefix)}${outboundPolicyBadge(s.outbound_policy)}${serverExitBadge(s)}</div></td>
             <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted">${esc(s.quota_mode)} · 每月${s.quota_reset_day}日</div></td>
             <td class="mono">${s.active_sessions}<div class="muted">流:${s.active_flows}</div></td>
             <td>
@@ -424,7 +445,114 @@ function renderServers() {
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无节点，点击右上角新增节点</td></tr>'}
       </table></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="toolbar">
+        <h3 style="margin:0">自定义出口代理 (SOCKS5 / HTTP)</h3>
+        <div class="actions">
+          <button class="btn btn-sm" onclick="openProxyModal()">+ 新增自定义代理</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>名称</th><th>协议</th><th>地址 / 端口</th><th>认证</th><th>状态</th><th>备注</th><th>操作</th></tr>
+        ${(cache.proxies || []).map(p => `
+          <tr>
+            <td><b>${esc(p.name)}</b></td>
+            <td><span class="badge ${p.protocol==='http'?'b-info':'b-purp'}">${esc((p.protocol||'socks5').toUpperCase())}</span></td>
+            <td class="mono">${esc(p.host)}:${p.port}</td>
+            <td>${p.username ? esc(p.username) : '<span class="muted">无</span>'}</td>
+            <td>${p.enabled ? '<span class="badge b-ok">启用</span>' : '<span class="badge b-mute">禁用</span>'}</td>
+            <td class="muted">${esc(p.notes || '')}</td>
+            <td>
+              <div class="actions">
+                <button class="btn btn-sm btn-ghost" onclick="openProxyModal(${p.id})">编辑</button>
+                <button class="btn btn-sm btn-err" onclick="deleteProxy(${p.id}, '${esc(p.name)}')">删</button>
+              </div>
+            </td>
+          </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无自定义出口代理。添加后可在任意节点的「编辑 → 出口转发」中选用。</td></tr>'}
+      </table></div>
     </div>`;
+}
+
+function serverExitBadge(s) {
+  if (s.exit_mode === "mesh" && s.exit_mesh_node) {
+    return ` <span class="badge b-purp">出口:Mesh→${esc(s.exit_mesh_node)}</span>`;
+  }
+  if (s.exit_mode === "proxy" && s.exit_proxy_name) {
+    return ` <span class="badge b-info">出口:${esc((s.exit_proxy_protocol||'socks5').toUpperCase())}→${esc(s.exit_proxy_name)}</span>`;
+  }
+  return "";
+}
+
+function openProxyModal(id = null) {
+  const p = id ? (cache.proxies || []).find(x => x.id === id) : { name:"", protocol:"socks5", host:"", port:1080, username:"", password:"", enabled:1, notes:"" };
+  openModal(`
+    <h3>${id ? "编辑自定义代理" : "新增自定义代理"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <div class="form-group">
+      <label>快捷粘贴 URI（可选，自动解析 socks5://user:pass@host:port 或 http://...）</label>
+      <input id="px_uri" placeholder="socks5://user:pass@1.2.3.4:1080" oninput="parseProxyURIInput()">
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>代理名称</label><input id="px_name" value="${esc(p.name)}" placeholder="如 JP-Home-SOCKS5"></div>
+      <div class="form-group"><label>协议</label><select id="px_proto"><option value="socks5" ${p.protocol!=='http'?'selected':''}>SOCKS5</option><option value="http" ${p.protocol==='http'?'selected':''}>HTTP CONNECT</option></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>主机 / IP</label><input id="px_host" value="${esc(p.host)}"></div>
+      <div class="form-group"><label>端口</label><input id="px_port" type="number" value="${p.port}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>用户名（可选）</label><input id="px_user" value="${esc(p.username || '')}"></div>
+      <div class="form-group"><label>密码（可选）</label><input id="px_pass" type="password" value="${esc(p.password || '')}"></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>启用状态</label><select id="px_en"><option value="1" ${p.enabled?'selected':''}>启用</option><option value="0" ${!p.enabled?'selected':''}>禁用</option></select></div>
+      <div class="form-group"><label>备注</label><input id="px_notes" value="${esc(p.notes || '')}"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="px_save_btn" onclick="saveProxy(${id || 'null'})">保存</button>
+    </div>`);
+}
+function parseProxyURIInput() {
+  const raw = (document.getElementById("px_uri")?.value || "").trim();
+  if (!raw.includes("://")) return;
+  try {
+    const u = new URL(raw);
+    const pr = u.protocol.replace(":", "").toLowerCase();
+    if (pr === "socks5" || pr === "socks5h") document.getElementById("px_proto").value = "socks5";
+    else if (pr === "http" || pr === "https") document.getElementById("px_proto").value = "http";
+    if (u.hostname) document.getElementById("px_host").value = u.hostname.replace(/^\[|\]$/g, "");
+    if (u.port) document.getElementById("px_port").value = u.port;
+    if (u.username) document.getElementById("px_user").value = decodeURIComponent(u.username);
+    if (u.password) document.getElementById("px_pass").value = decodeURIComponent(u.password);
+    if (u.hash && !document.getElementById("px_name").value) document.getElementById("px_name").value = decodeURIComponent(u.hash.slice(1));
+  } catch (e) {}
+}
+async function saveProxy(id) {
+  const btn = document.getElementById("px_save_btn");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  const body = {
+    name: document.getElementById("px_name").value.trim(),
+    protocol: document.getElementById("px_proto").value,
+    host: document.getElementById("px_host").value.trim(),
+    port: Number(document.getElementById("px_port").value),
+    username: document.getElementById("px_user").value.trim(),
+    password: document.getElementById("px_pass").value,
+    enabled: document.getElementById("px_en").value === "1",
+    notes: document.getElementById("px_notes").value.trim(),
+  };
+  try {
+    await api(id ? "/proxies/" + id : "/proxies", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
+    closeModal(); toast("已保存自定义代理"); await refreshAll();
+  } catch (e) { if (btn) btn.disabled = false; toast("失败: " + e.message); }
+}
+async function deleteProxy(id, name) {
+  if (!confirm(`确定删除自定义代理 "${name}"？引用它的节点将自动恢复为本机直出。`)) return;
+  try {
+    await api("/proxies/" + id, { method: "DELETE" });
+    toast("已删除自定义代理"); await refreshAll();
+  } catch (e) { toast("删除失败: " + e.message); }
 }
 
 function outboundPolicyBadge(pol) {
@@ -496,6 +624,25 @@ function openServerModal(id = null) {
       </div>
     </div>
     <div class="form-row">
+      <div class="form-group"><label>出口转发 (Exit)</label>
+        <select id="sv_exit_mode" onchange="toggleServerExitUI()">
+          <option value="direct" ${(s.exit_mode||'direct')==='direct'?'selected':''}>本机直出 (默认)</option>
+          <option value="mesh" ${s.exit_mode==='mesh'?'selected':''}>组网节点出口 (Mesh -out)</option>
+          <option value="proxy" ${s.exit_mode==='proxy'?'selected':''}>自定义代理出口 (SOCKS5 / HTTP)</option>
+        </select>
+      </div>
+      <div class="form-group" id="sv_exit_mesh_wrap" style="${s.exit_mode==='mesh'?'':'display:none'}"><label>目标组网节点（支持 BY&gt;NAME 两跳）</label>
+        <input id="sv_exit_mesh_node" list="sv_mesh_node_list" value="${esc(s.exit_mesh_node || '')}" placeholder="如 jp-cloud 或 de-oracle>jp-cloud">
+        <datalist id="sv_mesh_node_list">${((cache.mesh&&cache.mesh.nodes)||[]).filter(n=>n.name&&n.name!==s.name).map(n=>`<option value="${esc(n.name)}"></option>`).join("")}</datalist>
+      </div>
+      <div class="form-group" id="sv_exit_proxy_wrap" style="${s.exit_mode==='proxy'?'':'display:none'}"><label>选择自定义代理</label>
+        <select id="sv_exit_proxy_id">
+          <option value="0">-- 请选择 --</option>
+          ${(cache.proxies || []).map(p => `<option value="${p.id}" ${Number(s.exit_proxy_id)===Number(p.id)?'selected':''}>${esc(p.name)} (${esc((p.protocol||'socks5').toUpperCase())} ${esc(p.host)}:${p.port})</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
       <div class="form-group"><label>每月限额 GB (0=不限额)</label><input id="sv_lim" type="number" value="${s.quota_limit_gb}"></div>
       <div class="form-group"><label>计费方向 / 重置日 (1-28)</label>
         <div style="display:flex;gap:6px">
@@ -521,6 +668,13 @@ function toggleServerLookUI() {
   if (lw) lw.style.display = isQuic ? "" : "none";
   if (ow) ow.style.display = isQuic ? "none" : "";
 }
+function toggleServerExitUI() {
+  const mode = document.getElementById("sv_exit_mode")?.value || "direct";
+  const mw = document.getElementById("sv_exit_mesh_wrap");
+  const pw = document.getElementById("sv_exit_proxy_wrap");
+  if (mw) mw.style.display = mode === "mesh" ? "" : "none";
+  if (pw) pw.style.display = mode === "proxy" ? "" : "none";
+}
 async function saveServer(id) {
   const btn = document.getElementById("sv_save_btn");
   if (btn && btn.disabled) return;
@@ -540,6 +694,9 @@ async function saveServer(id) {
     interface: document.getElementById("sv_iface").value,
     tun_addr: document.getElementById("sv_tun").value,
     outbound_policy: document.getElementById("sv_outbound_policy").value,
+    exit_mode: document.getElementById("sv_exit_mode").value,
+    exit_mesh_node: document.getElementById("sv_exit_mesh_node").value.trim(),
+    exit_proxy_id: Number(document.getElementById("sv_exit_proxy_id").value || 0),
     quota_limit_gb: Number(document.getElementById("sv_lim").value),
     quota_mode: document.getElementById("sv_mode").value,
     quota_reset_day: Number(document.getElementById("sv_rday").value),

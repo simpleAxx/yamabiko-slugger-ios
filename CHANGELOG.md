@@ -8,6 +8,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.6] - 2026-12-29
+
+### Seamless in-tunnel switching & custom proxy / Mesh exit chaining
+- Added `UpstreamProxyTCPEndpoint` (non-blocking SOCKS5 RFC 1928/1929 and HTTP CONNECT adapter) and
+  optional `standaloneProxy`, `chainedProxy`, and `meshExitSpec` fields on `TunnelConfig`.
+- Extended `TsubasaEngine` (`3.8.6-swift`) with `setMeshExitOpener(_:)` and
+  `openConfiguredProxyStream(addr:)` supporting standalone SOCKS5/HTTP nodes, chained proxy exits,
+  and Mesh exit routing.
+- Extended `GoMeshBackend` with `setExit(_:)` and `openExitStream(addr:)`, deferred cleanly until
+  the peer map syncs.
+- Implemented in-tunnel seamless hot-switching (`hotSwitchTunnel` via `"switch:<b64>"` XPC and
+  `POST /switch` loopback IPC) so switching nodes or routing policies keeps `utun` and Mesh alive
+  without disconnecting the VPN session.
+- Extended `NodeConfig` / `SubscriptionParser` to support `socks5://` and `http://` nodes and
+  per-node `exit_spec` (`mesh:<name>` / `proxy:<id>`).
+
+### iOS UI compactness, privacy & scroll stability
+- Redesigned `NodesView` with Shadowrocket-style collapsible groups (`CompactGroupHeader`), moved
+  subscription management and custom proxy creation into the top-right `+` menu, removed the
+  standalone reconnect-mesh button and inline copy/edit buttons, displayed full node names, and
+  retained full `.contextMenu` actions (including exit selection).
+- Fixed scroll position jumps on node switch and telemetry updates by giving Mesh peer rows stable
+  `id: peerName` keys.
+- Removed raw server URLs/addresses from `DashboardView` (showing capability and exit summary) and
+  moved rule subscription URLs and diagnostic upload configuration into secondary pages.
+- Moved runtime logs viewing and sanitized error log uploading into `SettingsView`, keeping
+  `ActivityView` focused on live connections and error history.
+- Tightened row density (`24×24` badges, `yamabikoCompactList()`) across Nodes, Rules, Connections,
+  and Settings.
+
+### Panel, Agent `v2.5`, Windows manager `v2.13` & Racknerd fix
+- Added `custom_proxies` CRUD and per-server exit routing (`exit_mode`, `exit_mesh_node`,
+  `exit_proxy_id`) in `ops/tsubasa-panel` (`db.py`, `panel.py`, `index.html`) plus scroll
+  preservation across auto-refreshes.
+- Upgraded `agent.py` to `v2.5` with `-out` Mesh exit support, stdlib `OutboundProxyForwarder`
+  (`127.0.0.1:10888` + `inet tsubasa_proxy_exit`), and automatic `cgroupv2` nftables reload on
+  service restarts.
+- Fixed Windows `manager.ps1` (`v2.13`) HTTP 503 / 403 on node hot-switch by speaking to the
+  `yamabiko-v2rayn.sock` Unix socket via `curl.exe --noproxy '*' --unix-socket`.
+- Disabled legacy `tsubasa-x@01.service` on `racknerd` that conflicted with `10.9.0.1/24` on
+  `tsub0`.
+
 ## [3.8.5] - 2026-12-29
 
 ### Mesh background self-healing (official `tsubasa` parity)

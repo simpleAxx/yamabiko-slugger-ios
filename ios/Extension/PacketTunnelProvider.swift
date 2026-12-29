@@ -64,6 +64,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeSettingsPeerHosts: [String] = []
     private var activeSettingsIncludeFakeIP = false
     private var activeSettingsIncludeBypass = true
+    private var configuredFakeIPEnabled = false
     private var meshSettingsRefreshItem: DispatchWorkItem?
 
     public override func startTunnel(
@@ -78,10 +79,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        guard let endpoint = ServerEndpoint.parse(config.server) else {
-            completionHandler(makeError(code: 1003, message: "服务器地址格式无效"))
-            return
+        let endpoint: ServerEndpoint?
+        if config.standaloneProxy != nil || config.isDirectMode {
+            endpoint = ServerEndpoint.parse(config.server)
+        } else {
+            guard let parsed = ServerEndpoint.parse(config.server) else {
+                completionHandler(makeError(code: 1003, message: "服务器地址格式无效"))
+                return
+            }
+            endpoint = parsed
         }
+        let resolvedServerHost = endpoint?.host ?? config.standaloneProxy?.host ?? "10.9.0.1"
 
         // Load externally imported rules strictly (no built-in domain or China IP rule lists).
         // Prefer zlib-compressed `custom_rules_z` (stays well below Apple's 512 KiB providerConfiguration limit).
@@ -98,15 +106,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             CustomRuleEngine.shared.reset()
         }
-        let useFakeIP = (config.isRuleMode || config.isDirectMode) && customPayload.fakeIPEnabled
+        configuredFakeIPEnabled = customPayload.fakeIPEnabled
+        let isStandalone = (config.standaloneProxy != nil)
+        let useFakeIP = isStandalone || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
         engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
-        if config.isRuleMode || config.isDirectMode {
+        if config.isRuleMode || config.isDirectMode || isStandalone {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
             }
-            engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: config.isDirectMode)
+            engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: config.isDirectMode && !isStandalone)
         } else {
             engine.setDirectDialer(nil, enforceCustomRules: false, defaultDirect: false)
         }
@@ -140,6 +150,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 engine: engine,
                 onMeshReconnect: { [weak self] in
                     self?.goMeshBackend.reconnectNow()
+                },
+                onHotSwitch: { [weak self] json, done in
+                    guard let self else {
+                        done(.failure(NSError(domain: "Yamabiko", code: -1, userInfo: [NSLocalizedDescriptionKey: "provider deallocated"])))
+                        return
+                    }
+                    self.hotSwitchTunnel(configJSON: json, completion: done)
                 }
             )
             srv.start()
@@ -156,11 +173,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         var engineConfig = config
         engineConfig.tunMTU = Self.effectiveIOSUtunMTU(for: config.tunMTU)
         var nat64ExcludedV6: [String] = []
-        if isIPv4Literal(endpoint.host) {
-            let (v4s, nat64V6s) = resolveEndpointLiterals(endpoint.host)
+        if let ep = endpoint, isIPv4Literal(ep.host) {
+            let (v4s, nat64V6s) = resolveEndpointLiterals(ep.host)
             nat64ExcludedV6.append(contentsOf: nat64V6s)
             if v4s.isEmpty, let nat64 = nat64V6s.first {
-                engineConfig.server = formatHostPort(nat64, port: endpoint.port)
+                engineConfig.server = formatHostPort(nat64, port: ep.port)
             }
         }
         var activePeerHosts = peerHosts
@@ -187,19 +204,20 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             // Use selective FakeIP (MitM/rewrite/module hostnames only) so non-MitM domestic
             // domains receive real IPs and bypass utun via excludedRoutes (or native routes in Direct mode).
-            let useSelectiveFastPath = useFakeIP
-            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode)")
-            if config.isRuleMode || config.isDirectMode {
+            // Standalone SOCKS5/HTTP mode requires full FakeIP so TCP flows carry target hostnames.
+            let useSelectiveFastPath = !isStandalone && useFakeIP
+            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone)")
+            if config.isRuleMode || config.isDirectMode || isStandalone {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    strictPrivacyDNS: config.isDirectMode ? false : config.strictPrivacyDNS,
+                    strictPrivacyDNS: (config.isDirectMode && !isStandalone) ? false : config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
-                    directModeOnly: config.isDirectMode,
+                    directModeOnly: config.isDirectMode && !isStandalone,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -224,6 +242,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             } else {
                 self.engine.setDomesticDNSResolver(nil)
             }
+
+            self.engine.setMeshExitOpener { [weak self] addr in
+                guard let self else { throw StreamError.closed }
+                return try self.goMeshBackend.openExitStream(addr: addr)
+            }
+            self.goMeshBackend.setExit(engineConfig.meshExitSpec)
 
             do {
                 try self.engine.start(config: engineConfig) { [weak self] packets in
@@ -280,7 +304,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             self.applyNetworkSettings(
                 config: engineConfig,
-                serverHost: endpoint.host,
+                serverHost: resolvedServerHost,
                 peerHosts: activePeerHosts,
                 includeFakeIPRoute: useFakeIP,
                 meshActive: meshActive,
@@ -303,6 +327,168 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.startObservingDefaultPath()
                 self.startReadingPackets()
                 completionHandler(nil)
+            }
+        }
+    }
+
+    /// Seamlessly switches the active node / exit / routing policy inside the running
+    /// `PacketTunnelProvider` without tearing down `utun` or `GoMeshBackend`.
+    private func hotSwitchTunnel(
+        configJSON: String,
+        completion: @escaping (Result<TelemetrySnapshot, Error>) -> Void
+    ) {
+        guard let data = configJSON.data(using: .utf8),
+              let newConfig = try? decoder.decode(TunnelConfig.self, from: data) else {
+            completion(.failure(makeError(code: 2001, message: "无效的热切换配置")))
+            return
+        }
+        let endpoint: ServerEndpoint?
+        if newConfig.standaloneProxy != nil || newConfig.isDirectMode {
+            endpoint = ServerEndpoint.parse(newConfig.server)
+        } else {
+            guard let parsed = ServerEndpoint.parse(newConfig.server) else {
+                completion(.failure(makeError(code: 2002, message: "目标节点地址无效")))
+                return
+            }
+            endpoint = parsed
+        }
+        let newHost = endpoint?.host ?? newConfig.standaloneProxy?.host ?? "10.9.0.1"
+
+        tunnelQueue.async { [weak self] in
+            guard let self, !self.stoppingLock.withLock({ $0 }) else {
+                completion(.failure(NSError(domain: Self.extensionBundleID, code: 2003, userInfo: [NSLocalizedDescriptionKey: "隧道正在关闭"])))
+                return
+            }
+
+            let prevConfig = self.activeSettingsConfig
+            let prevHost = self.activeSettingsServerHost
+            var engineConfig = newConfig
+            engineConfig.tunMTU = Self.effectiveIOSUtunMTU(for: newConfig.tunMTU)
+            var updatedPeers = self.activeSettingsPeerHosts
+            var needSettingsUpdate = false
+            if prevConfig?.routingPolicy != newConfig.routingPolicy || prevConfig?.tunAddr != newConfig.tunAddr {
+                needSettingsUpdate = true
+            }
+            if !newHost.isEmpty && newHost != prevHost && !updatedPeers.contains(newHost) {
+                updatedPeers.append(newHost)
+                needSettingsUpdate = true
+            }
+            if let ep = endpoint, self.isIPv4Literal(ep.host) {
+                let (v4s, nat64V6s) = self.resolveEndpointLiterals(ep.host)
+                for ip6 in nat64V6s where !updatedPeers.contains(ip6) {
+                    updatedPeers.append(ip6)
+                    needSettingsUpdate = true
+                }
+                if v4s.isEmpty, let nat64 = nat64V6s.first {
+                    engineConfig.server = self.formatHostPort(nat64, port: ep.port)
+                }
+            }
+
+            let isStandalone = (newConfig.standaloneProxy != nil)
+            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone {
+                let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
+                    DirectTCPEndpoint(addr: addr)
+                }
+                self.engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: newConfig.isDirectMode && !isStandalone)
+            } else {
+                self.engine.setDirectDialer(nil, enforceCustomRules: false, defaultDirect: false)
+            }
+
+            let useFakeIP = isStandalone || ((newConfig.isRuleMode || newConfig.isDirectMode) && self.configuredFakeIPEnabled)
+            let useSelectiveFastPath = !isStandalone && useFakeIP
+            if prevConfig?.standaloneProxy != newConfig.standaloneProxy || self.activeSettingsIncludeFakeIP != useFakeIP {
+                needSettingsUpdate = true
+            }
+            let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
+                let old = cur
+                cur = nil
+                return old
+            }
+            prevInt?.stop()
+            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone {
+                let vdns = SplitRules.virtualDNSIP(for: newConfig.tunAddr)
+                let remoteDNS = newConfig.dns.first ?? "1.1.1.1"
+                let interceptor = PacketDNSInterceptor(
+                    virtualDNS: vdns,
+                    remoteDNS: remoteDNS,
+                    strictPrivacyDNS: (newConfig.isDirectMode && !isStandalone) ? false : newConfig.strictPrivacyDNS,
+                    suppressHTTPSSVCB: true,
+                    fakeIPEnabled: useFakeIP,
+                    selectiveFakeIPForFastPath: useSelectiveFastPath,
+                    directModeOnly: newConfig.isDirectMode && !isStandalone,
+                    shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
+                        self?.engine.shouldFakeIPForMitM(host: host) ?? false
+                    },
+                    bindDomesticSocket: { [weak self] (fd: Int32) in
+                        guard let self else { return }
+                        let livePath = self.latestNWPathLock.withLock { $0 }
+                        guard let ifIndex = self.detectPhysicalInterface(from: livePath)?.index else { return }
+                        var idx = ifIndex
+                        _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                    },
+                    sendToTunnel: { [weak self] (pkt: Data) in
+                        self?.engine.pushPackets([pkt])
+                    },
+                    deliverToTUN: { [weak self] (pkts: [Data]) in
+                        self?.writePacketsToFlow(pkts)
+                    }
+                )
+                self.dnsInterceptorLock.withLock { $0 = interceptor }
+                self.engine.setDomesticDNSResolver { [weak interceptor] (domain: String) -> UInt32? in
+                    interceptor?.resolveDomesticIPv4(domain: domain)
+                }
+            } else {
+                self.engine.setDomesticDNSResolver(nil)
+            }
+
+            self.engine.setMeshExitOpener { [weak self] addr in
+                guard let self else { throw StreamError.closed }
+                return try self.goMeshBackend.openExitStream(addr: addr)
+            }
+            self.goMeshBackend.setExit(engineConfig.meshExitSpec)
+
+            let startEngine: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.engine.logExternal("tunnel: hotSwitch -> \(newConfig.name) (\(newConfig.server)) mode=\(newConfig.routingPolicy) exit=\(newConfig.meshExitSpec.isEmpty ? (newConfig.chainedProxy != nil ? "chained" : (newConfig.standaloneProxy != nil ? "proxy" : "direct")) : newConfig.meshExitSpec)")
+                do {
+                    try self.engine.start(config: engineConfig) { [weak self] packets in
+                        guard let self else { return }
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let delivered = interceptor?.interceptInbound(packets) ?? packets
+                        self.writePacketsToFlow(delivered)
+                    }
+                } catch {
+                    self.engine.logExternal("tunnel: hotSwitch failed: \(error.localizedDescription)")
+                    completion(.failure(error))
+                    return
+                }
+                self.activeSettingsConfig = engineConfig
+                self.activeSettingsServerHost = newHost
+                self.activeSettingsPeerHosts = updatedPeers
+                completion(.success(self.engine.telemetrySnapshot()))
+            }
+
+            if needSettingsUpdate {
+                self.applyNetworkSettings(
+                    config: engineConfig,
+                    serverHost: newHost,
+                    peerHosts: updatedPeers,
+                    includeFakeIPRoute: useFakeIP,
+                    meshActive: !self.meshRoutes.isEmpty,
+                    meshRoutes: self.meshRoutes,
+                    includeBypassCIDRs: newConfig.isRuleMode,
+                    remoteOverride: nil
+                ) { [weak self] err in
+                    guard let self else { return }
+                    if let err {
+                        self.engine.logExternal("tunnel: hotSwitch route update failed: \(err.localizedDescription)")
+                    }
+                    self.tunnelQueue.async {
+                        startEngine()
+                    }
+                }
+            } else {
+                startEngine()
             }
         }
     }
@@ -484,6 +670,26 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 } else if cmd == "mesh:reconnect" {
                     self.goMeshBackend.reconnectNow()
                     completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
+                } else if cmd.hasPrefix("switch:") {
+                    let b64 = String(raw.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let decoded = Data(base64Encoded: b64),
+                          let jsonStr = String(data: decoded, encoding: .utf8) else {
+                        completionHandler(Data("{\"ipc_encode_error\":\"invalid switch base64\"}".utf8))
+                        return
+                    }
+                    self.hotSwitchTunnel(configJSON: jsonStr) { result in
+                        switch result {
+                        case .success(let snap):
+                            if let data = try? enc.encode(snap) {
+                                completionHandler(data)
+                            } else {
+                                completionHandler(Data("{\"ipc_encode_error\":\"encode failed\"}".utf8))
+                            }
+                        case .failure(let err):
+                            let escaped = err.localizedDescription.replacingOccurrences(of: "\"", with: "'")
+                            completionHandler(Data("{\"ipc_encode_error\":\"\(escaped)\"}".utf8))
+                        }
+                    }
                 } else if cmd == "logs" {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {
@@ -1032,7 +1238,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
-        let activeDNS = config.isRuleMode
+        let activeDNS = (config.isRuleMode || config.standaloneProxy != nil)
             ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
             : dnsServers
         let dns = NEDNSSettings(servers: activeDNS)
@@ -1122,6 +1328,7 @@ private final class TunnelIPCServer: @unchecked Sendable {
     private let token: String
     private let engine: TsubasaEngine
     private let onMeshReconnect: (@Sendable () -> Void)?
+    private let onHotSwitch: (@Sendable (String, @escaping (Result<TelemetrySnapshot, Error>) -> Void) -> Void)?
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
     private var listener: NWListener?
 
@@ -1129,12 +1336,14 @@ private final class TunnelIPCServer: @unchecked Sendable {
         port: UInt16,
         token: String,
         engine: TsubasaEngine,
-        onMeshReconnect: (@Sendable () -> Void)? = nil
+        onMeshReconnect: (@Sendable () -> Void)? = nil,
+        onHotSwitch: (@Sendable (String, @escaping (Result<TelemetrySnapshot, Error>) -> Void) -> Void)? = nil
     ) {
         self.port = port
         self.token = token
         self.engine = engine
         self.onMeshReconnect = onMeshReconnect
+        self.onHotSwitch = onHotSwitch
     }
 
     func start() {
@@ -1173,58 +1382,118 @@ private final class TunnelIPCServer: @unchecked Sendable {
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self, let data, let req = String(data: data, encoding: .utf8) else {
+        readFullRequest(conn: conn, buffer: Data())
+    }
+
+    private func readFullRequest(conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, isComplete, error in
+            guard let self else {
                 conn.cancel()
                 return
             }
-            let lines = req.components(separatedBy: "\r\n")
-            guard let requestLine = lines.first else {
+            var acc = buffer
+            if let data, !data.isEmpty {
+                acc.append(data)
+            }
+            if acc.count > 131_072 {
                 conn.cancel()
                 return
             }
-            var suppliedToken = ""
-            for line in lines.dropFirst() {
-                if line.isEmpty { break }
-                if let colon = line.firstIndex(of: ":") {
-                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    if k == "x-ipc-token" {
-                        suppliedToken = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                        break
+            let sep = Data("\r\n\r\n".utf8)
+            if let headerEnd = acc.range(of: sep) {
+                let headerStr = String(data: acc[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                var contentLength = 0
+                for line in headerStr.components(separatedBy: "\r\n").dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        if k == "content-length" {
+                            contentLength = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
                     }
                 }
+                let bodyLen = acc.count - headerEnd.upperBound
+                if bodyLen >= contentLength || isComplete || error != nil {
+                    self.dispatchHTTP(conn: conn, headerStr: headerStr, body: Data(acc[headerEnd.upperBound...]))
+                    return
+                }
             }
-            guard !self.token.isEmpty, suppliedToken == self.token else {
-                self.sendResponse(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("forbidden".utf8))
+            if isComplete || error != nil {
+                conn.cancel()
                 return
             }
-            let parts = requestLine.split(separator: " ")
-            let target = parts.count >= 2 ? String(parts[1]) : "/status"
-            let enc = JSONEncoder()
-            do {
-                if target == "/ping" {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
-                } else if target.hasPrefix("/mesh-reconnect") {
-                    self.onMeshReconnect?()
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
-                } else if target.hasPrefix("/logs") {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
-                } else if target.hasPrefix("/flows") {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.flowsSnapshot()))
-                } else if target.hasPrefix("/route-trace") {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(TunnelTraceLog.shared.snapshot()))
-                } else if target.hasPrefix("/names") {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.namesSnapshot()))
-                } else if target.hasPrefix("/try") {
-                    let comps = URLComponents(string: "http://127.0.0.1\(target)")
-                    let domain = comps?.queryItems?.first(where: { $0.name == "d" })?.value ?? ""
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.tryDomain(domain)))
-                } else {
-                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
+            self.readFullRequest(conn: conn, buffer: acc)
+        }
+    }
+
+    private func dispatchHTTP(conn: NWConnection, headerStr: String, body: Data) {
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            conn.cancel()
+            return
+        }
+        var suppliedToken = ""
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if k == "x-ipc-token" {
+                    suppliedToken = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    break
                 }
-            } catch {
-                self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
             }
+        }
+        guard !self.token.isEmpty, suppliedToken == self.token else {
+            self.sendResponse(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("forbidden".utf8))
+            return
+        }
+        let parts = requestLine.split(separator: " ")
+        let target = parts.count >= 2 ? String(parts[1]) : "/status"
+        let enc = JSONEncoder()
+        do {
+            if target == "/ping" {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
+            } else if target.hasPrefix("/mesh-reconnect") {
+                self.onMeshReconnect?()
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
+            } else if target.hasPrefix("/switch") {
+                guard let jsonStr = String(data: body, encoding: .utf8), !jsonStr.isEmpty,
+                      let onHotSwitch = self.onHotSwitch else {
+                    self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data("missing body".utf8))
+                    return
+                }
+                onHotSwitch(jsonStr) { [weak self] result in
+                    guard let self else {
+                        conn.cancel()
+                        return
+                    }
+                    switch result {
+                    case .success(let snap):
+                        if let respData = try? enc.encode(snap) {
+                            self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: respData)
+                        } else {
+                            self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data("encode error".utf8))
+                        }
+                    case .failure(let err):
+                        self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data(err.localizedDescription.utf8))
+                    }
+                }
+            } else if target.hasPrefix("/logs") {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
+            } else if target.hasPrefix("/flows") {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.flowsSnapshot()))
+            } else if target.hasPrefix("/route-trace") {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(TunnelTraceLog.shared.snapshot()))
+            } else if target.hasPrefix("/names") {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.namesSnapshot()))
+            } else if target.hasPrefix("/try") {
+                let comps = URLComponents(string: "http://127.0.0.1\(target)")
+                let domain = comps?.queryItems?.first(where: { $0.name == "d" })?.value ?? ""
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.tryDomain(domain)))
+            } else {
+                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
+            }
+        } catch {
+            self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
         }
     }
 

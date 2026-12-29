@@ -36,6 +36,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global" | "direct"
     public var strictPrivacyDNS: Bool
+    public var standaloneProxy: UpstreamProxyConfig?
+    public var chainedProxy: UpstreamProxyConfig?
+    public var meshExitSpec: String
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() == "rule"
@@ -80,6 +83,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case standaloneProxy = "standalone_proxy"
+        case chainedProxy = "chained_proxy"
+        case meshExitSpec = "mesh_exit_spec"
     }
 
     public init(
@@ -111,7 +117,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        standaloneProxy: UpstreamProxyConfig? = nil,
+        chainedProxy: UpstreamProxyConfig? = nil,
+        meshExitSpec: String = ""
     ) {
         self.name = name
         self.server = server
@@ -142,6 +151,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.standaloneProxy = standaloneProxy
+        self.chainedProxy = chainedProxy
+        self.meshExitSpec = meshExitSpec
     }
 
     public init(from decoder: Decoder) throws {
@@ -175,6 +187,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
+        chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
+        meshExitSpec = try c.decodeIfPresent(String.self, forKey: .meshExitSpec) ?? ""
     }
 }
 

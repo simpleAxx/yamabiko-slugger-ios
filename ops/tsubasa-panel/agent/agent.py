@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import asyncio
+import base64
 import datetime as dt
 import fcntl
 import hashlib
@@ -36,7 +38,9 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.4"
+AGENT_VERSION = "2.5"
+PROXY_EXIT_PORT = 10888
+PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
 OUTBOUND_DNS_PORT = 53
 OUTBOUND_RESOLV = "/etc/tsubasa/resolv.outbound.conf"
@@ -245,7 +249,7 @@ def detect_mesh_dir(env_path=TUN_ENV):
     return ""
 
 
-def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir=""):
+def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir="", exit_out=""):
     lm = (look_mode or "").strip().lower()
     ln = (look_name or "").strip() or "www.cloudflare.com"
     obfs = obfs if obfs in ("tls", "none", "off") else "tls"
@@ -265,6 +269,9 @@ def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls
     md = (mesh_dir or "").strip()
     if md and bin_supports_flag(bin_path, "-mesh"):
         parts.append(f"-mesh {md}")
+        eo = (exit_out or "").strip()
+        if eo and bin_supports_flag(bin_path, "-out"):
+            parts.append(f"-out {eo}")
     return " ".join(parts)
 
 
@@ -1123,6 +1130,238 @@ def _build_outbound_nft_text(policy):
     )
 
 
+def _current_tun_cgroup_inode():
+    for p in ("/sys/fs/cgroup/system.slice/tsubasa-tun.service",):
+        try:
+            return os.stat(p).st_ino
+        except OSError:
+            pass
+    return 0
+
+
+_LAST_TUN_CG_INODE = 0
+
+
+class OutboundProxyForwarder:
+    """Lightweight stdlib asyncio transparent TCP redirector for custom SOCKS5/HTTP exits."""
+
+    def __init__(self, port=PROXY_EXIT_PORT):
+        self.port = port
+        self._lock = threading.Lock()
+        self._proxy = None
+        self._thread = None
+        self._loop = None
+        self._server = None
+        self._started = False
+
+    def set_proxy(self, proxy_cfg):
+        with self._lock:
+            self._proxy = dict(proxy_cfg) if proxy_cfg else None
+            need_start = (self._proxy is not None and not self._started)
+            if need_start:
+                self._started = True
+        if need_start:
+            self._thread = threading.Thread(target=self._run, name="proxy-exit", daemon=True)
+            self._thread.start()
+
+    def _run(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            srv = loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", self.port, reuse_address=True))
+            self._server = srv
+            log(f"[PROXY-EXIT] transparent TCP forwarder listening on 127.0.0.1:{self.port}")
+            loop.run_forever()
+        except Exception as e:
+            log(f"[PROXY-EXIT] forwarder failed: {e}")
+            with self._lock:
+                self._started = False
+
+    @staticmethod
+    def _orig_dst(sock):
+        try:
+            raw = sock.getsockopt(socket.SOL_IP, 80, 16)
+            port = struct.unpack("!H", raw[2:4])[0]
+            ip = socket.inet_ntop(socket.AF_INET, raw[4:8])
+            if ip and port > 0:
+                return ip, port
+        except OSError:
+            pass
+        try:
+            raw = sock.getsockopt(socket.IPPROTO_IPV6, 80, 28)
+            port = struct.unpack("!H", raw[2:4])[0]
+            ip = socket.inet_ntop(socket.AF_INET6, raw[8:24])
+            if ip and port > 0:
+                return ip, port
+        except OSError:
+            pass
+        return None, 0
+
+    async def _pipe(self, reader, writer):
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _dial_socks5(self, p, dst_ip, dst_port):
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(p["host"], int(p["port"])), timeout=10)
+        user = (p.get("username") or "").encode("utf-8")
+        pw = (p.get("password") or "").encode("utf-8")
+        if user:
+            uw.write(b"\x05\x02\x00\x02")
+        else:
+            uw.write(b"\x05\x01\x00")
+        await uw.drain()
+        resp = await asyncio.wait_for(ur.readexactly(2), timeout=10)
+        if resp[0] != 5 or resp[1] == 0xFF:
+            raise RuntimeError("SOCKS5 method rejected")
+        if resp[1] == 2:
+            uw.write(bytes([1, len(user)]) + user + bytes([len(pw)]) + pw)
+            await uw.drain()
+            aresp = await asyncio.wait_for(ur.readexactly(2), timeout=10)
+            if aresp[1] != 0:
+                raise RuntimeError("SOCKS5 auth failed")
+        if ":" in dst_ip:
+            addr_part = b"\x04" + socket.inet_pton(socket.AF_INET6, dst_ip)
+        else:
+            addr_part = b"\x01" + socket.inet_pton(socket.AF_INET, dst_ip)
+        uw.write(b"\x05\x01\x00" + addr_part + struct.pack("!H", dst_port))
+        await uw.drain()
+        h = await asyncio.wait_for(ur.readexactly(4), timeout=10)
+        if h[1] != 0:
+            raise RuntimeError(f"SOCKS5 connect rep={h[1]}")
+        atyp = h[3]
+        if atyp == 1:
+            await ur.readexactly(6)
+        elif atyp == 4:
+            await ur.readexactly(18)
+        elif atyp == 3:
+            ln = (await ur.readexactly(1))[0]
+            await ur.readexactly(ln + 2)
+        return ur, uw
+
+    async def _dial_http(self, p, dst_ip, dst_port):
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(p["host"], int(p["port"])), timeout=10)
+        target = f"[{dst_ip}]:{dst_port}" if ":" in dst_ip else f"{dst_ip}:{dst_port}"
+        hdr = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        user = p.get("username") or ""
+        pw = p.get("password") or ""
+        if user:
+            tok = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+            hdr += f"Proxy-Authorization: Basic {tok}\r\n"
+        hdr += "\r\n"
+        uw.write(hdr.encode("latin-1"))
+        await uw.drain()
+        head = await asyncio.wait_for(ur.readuntil(b"\r\n\r\n"), timeout=10)
+        first = head.split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
+        if " 200 " not in first and not first.endswith(" 200"):
+            raise RuntimeError(f"HTTP CONNECT failed: {first}")
+        return ur, uw
+
+    async def _handle(self, reader, writer):
+        ur = uw = None
+        try:
+            sock = writer.get_extra_info("socket")
+            dst_ip, dst_port = self._orig_dst(sock)
+            with self._lock:
+                p = self._proxy
+            if not p or not dst_ip or dst_port <= 0:
+                writer.close()
+                return
+            if (p.get("protocol") or "socks5").lower() == "http":
+                ur, uw = await self._dial_http(p, dst_ip, dst_port)
+            else:
+                ur, uw = await self._dial_socks5(p, dst_ip, dst_port)
+            await asyncio.gather(self._pipe(reader, uw), self._pipe(ur, writer))
+        except Exception:
+            for w in (uw, writer):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+
+
+_PROXY_EXIT = OutboundProxyForwarder(PROXY_EXIT_PORT)
+
+
+def _resolve_proxy_ips(host):
+    v4 = set()
+    try:
+        for res in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
+            v4.add(res[4][0])
+    except Exception:
+        pass
+    return sorted(v4)
+
+
+def sync_proxy_exit(exit_mode, exit_proxy):
+    mode = (exit_mode or "direct").strip().lower()
+    if mode != "proxy" or not exit_proxy or not exit_proxy.get("host") or not int(exit_proxy.get("port") or 0):
+        _PROXY_EXIT.set_proxy(None)
+        subprocess.run(["nft", "delete", "table", "inet", "tsubasa_proxy_exit"], check=False, capture_output=True)
+        if os.path.exists(PROXY_EXIT_NFT):
+            os.unlink(PROXY_EXIT_NFT)
+        return
+    _PROXY_EXIT.set_proxy(exit_proxy)
+    bypass = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+    for ip4 in _resolve_proxy_ips(exit_proxy["host"]):
+        if ip4 not in bypass:
+            bypass.append(ip4)
+    bset = ", ".join(bypass)
+    nft_txt = (
+        "table inet tsubasa_proxy_exit {\n"
+        "  chain output {\n"
+        "    type nat hook output priority -100; policy accept;\n"
+        f"    ip daddr {{ {bset} }} return\n"
+        f'    socket cgroupv2 level 2 "system.slice/tsubasa-tun.service" meta l4proto tcp redirect to :{PROXY_EXIT_PORT}\n'
+        "  }\n"
+        "}\n"
+    )
+    cur_nft = open(PROXY_EXIT_NFT, "r", encoding="utf-8").read() if os.path.exists(PROXY_EXIT_NFT) else ""
+    need_apply = (cur_nft != nft_txt)
+    if not need_apply:
+        r = subprocess.run(["nft", "list", "table", "inet", "tsubasa_proxy_exit"], capture_output=True, text=True)
+        need_apply = (r.returncode != 0)
+    if need_apply:
+        atomic_save_text(PROXY_EXIT_NFT, nft_txt, mode=0o644)
+        subprocess.run(
+            ["sh", "-c", f"nft delete table inet tsubasa_proxy_exit 2>/dev/null || true; nft -f {PROXY_EXIT_NFT}"],
+            check=False,
+        )
+
+
+def reload_cgroup_nft_if_changed():
+    global _LAST_TUN_CG_INODE
+    cur = _current_tun_cgroup_inode()
+    if cur <= 0 or cur == _LAST_TUN_CG_INODE:
+        return
+    _LAST_TUN_CG_INODE = cur
+    if os.path.exists(OUTBOUND_NFT):
+        subprocess.run(
+            ["sh", "-c", f"nft delete table inet tsubasa_outbound 2>/dev/null || true; nft -f {OUTBOUND_NFT}"],
+            check=False,
+        )
+        log(f"[OUTBOUND] reloaded outbound.nft for new cgroup inode {cur}")
+    if os.path.exists(PROXY_EXIT_NFT):
+        subprocess.run(
+            ["sh", "-c", f"nft delete table inet tsubasa_proxy_exit 2>/dev/null || true; nft -f {PROXY_EXIT_NFT}"],
+            check=False,
+        )
+        log(f"[PROXY-EXIT] reloaded proxy_exit.nft for new cgroup inode {cur}")
+
+
 def sync_outbound_policy(policy, allow_restart=True):
     pol = normalize_outbound_policy(policy)
     real_resolv = os.path.realpath("/etc/resolv.conf")
@@ -1288,7 +1527,11 @@ def execute_task(task):
 
         look_mode = (payload.get("look_mode") or "").strip().lower()
         look_name = (payload.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
-        flags = build_server_flags(MAIN_BIN, port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV))
+        exit_mode = (payload.get("exit_mode") or "direct").strip().lower()
+        exit_mesh_node = (payload.get("exit_mesh_node") or "").strip()
+        exit_proxy = payload.get("exit_proxy")
+        exit_out = exit_mesh_node if (exit_mode == "mesh" and exit_mesh_node) else ""
+        flags = build_server_flags(MAIN_BIN, port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV), exit_out=exit_out)
         gl, gc, _ = compute_mem_tuning()
 
         env = read_env_file(TUN_ENV)
@@ -1309,15 +1552,24 @@ def execute_task(task):
 
         if "outbound_policy" in payload:
             sync_outbound_policy(payload.get("outbound_policy") or "auto", allow_restart=False)
-            ast = load_json(AGENT_STATE, {}) or {}
-            sc = ast.get("server_cfg") or {}
+        if "exit_mode" in payload:
+            sync_proxy_exit(exit_mode, exit_proxy)
+        ast = load_json(AGENT_STATE, {}) or {}
+        sc = ast.get("server_cfg") or {}
+        if "outbound_policy" in payload:
             sc["outbound_policy"] = normalize_outbound_policy(payload.get("outbound_policy"))
-            ast["server_cfg"] = sc
-            atomic_save_json(AGENT_STATE, ast)
+        if "exit_mode" in payload:
+            sc["exit_mode"] = exit_mode
+            sc["exit_mesh_node"] = exit_mesh_node
+            sc["exit_proxy"] = exit_proxy
+        ast["server_cfg"] = sc
+        atomic_save_json(AGENT_STATE, ast)
 
         if not os.path.exists(QUOTA_LOCK):
             subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=True)
-        return True, f"配置已更新 (port={port}, hop={hop or 'none'}, obfs={obfs}, outbound={normalize_outbound_policy(payload.get('outbound_policy'))})"
+            time.sleep(0.5)
+            reload_cgroup_nft_if_changed()
+        return True, f"配置已更新 (port={port}, hop={hop or 'none'}, obfs={obfs}, outbound={normalize_outbound_policy(payload.get('outbound_policy'))}, exit={exit_mode})"
 
     if ttype == "upgrade_same_gen":
         target_ver = payload.get("version") or "latest"
@@ -1649,6 +1901,8 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
         if stage_status == "active" and stage_port > 0 and (sc.get("hop_range") or ""):
             sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port)
         sync_outbound_policy(sc.get("outbound_policy") or "auto", allow_restart=True)
+        sync_proxy_exit(sc.get("exit_mode") or "direct", sc.get("exit_proxy"))
+        reload_cgroup_nft_if_changed()
     if resp.get("quota_cfg") or resp.get("server_cfg"):
         atomic_save_json(AGENT_STATE, ast)
     if resp.get("peers_toml") and resp.get("peers_hash"):
@@ -1708,9 +1962,13 @@ def main():
     log(f"tsubasa-agent v{AGENT_VERSION} started -> {conf['panel_url']} (interval={interval}s)")
     try:
         _init_ast = load_json(AGENT_STATE, {}) or {}
-        _init_pol = (_init_ast.get('server_cfg') or {}).get('outbound_policy') or 'auto'
+        _init_sc = (_init_ast.get('server_cfg') or {})
+        _init_pol = _init_sc.get('outbound_policy') or 'auto'
         if normalize_outbound_policy(_init_pol) != 'auto':
             sync_outbound_policy(_init_pol, allow_restart=False)
+        if (_init_sc.get('exit_mode') or 'direct') == 'proxy':
+            sync_proxy_exit('proxy', _init_sc.get('exit_proxy'))
+        reload_cgroup_nft_if_changed()
     except Exception as _e:
         log(f'[OUTBOUND] startup restore failed: {_e}')
 

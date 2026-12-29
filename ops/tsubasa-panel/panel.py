@@ -149,6 +149,66 @@ def normalize_outbound_policy(val):
     return s if s in VALID_OUTBOUND_POLICIES else "auto"
 
 
+def normalize_exit_mode(val):
+    s = str(val or "direct").strip().lower()
+    return s if s in ("direct", "mesh", "proxy") else "direct"
+
+
+def sanitize_exit_mesh_node(val):
+    s = str(val or "").strip()
+    if s.lower().endswith(".internal"):
+        s = s[:-9]
+    return re.sub(r"[^A-Za-z0-9._>-]", "", s)[:120]
+
+
+def resolve_server_exit_cfg(conn, srv):
+    keys = srv.keys() if hasattr(srv, "keys") else ()
+    exit_mode = normalize_exit_mode(srv["exit_mode"] if "exit_mode" in keys else "direct")
+    exit_mesh = sanitize_exit_mesh_node(srv["exit_mesh_node"] if "exit_mesh_node" in keys else "")
+    exit_pid = int((srv["exit_proxy_id"] if "exit_proxy_id" in keys else 0) or 0)
+    exit_proxy = None
+    if exit_mode == "proxy" and exit_pid > 0:
+        row = conn.execute("SELECT * FROM custom_proxies WHERE id=? AND enabled=1", (exit_pid,)).fetchone()
+        if row:
+            exit_proxy = {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "protocol": (row["protocol"] or "socks5").strip().lower(),
+                "host": (row["host"] or "").strip(),
+                "port": int(row["port"] or 0),
+                "username": row["username"] or "",
+                "password": row["password"] or "",
+            }
+        else:
+            exit_mode = "direct"
+    elif exit_mode == "mesh" and not exit_mesh:
+        exit_mode = "direct"
+    return exit_mode, exit_mesh, exit_pid, exit_proxy
+
+
+def enqueue_server_config_update(conn, srv):
+    keys = srv.keys() if hasattr(srv, "keys") else ()
+    exit_mode, exit_mesh, exit_pid, exit_proxy = resolve_server_exit_cfg(conn, srv)
+    pl = {
+        "port": int(srv["port"] or 15300),
+        "hop_range": srv["hop_range"] or "",
+        "obfs_prefix": srv["obfs_prefix"] or "tls",
+        "look_mode": (srv["look_mode"] if "look_mode" in keys else "") or "",
+        "look_name": (srv["look_name"] if "look_name" in keys else "") or "",
+        "tun_addr": srv["tun_addr"] or "10.9.0.1/24",
+        "interface": srv["interface"] or "eth0",
+        "outbound_policy": normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in keys else "auto"),
+        "exit_mode": exit_mode,
+        "exit_mesh_node": exit_mesh,
+        "exit_proxy_id": exit_pid,
+        "exit_proxy": exit_proxy,
+    }
+    conn.execute(
+        "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
+        (srv["id"], "update_config", json.dumps(pl, ensure_ascii=False), db.now_iso()),
+    )
+
+
 def user_allows_mesh(u_row):
     if u_row is None:
         return False
@@ -1586,6 +1646,12 @@ def serialize_server(conn, s):
     d["enable_ipv4"] = 1 if d.get("enable_ipv4") is None else int(d["enable_ipv4"])
     d["enable_ipv6"] = 1 if d.get("enable_ipv6") is None else int(d["enable_ipv6"])
     d["outbound_policy"] = normalize_outbound_policy(d.get("outbound_policy"))
+    exit_mode, exit_mesh, exit_pid, exit_proxy = resolve_server_exit_cfg(conn, s)
+    d["exit_mode"] = exit_mode
+    d["exit_mesh_node"] = exit_mesh
+    d["exit_proxy_id"] = exit_pid
+    d["exit_proxy_name"] = exit_proxy["name"] if exit_proxy else ""
+    d["exit_proxy_protocol"] = exit_proxy["protocol"] if exit_proxy else ""
     d["used_bytes"] = (d["quota_rx"] or 0) if d["quota_mode"] == "rx" else ((d["quota_tx"] or 0) if d["quota_mode"] == "tx" else (d["quota_rx"] or 0) + (d["quota_tx"] or 0))
     return d
 
@@ -2381,6 +2447,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 )
 
                     peers_toml, peers_hash = build_peers_toml_for_server(conn, srv)
+                    hb_exit_mode, hb_exit_mesh, hb_exit_pid, hb_exit_proxy = resolve_server_exit_cfg(conn, srv)
 
                     tasks = conn.execute(
                         "SELECT id, task_type, payload_json FROM server_tasks WHERE server_id=? AND status='pending' ORDER BY id ASC LIMIT 5",
@@ -2408,9 +2475,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                             "interface": srv["interface"] or "eth0",
                             "tun_addr": srv["tun_addr"] or "10.9.0.1/24",
                             "obfs_prefix": srv["obfs_prefix"] or "tls",
-                                    "look_mode": (srv["look_mode"] if "look_mode" in srv.keys() else "") or "",
-                                    "look_name": (srv["look_name"] if "look_name" in srv.keys() else "") or "",
-                                    "outbound_policy": normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"),
+                            "look_mode": (srv["look_mode"] if "look_mode" in srv.keys() else "") or "",
+                            "look_name": (srv["look_name"] if "look_name" in srv.keys() else "") or "",
+                            "outbound_policy": normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"),
+                            "exit_mode": hb_exit_mode,
+                            "exit_mesh_node": hb_exit_mesh,
+                            "exit_proxy_id": hb_exit_pid,
+                            "exit_proxy": hb_exit_proxy,
                         },
                         "tasks": task_list,
                     })
@@ -2725,8 +2796,19 @@ class PanelHandler(BaseHTTPRequestHandler):
                         new_iface = (b.get("interface", srv["interface"]) or "eth0").strip()
                         cur_out = normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto")
                         new_out = normalize_outbound_policy(b.get("outbound_policy", cur_out))
+                        cur_emode = normalize_exit_mode(srv["exit_mode"] if "exit_mode" in srv.keys() else "direct")
+                        cur_emesh = sanitize_exit_mesh_node(srv["exit_mesh_node"] if "exit_mesh_node" in srv.keys() else "")
+                        cur_epid = int((srv["exit_proxy_id"] if "exit_proxy_id" in srv.keys() else 0) or 0)
+                        new_emode = normalize_exit_mode(b.get("exit_mode", cur_emode))
+                        new_emesh = sanitize_exit_mesh_node(b.get("exit_mesh_node", cur_emesh))
+                        new_epid = int(b.get("exit_proxy_id", cur_epid) or 0)
+                        if new_emode != "mesh":
+                            new_emesh = ""
+                        if new_emode != "proxy":
+                            new_epid = 0
                         conn.execute(
                             """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, tun_addr=?, interface=?, outbound_policy=?,
+                               exit_mode=?, exit_mesh_node=?, exit_proxy_id=?,
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
                             (
@@ -2736,6 +2818,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 1 if b.get("enable_ipv4", bool(srv["enable_ipv4"] if srv["enable_ipv4"] is not None else 1)) else 0,
                                 1 if b.get("enable_ipv6", bool(srv["enable_ipv6"] if srv["enable_ipv6"] is not None else 1)) else 0,
                                 new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out,
+                                new_emode, new_emesh, new_epid,
                                 1 if b.get("enabled", bool(srv["enabled"])) else 0,
                                 int(b.get("sort_order", srv["sort_order"])),
                                 float(b.get("quota_limit_gb", srv["quota_limit_gb"])),
@@ -2747,14 +2830,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 sid,
                             ),
                         )
-                        if (new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out) != (srv["port"], srv["hop_range"], srv["obfs_prefix"], cur_lm, cur_ln, srv["tun_addr"], srv["interface"], cur_out):
-                            conn.execute(
-                                "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
-                                (sid, "update_config", json.dumps({"port": new_port, "hop_range": new_hop, "obfs_prefix": new_obfs, "look_mode": new_lm, "look_name": new_ln, "tun_addr": new_tun, "interface": new_iface, "outbound_policy": new_out}), db.now_iso()),
-                            )
-                        db.log_audit(conn, actor, "update_server", srv["name"], "", ip)
-                        srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
-                        return self.send_json(200, {"server": serialize_server(conn, srv)})
+                        srv_new = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+                        if (new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out, new_emode, new_emesh, new_epid) != (
+                            srv["port"], srv["hop_range"], srv["obfs_prefix"], cur_lm, cur_ln, srv["tun_addr"], srv["interface"], cur_out, cur_emode, cur_emesh, cur_epid
+                        ):
+                            enqueue_server_config_update(conn, srv_new)
+                        db.log_audit(conn, actor, "update_server", srv["name"], f"exit={new_emode}:{new_emesh or new_epid}", ip)
+                        return self.send_json(200, {"server": serialize_server(conn, srv_new)})
                     if self.command == "DELETE":
                         conn.execute("DELETE FROM servers WHERE id=?", (sid,))
                         conn.execute("DELETE FROM server_tasks WHERE server_id=?", (sid,))
@@ -3626,6 +3708,74 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"ok": True})
 
                 # ---- Audit & Settings ----
+                # ---- Custom Exit Proxies (SOCKS5 / HTTP) ----
+                if route == "/proxies" and self.command == "GET":
+                    rows = conn.execute("SELECT * FROM custom_proxies ORDER BY id ASC").fetchall()
+                    out = []
+                    for r in rows:
+                        d = dict(r)
+                        d["has_auth"] = bool((d.get("username") or "").strip())
+                        out.append(d)
+                    return self.send_json(200, {"proxies": out})
+
+                if route == "/proxies" and self.command == "POST":
+                    b = self.read_json_body()
+                    name = (b.get("name") or "").strip()
+                    proto = (b.get("protocol") or "socks5").strip().lower()
+                    host = (b.get("host") or "").strip().strip("[]")
+                    port = int(b.get("port") or 0)
+                    if not name or not host or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
+                        return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
+                    cur = conn.execute(
+                        """INSERT INTO custom_proxies(name, protocol, host, port, username, password, enabled, notes, created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (name, proto, host, port, (b.get("username") or "").strip(), b.get("password") or "", 1 if b.get("enabled", True) else 0, (b.get("notes") or "").strip(), db.now_iso()),
+                    )
+                    db.log_audit(conn, actor, "create_proxy", name, f"{proto}://{host}:{port}", ip)
+                    row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (cur.lastrowid,)).fetchone()
+                    return self.send_json(200, {"proxy": dict(row)})
+
+                mp = re.match(r"^/proxies/(\d+)$", route)
+                if mp:
+                    pid = int(mp.group(1))
+                    row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (pid,)).fetchone()
+                    if not row:
+                        return self.send_json(404, {"error": "自定义代理不存在"})
+                    if self.command == "PUT":
+                        b = self.read_json_body()
+                        name = (b.get("name", row["name"]) or "").strip()
+                        proto = (b.get("protocol", row["protocol"]) or "socks5").strip().lower()
+                        host = (b.get("host", row["host"]) or "").strip().strip("[]")
+                        port = int(b.get("port", row["port"]) or 0)
+                        if not name or not host or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
+                            return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
+                        conn.execute(
+                            """UPDATE custom_proxies SET name=?, protocol=?, host=?, port=?, username=?, password=?, enabled=?, notes=? WHERE id=?""",
+                            (
+                                name, proto, host, port,
+                                (b.get("username", row["username"]) or "").strip(),
+                                b["password"] if "password" in b else (row["password"] or ""),
+                                1 if b.get("enabled", bool(row["enabled"])) else 0,
+                                (b.get("notes", row["notes"]) or "").strip(),
+                                pid,
+                            ),
+                        )
+                        for sref in conn.execute("SELECT * FROM servers WHERE exit_mode='proxy' AND exit_proxy_id=?", (pid,)).fetchall():
+                            enqueue_server_config_update(conn, sref)
+                        db.log_audit(conn, actor, "update_proxy", name, f"{proto}://{host}:{port}", ip)
+                        new_row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (pid,)).fetchone()
+                        return self.send_json(200, {"proxy": dict(new_row)})
+                    if self.command == "DELETE":
+                        refs = conn.execute("SELECT id FROM servers WHERE exit_mode='proxy' AND exit_proxy_id=?", (pid,)).fetchall()
+                        conn.execute("DELETE FROM custom_proxies WHERE id=?", (pid,))
+                        conn.execute("UPDATE servers SET exit_mode='direct', exit_proxy_id=0 WHERE exit_mode='proxy' AND exit_proxy_id=?", (pid,))
+                        for sref in refs:
+                            srv_ref = conn.execute("SELECT * FROM servers WHERE id=?", (sref["id"],)).fetchone()
+                            if srv_ref:
+                                enqueue_server_config_update(conn, srv_ref)
+                        db.log_audit(conn, actor, "delete_proxy", row["name"], f"reset_servers={len(refs)}", ip)
+                        return self.send_json(200, {"ok": True})
+
                 if route == "/audit" and self.command == "GET":
                     rows = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 120").fetchall()]
                     return self.send_json(200, {"logs": rows})
