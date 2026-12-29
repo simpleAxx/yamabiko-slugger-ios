@@ -619,17 +619,17 @@ public final class TsubasaEngine: @unchecked Sendable {
             path: { [weak self] in
                 self?.currentStreamPath() ?? PathEstimator()
             },
-            reporting: { [weak self] again in
-                self?.reportStreamNow(again: again)
-            },
-            owed: { [weak self] in
-                self?.stateLock.withLock { $0.link?.owedBytes() ?? 0 } ?? 0
-            },
             reads310: { [weak self] in
                 self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap310) ?? false } ?? false
             },
             reads312: { [weak self] in
                 self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap312) ?? false } ?? false
+            },
+            reporting: { [weak self] again in
+                self?.reportStreamNow(again: again)
+            },
+            owed: { [weak self] in
+                self?.stateLock.withLock { $0.link?.owedBytes() ?? 0 } ?? 0
             },
             maxPacket: { [weak self] in
                 self?.maxStreamPacket() ?? 0
