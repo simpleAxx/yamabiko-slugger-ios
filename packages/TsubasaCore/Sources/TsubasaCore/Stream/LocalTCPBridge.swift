@@ -476,12 +476,18 @@ public final class LocalTCPBridge: @unchecked Sendable {
             }
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: defaultDirect ? "direct" : "proxy")
             let defaultDirectForMitM = wantsMitM && (defaultDirect || customHit?.action == "direct")
+            let effectiveOpenUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
+            if defaultDirect, let openDirect {
+                effectiveOpenUpstream = { addr in openDirect(addr) }
+            } else {
+                effectiveOpenUpstream = openStream
+            }
             if let mitm = mitmEngine, mitm.isActive {
                 stream = mitm.wrap(
                     stream: rawStream,
                     dstAddr: effectiveAddr,
                     flowID: flowID,
-                    openUpstream: defaultDirect ? { addr in openDirect?(addr) ?? (try openStream(addr)) } : openStream,
+                    openUpstream: effectiveOpenUpstream,
                     openDirect: openDirect,
                     enforceCustomRules: enforceCustomRules,
                     defaultDirect: defaultDirectForMitM
@@ -492,7 +498,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     upstream: rawStream,
                     dstAddr: effectiveAddr,
                     flowID: flowID,
-                    openUpstream: defaultDirect ? { addr in openDirect?(addr) ?? (try openStream(addr)) } : openStream,
+                    openUpstream: effectiveOpenUpstream,
                     openDirect: openDirect,
                     enforceCustomRules: true,
                     defaultDirect: defaultDirectForMitM,
