@@ -36,7 +36,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.3"
+AGENT_VERSION = "2.4"
 OUTBOUND_DNS_BIND = "127.0.0.153"
 OUTBOUND_DNS_PORT = 53
 OUTBOUND_RESOLV = "/etc/tsubasa/resolv.outbound.conf"
@@ -798,6 +798,50 @@ def _build_dns_query(qname, qtype):
     return hdr + bytes(q)
 
 
+def _skip_dns_name(pkt, idx):
+    end = len(pkt)
+    while idx < end:
+        ln = pkt[idx]
+        if ln == 0:
+            return idx + 1
+        if (ln & 0xC0) == 0xC0:
+            if idx + 2 > end:
+                return None
+            return idx + 2
+        if (ln & 0xC0) != 0:
+            return None
+        idx += 1 + ln
+        if idx > end:
+            return None
+    return None
+
+
+def _dns_answer_has_type(pkt, wanted_qtype):
+    if not pkt or len(pkt) < 12:
+        return False
+    flags, qdcount, ancount = struct.unpack("!HHH", pkt[2:8])
+    if (flags & 0x000F) != 0 or ancount == 0:
+        return False
+    idx = 12
+    for _ in range(qdcount):
+        idx = _skip_dns_name(pkt, idx)
+        if idx is None or idx + 4 > len(pkt):
+            return False
+        idx += 4
+    for _ in range(ancount):
+        idx = _skip_dns_name(pkt, idx)
+        if idx is None or idx + 10 > len(pkt):
+            return False
+        rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", pkt[idx:idx + 10])
+        idx += 10
+        if idx + rdlen > len(pkt):
+            return False
+        if rclass == 1 and rtype == wanted_qtype:
+            return True
+        idx += rdlen
+    return False
+
+
 class OutboundPolicyDNS:
     def __init__(self, bind_ip=OUTBOUND_DNS_BIND, bind_port=OUTBOUND_DNS_PORT):
         self.bind_ip = bind_ip
@@ -914,9 +958,7 @@ class OutboundPolicyDNS:
         resp = self._forward_udp(q_pkt, timeout=1.2)
         if not resp or len(resp) < 12:
             return False
-        flags, _, ancount = struct.unpack("!HHH", resp[2:8])
-        rcode = flags & 0x000F
-        has = (rcode == 0 and ancount > 0)
+        has = _dns_answer_has_type(resp, qtype)
         with self._lock:
             if len(self._cache) >= self._cache_max:
                 self._cache.clear()
@@ -930,26 +972,29 @@ class OutboundPolicyDNS:
         qname, qtype, qclass, q_end = parsed
         with self._lock:
             pol = self.policy
-        if qclass == 1 and qtype in (1, 28) and pol != "auto":
-            if pol == "ipv4_only" and qtype == 28:
+        if qclass == 1 and pol != "auto":
+            if qtype in (64, 65):
                 return _build_dns_empty_noerror(raw_pkt, q_end)
-            if pol == "ipv6_only" and qtype == 1:
-                return _build_dns_empty_noerror(raw_pkt, q_end)
-            if pol == "ipv4_first" and qtype == 28:
-                if self._has_records(qname, 1):
+            if qtype in (1, 28):
+                if pol == "ipv4_only" and qtype == 28:
                     return _build_dns_empty_noerror(raw_pkt, q_end)
-            if pol == "ipv6_first" and qtype == 1:
-                if self._has_records(qname, 28):
+                if pol == "ipv6_only" and qtype == 1:
                     return _build_dns_empty_noerror(raw_pkt, q_end)
+                if pol == "ipv4_first" and qtype == 28:
+                    if self._has_records(qname, 1):
+                        return _build_dns_empty_noerror(raw_pkt, q_end)
+                if pol == "ipv6_first" and qtype == 1:
+                    if self._has_records(qname, 28):
+                        return _build_dns_empty_noerror(raw_pkt, q_end)
         resp = self._forward_udp(raw_pkt)
         if resp and qclass == 1 and qtype in (1, 28) and len(resp) >= 12:
-            flags, _, ancount = struct.unpack("!HHH", resp[2:8])
+            flags = struct.unpack("!H", resp[2:4])[0]
             if (flags & 0x000F) == 0:
                 now = time.monotonic()
                 with self._lock:
                     if len(self._cache) >= self._cache_max:
                         self._cache.clear()
-                    self._cache[(qname, qtype)] = (ancount > 0, now + self._cache_ttl)
+                    self._cache[(qname, qtype)] = (_dns_answer_has_type(resp, qtype), now + self._cache_ttl)
         return resp
 
     def _udp_loop(self):
