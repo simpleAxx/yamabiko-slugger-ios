@@ -41,6 +41,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let retxIntervalSec: Double = 0.080
     private static let maxRetxAttempts = 12
     private static let timeWaitSec: Double = 2.0
+    private static let closeWaitIdleSec: Double = 15.0
+    private static let zwpIntervalSec: Double = 1.0
+    private static let maxZWPAttempts = 6
     private static let idleConnSec: Double = 300.0
 
     private struct FlowKey: Hashable, Sendable {
@@ -126,6 +129,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
         var lastActivity: ContinuousClock.Instant = .now
         var closedAt: ContinuousClock.Instant?
+        var zeroWindowBlocked: Bool = false
+        var lastZWPAt: ContinuousClock.Instant? = nil
+        var zwpCount: Int = 0
 
         init(
             key: FlowKey,
@@ -265,7 +271,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
             timerMode = .off
             for (_, c) in conns {
                 c.stream.setEventObserver(nil)
-                c.stream.close()
+                c.stream.reset(code: StreamResetCode.stopped)
             }
             conns.removeAll()
         }
@@ -743,6 +749,14 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 ? (UInt32(seg.window) << UInt32(conn.peerWScale))
                 : UInt32(seg.window)
             conn.sndWnd = scaledWnd
+            if scaledWnd > 0 {
+                conn.zeroWindowBlocked = false
+                conn.lastZWPAt = nil
+                conn.zwpCount = 0
+            } else if conn.zeroWindowBlocked {
+                // Live app is still answering our zero-window probes with win=0 ACK.
+                conn.zwpCount = 0
+            }
 
             if Self.seqGT(seg.ack, conn.sndUna) && Self.seqLE(seg.ack, conn.sndNxt) {
                 conn.sndUna = seg.ack
@@ -947,7 +961,12 @@ public final class LocalTCPBridge: @unchecked Sendable {
         while segsThisTurn < maxSegs {
             let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
             let room = maxWin - conn.txBytes
-            if room <= 0 { break }
+            if room <= 0 {
+                if conn.sndWnd == 0 && !conn.hasTxPending {
+                    conn.zeroWindowBlocked = true
+                }
+                break
+            }
             let want = min(conn.effectiveMSS, room)
             let snap = conn.stream.readChunkAndState(maxBytes: want)
             lastRemainingReadBytes = snap.remainingReadBytes
@@ -1043,9 +1062,23 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 }
                 continue
             }
-            if durationSeconds(now - conn.lastActivity) >= Self.idleConnSec {
+            let idleLimit = (conn.state == .closeWait) ? Self.closeWaitIdleSec : Self.idleConnSec
+            if durationSeconds(now - conn.lastActivity) >= idleLimit {
                 toDrop.append(conn)
                 continue
+            }
+            if conn.zeroWindowBlocked && !conn.hasTxPending && (conn.state == .established || conn.state == .closeWait) {
+                if conn.lastZWPAt == nil || durationSeconds(now - conn.lastZWPAt!) >= Self.zwpIntervalSec {
+                    if conn.zwpCount >= Self.maxZWPAttempts {
+                        toDrop.append(conn)
+                        continue
+                    }
+                    if out.count < Self.maxDeliverBatch {
+                        conn.zwpCount += 1
+                        conn.lastZWPAt = now
+                        out.append(buildSegment(conn: conn, seq: conn.sndNxt &- 1, flags: Self.flagACK, options: [], payload: Data(), now: now))
+                    }
+                }
             }
             if conn.hasTxPending {
                 var retxForConn = 0
@@ -1092,7 +1125,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         } else {
             var needFast = false
             for (_, c) in conns {
-                if c.hasTxPending || c.state == .timeWait || c.state == .synReceived {
+                if c.hasTxPending || c.state == .timeWait || c.state == .synReceived || c.zeroWindowBlocked || c.state == .closeWait {
                     needFast = true
                     break
                 }

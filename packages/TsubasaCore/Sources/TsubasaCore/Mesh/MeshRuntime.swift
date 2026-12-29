@@ -858,20 +858,33 @@ public final class MeshRuntime: @unchecked Sendable {
     }
 
     public func stop() {
-        let (talksToClose, besideToClose, finalMap) = stateLock.withLock { st -> ([TalkBox], [TalkBox], MeshMap?) in
-            guard st.running else { return ([], [], nil) }
+        let (talksToClose, besideToClose, farewells, finalMap) = stateLock.withLock { st -> ([TalkBox], [TalkBox], [(PeerSession, Data)], MeshMap?) in
+            guard st.running else { return ([], [], [], nil) }
             st.running = false
             let t1 = Array(st.talks.values)
             let t2 = Array(st.besideTalks.values)
+            let fwPkt = StreamConn.farewell()
+            var fwWires: [(PeerSession, Data)] = []
+            for t in t1 + t2 {
+                guard let sess = bestSessionLocked(&st, for: t.peerID) else { continue }
+                for _ in 0..<2 {
+                    if let wire = try? sess.link.encodeStream(token: t.token, packet: fwPkt, filler: true) {
+                        fwWires.append((sess, wire))
+                    }
+                }
+            }
             st.talks.removeAll()
             st.besideTalks.removeAll()
             st.sessionsBySID.removeAll()
             st.peerSessions.removeAll()
             st.pendingDials.removeAll()
-            return (t1, t2, st.map)
+            return (t1, t2, fwWires, st.map)
         }
         tickTimer?.cancel()
         tickTimer = nil
+        for (sess, wire) in farewells {
+            sendSealed(wire, on: sess)
+        }
         for t in talksToClose { t.conn.close() }
         for t in besideToClose { t.conn.close() }
         if let dhtNode {

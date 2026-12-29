@@ -87,10 +87,20 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 	st := s.streamConns[k]
 	s.streamMu.Unlock()
 	if st == nil {
-		if ctx.Err() != nil {
-			// The server is stopping: one started now would end at once, and
-			// the client's next report would reach one that never sent what
-			// it names.
+		if ctx.Err() != nil || rstream.IsFarewell(ev.Data) {
+			// The server is stopping or this is a farewell for a stream
+			// connection we no longer hold.
+			return
+		}
+		if !rstream.Begins(ev.Data) {
+			// Stale packet for a stream connection that is already gone:
+			// answer with Farewell() once instead of spawning a zombie conn.
+			if w, err := ss.link.EncodeStream(ev.Token, rstream.Farewell(), true); err == nil {
+				peer, _ := ss.snapshot()
+				if peer != nil {
+					_, _ = s.writeTo(ss, w, peer)
+				}
+			}
 			return
 		}
 		st = s.newServerStreams(ctx, k, ss, ev.Token)
@@ -130,6 +140,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 			Reporting:    func(again bool) { st.cur.Load().link.ReportNow(again) },
 			Reserve:      s.streamReserve(st),
 			IdleTimeout:  streamIdle,
+			Silent:       func() bool { ss := st.cur.Load(); return ss == nil || ss.link.Silent() },
 			TailRepair:   !s.cfg.NoTailRepair,
 			StreamWindow: s.cfg.StreamWindow,
 			ConnWindow:   s.cfg.ConnWindow,
@@ -148,6 +159,9 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bool) error {
 	ss := st.cur.Load()
+	if ss == nil || ss.link.Silent() {
+		return nil
+	}
 	w, err := ss.link.EncodeStream(token, p, filler)
 	if err != nil {
 		return err
@@ -170,6 +184,9 @@ var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
 // sendStreamBatch seals stream packets and sends them in one system call.
 func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte, filler []bool) error {
 	ss := st.cur.Load()
+	if ss == nil || ss.link.Silent() {
+		return nil
+	}
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
@@ -243,6 +260,21 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 		delete(s.streamConns, k)
 	}
 	s.streamMu.Unlock()
+}
+
+// closeStreamsFor closes every serverStreams currently bound to ss.
+func (s *Server) closeStreamsFor(ss *serverSession) {
+	var toClose []*serverStreams
+	s.streamMu.Lock()
+	for _, st := range s.streamConns {
+		if st.cur.Load() == ss {
+			toClose = append(toClose, st)
+		}
+	}
+	s.streamMu.Unlock()
+	for _, st := range toClose {
+		st.conn.Close()
+	}
 }
 
 func (s *Server) serveStream(ctx context.Context, str *rstream.Stream, user string) {

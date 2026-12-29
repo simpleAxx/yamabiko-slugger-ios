@@ -100,6 +100,10 @@ type Config struct {
 	// IdleTimeout closes the connection when nothing has arrived for this long
 	// (0: never).
 	IdleTimeout time.Duration
+	// Silent, if set, reports whether the underlying tunnel link has declared
+	// all paths to the peer silent/dead, halting PTO repair probes and closing
+	// the stream connection promptly.
+	Silent func() bool
 	// Keepalive sends a PING after this long without sending, while streams are
 	// open, so that an idle stream keeps the far end from timing out (0: never).
 	Keepalive time.Duration
@@ -147,6 +151,8 @@ const (
 	ackEvery      = 8  // acknowledge at once after this many packets that ask for one
 	inTurn        = 64 // packets that arrived looked at in one turn of the loop
 	maxPTOProbes  = 2
+	maxDeadPTO    = 8
+	deadPTOWindow = 15 * time.Second
 	resetStopped  = 4         // reset code: data for a stream closed here
 	maxShortBurst = 256 << 10 // a burst after a pause this short goes out within a quarter round trip
 	maxBatch      = 64        // packets handed to SendBatch at once, at most
@@ -1222,16 +1228,38 @@ func (c *Conn) pto() time.Duration {
 	return (srtt + 4*v + c.cfg.MaxAckDelay) << c.ptoCount
 }
 
+func (c *Conn) silentLimit() time.Duration {
+	limit := deadPTOWindow
+	if c.cfg.IdleTimeout > 0 && c.cfg.IdleTimeout < limit {
+		limit = c.cfg.IdleTimeout
+	}
+	return limit
+}
+
 func (c *Conn) onTimers(now time.Time) {
 	if c.cfg.IdleTimeout > 0 && now.Sub(c.lastRecv) > c.cfg.IdleTimeout {
 		c.cfg.Logf("stream: nothing heard for %v: closing", c.cfg.IdleTimeout)
 		c.Close()
 		return
 	}
+	silent := c.cfg.Silent != nil && c.cfg.Silent()
+	if silent {
+		limit := c.silentLimit()
+		if now.Sub(c.lastRecv) >= limit {
+			c.cfg.Logf("stream: peer link silent for %v: closing", limit)
+			c.Close()
+			return
+		}
+	}
 	if c.keepsAlive() && !c.pingDue && now.Sub(c.lastSendAt) >= c.cfg.Keepalive {
 		c.pingDue = true
 	}
-	if c.listed > 0 && !c.lastEliciting.IsZero() && !now.Before(c.lastEliciting.Add(c.pto())) {
+	if !silent && c.listed > 0 && !c.lastEliciting.IsZero() && !now.Before(c.lastEliciting.Add(c.pto())) {
+		if !c.cfg.Client && c.ptoCount >= maxDeadPTO && now.Sub(c.lastRecv) >= deadPTOWindow {
+			c.cfg.Logf("stream: peer unresponsive after %d PTOs (%v silent): closing", c.ptoCount, now.Sub(c.lastRecv))
+			c.Close()
+			return
+		}
 		// Nothing has been heard for a probe timeout: send probes, which go out
 		// whatever the window says, and wait twice as long for the next.
 		c.ptoCount++
@@ -1270,7 +1298,9 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	}
 	consider(c.quietDue)
 	consider(c.markDue)
-	if c.listed > 0 && !c.lastEliciting.IsZero() {
+	if c.cfg.Silent != nil && c.cfg.Silent() {
+		consider(c.lastRecv.Add(c.silentLimit() + time.Millisecond))
+	} else if c.listed > 0 && !c.lastEliciting.IsZero() {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	mp := c.cfg.MaxPacket()

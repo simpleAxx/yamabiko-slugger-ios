@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-29
+
+### Force-quit backfill/repair stop
+- Added `StreamConn.farewell` (`fGone`) on client teardown, reconnect, and stale-token replies
+  across `TsubasaEngine` and `MeshRuntime` (never sending `KeepOver` to older v310 servers).
+- Hardened `TsubasaStream.reset` to immediately close read/write state, clear buffered queues
+  and observers, and reject further data in `ingestData` once reset.
+- Added `LocalTCPBridge` Zero-Window Probe (`1s` x `6`) and tightened `.closeWait` idle timeout
+  to `15s`, changing `LocalTCPBridge.stop()` to send `fReset(code: stopped)`.
+- Added Go server-side silent-peer repair suppression (`StreamConn.Config.Silent`, bounded dead
+  PTO probes, `reaper` silent cutoff, `ackLoop`/`fecLoops` quiet-peer gating, `closeStreamsFor`,
+  unknown-token `Farewell` replies, and `hub.deliverTo` gone check).
+
+### iOS Mesh routing in Rule Mode
+- Unified `protectedIncludedCIDRs` (`tunNet`, FakeIP `198.18.0.0/16` when enabled, active Mesh
+  `/32` routes, and Tailscale routes) and subtracted them via `IPv4CIDR.subtract` from
+  `privateLANs` as well as all Rule Mode `directCIDRs`, `customCIDRRules`, and `geoipCNCIDRs`,
+  fixing imported `10.0.0.0/8` direct rules bypassing `utun` for Mesh hosts like `10.212.37.224:18080`.
+- Added `dns.searchDomains = ["internal"]` when Mesh routes are active without altering Global
+  mode DNS behavior.
+
 ## [3.7.0] - 2026-12-28
 
 ### iOS Mesh routing + stream reliability aligned with upstream v3.5.0

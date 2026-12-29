@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.7.0-swift"
+    public static let engineVersion = "3.7.1-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -139,6 +139,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var lastUDPProbeAt: ContinuousClock.Instant = .now
         var udpRecoveryProbing: Bool = false
         var lastKeepaliveProbeAt: ContinuousClock.Instant? = nil
+        var staleStreamFarewellAt: [UInt32: ContinuousClock.Instant] = [:]
 
         // Adaptive 2-timer scheduler (all driven on `controlQueue`):
         // - `fastTimer`: 25ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
@@ -548,8 +549,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    private func sendStreamFarewell(token: UInt32, link: TsubasaLink, transport: ActiveTransport, copies: Int = 3) {
+        guard copies > 0, transport.isDatagram else { return }
+        let pkt = StreamConn.farewell()
+        for _ in 0..<copies {
+            guard let sealed = try? link.encodeStream(token: token, packet: pkt, filler: true) else {
+                continue
+            }
+            sendWire(sealed, over: transport)
+        }
+    }
+
     public func stop() {
-        let (oldTransport, fastTimer, kaTimer, oldCalib, oldStreamConn, oldBridge, wasProxy) = stateLock.withLock { st -> (ActiveTransport, DispatchSourceTimer?, DispatchSourceTimer?, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?, Bool) in
+        let (oldTransport, oldLink, fastTimer, kaTimer, oldCalib, oldStreamConn, oldStreamToken, oldBridge, wasProxy) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, DispatchSourceTimer?, DispatchSourceTimer?, SizeWindowCalibrator?, StreamConn?, UInt32?, LocalTCPBridge?, Bool) in
             st.running = false
             st.sleeping = false
             st.reconnecting = false
@@ -558,10 +570,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             let wp = st.usingProxyBackend
             st.usingProxyBackend = false
             let tr = st.transport
+            let lnk = st.link
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
             let cal = st.calibrator
             let sc = st.activeStream?.conn
+            let stTok = st.activeStream?.token
             let br = st.tcpBridge
             st.transport = .none
             st.link = nil
@@ -570,11 +584,15 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.tcpBridge = nil
             st.fastTimer = nil
             st.keepaliveTimer = nil
-            return (tr, ft, kt, cal, sc, br, wp)
+            st.staleStreamFarewellAt.removeAll()
+            return (tr, lnk, ft, kt, cal, sc, stTok, br, wp)
         }
         oldBridge?.stop()
         if wasProxy {
             proxyBackendLock.withLock { $0.backend }?.stop()
+        }
+        if oldTransport.isDatagram, let lnk = oldLink, let token = oldStreamToken {
+            sendStreamFarewell(token: token, link: lnk, transport: oldTransport, copies: 3)
         }
         oldStreamConn?.close()
         oldCalib?.stop()
@@ -1349,7 +1367,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let hasStreams = link.hasCapability(TsubasaCrypto.capStream)
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
-        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, StreamConn?) in
+        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?) in
             let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
             let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
             let vdnsIP = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
@@ -1417,12 +1435,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
 
             var keep: ActiveStreamConn? = nil
-            var drop: StreamConn? = nil
+            var drop: ActiveStreamConn? = nil
             if let existing = st.activeStream {
                 if hasStreams && existing.server == cfg.server {
                     keep = existing
                 } else {
-                    drop = existing.conn
+                    drop = existing
                     st.activeStream = nil
                 }
             }
@@ -1437,7 +1455,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             _ = link.sayAddrs([hostCIDR])
         }
         oldCalib?.stop()
-        streamToClose?.close()
+        if let drop = streamToClose {
+            if oldTransport.isDatagram, let prevLink = oldPrevLink {
+                sendStreamFarewell(token: drop.token, link: prevLink, transport: oldTransport, copies: 2)
+            }
+            drop.conn.close()
+        }
         var liveStream: StreamConn? = nil
         if let surviving = survivingStream {
             if surviving.conn.isClosed {
@@ -1558,7 +1581,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let hasStreams = link.hasCapability(TsubasaCrypto.capStream)
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
-        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, StreamConn?) in
+        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?) in
             let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
             let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
             let vdnsIP = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
@@ -1624,12 +1647,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
 
             var keep: ActiveStreamConn? = nil
-            var drop: StreamConn? = nil
+            var drop: ActiveStreamConn? = nil
             if let existing = st.activeStream {
                 if hasStreams && existing.server == cfg.server {
                     keep = existing
                 } else {
-                    drop = existing.conn
+                    drop = existing
                     st.activeStream = nil
                 }
             }
@@ -1644,7 +1667,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             _ = link.sayAddrs([hostCIDR])
         }
         oldCalib?.stop()
-        streamToClose?.close()
+        if let drop = streamToClose {
+            if oldTransport.isDatagram, let prevLink = oldPrevLink {
+                sendStreamFarewell(token: drop.token, link: prevLink, transport: oldTransport, copies: 2)
+            }
+            drop.conn.close()
+        }
         var liveStream: StreamConn? = nil
         if let surviving = survivingStream, !surviving.conn.isClosed {
             liveStream = surviving.conn
@@ -1806,7 +1834,7 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         link.wantReports(0.250)
 
-        let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?, UInt64, UInt64) in
+        let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64) in
             let old = st.transport
             let prevLink = st.link
             if case .stream = old, let prevL = st.link {
@@ -1815,7 +1843,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.streamAnswers = a
             }
             let prevCal = st.calibrator
-            let sc = st.activeStream?.conn
+            let sc = st.activeStream
             let br = st.tcpBridge
             let now: ContinuousClock.Instant = .now
             st.transport = .stream(stream)
@@ -1846,7 +1874,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         link.seedLateness(late: prevLate, answers: prevAnswers)
         oldBridge?.stop()
-        oldStreamConn?.close()
+        if let drop = oldStreamConn {
+            if oldTransport.isDatagram, let prevLink = oldPrevLink {
+                sendStreamFarewell(token: drop.token, link: prevLink, transport: oldTransport, copies: 2)
+            }
+            drop.conn.close()
+        }
         oldCalib?.stop()
         reorderLock.withLock { $0 = nil }
         retireOldTransport(oldTransport)
@@ -1920,6 +1953,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var maxPath0AckNum: UInt64 = 0
         var streamBytesDown: UInt64 = 0
         var streamPackets: [Data] = []
+        var staleStreamTokens: [UInt32] = []
         var toDeliver: [Data] = []
         toDeliver.reserveCapacity(batch.count)
         var orderedPayloads: [(seq: UInt32, payload: Data)] = []
@@ -1945,12 +1979,14 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
 
                 case .stream(let token, let data):
-                    sawRealProgress = true
-                    sawData = true
-                    sawStreamFrame = true
-                    if let active = activeStream, active.token == token {
+                    if let active = activeStream, active.token == token, !active.conn.isClosed {
+                        sawRealProgress = true
+                        sawData = true
+                        sawStreamFrame = true
                         streamBytesDown &+= UInt64(data.count)
                         streamPackets.append(data)
+                    } else if !StreamConn.isFarewell(data) && !staleStreamTokens.contains(token) {
+                        staleStreamTokens.append(token)
                     }
 
                 case .fecCfg(let redundancy, let lossPPM):
@@ -2087,6 +2123,30 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         if let active = activeStream, !streamPackets.isEmpty {
             active.conn.receiveBatch(streamPackets)
+        }
+
+        if !staleStreamTokens.isEmpty && transport.isDatagram {
+            let candidates = staleStreamTokens
+            let tokensToTell = stateLock.withLock { st -> [UInt32] in
+                guard st.running else { return [] }
+                var out: [UInt32] = []
+                for tok in candidates {
+                    if let last = st.staleStreamFarewellAt[tok], durationSeconds(now - last) < 0.25 {
+                        continue
+                    }
+                    if st.staleStreamFarewellAt.count >= 16 && st.staleStreamFarewellAt[tok] == nil {
+                        if let oldestKey = st.staleStreamFarewellAt.min(by: { $0.value < $1.value })?.key {
+                            st.staleStreamFarewellAt.removeValue(forKey: oldestKey)
+                        }
+                    }
+                    st.staleStreamFarewellAt[tok] = now
+                    out.append(tok)
+                }
+                return out
+            }
+            for tok in tokensToTell {
+                sendStreamFarewell(token: tok, link: link, transport: transport, copies: 1)
+            }
         }
 
         // Answer EventAnswer immediately:

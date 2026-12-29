@@ -790,42 +790,36 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         TunnelTraceLog.shared.record("route-config", "ipv4 included=" + includedV4.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }.joined(separator: ","))
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
-        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) and any active Tailscale subnet routes cleanly
-        // out of containing private blocks so iOS `NEIPv4Settings` NEVER has overlapping included & excluded routes.
+        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24), active Mesh `/32` routes, Tailscale subnet
+        // routes, and FakeIP cleanly out of ALL excluded blocks (both private LANs AND imported direct
+        // rules / GeoIP bypass CIDRs) so iOS `NEIPv4Settings` NEVER re-excludes a Mesh or TUN target.
         let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
-        let privateLANs: [(UInt32, Int)] = [
-            (0x7F00_0000, 8),  // 127.0.0.0/8
-            (0x0A00_0000, 8),  // 10.0.0.0/8
-            (0xA9FE_0000, 16), // 169.254.0.0/16
-            (0xAC10_0000, 12), // 172.16.0.0/12
-            (0xC0A8_0000, 16), // 192.168.0.0/16
-            (0xE000_0000, 4),  // 224.0.0.0/4 multicast (linkOnly)
+        let privateLANs: [IPv4CIDR] = [
+            IPv4CIDR(network: 0x7F00_0000, prefixLen: 8),  // 127.0.0.0/8
+            IPv4CIDR(network: 0x0A00_0000, prefixLen: 8),  // 10.0.0.0/8
+            IPv4CIDR(network: 0xA9FE_0000, prefixLen: 16), // 169.254.0.0/16
+            IPv4CIDR(network: 0xAC10_0000, prefixLen: 12), // 172.16.0.0/12
+            IPv4CIDR(network: 0xC0A8_0000, prefixLen: 16), // 192.168.0.0/16
+            IPv4CIDR(network: 0xE000_0000, prefixLen: 4),  // 224.0.0.0/4 multicast (linkOnly)
         ]
-        var exclusionsToSubtract: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
-        // Carve only live Mesh /32 inside addresses out of 10/8 exclusions. The previous
-        // broad 10/8 included route made iOS treat private targets inconsistently.
+        var protectedIncludedCIDRs: [IPv4CIDR] = [IPv4CIDR(network: tunNetU32, prefixLen: UInt8(max(0, min(32, prefixLen))))]
+        if includeFakeIPRoute {
+            protectedIncludedCIDRs.append(IPv4CIDR(network: 0xC612_0000, prefixLen: 16)) // 198.18.0.0/16
+        }
+        // Carve only live Mesh /32 inside addresses (and behind subnets) out of exclusions.
         for cidr in meshRoutes {
             let cp = cidr.split(separator: "/")
             guard cp.count == 2, let pref = Int(cp[1]), pref > 0, pref <= 32,
                   let net = ipv4HostOrder(String(cp[0])) else { continue }
-            exclusionsToSubtract.append((net, pref))
+            protectedIncludedCIDRs.append(IPv4CIDR(network: net, prefixLen: UInt8(pref)))
         }
         for tsCIDR in effectiveTSRoutes {
-            exclusionsToSubtract.append((tsCIDR.network, Int(tsCIDR.prefixLen)))
+            protectedIncludedCIDRs.append(tsCIDR)
         }
         var excluded: [NEIPv4Route] = []
-        for (lanNet, lanPrefix) in privateLANs {
-            var remaining: [(UInt32, Int)] = [(lanNet, lanPrefix)]
-            for (exNet, exPrefix) in exclusionsToSubtract {
-                var next: [(UInt32, Int)] = []
-                for (rNet, rPrefix) in remaining {
-                    next.append(contentsOf: subtractCIDR(baseNet: rNet, basePrefix: rPrefix, excludeNet: exNet, excludePrefix: exPrefix))
-                }
-                remaining = next
-                if remaining.isEmpty { break }
-            }
-            for (subNet, subPrefix) in remaining {
-                excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
+        for lan in privateLANs {
+            for piece in IPv4CIDR.subtract(lan, excluding: protectedIncludedCIDRs) {
+                excluded.append(NEIPv4Route(destinationAddress: piece.addressString, subnetMask: piece.maskString))
             }
         }
         var excludedV4Hosts = Set<String>()
@@ -849,21 +843,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     excluded.append(NEIPv4Route(destinationAddress: dest, subnetMask: mask))
                 }
             }
+            func appendCarvedExcluded(_ cidr: IPv4CIDR) {
+                for piece in IPv4CIDR.subtract(cidr, excluding: protectedIncludedCIDRs) {
+                    appendExcluded(piece.addressString, piece.maskString)
+                }
+            }
             // Always keep domestic Smart-DNS servers outside utun so DNS queries never loop.
             for dnsIP in SplitRules.domesticDNSServers {
                 appendExcluded(dnsIP, "255.255.255.255")
             }
             if includeBypassCIDRs {
-                // Add user-explicit direct CIDRs first so they are never dropped by route-budget caps.
+                // Add user-explicit direct CIDRs first so they are never dropped by route-budget caps,
+                // while carving out protected tunNet / Mesh / Tailscale / FakeIP routes.
                 for cidr in CustomRuleEngine.shared.directCIDRs {
                     guard cidr.prefixLen >= 8 else { continue }
-                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
-                    appendExcluded(cidr.addressString, cidr.maskString)
+                    appendCarvedExcluded(cidr)
                 }
                 for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
                     guard item.cidr.prefixLen >= 8 else { continue }
-                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, item.cidr) }) { continue }
-                    appendExcluded(item.cidr.addressString, item.cidr.maskString)
+                    appendCarvedExcluded(item.cidr)
                 }
                 // Exclude externally imported CN CIDRs (largest prefixes first, including /19-/22)
                 // up to a safe iOS route budget so raw-IP domestic UDP VoIP/RTC media (e.g. DingTalk,
@@ -875,9 +873,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .sorted { $0.prefixLen < $1.prefixLen }
                 for cidr in sortedCN {
                     if geoAdded >= maxGeoIPExcluded { break }
-                    if !effectiveTSRoutes.isEmpty && effectiveTSRoutes.contains(where: { cidrsOverlap($0, cidr) }) { continue }
                     let prevCount = excluded.count
-                    appendExcluded(cidr.addressString, cidr.maskString)
+                    appendCarvedExcluded(cidr)
                     if excluded.count > prevCount {
                         geoAdded += 1
                     }
@@ -919,6 +916,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             : dnsServers
         let dns = NEDNSSettings(servers: activeDNS)
         dns.matchDomains = [""]
+        if !meshRoutes.isEmpty {
+            dns.searchDomains = ["internal"]
+        }
         settings.dnsSettings = dns
         return settings
     }
@@ -958,40 +958,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func ipv4String(_ v: UInt32) -> String {
         "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
-    }
-
-    private func cidrsOverlap(_ a: IPv4CIDR, _ b: IPv4CIDR) -> Bool {
-        a.network <= b.end && b.network <= a.end
-    }
-
-    private func subtractCIDR(
-        baseNet: UInt32,
-        basePrefix: Int,
-        excludeNet: UInt32,
-        excludePrefix: Int
-    ) -> [(net: UInt32, prefix: Int)] {
-        let baseMask: UInt32 = basePrefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - basePrefix))
-        let normBase = baseNet & baseMask
-        if excludePrefix <= basePrefix {
-            let exMask: UInt32 = excludePrefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - excludePrefix))
-            if (normBase & exMask) == (excludeNet & exMask) {
-                return []
-            }
-            return [(normBase, basePrefix)]
-        }
-        guard excludePrefix <= 32, (excludeNet & baseMask) == normBase else {
-            return [(normBase, basePrefix)]
-        }
-        var out: [(UInt32, Int)] = []
-        var cur = normBase
-        for p in basePrefix..<excludePrefix {
-            let bit: UInt32 = 1 << UInt32(31 - p)
-            let exclBit = excludeNet & bit
-            let sibling = cur | (exclBit == 0 ? bit : 0)
-            out.append((sibling, p + 1))
-            cur |= exclBit
-        }
-        return out
     }
 
     private func makeError(code: Int, message: String) -> NSError {

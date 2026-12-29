@@ -1415,6 +1415,9 @@ func (s *Server) ackLoop(ctx context.Context, ss *serverSession) {
 			if peer == nil {
 				continue
 			}
+			if ss.link.Silent() {
+				continue
+			}
 			for _, w := range ss.link.PathProbes() {
 				_, _ = s.writeTo(ss, w, peer)
 			}
@@ -1469,7 +1472,7 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 			return
 		case <-flush.C:
 			peer, _ := ss.snapshot()
-			if peer == nil {
+			if peer == nil || ss.link.Silent() {
 				continue
 			}
 			for _, w := range ss.link.Flush() {
@@ -1510,7 +1513,7 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 		case <-adapt.C:
 			adapt.Reset(jittered(s.cfg.FEC.adaptInterval()))
 			peer, _ := ss.snapshot()
-			if peer == nil {
+			if peer == nil || ss.link.Silent() {
 				continue
 			}
 			if !reported.due(ss.link) {
@@ -1649,6 +1652,11 @@ func (s *Server) reaper(ctx context.Context) {
 				set.prune(time.Now())
 			}
 			cutoff := time.Now().Add(-s.cfg.idle())
+			silentWindow := s.cfg.idle()
+			if silentWindow > 30*time.Second {
+				silentWindow = 30 * time.Second
+			}
+			silentCutoff := time.Now().Add(-silentWindow)
 			type expiredSession struct {
 				id uint32
 				ss *serverSession
@@ -1656,14 +1664,8 @@ func (s *Server) reaper(ctx context.Context) {
 			var expired []expiredSession
 			s.mu.Lock()
 			for id, ss := range s.sessions {
-				if n := ss.sent.Load(); n != ss.sentSeen {
-					// Sent to since the last look: alive, as a packet from
-					// it would say. Counted, not timed, on the way out: the
-					// clock was read for every packet sent to say so.
-					ss.sentSeen = n
-					ss.touch(0, nil, time.Now())
-				}
-				if _, last := ss.snapshot(); last.Before(cutoff) {
+				_, last := ss.snapshot()
+				if last.Before(cutoff) || (ss.link.Silent() && last.Before(silentCutoff)) {
 					delete(s.sessions, id)
 					expired = append(expired, expiredSession{id, ss})
 				}
@@ -1679,6 +1681,7 @@ func (s *Server) reaper(ctx context.Context) {
 
 func (s *Server) closeSession(ss *serverSession) {
 	close(ss.done)
+	s.closeStreamsFor(ss)
 	if ss.key != nil {
 		ss.key.in.Add(ss.in.Load())
 		ss.key.out.Add(ss.out.Load())

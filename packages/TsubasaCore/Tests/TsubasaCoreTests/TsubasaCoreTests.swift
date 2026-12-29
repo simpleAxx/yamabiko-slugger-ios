@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.7.0-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.7.1-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1051,5 +1051,207 @@ final class TsubasaCoreTests: XCTestCase {
         let a2 = aw.step(.init(bytes: 3_000_000, tookSeconds: 2.0, rttSeconds: 0.05, lossy: true, probeUp: true))
         XCTAssertEqual(a2, .toFakeTCP)
         XCTAssertTrue(aw.isFakeTCP)
+    }
+
+    func testStreamFarewellAndResetDropsBufferedData() throws {
+        let fw = StreamConn.farewell()
+        XCTAssertTrue(StreamConn.isFarewell(fw))
+        XCTAssertFalse(StreamConn.begins(fw))
+
+        var openBuf: [UInt8] = []
+        StreamWireCodec.appendUvarint(&openBuf, 1)
+        StreamWireCodec.appendUvarint(&openBuf, 0)
+        StreamWireCodec.appendOpen(&openBuf, id: 1, addr: "example.com:443")
+        let openPkt = Data(openBuf)
+        XCTAssertFalse(StreamConn.isFarewell(openPkt))
+        XCTAssertTrue(StreamConn.begins(openPkt))
+
+        var pingBuf: [UInt8] = []
+        StreamWireCodec.appendUvarint(&pingBuf, 2)
+        StreamWireCodec.appendUvarint(&pingBuf, 0)
+        pingBuf.append(StreamFrameType.ping.rawValue)
+        let pingPkt = Data(pingBuf)
+        XCTAssertFalse(StreamConn.isFarewell(pingPkt))
+        XCTAssertFalse(StreamConn.begins(pingPkt))
+
+        let sentReset = OSAllocatedUnfairLock<UInt8?>(initialState: nil)
+        let resetSem = DispatchSemaphore(value: 0)
+        let conn = StreamConn(config: StreamConfig(
+            send: { pkt, _ in
+                if let parsed = StreamWireCodec.parsePacket(pkt),
+                   let rf = parsed.frames.first(where: { $0.type == .reset }) {
+                    sentReset.withLock { $0 = rf.code }
+                    resetSem.signal()
+                }
+                return true
+            },
+            maxPacket: { 1200 },
+            initialMSS: 1200
+        ))
+        defer { conn.close() }
+        let s = try conn.open(addr: "example.com:443")
+        try s.write(Data("buffered".utf8))
+        let (_, _, _, ok1) = s.ingestData(off: 0, data: Data("hello".utf8), fin: false)
+        XCTAssertTrue(ok1)
+
+        s.reset(code: StreamResetCode.stopped)
+        XCTAssertTrue(s.withLock { s.readClosed && s.writeClosed && s.wantReset })
+        if case .error(.reset(let code)) = s.readNonBlocking(maxBytes: 16) {
+            XCTAssertEqual(code, StreamResetCode.stopped)
+        } else {
+            XCTFail("Expected reset error after reset(code:)")
+        }
+        let (deltaHigh, resetCode, notify, accepted) = s.ingestData(off: 5, data: Data("world".utf8), fin: true)
+        XCTAssertEqual(deltaHigh, 5)
+        XCTAssertNil(resetCode)
+        XCTAssertNil(notify)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(resetSem.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(sentReset.withLock { $0 }, StreamResetCode.stopped)
+    }
+
+    func testLocalTCPBridgeZeroWindowProbeAndStopResetsStream() throws {
+        final class FakeEndpoint: TCPStreamEndpoint, @unchecked Sendable {
+            private let lock = NSLock()
+            private var observer: (@Sendable () -> Void)?
+            private var chunks: [Data] = []
+            var resetCodes: [UInt8] = []
+            var closed = false
+
+            func enqueue(_ data: Data) {
+                lock.lock()
+                chunks.append(data)
+                let obs = observer
+                lock.unlock()
+                obs?()
+            }
+
+            var availableWriteCapacity: Int { 65536 }
+            func setEventObserver(_ handler: (@Sendable () -> Void)?) {
+                lock.lock()
+                observer = handler
+                lock.unlock()
+            }
+            func writeNonBlocking(_ data: Data) -> Int { data.count }
+            func readChunkAndState(maxBytes: Int) -> TsubasaStream.ReadAndStateResult {
+                lock.lock()
+                defer { lock.unlock() }
+                if chunks.isEmpty {
+                    return TsubasaStream.ReadAndStateResult(result: .wouldBlock, remainingReadBytes: 0, availableWriteCapacity: 65536)
+                }
+                let first = chunks.removeFirst()
+                let rem = chunks.reduce(0) { $0 + $1.count }
+                return TsubasaStream.ReadAndStateResult(result: .data(first), remainingReadBytes: rem, availableWriteCapacity: 65536)
+            }
+            func closeWrite() {}
+            func close() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+            func reset(code: UInt8) {
+                lock.lock()
+                resetCodes.append(code)
+                lock.unlock()
+            }
+        }
+
+        func buildTCP(
+            srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16,
+            seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16
+        ) -> Data {
+            var b = [UInt8](repeating: 0, count: 40)
+            b[0] = 0x45; b[2] = 0; b[3] = 40; b[8] = 64; b[9] = 6
+            b[12] = UInt8((srcIP >> 24) & 0xFF); b[13] = UInt8((srcIP >> 16) & 0xFF)
+            b[14] = UInt8((srcIP >> 8) & 0xFF); b[15] = UInt8(srcIP & 0xFF)
+            b[16] = UInt8((dstIP >> 24) & 0xFF); b[17] = UInt8((dstIP >> 16) & 0xFF)
+            b[18] = UInt8((dstIP >> 8) & 0xFF); b[19] = UInt8(dstIP & 0xFF)
+            b[20] = UInt8(srcPort >> 8); b[21] = UInt8(srcPort & 0xFF)
+            b[22] = UInt8(dstPort >> 8); b[23] = UInt8(dstPort & 0xFF)
+            b[24] = UInt8((seq >> 24) & 0xFF); b[25] = UInt8((seq >> 16) & 0xFF)
+            b[26] = UInt8((seq >> 8) & 0xFF); b[27] = UInt8(seq & 0xFF)
+            b[28] = UInt8((ack >> 24) & 0xFF); b[29] = UInt8((ack >> 16) & 0xFF)
+            b[30] = UInt8((ack >> 8) & 0xFF); b[31] = UInt8(ack & 0xFF)
+            b[32] = 0x50; b[33] = flags
+            b[34] = UInt8(window >> 8); b[35] = UInt8(window & 0xFF)
+            return Data(b)
+        }
+
+        let endpoints = OSAllocatedUnfairLock<[FakeEndpoint]>(initialState: [])
+        let synAckSem = DispatchSemaphore(value: 0)
+        let probeSem = DispatchSemaphore(value: 0)
+        let captured = OSAllocatedUnfairLock<[(seq: UInt32, flags: UInt8)]>(initialState: [])
+        let synAckSeq = OSAllocatedUnfairLock<UInt32?>(initialState: nil)
+
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            openStream: { _ in
+                let ep = FakeEndpoint()
+                endpoints.withLock { $0.append(ep) }
+                return ep
+            },
+            deliverToTUN: { batch in
+                for pkt in batch where pkt.count >= 40 {
+                    let ihl = Int(pkt[0] & 0x0F) * 4
+                    let seq = (UInt32(pkt[ihl + 4]) << 24) | (UInt32(pkt[ihl + 5]) << 16) | (UInt32(pkt[ihl + 6]) << 8) | UInt32(pkt[ihl + 7])
+                    let flags = pkt[ihl + 13]
+                    captured.withLock { $0.append((seq, flags)) }
+                    if (flags & 0x12) == 0x12 {
+                        synAckSeq.withLock { $0 = seq }
+                        synAckSem.signal()
+                    } else if (flags & 0x10) != 0 && pkt.count == ihl + 20 {
+                        probeSem.signal()
+                    }
+                }
+            }
+        )
+
+        let srcIP: UInt32 = 0x0A09_002A
+        let dstIP: UInt32 = 0x0101_0101
+        // Flow 1: establish with window=0 and enqueue downstream data to trigger ZWP -> RST resets stream(code: 4).
+        _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 100, ack: 0, flags: 0x02, window: 0)], allowNewStreams: true)
+        XCTAssertEqual(synAckSem.wait(timeout: .now() + 2.0), .success)
+        let iss1 = try XCTUnwrap(synAckSeq.withLock { $0 })
+        _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 101, ack: iss1 &+ 1, flags: 0x10, window: 0)], allowNewStreams: true)
+        let ep1 = try XCTUnwrap(endpoints.withLock { $0.first })
+        ep1.enqueue(Data("pending-data".utf8))
+        XCTAssertEqual(probeSem.wait(timeout: .now() + 2.5), .success)
+        _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 101, ack: iss1 &+ 1, flags: 0x04, window: 0)], allowNewStreams: true)
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertEqual(ep1.resetCodes, [StreamResetCode.stopped])
+
+        // Flow 2: stop() must call reset(code: StreamResetCode.stopped) rather than close().
+        synAckSeq.withLock { $0 = nil }
+        _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 200, ack: 0, flags: 0x02, window: 65535)], allowNewStreams: true)
+        XCTAssertEqual(synAckSem.wait(timeout: .now() + 2.0), .success)
+        let ep2 = try XCTUnwrap(endpoints.withLock { $0.last })
+        bridge.stop()
+        XCTAssertEqual(ep2.resetCodes, [StreamResetCode.stopped])
+        XCTAssertFalse(ep2.closed)
+    }
+
+    func testIPv4CIDRSubtractionCarvesMeshRoutesOutOfDirectTenDotEight() {
+        let tenDotEight = IPv4CIDR(network: 0x0A00_0000, prefixLen: 8)
+        let tunNet = IPv4CIDR(network: 0x0A09_0000, prefixLen: 24)
+        let winMesh = IPv4CIDR(network: 0x0AD4_25E0, prefixLen: 32)  // 10.212.37.224/32
+        let jpMesh = IPv4CIDR(network: 0x0AB1_9AD2, prefixLen: 32)   // 10.177.154.210/32
+        let deMesh = IPv4CIDR(network: 0x0AF8_8B5F, prefixLen: 32)   // 10.248.139.95/32
+        let carveOuts = [tunNet, winMesh, jpMesh, deMesh]
+
+        let pieces = IPv4CIDR.subtract(tenDotEight, excluding: carveOuts)
+        XCTAssertFalse(pieces.isEmpty)
+
+        // Carved-out Mesh and TUN addresses must never remain excluded.
+        for ip in [0x0AD4_25E0 as UInt32, 0x0AB1_9AD2, 0x0AF8_8B5F, 0x0A09_0001] {
+            XCTAssertFalse(pieces.contains(where: { $0.contains(ip) }), "Protected IP \(SplitRules.formatIPv4(ip)) remained excluded")
+        }
+        // Adjacent 10.x addresses remain excluded for LAN direct routing.
+        for ip in [0x0A00_0001 as UInt32, 0x0AD4_25DF, 0x0AD4_25E1] {
+            XCTAssertTrue(pieces.contains(where: { $0.contains(ip) }), "LAN IP \(SplitRules.formatIPv4(ip)) should remain excluded")
+        }
+        // Exact self-subtraction yields empty; disjoint block stays intact.
+        XCTAssertTrue(IPv4CIDR.subtract(tenDotEight, excluding: tenDotEight).isEmpty)
+        let lan192 = IPv4CIDR(network: 0xC0A8_0000, prefixLen: 16)
+        XCTAssertEqual(IPv4CIDR.subtract(lan192, excluding: carveOuts), [lan192])
     }
 }

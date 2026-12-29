@@ -22,6 +22,55 @@ public struct IPv4CIDR: Equatable, Hashable, Sendable {
     public var addressString: String { SplitRules.formatIPv4(network) }
     public var maskString: String { SplitRules.formatIPv4(mask) }
     public var cidrString: String { "\(addressString)/\(prefixLen)" }
+
+    public func overlaps(_ other: IPv4CIDR) -> Bool {
+        network <= other.end && other.network <= end
+    }
+
+    public func contains(_ hostIP: UInt32) -> Bool {
+        hostIP >= network && hostIP <= end
+    }
+
+    /// Subtracts `carveOut` from `base`, returning the remaining non-overlapping CIDR blocks.
+    public static func subtract(_ base: IPv4CIDR, excluding carveOut: IPv4CIDR) -> [IPv4CIDR] {
+        guard base.overlaps(carveOut) else {
+            return [base]
+        }
+        if carveOut.prefixLen <= base.prefixLen {
+            return []
+        }
+        var out: [IPv4CIDR] = []
+        out.reserveCapacity(Int(carveOut.prefixLen - base.prefixLen))
+        var cur = base.network
+        for p in Int(base.prefixLen)..<Int(carveOut.prefixLen) {
+            let bit: UInt32 = 1 << UInt32(31 - p)
+            let exclBit = carveOut.network & bit
+            let sibling = cur | (exclBit == 0 ? bit : 0)
+            out.append(IPv4CIDR(network: sibling, prefixLen: UInt8(p + 1)))
+            cur |= exclBit
+        }
+        return out
+    }
+
+    /// Iteratively subtracts every CIDR in `carveOuts` from `base`.
+    public static func subtract(_ base: IPv4CIDR, excluding carveOuts: [IPv4CIDR]) -> [IPv4CIDR] {
+        guard !carveOuts.isEmpty else { return [base] }
+        var remaining: [IPv4CIDR] = [base]
+        for ex in carveOuts {
+            var next: [IPv4CIDR] = []
+            next.reserveCapacity(remaining.count)
+            for piece in remaining {
+                if piece.overlaps(ex) {
+                    next.append(contentsOf: subtract(piece, excluding: ex))
+                } else {
+                    next.append(piece)
+                }
+            }
+            remaining = next
+            if remaining.isEmpty { break }
+        }
+        return remaining
+    }
 }
 
 /// Pure Swift rule-mode IPv4 CIDR (gaoyifan/china-operator-ip, MIT)

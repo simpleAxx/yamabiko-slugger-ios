@@ -8,10 +8,13 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
@@ -285,5 +288,216 @@ func TestStreamServerHandshakeWriteHasDefaultTimeout(t *testing.T) {
 	case <-done:
 	case <-time.After(streamHandshakeTimeout + 2*time.Second):
 		t.Fatal("server handshake write exceeded default timeout")
+	}
+}
+
+func makeTestServerWithSession(t *testing.T, idle time.Duration) (context.Context, context.CancelFunc, *Server, *serverSession, *link.Link, *net.UDPConn) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	srvConn := udpListen(t)
+	t.Cleanup(func() { _ = srvConn.Close() })
+	cliConn := udpListen(t)
+	t.Cleanup(func() { _ = cliConn.Close() })
+
+	psk := crypto.DerivePSK("stream farewell reaper test pre-shared key")
+	cfg := Config{
+		PSK:     psk,
+		MaxWire: 1400,
+		Policy:  sizing.Auto,
+		Idle:    idle,
+		Streams: true,
+		FEC:     FECConfig{Enabled: true, HARQ: true},
+	}
+	srv := NewServer(srvConn, nil, cfg)
+	srv.streamDial = func(_ context.Context, _ string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			buf := make([]byte, 4096)
+			for {
+				if _, err := b.Write(buf); err != nil {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		return a, nil
+	}
+
+	init, err := crypto.NewInitiator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Announce(crypto.CapStream)
+	hello, err := init.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := crypto.NewResponder(psk)
+	r.Announce(crypto.CapStream)
+	resp, sSess, err := r.Accept(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cSess, err := init.Finish(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sLink, err := link.New(sSess, sizing.Window{}, 1400, sizing.Auto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLink, err := link.New(cSess, sizing.Window{}, 1400, sizing.Auto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss := &serverSession{
+		link: sLink,
+		up:   &hubUpstream{h: newTunHub(nil)},
+		peer: cliConn.LocalAddr().(*net.UDPAddr),
+		last: time.Now(),
+		done: make(chan struct{}),
+		key:  srv.keys.list()[0],
+	}
+	srv.mu.Lock()
+	srv.sessions[sLink.ID()] = ss
+	srv.mu.Unlock()
+	return ctx, cancel, srv, ss, cLink, cliConn
+}
+
+func readStreamEvent(t *testing.T, cliConn *net.UDPConn, cLink *link.Link, timeout time.Duration) (link.Event, bool) {
+	t.Helper()
+	_ = cliConn.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 2048)
+	n, _, err := cliConn.ReadFromUDP(buf)
+	if err != nil {
+		return link.Event{}, false
+	}
+	evs, err := cLink.Decode(buf[:n])
+	if err != nil || len(evs) == 0 {
+		return link.Event{}, false
+	}
+	for _, ev := range evs {
+		if ev.Type == link.EventStream {
+			return ev, true
+		}
+	}
+	return link.Event{}, false
+}
+
+func TestServerRepliesFarewellToUnknownStreamToken(t *testing.T) {
+	ctx, _, srv, ss, cLink, cliConn := makeTestServerWithSession(t, 5*time.Second)
+	const staleToken uint32 = 0x8000_0042
+	// Non-Begins packet (just a PING frame: pn=1, below=0, fPing=0x06)
+	stalePkt := []byte{0x01, 0x00, 0x06}
+	srv.onStream(ctx, ss, link.Event{Type: link.EventStream, Token: staleToken, Data: stalePkt})
+
+	srv.streamMu.Lock()
+	nConns := len(srv.streamConns)
+	srv.streamMu.Unlock()
+	if nConns != 0 {
+		t.Fatalf("expected 0 streamConns for stale non-Begins packet, got %d", nConns)
+	}
+	ev, ok := readStreamEvent(t, cliConn, cLink, time.Second)
+	if !ok || ev.Token != staleToken || !rstream.IsFarewell(ev.Data) {
+		t.Fatalf("expected Farewell reply for stale token %#x, got ok=%v tok=%#x", staleToken, ok, ev.Token)
+	}
+	// A stray Farewell for an unknown token must neither create a conn nor loop.
+	srv.onStream(ctx, ss, link.Event{Type: link.EventStream, Token: staleToken, Data: rstream.Farewell()})
+	srv.streamMu.Lock()
+	nConns = len(srv.streamConns)
+	srv.streamMu.Unlock()
+	if nConns != 0 {
+		t.Fatalf("expected 0 streamConns after stray Farewell, got %d", nConns)
+	}
+}
+
+func TestServerStopsRepairsOnClientFarewell(t *testing.T) {
+	ctx, _, srv, ss, _, cliConn := makeTestServerWithSession(t, 5*time.Second)
+	const token uint32 = 0x8000_0077
+	// Valid open packet: pn=1, below=0, fOpen=0x05, id=1, alen=5, "a:443"
+	openPkt := append([]byte{0x01, 0x00, 0x05, 0x01, 0x05}, []byte("a:443")...)
+	srv.onStream(ctx, ss, link.Event{Type: link.EventStream, Token: token, Data: openPkt})
+
+	// Wait briefly for server stream conn to start.
+	deadline := time.Now().Add(time.Second)
+	var st *serverStreams
+	for time.Now().Before(deadline) {
+		srv.streamMu.Lock()
+		st = srv.streamConns[streamKey{ss.key, token}]
+		srv.streamMu.Unlock()
+		if st != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st == nil {
+		t.Fatal("server stream conn was not created")
+	}
+	// Send Farewell from client.
+	srv.onStream(ctx, ss, link.Event{Type: link.EventStream, Token: token, Data: rstream.Farewell()})
+	select {
+	case <-st.conn.Done():
+	case <-time.After(time.Second):
+		t.Fatal("server stream conn did not close on client Farewell")
+	}
+	// Drain anything sent right before Farewell processed, then confirm silence.
+	time.Sleep(50 * time.Millisecond)
+	buf := make([]byte, 2048)
+	for {
+		_ = cliConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, _, err := cliConn.ReadFromUDP(buf); err != nil {
+			break
+		}
+	}
+	_ = cliConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, err := cliConn.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected silence after client Farewell, received %d bytes", n)
+	}
+}
+
+func TestServerStopsRepairsAndReapsOnAbruptClientExit(t *testing.T) {
+	ctx, _, srv, ss, _, _ := makeTestServerWithSession(t, 200*time.Millisecond)
+	const token uint32 = 0x8000_0099
+	openPkt := append([]byte{0x01, 0x00, 0x05, 0x01, 0x05}, []byte("b:443")...)
+	srv.onStream(ctx, ss, link.Event{Type: link.EventStream, Token: token, Data: openPkt})
+
+	var st *serverStreams
+	for i := 0; i < 50; i++ {
+		srv.streamMu.Lock()
+		st = srv.streamConns[streamKey{ss.key, token}]
+		srv.streamMu.Unlock()
+		if st != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st == nil {
+		t.Fatal("server stream conn was not created")
+	}
+	// Simulate continuous outbound PTO/repair sends while the client never speaks again:
+	// reaper must NOT treat ss.sent as client liveness!
+	var stopSpam atomic.Bool
+	go func() {
+		for !stopSpam.Load() {
+			ss.sent.Add(1)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	defer stopSpam.Store(true)
+
+	go srv.reaper(ctx)
+
+	select {
+	case <-ss.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session was not reaped despite client silence while ss.sent kept incrementing")
+	}
+	select {
+	case <-st.conn.Done():
+	case <-time.After(time.Second):
+		t.Fatal("server stream conn was not closed when its session was reaped")
 	}
 }

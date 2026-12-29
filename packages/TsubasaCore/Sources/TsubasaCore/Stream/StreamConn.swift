@@ -667,6 +667,13 @@ public final class TsubasaStream: @unchecked Sendable {
 
     public func reset(code: UInt8 = 0) {
         cond.lock()
+        writeClosed = true
+        readClosed = true
+        writeOffLocked()
+        readQ.reset()
+        sendQ.reset()
+        datagramsIn.removeAll(keepingCapacity: false)
+        datagramsInBytes = 0
         if !resetSent && !resetRecv {
             wantReset = true
             resetCode = code
@@ -675,6 +682,7 @@ public final class TsubasaStream: @unchecked Sendable {
             streamErr = .reset(code: code)
         }
         let obs = observer
+        observer = nil
         let targetConn = conn
         signalWaitersLocked()
         cond.unlock()
@@ -883,7 +891,7 @@ public final class TsubasaStream: @unchecked Sendable {
             return (0, StreamResetCode.flowControl, nil, false)
         }
         cond.lock()
-        if resetRecv || resetSent {
+        if resetRecv || resetSent || wantReset {
             var deltaHigh: UInt64 = 0
             if end > recvHigh {
                 deltaHigh = end - recvHigh
@@ -1348,6 +1356,14 @@ public final class StreamConn: @unchecked Sendable {
     /// Builds an immediate standalone `fGone (0x0F)` farewell packet (`stream.Farewell`, v313.05).
     public static func farewell() -> Data {
         StreamWireCodec.reportPart([StreamFrameType.gone.rawValue])
+    }
+
+    /// Reports whether `packet` is a standalone `fGone (0x0F)` farewell report packet (`pn == 0`).
+    public static func isFarewell(_ packet: Data) -> Bool {
+        guard let parsed = StreamWireCodec.parsePacket(packet), parsed.pn == 0 else {
+            return false
+        }
+        return parsed.frames.contains { $0.type == .gone }
     }
 
     /// Reports whether `packet` carries an `fOpen (0x05)` frame (opening a new stream on a new/reloaded connection).

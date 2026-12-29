@@ -1666,3 +1666,78 @@ func namesWhole(p []byte) bool {
 	}
 	return false
 }
+
+func TestFarewellIsFarewellAndBegins(t *testing.T) {
+	fw := Farewell()
+	if !IsFarewell(fw) {
+		t.Fatalf("IsFarewell(Farewell()) = false")
+	}
+	if Begins(fw) {
+		t.Fatalf("Begins(Farewell()) = true")
+	}
+	openPkt := appendOpen(binaryAppendUvarintPair(nil, 1, 0), 1, "example.com:443")
+	if IsFarewell(openPkt) {
+		t.Fatalf("IsFarewell(openPkt) = true")
+	}
+	if !Begins(openPkt) {
+		t.Fatalf("Begins(openPkt) = false")
+	}
+	pingPkt := append(binaryAppendUvarintPair(nil, 2, 0), fPing)
+	if IsFarewell(pingPkt) || Begins(pingPkt) {
+		t.Fatalf("pingPkt should be neither farewell nor begins")
+	}
+}
+
+func binaryAppendUvarintPair(b []byte, a, c uint64) []byte {
+	return putUv(putUv(b, a), c)
+}
+
+func TestSilentPeerStopsRepairProbesAndCloses(t *testing.T) {
+	var silent atomic.Bool
+	var repairsAfterSilent atomic.Int64
+	cl, sv, up, down := pair(t, pathSpec{rate: 10e6 / 8, delay: 10 * time.Millisecond}, func(c *Config) {
+		if !c.Client {
+			c.Silent = silent.Load
+			c.IdleTimeout = 400 * time.Millisecond
+		}
+	})
+	down.watch = func(p []byte, _ bool) {
+		if !silent.Load() {
+			return
+		}
+		_, _, fs, err := parsePacket(p)
+		if err != nil {
+			return
+		}
+		for _, f := range fs {
+			if f.typ == fRepair {
+				repairsAfterSilent.Add(1)
+			}
+		}
+	}
+	s, err := cl.Open("x:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	ss := accept(t, sv, 2*time.Second)
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(ss, buf); err != nil {
+		t.Fatal(err)
+	}
+	// Cut client->server packets, mark server's view of link silent, and push server data.
+	up.drop = func([]byte) bool { return true }
+	down.drop = func([]byte) bool { return true }
+	silent.Store(true)
+	_, _ = ss.Write(randomBytes(8192))
+	select {
+	case <-sv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("server stream connection did not close after peer became silent")
+	}
+	if n := repairsAfterSilent.Load(); n != 0 {
+		t.Fatalf("expected 0 repair probes after peer went silent, got %d", n)
+	}
+}

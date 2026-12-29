@@ -235,6 +235,41 @@ func ownPart(p []byte) []byte {
 // isReport says that a frame is of what arrived at its sender.
 func isReport(typ byte) bool { return typ == fTally || typ == fGone }
 
+// Farewell builds a standalone fGone (0x0F) farewell report packet.
+func Farewell() []byte {
+	return reportPart(nil, []byte{fGone})
+}
+
+// IsFarewell reports whether p is a standalone fGone (0x0F) report packet (pn == 0).
+func IsFarewell(p []byte) bool {
+	var room [inlineFrames]frame
+	pn, _, frames, err := parsePacketInto(p, room[:])
+	if err != nil || pn != 0 {
+		return false
+	}
+	for i := range frames {
+		if frames[i].typ == fGone {
+			return true
+		}
+	}
+	return false
+}
+
+// Begins reports whether p contains an fOpen (0x05) frame opening a stream.
+func Begins(p []byte) bool {
+	var room [inlineFrames]frame
+	_, _, frames, err := parsePacketInto(p, room[:])
+	if err != nil {
+		return false
+	}
+	for i := range frames {
+		if frames[i].typ == fOpen {
+			return true
+		}
+	}
+	return false
+}
+
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
 func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {

@@ -287,6 +287,9 @@ func retake(said, held, word []netip.Addr, six bool) (nowSaid, nowHeld, gone []n
 // client would wait out one client's pace while the others' packets stood.
 func (s *Server) deliverTo(ss *serverSession) func([]byte) {
 	return func(reply []byte) {
+		if ss.gone() {
+			return
+		}
 		peer, _ := ss.snapshot()
 		if peer == nil {
 			return
