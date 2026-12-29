@@ -236,6 +236,10 @@ public enum FrameCodec {
         guard !plain.isEmpty else { throw FrameError.truncated }
         let base = plain.startIndex
         let first = plain[base]
+        // Zero-copy fast path: 99% of data/stream packets carry neither trailing fields nor flagWant.
+        if (first & (flagFields | flagWant)) == 0 {
+            return (plain, Data(), false)
+        }
         let want = (first & flagWant) != 0
         var body: Data
         let fields: Data
@@ -573,10 +577,20 @@ public enum FrameCodec {
     }
 
     public static func buildStreamShort(token: UInt32, data: Data) -> Data {
-        var out = Data(capacity: streamShortHdr + data.count)
-        out.append(FrameType.streamShort.rawValue)
-        out.append(UInt8(truncatingIfNeeded: token))
-        out.append(data)
+        let n = data.count
+        var out = Data(count: streamShortHdr + n)
+        out.withUnsafeMutableBytes { outRaw in
+            guard let dst = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = FrameType.streamShort.rawValue
+            dst[1] = UInt8(truncatingIfNeeded: token)
+            if n > 0 {
+                data.withUnsafeBytes { srcRaw in
+                    if let src = srcRaw.baseAddress {
+                        memcpy(dst.advanced(by: streamShortHdr), src, n)
+                    }
+                }
+            }
+        }
         return out
     }
 
@@ -811,7 +825,7 @@ public enum FrameCodec {
             guard streamHdr + n <= count else { throw FrameError.outOfBounds }
             var f = ParsedFrame(type: .stream)
             f.token = readBE32(plain, base + 3)
-            f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
+            f.data = plain[(base + streamHdr)..<(base + streamHdr + n)]
             return f
 
         case .streamShort:
@@ -819,7 +833,7 @@ public enum FrameCodec {
             var f = ParsedFrame(type: .stream)
             f.isShort = true
             f.token = UInt32(plain[base + 1])
-            f.data = Data(plain[(base + streamShortHdr)..<(base + count)])
+            f.data = plain[(base + streamShortHdr)..<(base + count)]
             return f
 
         case .dataShort:

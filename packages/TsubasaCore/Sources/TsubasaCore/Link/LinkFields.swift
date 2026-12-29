@@ -211,6 +211,7 @@ extension TsubasaLink {
                 let nowLocked: ContinuousClock.Instant = .now
                 st.paths[idx].toldAt = nowLocked
                 st.paths[idx].toldPkts = st.paths[idx].pkts
+                st.paths[idx].toldBytes = st.paths[idx].bytes
                 let recvAtUs = max(0, durationNanos(st.paths[idx].highAt - epoch) / 1_000)
                 let holdUs = max(0, min(Int64(UInt32.max), durationNanos(nowLocked - st.paths[idx].highAt) / 1_000))
                 let includeCame = st.paths[idx].coded && canFitCame

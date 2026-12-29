@@ -144,13 +144,16 @@ struct StreamTopMark {
 }
 
 /// Per-path arrival order tracker (`order` in `third_party/tsubasa/internal/stream/tally.go` v312.25).
-struct StreamOrder {
+/// Reference type (`final class`) avoids Swift Dictionary struct Copy-on-Write reallocations of the
+/// 4096-entry `tops` array on every inbound packet, and uses O(1) head-index compaction.
+final class StreamOrder {
     private(set) var top: UInt64 = 0
     private(set) var topAt: ContinuousClock.Instant? = nil
     private(set) var below: UInt64 = 0
     var gap: UInt64 = 0
 
     private var tops: [StreamTopMark] = []
+    private var topsHead: Int = 0
     private var past: Int = 0
     private var lateSec: Double = 0
     private var lateWasSec: Double = 0
@@ -159,7 +162,7 @@ struct StreamOrder {
     @inline(__always)
     func latenessSeconds() -> Double { max(lateSec, lateWasSec) }
 
-    mutating func came(pn: UInt64, now: ContinuousClock.Instant) {
+    func came(pn: UInt64, now: ContinuousClock.Instant) {
         lateIn += 1
         if lateIn >= StreamTallyConstants.lateSpan {
             lateWasSec = lateSec
@@ -170,15 +173,21 @@ struct StreamOrder {
             top = pn
             topAt = now
             tops.append(StreamTopMark(n: pn, at: now))
-            if tops.count >= 2 * StreamTallyConstants.arrivalSpan {
-                let drop = tops.count - StreamTallyConstants.arrivalSpan
-                pastTo(tops[drop - 1].n &+ 1)
-                past -= drop
-                tops.removeFirst(drop)
+            let live = tops.count - topsHead
+            if live >= 2 * StreamTallyConstants.arrivalSpan {
+                let drop = live - StreamTallyConstants.arrivalSpan
+                pastTo(tops[topsHead + drop - 1].n &+ 1)
+                topsHead += drop
+                if past < topsHead { past = topsHead }
+                if topsHead >= StreamTallyConstants.arrivalSpan && topsHead * 2 >= tops.count {
+                    tops.removeFirst(topsHead)
+                    past -= topsHead
+                    topsHead = 0
+                }
             }
             return
         }
-        var lo = 0
+        var lo = topsHead
         var hi = tops.count
         while lo < hi {
             let mid = (lo + hi) >> 1
@@ -190,7 +199,7 @@ struct StreamOrder {
         }
     }
 
-    mutating func pass(now: ContinuousClock.Instant, waitSeconds: Double) {
+    func pass(now: ContinuousClock.Instant, waitSeconds: Double) {
         let before = now - streamDurationFromSeconds(waitSeconds)
         var i = past
         while i < tops.count && tops[i].at <= before {
@@ -201,7 +210,7 @@ struct StreamOrder {
         }
     }
 
-    mutating func pastTo(_ w: UInt64) {
+    func pastTo(_ w: UInt64) {
         if w > below { below = w }
         while past < tops.count && tops[past].n < below {
             past += 1
@@ -211,6 +220,17 @@ struct StreamOrder {
     func passDue(waitSeconds: Double) -> ContinuousClock.Instant? {
         guard past < tops.count else { return nil }
         return tops[past].at + streamDurationFromSeconds(waitSeconds)
+    }
+
+    func trimIdleCapacity() {
+        if topsHead > 0 {
+            tops.removeFirst(topsHead)
+            past = max(0, past - topsHead)
+            topsHead = 0
+        }
+        if tops.isEmpty && tops.capacity > 64 {
+            tops.removeAll(keepingCapacity: false)
+        }
     }
 }
 
@@ -235,6 +255,7 @@ struct StreamArrivals {
     private var wasGone: Bool = false
 
     private var tops: [StreamTopMark] = []
+    private var topsHead: Int = 0
     private var past: Int = 0
 
     private var lateSec: Double = 0
@@ -254,12 +275,17 @@ struct StreamArrivals {
     }
 
     mutating func addBy(path: UInt8, pn: UInt64, now: ContinuousClock.Instant, gap: Bool = false) {
-        var o = by[path] ?? StreamOrder()
+        let o: StreamOrder
+        if let existing = by[path] {
+            o = existing
+        } else {
+            o = StreamOrder()
+            by[path] = o
+        }
         o.came(pn: pn, now: now)
         if gap && pn >= o.below {
             o.gap = pn
         }
-        by[path] = o
     }
 
     /// Per-path `(path, short)` entries (`short = top + 1 - below`) for `fWays` (0x13),
@@ -309,18 +335,24 @@ struct StreamArrivals {
             top = pn
             topAt = now
             tops.append(StreamTopMark(n: pn, at: now))
-            if tops.count >= 2 * StreamTallyConstants.arrivalSpan {
-                let drop = tops.count - StreamTallyConstants.arrivalSpan
-                if past < drop {
-                    _ = settleTo(tops[drop - 1].n &+ 1)
+            let live = tops.count - topsHead
+            if live >= 2 * StreamTallyConstants.arrivalSpan {
+                let drop = live - StreamTallyConstants.arrivalSpan
+                if past < topsHead + drop {
+                    _ = settleTo(tops[topsHead + drop - 1].n &+ 1)
                 }
-                past -= drop
-                tops.removeFirst(drop)
+                topsHead += drop
+                if past < topsHead { past = topsHead }
+                if topsHead >= StreamTallyConstants.arrivalSpan && topsHead * 2 >= tops.count {
+                    tops.removeFirst(topsHead)
+                    past -= topsHead
+                    topsHead = 0
+                }
             }
             return
         }
 
-        var lo = 0
+        var lo = topsHead
         var hi = tops.count
         while lo < hi {
             let mid = (lo + hi) >> 1
@@ -343,8 +375,7 @@ struct StreamArrivals {
         var activeCount = 0
         var allBelow: UInt64 = UInt64.max
         if !by.isEmpty {
-            for key in Array(by.keys) {
-                var o = by[key]!
+            for o in by.values {
                 o.pass(now: now, waitSeconds: o.latenessSeconds())
                 if o.gap > 0 && o.below > o.gap {
                     o.gap = 0
@@ -354,7 +385,6 @@ struct StreamArrivals {
                     activeCount += 1
                     allBelow = min(allBelow, o.below)
                 }
-                by[key] = o
             }
         }
         let wSec = (activeCount > 1 && tripSeconds > 0) ? max(latenessSeconds(), tripSeconds) : latenessSeconds()

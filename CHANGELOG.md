@@ -8,6 +8,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.3] - 2026-12-29
+
+### Upstream v3.5.2–v3.5.4 selective backport (iOS data-plane, cellular UDP & 0 Hz power)
+- Synced 13 core transport/link/crypto/stream files from upstream `5a2b4f9`: `TsubasaCrypto`,
+  `Estimator`, `LinkFields`, `TsubasaLink`, `MimicDataShaper`, `SiteChooser`, `Obfuscator`,
+  `StreamTally` (class-backed `StreamOrder` + `trimIdleCapacity`), `StreamWire`, `Frame`,
+  `NodeProbe`, `TCPTLSStream`, and `UDPMultiPath` (`IP_BOUND_IF`/`IPV6_BOUND_IF`, `EMSGSIZE`
+  DF recovery, `sendBatch`).
+- Updated `StreamConn` with `32/16/4/14 MiB` iOS flow-control windows, `16 MiB` receive cap,
+  deferred stream wakeups, `txScratch`/`ackScratch` reuse, `trimMemory(aggressive:)`, and
+  `.workItem` autorelease frequency while preserving all `v3.8.2` runaway-backfill circuit
+  breakers and rate-limited `fReset(stopped)`.
+- Updated `LocalTCPBridge` with `512` iOS connections, `2 MiB` window/in-flight, `64/128`
+  per-flow/bridge turn budgets, single-lock `interceptOutbound`, burst-coalesced pure ACKs
+  and upstream flushes, batched `pumpStreamToOS`, 64-bit unaligned checksum, `120s` idle
+  sweep, `setSleeping(_:)`, and `trimIdleMemory(aggressive:)`.
+- Updated `TsubasaEngine` with bounded async `txQueue` (`sendStreamBatch`), `setOutboundInterface`,
+  `CapBack` 0-stream `keepaliveTimerSuspended` (0 Hz idle), `trimMemory(aggressive:)`,
+  `StreamConn.astray()` on wake, and `4064B` utun guards (RFC 1191 ICMPv4 PTB + SYN MSS clamp).
+- Updated `PacketTunnelProvider` with `4064B` iOS `utun` MTU (keeping `GoMeshBackend` strictly
+  at `1280`), pre-allocated AF_INET/AF_INET6 protocol arrays, initial & dynamic `NWPath`
+  `IP_BOUND_IF` binding, RFC 6598 `100.64.0.0/10` and RFC 8215 `64:ff9b:1::/48` + carrier
+  NAT64 exclusions, and Jetsam `DispatchSourceMemoryPressure` cache/buffer trimming.
+- Updated `PacketDNSInterceptor` with lock-free non-UDP fast paths and full `clearCache()`.
+
+### VoIP / DingTalk voice-call direct routing & `yuchu.tv` direct
+- Replaced the blanket outbound IPv4 `UDP:443` drop (when HTTPS MitM is ready) with targeted
+  `TsubasaEngine.filterOutboundMitMQUIC(...)` so only FakeIP and MitM-matched domains drop
+  `UDP:443`, preventing DingTalk/ARTC/WeChat/WebRTC voice-call TURN/media from stalling ~10s
+  before falling back to TCP.
+- Wired `PacketDNSInterceptor.bindDomesticSocket` to `IP_BOUND_IF` on the active physical
+  interface so domestic DNS resolves natively outside `utun`.
+- Raised `maxGeoIPExcluded` from `1800` to `2600` (`prefixLen <= 22`) so more CN VoIP/RTC
+  media ranges bypass `utun` natively.
+- Updated panel `rules.json` with 33 VoIP / `yuchu.tv` direct rules and cleaned leftover
+  Tailscale entries.
+
 ## [3.8.2] - 2026-12-29
 
 ### Background Mesh watchdog & instant in-tunnel reconnect

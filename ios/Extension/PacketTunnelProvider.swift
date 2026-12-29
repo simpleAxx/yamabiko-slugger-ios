@@ -10,7 +10,27 @@ import TsubasaCore
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let maxWriteBatch = 32
-    private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
+    /// High-throughput iOS utun MTU (`4064 = 4096 - 32B` Darwin mbuf cluster sweet spot):
+    /// `LocalTCPBridge` terminates TCP locally into `TsubasaStream` (which packs wire UDP within `maxWire`),
+    /// giving 3.27x fewer `NEPacketTunnelFlow` XPC messages and TCP segments while `TsubasaEngine`
+    /// guards non-bridged UDP/ICMP and TCP/TLS fallback at 1280B via RFC 1191 ICMP PTB & SYN MSS clamp.
+    /// `GoMeshBackend` remains strictly at MTU 1280.
+    private static let iosHighSpeedUtunMTU = 4064
+
+    private static func effectiveIOSUtunMTU(for configMTU: Int) -> Int {
+        if configMTU == 1280 || configMTU <= 0 {
+            return iosHighSpeedUtunMTU
+        }
+        return max(1200, min(4096, configMTU))
+    }
+
+    /// Pre-allocated protocol arrays for lengths `0...32` -> zero Swift Array allocations on hot packet I/O.
+    private static let cachedIPv4ProtocolsByLen: [[NSNumber]] = (0...maxWriteBatch).map {
+        Array(repeating: NSNumber(value: AF_INET), count: $0)
+    }
+    private static let cachedIPv6ProtocolsByLen: [[NSNumber]] = (0...maxWriteBatch).map {
+        Array(repeating: NSNumber(value: AF_INET6), count: $0)
+    }
 
     /// Derived dynamically from the extension's signed bundle ID (`<main>.tunnel`) so any
     /// re-signed IPA works across arbitrary Bundle IDs without hardcoded identifiers.
@@ -25,7 +45,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let engine = TsubasaEngine()
     private let goMeshBackend = GoMeshBackend()
     private let refuser6 = Refuser6()
-    private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
+    private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
     private let decoder = JSONDecoder()
     private var ipcServer: TunnelIPCServer?
@@ -35,6 +55,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
     private var meshRoutes: [String] = []
@@ -127,8 +148,33 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             ipcServer = nil
         }
 
-        engine.logExternal("tunnel: startTunnel server=\(config.server) tun=\(config.tunAddr) mode=\(config.routingPolicy)")
-        logger.info("startTunnel server=\(config.server, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
+        let initialPhysIf = probeInitialPhysicalInterfaceName()
+        engine.setOutboundInterface(name: initialPhysIf)
+
+        // Pre-resolve NAT64 synthesized IPv6 literals BEFORE utun starts so IPv6-only cellular
+        // carrier PREF64 addresses are excluded from ipv6.includedRoutes (::/0).
+        var engineConfig = config
+        engineConfig.tunMTU = Self.effectiveIOSUtunMTU(for: config.tunMTU)
+        var nat64ExcludedV6: [String] = []
+        if isIPv4Literal(endpoint.host) {
+            let (v4s, nat64V6s) = resolveEndpointLiterals(endpoint.host)
+            nat64ExcludedV6.append(contentsOf: nat64V6s)
+            if v4s.isEmpty, let nat64 = nat64V6s.first {
+                engineConfig.server = formatHostPort(nat64, port: endpoint.port)
+            }
+        }
+        var activePeerHosts = peerHosts
+        for host in peerHosts {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIPv4Literal(trimmed) {
+                let (_, nat64V6s) = resolveEndpointLiterals(trimmed)
+                nat64ExcludedV6.append(contentsOf: nat64V6s)
+            }
+        }
+        activePeerHosts.append(contentsOf: nat64ExcludedV6)
+
+        engine.logExternal("tunnel: startTunnel server=\(config.server) physIf=\(initialPhysIf ?? "auto") tun=\(config.tunAddr) mtu=\(engineConfig.tunMTU) mode=\(config.routingPolicy)")
+        logger.info("startTunnel server=\(config.server, privacy: .private) physIf=\(initialPhysIf ?? "auto", privacy: .public) tun=\(config.tunAddr, privacy: .public) mtu=\(engineConfig.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         tunnelQueue.async { [weak self] in
             guard let self else { return }
@@ -157,6 +203,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
+                    bindDomesticSocket: { [weak self] (fd: Int32) in
+                        guard let self else { return }
+                        let livePath = self.latestNWPathLock.withLock { $0 }
+                        guard let ifIndex = self.detectPhysicalInterface(from: livePath)?.index else { return }
+                        var idx = ifIndex
+                        _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                    },
                     sendToTunnel: { [weak self] (pkt: Data) in
                         self?.engine.pushPackets([pkt])
                     },
@@ -173,7 +226,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             do {
-                try self.engine.start(config: config) { [weak self] packets in
+                try self.engine.start(config: engineConfig) { [weak self] packets in
                     guard let self else { return }
                     let interceptor = self.dnsInterceptorLock.withLock { $0 }
                     let delivered = interceptor?.interceptInbound(packets) ?? packets
@@ -193,12 +246,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             if meshActive {
                 let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
-                let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
+                // Keep GoMeshBackend strictly at MTU 1280 (independent from high-speed 4064B utun).
                 self.goMeshBackend.start(
                     inviteURL: meshInviteURL,
                     deviceName: meshDeviceName,
                     tunIP: tunIP,
-                    mtu: mtu,
+                    mtu: 1280,
                     bindInterfaceIndex: { [weak self] in
                         guard let self else { return nil }
                         let livePath = self.latestNWPathLock.withLock { $0 }
@@ -226,9 +279,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.engine.logExternal("tunnel: engine.start ok, applying network settings")
 
             self.applyNetworkSettings(
-                config: config,
+                config: engineConfig,
                 serverHost: endpoint.host,
-                peerHosts: peerHosts,
+                peerHosts: activePeerHosts,
                 includeFakeIPRoute: useFakeIP,
                 meshActive: meshActive,
                 meshRoutes: meshRoutes,
@@ -246,6 +299,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.engine.logExternal("tunnel: network settings applied")
+                self.startObservingMemoryPressure()
                 self.startObservingDefaultPath()
                 self.startReadingPackets()
                 completionHandler(nil)
@@ -373,11 +427,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathObservation = nil
         nwPathMonitor?.cancel()
         nwPathMonitor = nil
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         latestNWPathLock.withLock { $0 = nil }
         lastNWPathSig = ""
         lastNEPathSig = ""
 
         tunnelQueue.async { [weak self] in
+            self?.engine.setOutboundInterface(name: nil)
             self?.engine.stop()
             completionHandler()
         }
@@ -484,7 +541,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.writePacketsToFlow(meshDNSReplies)
                 }
                 if !ipv6Rejects.isEmpty {
-                    let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
+                    let count6 = ipv6Rejects.count
+                    let protos = count6 <= Self.maxWriteBatch
+                        ? Self.cachedIPv6ProtocolsByLen[count6]
+                        : Array(repeating: NSNumber(value: AF_INET6), count: count6)
                     self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
@@ -510,24 +570,107 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         autoreleasepool {
             if count <= Self.maxWriteBatch {
-                let protos = count == Self.maxWriteBatch
-                    ? Self.cachedIPv4Protocols
-                    : Array(Self.cachedIPv4Protocols.prefix(count))
-                packetFlow.writePackets(packets, withProtocols: protos)
+                packetFlow.writePackets(packets, withProtocols: Self.cachedIPv4ProtocolsByLen[count])
             } else {
                 var offset = 0
                 while offset < count {
                     let end = min(offset + Self.maxWriteBatch, count)
                     let chunk = Array(packets[offset..<end])
                     let n = end - offset
-                    let protos = n == Self.maxWriteBatch
-                        ? Self.cachedIPv4Protocols
-                        : Array(Self.cachedIPv4Protocols.prefix(n))
-                    packetFlow.writePackets(chunk, withProtocols: protos)
+                    packetFlow.writePackets(chunk, withProtocols: Self.cachedIPv4ProtocolsByLen[n])
                     offset = end
                 }
             }
         }
+    }
+
+    /// Listens to iOS Jetsam memory pressure events (`.warning` / `.critical`) and proactively
+    /// sheds idle stream/TCP buffers and DNS caches before the 50 MiB extension ceiling is reached.
+    private func startObservingMemoryPressure() {
+        memoryPressureSource?.cancel()
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: tunnelQueue)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let stopping = self.stoppingLock.withLock { $0 }
+            guard !stopping else { return }
+            let isCritical = src.data.contains(.critical)
+            self.logger.warning("memory pressure (\(isCritical ? "critical" : "warning", privacy: .public)) -> trimming caches & idle buffers")
+            self.dnsInterceptorLock.withLock { $0 }?.clearCache()
+            self.engine.trimMemory(aggressive: isCritical)
+        }
+        src.resume()
+        memoryPressureSource = src
+    }
+
+    /// Performs a fast (<150ms) synchronous NWPathMonitor probe to capture the active physical
+    /// interface (`en0` / `pdp_ip0`) before `setTunnelNetworkSettings` installs `utun` routes.
+    private func probeInitialPhysicalInterfaceName() -> String? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let probeQueue = DispatchQueue(label: "\(Self.mainBundleID).path-probe")
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { path in
+            let name = Self.primaryPhysicalInterfaceName(from: path)
+            let signaled = box.withLock { cur -> Bool in
+                if cur != nil { return false }
+                cur = name ?? ""
+                return true
+            }
+            if signaled {
+                mon.cancel()
+                sem.signal()
+            }
+        }
+        mon.start(queue: probeQueue)
+        _ = sem.wait(timeout: .now() + .milliseconds(150))
+        mon.cancel()
+        let picked = box.withLock { $0 }
+        return (picked?.isEmpty == false) ? picked : nil
+    }
+
+    private static func primaryPhysicalInterfaceName(from path: Network.NWPath) -> String? {
+        let candidates = path.availableInterfaces.filter { $0.type != .other && $0.type != .loopback }
+        if let first = candidates.first(where: { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }) {
+            return first.name
+        }
+        return candidates.first?.name
+    }
+
+    private func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return ([], []) }
+        defer { freeaddrinfo(res) }
+        var v4s: [String] = []
+        var v6s: [String] = []
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let node = cur {
+            if node.pointee.ai_family == AF_INET, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var ip = sin.pointee.sin_addr
+                    if inet_ntop(AF_INET, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v4s.append(String(cString: buf))
+                    }
+                }
+            } else if node.pointee.ai_family == AF_INET6, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var ip = sin6.pointee.sin6_addr
+                    if inet_ntop(AF_INET6, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v6s.append(String(cString: buf))
+                    }
+                }
+            }
+            cur = node.pointee.ai_next
+        }
+        return (v4s, v6s)
+    }
+
+    private func formatHostPort(_ host: String, port: UInt16) -> String {
+        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     // MARK: - Wi-Fi <-> 5G Network Path Transition Observer
@@ -542,6 +685,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.tunnelQueue.async {
                 let stopping = self.stoppingLock.withLock { $0 }
                 guard !stopping else { return }
+                let physIf = Self.primaryPhysicalInterfaceName(from: path)
                 let ifaces = path.availableInterfaces
                     .filter { $0.type != .other && $0.type != .loopback }
                     .map { "\($0.name):\($0.type)" }
@@ -550,8 +694,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)|\(addrs)"
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
+                if path.status == .satisfied {
+                    self.engine.setOutboundInterface(name: physIf)
+                }
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
-                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> make-before-break reconnect")
+                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public), physIf=\(physIf ?? "auto", privacy: .public)) -> make-before-break reconnect")
+                if let cfg = self.activeSettingsConfig,
+                   let ep = ServerEndpoint.parse(cfg.server),
+                   self.isIPv4Literal(ep.host) {
+                    let (_, nat64V6s) = self.resolveEndpointLiterals(ep.host)
+                    var added = false
+                    for ip6 in nat64V6s where !self.activeSettingsPeerHosts.contains(ip6) {
+                        self.activeSettingsPeerHosts.append(ip6)
+                        added = true
+                    }
+                    if added {
+                        self.scheduleMeshRouteRefresh()
+                    }
+                }
                 self.engine.handleNetworkPathChange()
                 self.goMeshBackend.handleNetworkPathChange()
             }
@@ -716,7 +876,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
         let tunMask = prefixToSubnetMask(prefixLen)
         let tunNet = networkAddress(ip: tunIP, mask: tunMask)
-        let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
+        let mtu = Self.effectiveIOSUtunMTU(for: config.tunMTU)
         let dnsServers = config.dns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : config.dns
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteOverride ?? serverHost)
@@ -762,6 +922,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let privateLANs: [IPv4CIDR] = [
             IPv4CIDR(network: 0x7F00_0000, prefixLen: 8),  // 127.0.0.0/8
             IPv4CIDR(network: 0x0A00_0000, prefixLen: 8),  // 10.0.0.0/8
+            IPv4CIDR(network: 0x6440_0000, prefixLen: 10), // 100.64.0.0/10 (RFC 6598 Cellular CGNAT)
             IPv4CIDR(network: 0xA9FE_0000, prefixLen: 16), // 169.254.0.0/16
             IPv4CIDR(network: 0xAC10_0000, prefixLen: 12), // 172.16.0.0/12
             IPv4CIDR(network: 0xC0A8_0000, prefixLen: 16), // 192.168.0.0/16
@@ -828,7 +989,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // Exclude externally imported CN CIDRs (largest prefixes first, including /19-/22)
                 // up to a safe iOS route budget so raw-IP domestic UDP VoIP/RTC media (e.g. DingTalk,
                 // WeChat calls, Tencent Meeting) bypass the tunnel natively without hitting OS limits.
-                let maxGeoIPExcluded = 1800
+                let maxGeoIPExcluded = 2600
                 var geoAdded = 0
                 let sortedCN = CustomRuleEngine.shared.geoipCNCIDRs
                     .filter { $0.prefixLen >= 8 && $0.prefixLen <= 22 }
@@ -857,6 +1018,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         var excludedV6: [NEIPv6Route] = [
             NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
             NEIPv6Route(destinationAddress: "64:ff9b::", networkPrefixLength: 96),
+            NEIPv6Route(destinationAddress: "64:ff9b:1::", networkPrefixLength: 48),
             NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
             NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
         ]

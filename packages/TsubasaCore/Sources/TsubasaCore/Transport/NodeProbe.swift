@@ -283,13 +283,14 @@ public enum TsubasaNodeProbe {
 
         let deadline = ContinuousClock.now + .milliseconds(Int(max(0.5, timeoutSeconds) * 1000.0))
 
-        if look == "quic" && !cover.isEmpty {
+        if look == "quic" {
             let serverKey = "\(endpoint.host):\(endpoint.port)"
+            let effectiveCover = SiteChooser.shared.primarySite(given: cover, psk: psk, server: serverKey)
             let useOneKey = HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: target.hello)
             // Omit CapBack on throwaway latency probes so servers don't retain the probed session at rest.
             guard let (hs, firstFlight) = try? MimicClientHandshake.start(
                 psk: psk,
-                serverName: cover,
+                serverName: effectiveCover,
                 caps: TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack,
                 oneKey: useOneKey
             ) else {

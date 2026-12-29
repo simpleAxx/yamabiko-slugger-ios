@@ -73,9 +73,12 @@ final class TCPTLSStream: @unchecked Sendable {
         if !lookLower.isEmpty {
             let trimmedLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveName = !trimmedLookName.isEmpty
-                ? trimmedLookName
-                : (!trimmedSNI.isEmpty ? trimmedSNI : endpoint.host)
+            let givenCover = !trimmedLookName.isEmpty ? trimmedLookName : trimmedSNI
+            let effectiveName = SiteChooser.shared.primarySite(
+                given: givenCover,
+                psk: psk,
+                server: "\(endpoint.host):\(endpoint.port)"
+            )
             return try dialMimicTLS(
                 endpoint: endpoint,
                 psk: psk,

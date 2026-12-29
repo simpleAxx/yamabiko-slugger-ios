@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.8.2-swift"
+    public static let engineVersion = "3.8.3-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -146,6 +146,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var fastTimer: DispatchSourceTimer?
         var fastTimerSuspended: Bool = false
         var keepaliveTimer: DispatchSourceTimer?
+        var keepaliveTimerSuspended: Bool = false
         var lastDataActivity: ContinuousClock.Instant = .now
         var lastFecAdaptData: ContinuousClock.Instant?
         var fastTickCount: Int = 0
@@ -187,9 +188,12 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
-    private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
-    private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility)
-    private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let txQueue = DispatchQueue(label: "com.theslugger.yamabiko.tx", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let txInFlightLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private static let maxInFlightTxBatches = 1
+    private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility, autoreleaseFrequency: .workItem)
+    private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility, autoreleaseFrequency: .workItem)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
     private let deliverLock = OSAllocatedUnfairLock(initialState: DeliverBox())
     private let fakeTCPDialerLock = OSAllocatedUnfairLock(initialState: FakeTCPDialerBox())
@@ -329,6 +333,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.reconnecting = false
             st.announcedHARQLinkID = 0
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             st.fastTickCount = 0
         }
 
@@ -488,6 +493,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.reconnecting = false
             st.udpRecoveryProbing = false
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             let tr = st.transport
             let lnk = st.link
             let ft = st.fastTimer
@@ -735,6 +741,39 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard let link else { return false }
         let sealed = link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
         guard !sealed.isEmpty else { return false }
+        // Bounded async TX pipeline: run outer shaper + send on a dedicated serial txQueue so
+        // StreamConn can build the next batch & process inbound ACKs in parallel on another core.
+        let offload = txInFlightLock.withLock { n -> Bool in
+            if n < Self.maxInFlightTxBatches {
+                n += 1
+                return true
+            }
+            return false
+        }
+        if offload {
+            let batchCopy = sealed
+            switch transport {
+            case .udp(let wire):
+                txQueue.async { [weak self] in
+                    autoreleasepool {
+                        _ = wire.sendBatch(batchCopy)
+                    }
+                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                }
+                return true
+            case .faketcp(let wire):
+                txQueue.async { [weak self] in
+                    autoreleasepool {
+                        _ = wire.sendBatch(batchCopy)
+                    }
+                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                }
+                return true
+            default:
+                txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                return false
+            }
+        }
         switch transport {
         case .udp(let wire): return wire.sendBatch(sealed)
         case .faketcp(let wire): return wire.sendBatch(sealed)
@@ -784,18 +823,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         if forward.isEmpty { return }
 
-        // When HTTPS MitM is active, block outbound IPv4 UDP:443 (QUIC / HTTP/3) so browsers
-        // fall back cleanly to TCP:443 where MitM and URL rewrite rules execute.
-        if mitmLock.withLock({ $0.engine?.mitmReady == true }) {
-            forward = forward.filter { pkt in
-                guard pkt.count >= 28 else { return true }
-                let b0 = pkt[pkt.startIndex]
-                guard (b0 >> 4) == 4, pkt[pkt.startIndex + 9] == 17 else { return true }
-                let ihl = Int(b0 & 0x0F) * 4
-                guard pkt.count >= ihl + 8 else { return true }
-                let dstPort = (UInt16(pkt[pkt.startIndex + ihl + 2]) << 8) | UInt16(pkt[pkt.startIndex + ihl + 3])
-                return dstPort != 443
-            }
+        // When HTTPS MitM is active, block outbound IPv4 UDP:443 (QUIC / HTTP/3) ONLY for
+        // domains that match MitM hostnames so VoIP / RTC TURN & media (e.g. DingTalk,
+        // Aliyun ARTC, WeChat, WebRTC) over UDP:443 are never blackholed into a ~10s TCP fallback.
+        if let mitmEngine = mitmLock.withLock({ $0.engine }), mitmEngine.mitmReady {
+            forward = Self.filterOutboundMitMQUIC(forward, mitmEngine: mitmEngine)
             if forward.isEmpty { return }
         }
 
@@ -814,11 +846,18 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard isRunning, let link else { return }
 
         var totalBytes: UInt64 = 0
+        var ptbReplies: [Data] = []
+        let rawMaxIP = 1280
         if case .stream(let s) = transport {
             var batch: [Data] = []
             batch.reserveCapacity(forward.count)
-            for pkt in forward {
-                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+            for rawPkt in forward {
+                guard !rawPkt.isEmpty, rawPkt.count <= 4096, (rawPkt[rawPkt.startIndex] >> 4) == 4 else { continue }
+                let pkt = Self.clampPassthroughTCPSynMSS(rawPkt, maxMSS: rawMaxIP - 40)
+                if pkt.count > rawMaxIP, let ptb = Self.buildICMPv4FragNeeded(for: pkt, nextHopMTU: rawMaxIP) {
+                    ptbReplies.append(ptb)
+                    continue
+                }
                 totalBytes &+= UInt64(pkt.count)
                 guard let wires = try? link.encode(pkt) else { continue }
                 batch.append(contentsOf: wires)
@@ -827,8 +866,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                 s.sendBatch(batch)
             }
         } else {
-            for pkt in forward {
-                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+            for rawPkt in forward {
+                guard !rawPkt.isEmpty, rawPkt.count <= 4096, (rawPkt[rawPkt.startIndex] >> 4) == 4 else { continue }
+                let pkt = Self.clampPassthroughTCPSynMSS(rawPkt, maxMSS: rawMaxIP - 40)
+                if pkt.count > rawMaxIP, let ptb = Self.buildICMPv4FragNeeded(for: pkt, nextHopMTU: rawMaxIP) {
+                    ptbReplies.append(ptb)
+                    continue
+                }
                 totalBytes &+= UInt64(pkt.count)
                 guard let wires = try? link.encode(pkt) else { continue }
                 for w in wires {
@@ -836,10 +880,160 @@ public final class TsubasaEngine: @unchecked Sendable {
                 }
             }
         }
+        if !ptbReplies.isEmpty {
+            deliverFromBridge(ptbReplies)
+        }
         if totalBytes > 0 {
             let upDelta = totalBytes
             stateLock.withLock { $0.bytesUp &+= upDelta }
         }
+    }
+
+    /// Targeted UDP:443 (QUIC / HTTP/3) filter when HTTPS MitM is ready:
+    /// drops FakeIP UDP:443 (defense-in-depth) and UDP:443 whose resolved domain matches `mitmEngine.shouldMitM(sni:)`,
+    /// while letting non-MitM UDP:443 (DingTalk/ARTC/WeChat/WebRTC voice & video) pass through untouched.
+    static func filterOutboundMitMQUIC(
+        _ packets: [Data],
+        mitmEngine: MitMEngine,
+        domainLookup: (UInt32) -> String? = { CustomRuleEngine.shared.lookupDomain(forIPv4: $0) }
+    ) -> [Data] {
+        guard mitmEngine.mitmReady else { return packets }
+        return packets.filter { pkt in
+            guard pkt.count >= 28 else { return true }
+            let b0 = pkt[pkt.startIndex]
+            guard (b0 >> 4) == 4, pkt[pkt.startIndex + 9] == 17 else { return true }
+            let ihl = Int(b0 & 0x0F) * 4
+            guard pkt.count >= ihl + 8 else { return true }
+            let dstPort = (UInt16(pkt[pkt.startIndex + ihl + 2]) << 8) | UInt16(pkt[pkt.startIndex + ihl + 3])
+            guard dstPort == 443 else { return true }
+            let dstIP = (UInt32(pkt[pkt.startIndex + 16]) << 24)
+                | (UInt32(pkt[pkt.startIndex + 17]) << 16)
+                | (UInt32(pkt[pkt.startIndex + 18]) << 8)
+                | UInt32(pkt[pkt.startIndex + 19])
+            if FakeIPPool.isFakeIP(dstIP) { return false }
+            if let host = domainLookup(dstIP), mitmEngine.shouldMitM(sni: host) {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Clamps MSS option on non-bridged passthrough TCP SYN packets (e.g. during TCP/TLS fallback when
+    /// local utun MTU is 4064) so the remote peer stays <= 1280B and never exceeds server tun0 MTU.
+    private static func clampPassthroughTCPSynMSS(_ pkt: Data, maxMSS: Int) -> Data {
+        guard pkt.count >= 44 else { return pkt }
+        let base = pkt.startIndex
+        guard (pkt[base] >> 4) == 4, pkt[base + 9] == 6 else { return pkt }
+        let ihl = Int(pkt[base] & 0x0F) * 4
+        guard ihl >= 20, pkt.count >= ihl + 24 else { return pkt }
+        let flags = pkt[base + ihl + 13]
+        guard (flags & 0x02) != 0 else { return pkt } // SYN only
+        let tcpHdrLen = Int((pkt[base + ihl + 12] >> 4) & 0x0F) * 4
+        guard tcpHdrLen > 20, ihl + tcpHdrLen <= pkt.count else { return pkt }
+
+        var oi = ihl + 20
+        let optEnd = ihl + tcpHdrLen
+        var mssOff = -1
+        var curMSS = 0
+        while oi < optEnd {
+            let kind = pkt[base + oi]
+            if kind == 0 { break }
+            if kind == 1 { oi += 1; continue }
+            guard oi + 1 < optEnd else { break }
+            let len = Int(pkt[base + oi + 1])
+            guard len >= 2, oi + len <= optEnd else { break }
+            if kind == 2 && len == 4 {
+                curMSS = (Int(pkt[base + oi + 2]) << 8) | Int(pkt[base + oi + 3])
+                mssOff = oi + 2
+                break
+            }
+            oi += len
+        }
+        guard mssOff >= 0, curMSS > maxMSS else { return pkt }
+        var copy = Data(pkt)
+        let oldVal = UInt16(curMSS)
+        let newVal = UInt16(maxMSS)
+        copy[mssOff] = UInt8(newVal >> 8)
+        copy[mssOff + 1] = UInt8(newVal & 0xFF)
+        let csOff = ihl + 16
+        let oldCS = (UInt16(copy[csOff]) << 8) | UInt16(copy[csOff + 1])
+        var sum = UInt32(~oldCS) &+ UInt32(~oldVal) &+ UInt32(newVal)
+        sum = (sum & 0xFFFF) &+ (sum >> 16)
+        sum = (sum & 0xFFFF) &+ (sum >> 16)
+        let newCS = ~UInt16(sum & 0xFFFF)
+        copy[csOff] = UInt8(newCS >> 8)
+        copy[csOff + 1] = UInt8(newCS & 0xFF)
+        return copy
+    }
+
+    /// Synthesizes an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed", Next-Hop MTU = `nextHopMTU`)
+    /// reply when an oversized (>1280B) DF=1 non-TCP IPv4 packet hits a 4064-MTU local utun interface.
+    private static func buildICMPv4FragNeeded(for pkt: Data, nextHopMTU: Int) -> Data? {
+        guard pkt.count >= 28 else { return nil }
+        let base = pkt.startIndex
+        guard (pkt[base] >> 4) == 4 else { return nil }
+        let proto = pkt[base + 9]
+        guard proto != 1 else { return nil }
+        let df = (pkt[base + 6] & 0x40) != 0
+        guard df else { return nil }
+        let ihl = Int(pkt[base] & 0x0F) * 4
+        guard ihl >= 20, pkt.count >= ihl + 8 else { return nil }
+        let quoteLen = min(pkt.count, ihl + 8)
+        let icmpLen = 8 + quoteLen
+        let totalLen = 20 + icmpLen
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = 0x45
+            dst[2] = UInt8((totalLen >> 8) & 0xFF)
+            dst[3] = UInt8(totalLen & 0xFF)
+            dst[6] = 0x40
+            dst[8] = 64
+            dst[9] = 1
+            for i in 0..<4 {
+                dst[12 + i] = pkt[base + 16 + i]
+                dst[16 + i] = pkt[base + 12 + i]
+            }
+            var ipSum: UInt32 = 0
+            for i in stride(from: 0, to: 20, by: 2) {
+                ipSum &+= (UInt32(dst[i]) << 8) | UInt32(dst[i + 1])
+            }
+            while (ipSum >> 16) != 0 { ipSum = (ipSum & 0xFFFF) &+ (ipSum >> 16) }
+            let ipCS = UInt16(~ipSum & 0xFFFF)
+            dst[10] = UInt8(ipCS >> 8)
+            dst[11] = UInt8(ipCS & 0xFF)
+
+            dst[20] = 3
+            dst[21] = 4
+            dst[26] = UInt8((nextHopMTU >> 8) & 0xFF)
+            dst[27] = UInt8(nextHopMTU & 0xFF)
+            pkt.withUnsafeBytes { pRaw in
+                if let src = pRaw.baseAddress {
+                    memcpy(dst.advanced(by: 28), src, quoteLen)
+                }
+            }
+            var icmpSum: UInt32 = 0
+            var idx = 20
+            while idx + 1 < totalLen {
+                icmpSum &+= (UInt32(dst[idx]) << 8) | UInt32(dst[idx + 1])
+                idx += 2
+            }
+            if idx < totalLen {
+                icmpSum &+= UInt32(dst[idx]) << 8
+            }
+            while (icmpSum >> 16) != 0 { icmpSum = (icmpSum & 0xFFFF) &+ (icmpSum >> 16) }
+            let icmpCS = UInt16(~icmpSum & 0xFFFF)
+            dst[22] = UInt8(icmpCS >> 8)
+            dst[23] = UInt8(icmpCS & 0xFF)
+        }
+        return out
+    }
+
+    /// Binds POSIX UDP sockets to the active physical interface (e.g. `pdp_ip0` / `en0` on iOS)
+    /// via `IP_BOUND_IF` / `IPV6_BOUND_IF` and clears stale DNS/NAT64 cache entries.
+    public func setOutboundInterface(name: String?) {
+        UDPSocketSlot.setOutboundInterface(name: name)
+        ResolvedAddress.clearCache()
     }
 
     /// Network path transition hook (Wi-Fi <-> 5G / Hotspot / Ethernet):
@@ -864,6 +1058,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     public func handleNetworkPathChange() {
+        ResolvedAddress.clearCache()
         let shouldStart = stateLock.withLock { st -> Bool in
             guard st.running && !st.sleeping && st.config?.isDirectMode != true else { return false }
             st.pathGeneration &+= 1
@@ -880,34 +1075,38 @@ public final class TsubasaEngine: @unchecked Sendable {
         triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
     }
 
-    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, and calibration to preserve battery.
+    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, bridge timer, and calibration to preserve battery.
     public func handleSleep() {
-        let (fastTimer, kaTimer, transport, calibrator, activeConn) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, StreamConn?) in
-            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil) }
+        let (fastTimer, kaTimer, transport, calibrator, activeConn, bridge) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
+            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil, nil) }
             st.sleeping = true
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
             st.fastTimer = nil
             st.keepaliveTimer = nil
-            return (ft, kt, st.transport, st.calibrator, st.activeStream?.conn)
+            return (ft, kt, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge)
         }
         fastTimer?.cancel()
         kaTimer?.cancel()
         calibrator?.setPaused(true)
+        bridge?.setSleeping(true)
+        bridge?.trimIdleMemory(aggressive: false)
+        activeConn?.trimMemory(aggressive: false)
         if let sc = activeConn, sc.openStreamCount == 0 {
             sc.rest()
         }
         if case .udp(let wire) = transport {
             wire.setSleeping(true)
         }
-        logger.log("device entering sleep -> paused background timers, port-hop & calibration")
+        logger.log("device entering sleep -> paused background timers, bridge, port-hop & trimmed idle memory")
     }
 
-    /// Apple NE `wake()` hook: resumes timers, port hopping, and sends an immediate keepalive probe.
+    /// Apple NE `wake()` hook: resumes timers, bridge, port hopping, calls `StreamConn.astray()`, and sends an immediate keepalive probe.
     public func handleWake() {
-        let (resumed, link, transport, calibrator) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?) in
-            guard st.running, st.sleeping else { return (false, nil, .none, nil) }
+        let (resumed, link, transport, calibrator, activeStream, bridge) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
+            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil, nil) }
             st.sleeping = false
             let now: ContinuousClock.Instant = .now
             st.lastRX = now
@@ -915,10 +1114,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.txUnansweredSince = nil
             st.lastDataActivity = now
             st.allDeadSince = nil
-            return (true, st.link, st.transport, st.calibrator)
+            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge)
         }
         guard resumed else { return }
         calibrator?.setPaused(false)
+        bridge?.setSleeping(false)
         if case .udp(let wire) = transport {
             wire.setSleeping(false)
             wire.setIdle(false)
@@ -927,6 +1127,18 @@ public final class TsubasaEngine: @unchecked Sendable {
         installTimers()
         if let link {
             sendWire(link.keepalive(), over: transport)
+        }
+        activeStream?.astray()
+    }
+
+    /// Reclaims idle/oversized buffers across TCP bridge and StreamConn (called automatically on idle quiet
+    /// and by iOS `PacketTunnelProvider` on `DispatchSource.makeMemoryPressureSource` warning/critical events).
+    public func trimMemory(aggressive: Bool = false) {
+        let (bridge, streamConn) = stateLock.withLock { ($0.tcpBridge, $0.activeStream?.conn) }
+        bridge?.trimIdleMemory(aggressive: aggressive)
+        streamConn?.trimMemory(aggressive: aggressive)
+        if aggressive {
+            ResolvedAddress.clearCache()
         }
     }
 
@@ -2021,6 +2233,12 @@ public final class TsubasaEngine: @unchecked Sendable {
     private static func wakeFastTimerLocked(_ st: inout CoreState, resumePortHop: Bool) -> UDPMultiPath? {
         guard st.running && !st.sleeping else { return nil }
         guard st.transport.isDatagram else { return nil }
+        // Re-arm suspended CapBack mayRest keepalive timer when real traffic resumes.
+        if st.keepaliveTimerSuspended, st.keepaliveSec > 0, let kaTimer = st.keepaliveTimer {
+            st.keepaliveTimerSuspended = false
+            let nextMs = nextJitteredKeepaliveMs(baseSeconds: st.keepaliveSec)
+            kaTimer.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .seconds(2))
+        }
         guard st.fastTimerSuspended else { return nil }
         st.fastTimerSuspended = false
         st.fastTickCount = 0
@@ -2186,25 +2404,37 @@ public final class TsubasaEngine: @unchecked Sendable {
             && !link.hasPendingFastWork()
             && (!cfg.fecEnabled || !cfg.fecHARQ || announcedID == link.id)
         {
-            let idleWire: UDPMultiPath? = stateLock.withLock { st in
-                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return nil }
-                // Re-verify under lock that no packet arrived concurrently during this tick,
-                // and keep the failover watchdog awake while outbound TX is still unanswered.
+            let (idleWire, idleStream, idleBridge): (UDPMultiPath?, StreamConn?, LocalTCPBridge?) = stateLock.withLock { st in
+                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return (nil, nil, nil) }
                 let checkNow: ContinuousClock.Instant = .now
                 let freshAge = durationSeconds(checkNow - st.lastDataActivity)
-                guard freshAge >= Self.idleQuietSeconds else { return nil }
+                guard freshAge >= Self.idleQuietSeconds else { return (nil, nil, nil) }
                 if st.txUnansweredSince != nil, let tx = st.lastTX, durationSeconds(checkNow - tx) < 10.0 {
-                    return nil
+                    return (nil, nil, nil)
                 }
                 st.txUnansweredSince = nil
                 st.fastTimerSuspended = true
                 st.fastTimer?.schedule(deadline: .distantFuture)
-                if case .udp(let w) = st.transport {
-                    return w
+                let w: UDPMultiPath?
+                if case .udp(let udp) = st.transport {
+                    w = udp
+                    let openStreams = st.activeStream?.conn.openStreamCount ?? 0
+                    if udp.isCapBackActive && link.hasCapability(TsubasaCrypto.capStream) && openStreams == 0 {
+                        st.keepaliveTimerSuspended = true
+                        st.keepaliveTimer?.schedule(deadline: .distantFuture)
+                    }
+                } else {
+                    w = nil
                 }
-                return nil
+                return (w, st.activeStream?.conn, st.tcpBridge)
             }
             idleWire?.setIdle(true)
+            link.rest(now: now)
+            if let sc = idleStream, sc.openStreamCount == 0 {
+                sc.rest(now: now)
+            }
+            idleStream?.trimMemory(aggressive: false)
+            idleBridge?.trimIdleMemory(aggressive: false)
         }
     }
 
@@ -2323,6 +2553,17 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let action: KeepaliveAction = stateLock.withLock { st in
             guard st.running && !st.sleeping else { return .none }
+            // Check CapBack 0-stream mayRest BEFORE rescheduling keepaliveTimer so idle timer truly parks at 0 Hz.
+            if case .udp(let wire) = st.transport,
+               let link = st.link,
+               wire.isCapBackActive && link.hasCapability(TsubasaCrypto.capStream) {
+                let openStreams = st.activeStream?.conn.openStreamCount ?? 0
+                if openStreams == 0 {
+                    st.keepaliveTimerSuspended = true
+                    st.keepaliveTimer?.schedule(deadline: .distantFuture)
+                    return .none
+                }
+            }
             if st.keepaliveSec > 0, let kaTimer = st.keepaliveTimer {
                 let targetSec = st.keepaliveSec * Double.random(
                     in: (1.0 - Self.keepaliveJitterSpread)...(1.0 + Self.keepaliveJitterSpread)

@@ -353,24 +353,24 @@ enum StreamWireCodec {
     }
 
     /// Strips any leading `[0x00 | n uv | report[n]]` prefix and returns the numbered
-    /// `ownPart` of `packet` (empty `Data` for report-only packets, `nil` if malformed).
+    /// `ownPart` of `packet` (zero-copy `Data` slice; empty `Data` for report-only packets, `nil` if malformed).
     static func ownPart(_ packet: Data) -> Data? {
         guard !packet.isEmpty else { return packet }
         if packet[packet.startIndex] != 0 {
             return packet
         }
-        return packet.withUnsafeBytes { raw -> Data? in
+        let startOffset: Int? = packet.withUnsafeBytes { raw -> Int? in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             var r = StreamWireReader(base: base, count: raw.count, idx: 1, failed: false)
             let n = r.readUv()
             if r.failed || n > UInt64(r.remaining) {
                 return nil
             }
-            let start = r.idx + Int(n)
-            let rem = raw.count - start
-            if rem == 0 { return Data() }
-            return Data(bytes: base.advanced(by: start), count: rem)
+            return r.idx + Int(n)
         }
+        guard let off = startOffset else { return nil }
+        if off >= packet.count { return Data() }
+        return packet[(packet.startIndex + off)..<packet.endIndex]
     }
 
     static func appendStreamHeader(_ out: inout [UInt8], id: UInt64, off: UInt64, length: UInt64, fin: Bool) {
@@ -572,7 +572,7 @@ enum StreamWireCodec {
                     return nil
                 }
                 var repReader = StreamWireReader(base: base.advanced(by: r.idx), count: Int(n), idx: 0, failed: false)
-                guard parseFrames(&repReader, into: &out, reports: true) else {
+                guard parseFrames(&repReader, source: packet, sourceOffset: r.idx, into: &out, reports: true) else {
                     return nil
                 }
                 r.idx += Int(n)
@@ -587,7 +587,7 @@ enum StreamWireCodec {
                 return nil
             }
             r.pn = pn
-            guard parseFrames(&r, into: &out, reports: false) else {
+            guard parseFrames(&r, source: packet, sourceOffset: 0, into: &out, reports: false) else {
                 return nil
             }
             return (pn, below)
@@ -596,9 +596,12 @@ enum StreamWireCodec {
 
     private static func parseFrames(
         _ r: inout StreamWireReader,
+        source: Data,
+        sourceOffset: Int,
         into out: inout [StreamWireFrame],
         reports: Bool
     ) -> Bool {
+        let srcBase = source.startIndex + sourceOffset
         while r.remaining > 0 && !r.failed {
             let rawType = r.readByte()
             if r.failed { return false }
@@ -616,23 +619,23 @@ enum StreamWireCodec {
                     return false
                 }
                 let dataLen = r.remaining - StreamWireConstants.lastTail
-                guard let payload = r.readBytes(dataLen),
-                      let tail = r.readBytes(StreamWireConstants.lastTail),
-                      !r.failed else {
-                    return false
-                }
+                let payStart = r.idx
+                r.idx += dataLen
+                let tailIdx = r.idx
+                r.idx += StreamWireConstants.lastTail
+                if r.failed { return false }
+
                 var sf = StreamWireFrame(type: .stream)
                 sf.fin = fin
                 sf.id = id
                 sf.off = off
-                sf.data = payload
+                sf.data = dataLen > 0 ? source[(srcBase + payStart)..<(srcBase + payStart + dataLen)] : Data()
                 out.append(sf)
 
                 var mf = StreamWireFrame(type: .member)
                 mf.brief = brief
-                let tb = tail.startIndex
-                mf.id = UInt64(tail[tb])
-                mf.off = (UInt64(tail[tb + 1]) << 8) | UInt64(tail[tb + 2])
+                mf.id = UInt64(r.base[tailIdx])
+                mf.off = (UInt64(r.base[tailIdx + 1]) << 8) | UInt64(r.base[tailIdx + 2])
                 out.append(mf)
                 continue
             }
@@ -670,8 +673,10 @@ enum StreamWireCodec {
                 f.off = r.readUv()
                 let n = r.readUv()
                 if r.failed || n > UInt64(r.remaining) { return false }
-                guard let payload = r.readBytes(Int(n)) else { return false }
-                f.data = payload
+                let len = Int(n)
+                let payStart = r.idx
+                r.idx += len
+                f.data = len > 0 ? source[(srcBase + payStart)..<(srcBase + payStart + len)] : Data()
 
             case .maxData, .windows:
                 f.id = r.readUv()
@@ -777,6 +782,14 @@ struct StreamByteQueue {
             let first = chunks[headChunk]
             let avail = first.count - headOffset
             if take <= avail {
+                // Zero-copy fast path when consuming a whole chunk (most common upload/download path).
+                if headOffset == 0 && take == first.count {
+                    chunks[headChunk] = Data()
+                    headChunk += 1
+                    count -= take
+                    compactIfNeeded()
+                    return first
+                }
                 let start = first.startIndex.advanced(by: headOffset)
                 let slice = Data(first[start..<start.advanced(by: take)])
                 headOffset += take
@@ -868,8 +881,29 @@ struct StreamByteQueue {
         count = 0
     }
 
+    mutating func trimIdleCapacity() {
+        if count == 0 {
+            if !chunks.isEmpty || chunks.capacity > 32 {
+                chunks.removeAll(keepingCapacity: false)
+            }
+            headChunk = 0
+            headOffset = 0
+        } else if headChunk > 0 {
+            chunks.removeFirst(headChunk)
+            headChunk = 0
+        }
+    }
+
     private mutating func compactIfNeeded() {
-        if headChunk > 0 && headChunk >= chunks.count - headChunk {
+        if count == 0 {
+            if chunks.capacity > 64 {
+                chunks.removeAll(keepingCapacity: false)
+            } else {
+                chunks.removeAll(keepingCapacity: true)
+            }
+            headChunk = 0
+            headOffset = 0
+        } else if headChunk > 0 && headChunk >= chunks.count - headChunk {
             chunks.removeFirst(headChunk)
             headChunk = 0
         }

@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.2-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.3-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1091,7 +1091,7 @@ final class TsubasaCoreTests: XCTestCase {
         defer { conn.close() }
         let s = try conn.open(addr: "example.com:443")
         try s.write(Data("buffered".utf8))
-        let (_, _, _, ok1) = s.ingestData(off: 0, data: Data("hello".utf8), fin: false)
+        let (_, _, _, ok1, _) = s.ingestData(off: 0, data: Data("hello".utf8), fin: false)
         XCTAssertTrue(ok1)
 
         s.reset(code: StreamResetCode.stopped)
@@ -1101,7 +1101,7 @@ final class TsubasaCoreTests: XCTestCase {
         } else {
             XCTFail("Expected reset error after reset(code:)")
         }
-        let (deltaHigh, resetCode, notify, accepted) = s.ingestData(off: 5, data: Data("world".utf8), fin: true)
+        let (deltaHigh, resetCode, notify, accepted, _) = s.ingestData(off: 5, data: Data("world".utf8), fin: true)
         XCTAssertEqual(deltaHigh, 5)
         XCTAssertNil(resetCode)
         XCTAssertNil(notify)
@@ -1425,5 +1425,55 @@ final class TsubasaCoreTests: XCTestCase {
         conn.receive(Data(b))
 
         XCTAssertEqual(stoppedResetSem.wait(timeout: .now() + 3.0), .success, "Expected StreamConn to send fReset(stopped) for late server data on closed client stream")
+    }
+
+    func testFilterOutboundMitMQUICAllowsVoIPAndBlocksMitMDomains() throws {
+        let ca = try MitMCertAuthority.generateRootCA(commonName: "UnitTest MitM CA")
+        let mitm = try MitMEngine(config: MitMConfig(
+            enabled: true,
+            caCertPEM: ca.certPEM,
+            caKeyPEM: ca.keyPEM,
+            hostnames: ["*.ads.example.com"]
+        ))
+        XCTAssertTrue(mitm.mitmReady)
+
+        func makeUDP(dstIP: UInt32, dstPort: UInt16) -> Data {
+            var p = Data(count: 28)
+            p[0] = 0x45
+            p[2] = 0; p[3] = 28
+            p[9] = 17 // UDP
+            p[12] = 10; p[13] = 9; p[14] = 0; p[15] = 42
+            p[16] = UInt8((dstIP >> 24) & 0xFF)
+            p[17] = UInt8((dstIP >> 16) & 0xFF)
+            p[18] = UInt8((dstIP >> 8) & 0xFF)
+            p[19] = UInt8(dstIP & 0xFF)
+            p[20] = 0xC0; p[21] = 0x00 // srcPort 49152
+            p[22] = UInt8((dstPort >> 8) & 0xFF)
+            p[23] = UInt8(dstPort & 0xFF)
+            p[24] = 0; p[25] = 8
+            return p
+        }
+
+        let voipIP: UInt32 = 0x2F60_1234     // DingTalk/ARTC UDP:443 (non-MitM)
+        let mitmIP: UInt32 = 0xCB00_710A     // resolves to tracker.ads.example.com (MitM)
+        let fakeIP: UInt32 = 0xC612_0005     // 198.18.0.5 (FakeIP)
+
+        let voipPkt = makeUDP(dstIP: voipIP, dstPort: 443)
+        let mitmPkt = makeUDP(dstIP: mitmIP, dstPort: 443)
+        let fakePkt = makeUDP(dstIP: fakeIP, dstPort: 443)
+        let dnsPkt = makeUDP(dstIP: mitmIP, dstPort: 53)
+
+        let kept = TsubasaEngine.filterOutboundMitMQUIC(
+            [voipPkt, mitmPkt, fakePkt, dnsPkt],
+            mitmEngine: mitm,
+            domainLookup: { ip in
+                if ip == mitmIP { return "tracker.ads.example.com" }
+                if ip == voipIP { return "rtc.dingtalk.com" }
+                return nil
+            }
+        )
+
+        XCTAssertEqual(kept.count, 2, "Should keep VoIP UDP:443 and non-443 UDP while dropping MitM & FakeIP UDP:443")
+        XCTAssertEqual(kept, [voipPkt, dnsPkt])
     }
 }

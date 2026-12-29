@@ -103,14 +103,34 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
         ShortObfuscator(parent: self)
     }
 
-    /// Computes the first 8 mask bytes of `AES-256-ECB(obfsKey, sample12 || 0x00000000)`
-    /// (identical to `cipher.NewCTR(aes256, sample12 || 0x00000000).XORKeyStream` block 0).
-    fileprivate func shortHeaderMask(sample12: UnsafePointer<UInt8>) -> [UInt8] {
-        var block = [UInt8](repeating: 0, count: 16)
-        for i in 0..<Self.nonceLen {
-            block[i] = sample12[i]
+    /// XORs the first 8 header bytes at `dst` in-place with `AES-256-ECB(obfsKey, sample12 || 0x00000000)[0..<8]`
+    /// using stack allocations (0 heap allocations per packet).
+    fileprivate func xorShortHeader(dst: UnsafeMutablePointer<UInt8>, sample12: UnsafePointer<UInt8>) {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { block in
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { mask in
+                for i in 0..<Self.nonceLen { block[i] = sample12[i] }
+                block[12] = 0; block[13] = 0; block[14] = 0; block[15] = 0
+                shortBlockCipher.encryptBlock(src: block.baseAddress!, dst: mask.baseAddress!)
+                for i in 0..<TsubasaCrypto.shortHeader {
+                    dst[i] ^= mask[i]
+                }
+            }
         }
-        return shortBlockCipher.encryptBlock(block)
+    }
+
+    fileprivate func peekShortSID(hdr: UnsafePointer<UInt8>, sample12: UnsafePointer<UInt8>) -> UInt32 {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { block in
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { mask in
+                for i in 0..<Self.nonceLen { block[i] = sample12[i] }
+                block[12] = 0; block[13] = 0; block[14] = 0; block[15] = 0
+                shortBlockCipher.encryptBlock(src: block.baseAddress!, dst: mask.baseAddress!)
+                let b0 = UInt32(hdr[0] ^ mask[0]) << 24
+                let b1 = UInt32(hdr[1] ^ mask[1]) << 16
+                let b2 = UInt32(hdr[2] ^ mask[2]) << 8
+                let b3 = UInt32(hdr[3] ^ mask[3])
+                return b0 | b1 | b2 | b3
+            }
+        }
     }
 
     /// Wraps an inner wire datagram into an obfuscated UDP payload.
@@ -296,10 +316,7 @@ public final class ShortObfuscator: WireShaper, @unchecked Sendable {
                 guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 let bodyDst = dst.advanced(by: prefix)
                 memcpy(bodyDst, src, pktCount)
-                let mask = parent.shortHeaderMask(sample12: bodyDst.advanced(by: Self.headLen))
-                for i in 0..<Self.headLen {
-                    bodyDst[i] ^= mask[i]
-                }
+                parent.xorShortHeader(dst: bodyDst, sample12: bodyDst.advanced(by: Self.headLen))
             }
         }
         return out
@@ -313,10 +330,7 @@ public final class ShortObfuscator: WireShaper, @unchecked Sendable {
         var out = Data(stripped)
         out.withUnsafeMutableBytes { raw in
             guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let mask = parent.shortHeaderMask(sample12: p.advanced(by: Self.headLen))
-            for i in 0..<Self.headLen {
-                p[i] ^= mask[i]
-            }
+            parent.xorShortHeader(dst: p, sample12: p.advanced(by: Self.headLen))
         }
         return out
     }
@@ -326,12 +340,7 @@ public final class ShortObfuscator: WireShaper, @unchecked Sendable {
         guard stripped.count >= Self.leastShort else { return nil }
         return stripped.withUnsafeBytes { raw -> UInt32? in
             guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
-            let mask = parent.shortHeaderMask(sample12: p.advanced(by: Self.headLen))
-            let b0 = UInt32(p[0] ^ mask[0]) << 24
-            let b1 = UInt32(p[1] ^ mask[1]) << 16
-            let b2 = UInt32(p[2] ^ mask[2]) << 8
-            let b3 = UInt32(p[3] ^ mask[3])
-            return b0 | b1 | b2 | b3
+            return parent.peekShortSID(hdr: p, sample12: p.advanced(by: Self.headLen))
         }
     }
 

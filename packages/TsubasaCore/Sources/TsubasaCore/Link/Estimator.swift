@@ -522,89 +522,104 @@ public final class PathEstimator: @unchecked Sendable {
     }
 
     public func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now, kind: CCSendKind) {
+        lock.withLock { st in
+            Self.recordSendLocked(&st, ctr: ctr, bytes: bytes, now: now, kind: kind)
+        }
+    }
+
+    /// Records a batch of sent packets under a single lock acquisition (eliminates up to 64x unfair lock overhead).
+    public func onSendBatch(_ entries: [(ctr: UInt64, bytes: Int, kind: CCSendKind)], now: ContinuousClock.Instant = .now) {
+        guard !entries.isEmpty else { return }
+        lock.withLock { st in
+            for e in entries {
+                Self.recordSendLocked(&st, ctr: e.ctr, bytes: e.bytes, now: now, kind: e.kind)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func recordSendLocked(_ st: inout State, ctr: UInt64, bytes: Int, now: ContinuousClock.Instant, kind: CCSendKind) {
         let filler = (kind == .filler)
         let unsaid = (kind == .unsaid)
-        lock.withLock { st in
-            st.changes &+= 1
-            st.lastActivityAt = now
-            if st.epoch == nil {
-                st.epoch = now
-            }
-            if st.sent.isEmpty {
-                st.sent = [SendSlot](repeating: SendSlot(), count: Self.sendRingInitial)
-                st.tags = [SentTag](repeating: SentTag(), count: Self.sendRingInitial / Self.tagShare)
-            }
-            if unsaid {
-                st.beside.sent(now: now)
-            }
-            let atNs = durationNanos(now - st.epoch!)
-            let r = st.rate
-            let idle = st.sum == st.ackSum
-            // cc/beside.go: Unsaid packets are marked `limited = true` unless `beside.full()` so a low-rate
-            // voice call/game doesn't cap a concurrent download's initial CWND.
-            let limited: Bool
-            if filler {
-                limited = true
-            } else if unsaid {
-                limited = !st.beside.isFull
-            } else {
-                limited = st.limitedUntil > 0 || r.mode == .probeRTT
-            }
-            var phase = r.phase(appLimited: true)
-            var cycle: UInt8 = 0
-            if !filler {
-                phase = r.sendPhase(limited: limited)
-                cycle = r.cycleID(appLimited: limited)
-            }
-            let g = st.tag
-            if st.retag || idle || g.n == 0 || g.limited != limited || g.phase != phase || g.cycle != cycle {
-                var t = SentTag(
-                    n: g.n &+ 1,
-                    delivered: st.last.bytes,
-                    recvAtNs: Int64(st.last.recvAtMicros) &* 1_000,
-                    sentAtNs: st.lastSentAtNs,
-                    clocked: st.haveLast,
-                    limited: limited,
-                    phase: phase,
-                    cycle: cycle
-                )
-                if t.n == 0 { t.n = 1 }
-                if idle {
-                    t.sentAtNs = atNs
-                    let (d, ok) = st.owd.minVal()
-                    if ok {
-                        t.recvAtNs = atNs &+ d
-                        t.clocked = true
-                    } else {
-                        t.clocked = false
-                    }
-                }
-                st.tag = t
-                st.retag = false
-                st.tags[Int(t.n) & (st.tags.count - 1)] = t
-            }
-            if phase == CCRate.crPhase {
-                r.cr.sent += Double(bytes)
-            }
-            if !filler {
-                st.sum &+= UInt64(max(0, bytes))
-            }
-            var idx = Int(ctr & UInt64(st.sent.count - 1))
-            let cur = st.sent[idx]
-            if cur.isSet && cur.sum > st.ackSum && Int(st.sum &- st.ackSum) <= 2 * r.cwnd() {
-                if Self.lengthenLocked(&st) {
-                    idx = Int(ctr & UInt64(st.sent.count - 1))
-                }
-            }
-            st.sent[idx] = SendSlot(
-                ctr: ctr,
-                atNs: atNs,
-                sum: st.sum,
-                tag: st.tag.n,
-                bytes: UInt16(min(max(0, bytes), Int(UInt16.max))),
-                flags: 1
-            )
+        st.changes &+= 1
+        st.lastActivityAt = now
+        if st.epoch == nil {
+            st.epoch = now
         }
+        if st.sent.isEmpty {
+            st.sent = [SendSlot](repeating: SendSlot(), count: Self.sendRingInitial)
+            st.tags = [SentTag](repeating: SentTag(), count: Self.sendRingInitial / Self.tagShare)
+        }
+        if unsaid {
+            st.beside.sent(now: now)
+        }
+        let atNs = durationNanos(now - st.epoch!)
+        let r = st.rate
+        let idle = st.sum == st.ackSum
+        // cc/beside.go: Unsaid packets are marked `limited = true` unless `beside.full()` so a low-rate
+        // voice call/game doesn't cap a concurrent download's initial CWND.
+        let limited: Bool
+        if filler {
+            limited = true
+        } else if unsaid {
+            limited = !st.beside.isFull
+        } else {
+            limited = st.limitedUntil > 0 || r.mode == .probeRTT
+        }
+        var phase = r.phase(appLimited: true)
+        var cycle: UInt8 = 0
+        if !filler {
+            phase = r.sendPhase(limited: limited)
+            cycle = r.cycleID(appLimited: limited)
+        }
+        let g = st.tag
+        if st.retag || idle || g.n == 0 || g.limited != limited || g.phase != phase || g.cycle != cycle {
+            var t = SentTag(
+                n: g.n &+ 1,
+                delivered: st.last.bytes,
+                recvAtNs: Int64(st.last.recvAtMicros) &* 1_000,
+                sentAtNs: st.lastSentAtNs,
+                clocked: st.haveLast,
+                limited: limited,
+                phase: phase,
+                cycle: cycle
+            )
+            if t.n == 0 { t.n = 1 }
+            if idle {
+                t.sentAtNs = atNs
+                let (d, ok) = st.owd.minVal()
+                if ok {
+                    t.recvAtNs = atNs &+ d
+                    t.clocked = true
+                } else {
+                    t.clocked = false
+                }
+            }
+            st.tag = t
+            st.retag = false
+            st.tags[Int(t.n) & (st.tags.count - 1)] = t
+        }
+        if phase == CCRate.crPhase {
+            r.cr.sent += Double(bytes)
+        }
+        if !filler {
+            st.sum &+= UInt64(max(0, bytes))
+        }
+        var idx = Int(ctr & UInt64(st.sent.count - 1))
+        let cur = st.sent[idx]
+        if cur.isSet && cur.sum > st.ackSum && Int(st.sum &- st.ackSum) <= 2 * r.cwnd() {
+            if Self.lengthenLocked(&st) {
+                idx = Int(ctr & UInt64(st.sent.count - 1))
+            }
+        }
+        st.sent[idx] = SendSlot(
+            ctr: ctr,
+            atNs: atNs,
+            sum: st.sum,
+            tag: st.tag.n,
+            bytes: UInt16(min(max(0, bytes), Int(UInt16.max))),
+            flags: 1
+        )
     }
 
     private static func lengthenLocked(_ st: inout State) -> Bool {
@@ -942,9 +957,11 @@ public final class PathEstimator: @unchecked Sendable {
             v.knee = r.knee
             v.resume = r.cr.outcome
             v.keepNs = r.keepNs()
-            v.outKnown = st.owd.minVal().1
+            let (minOwd, owdKnown) = st.owd.minVal()
+            v.outKnown = owdKnown
             v.atNs = st.lastAtNs
             v.outNs = st.lastOutNs
+            v.outLeastNs = minOwd
             v.passes = st.lengths.passes
             v.drops = st.lengths.drops
             return v
@@ -986,7 +1003,7 @@ public final class PathEstimator: @unchecked Sendable {
             }
             r.crCheck(now: now, waiting: waiting)
             let curBw = r.bandwidth
-            if (curBw > 0 && inflight &+ UInt64(waiting) < UInt64(max(0, r.bdp())))
+            if (curBw > 0 && inflight &+ UInt64(waiting) < UInt64(max(0, r.bdp() + r.unheard())))
                 || (curBw == 0 && waiting < r.mss && Int(inflight) < r.cwnd())
             {
                 st.limitedUntil = max(st.limitedUntil, st.last.bytes &+ inflight &+ UInt64(waiting) &+ 1)
