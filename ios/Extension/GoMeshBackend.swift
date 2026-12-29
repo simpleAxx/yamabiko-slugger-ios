@@ -276,7 +276,7 @@ final class GoMeshBackend: @unchecked Sendable {
 
         let mgr = MeshManager(
             rootURL: rootURL,
-            runsName: "yamabiko-ios 313.05",
+            runsName: "yamabiko-ios 313.70",
             // iOS is a consumer of this network. Public relays/direct endpoints are enough
             // to join; do not create background BitTorrent-DHT lookups for unknown peers.
             findEnabled: false,

@@ -8,12 +8,16 @@ import os
 public final class SiteChooser: @unchecked Sendable {
     public static let shared = SiteChooser()
 
-    /// Upstream `v313.33` verified HTTP/3 + PQ-capable site pool (`relay/sites.go:siteNames`).
+    /// Official `AFK-in-RL/tsubasa 313.70` verified Akamai HTTP/3 + PQ site pool (`relay/sites.go:siteNames`).
     public static let siteNames: [String] = [
-        "developer.mozilla.org", "getbootstrap.com", "www.canva.com", "www.decathlon.com",
-        "www.deepl.com", "www.dell.com", "www.evernote.com", "www.fastly.com",
-        "www.hubspot.com", "www.jsdelivr.com", "www.kayak.com", "www.mozilla.org",
-        "www.shopify.com", "www.w3.org", "www.wireshark.org", "www.wix.com",
+        "www.balenciaga.com", "www.beneteau.com", "www.bottegaveneta.com", "www.choicehotels.com",
+        "www.concur.com", "www.dell.com", "www.etam.com", "www.frenchbee.com",
+        "www.fullertonhotels.com", "www.hansgrohe.com", "www.hitachi-hightech.com", "www.intervalworld.com",
+        "www.keurigdrpepper.com", "www.lacoste.com", "www.loewe.com", "www.maersk.com",
+        "www.maxongroup.com", "www.moet.com", "www.parkhotelgroup.com", "www.repsol.com",
+        "www.scalemates.com", "www.sephora.fr", "www.siriusxm.com", "www.statsperform.com",
+        "www.swarovski.com", "www.trivago.com", "www.trivago.hk", "www.trivago.jp",
+        "www.weatherford.com",
     ]
 
     public static let siteCutForSeconds: TimeInterval = 24 * 60 * 60
@@ -91,7 +95,7 @@ public final class SiteChooser: @unchecked Sendable {
         if unanswered >= Self.siteTries && list.count > 1 {
             return list[(unanswered - Self.siteTries + 1) % list.count]
         }
-        return list.first ?? "www.fastly.com"
+        return list.first ?? "www.dell.com"
     }
 
     /// Selects the cover SNI for a specific path index, distributing across distinct sites
@@ -106,7 +110,7 @@ public final class SiteChooser: @unchecked Sendable {
         now: Date = Date()
     ) -> String {
         let list = names(given: given, psk: psk, server: server, unanswered: attempt, now: now)
-        guard !list.isEmpty else { return "www.fastly.com" }
+        guard !list.isEmpty else { return "www.dell.com" }
         let idx = peerAnnouncedElsewhere ? ((attempt + Int(path)) % list.count) : 0
         return list[idx]
     }

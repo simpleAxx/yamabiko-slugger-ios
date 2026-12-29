@@ -453,9 +453,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self else { return }
             self.engine.handleWake()
             self.goMeshBackend.setDeviceSleeping(false)
-            if !self.meshRoutes.isEmpty {
-                self.scheduleMeshRouteRefresh()
-            }
         }
     }
 

@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.4-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.5-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1649,5 +1649,12 @@ final class TsubasaCoreTests: XCTestCase {
 
         let received = captured.withLock { $0.gotBanner }
         XCTAssertEqual(received, banner)
+    }
+
+    func test31370DefaultsAndDHTFallbackSeeds() {
+        XCTAssertEqual(TsubasaEngine.lookQUICMaxWire, 1250)
+        XCTAssertEqual(SiteChooser.siteNames.count, 29)
+        XCTAssertTrue(SiteChooser.siteNames.contains("www.dell.com"))
+        XCTAssertEqual(MeshDHTNode.bootstrapFallbackIPs.count, 5)
     }
 }

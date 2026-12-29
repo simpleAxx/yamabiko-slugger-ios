@@ -8,6 +8,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.5] - 2026-12-29
+
+### Mesh background self-healing (official `tsubasa` parity)
+- Added per-session `txUnansweredSince` liveness tracking (`markTX` / `markRX` / `unansweredDuration`)
+  on `MeshRuntime.PeerSession`, mirroring `TsubasaEngine`.
+- Enabled `TsubasaLink.pathProbes()` and `FlagWant` keepalives (`keepaliveOn(path: 0)`) in
+  `MeshRuntime.maintenanceTick()` so dead paths trigger `isSilent` within seconds instead of waiting
+  for the 25s hard timeout.
+- Pruned dead sessions on `isSilent` or `>= 4s` unanswered TX, preserved active `TalkBox`es across
+  transient redials (matching `relay/talk.go`), accelerated UDP door recovery when `>= 2` peers fail
+  or all sessions drop (`10s` cooldown), and dialed up to 2 relays concurrently via `DialKey.relayBy`.
+- Retired potentially expired sessions (`lastRX >= 12s`) immediately on wake (`sleepDur >= 15s`) and
+  removed the redundant `scheduleMeshRouteRefresh()` call from `PacketTunnelProvider.wake()`.
+- Added immediate `nudgePeerDial(_:)` on first unavailable `openStream`, lowered `getOrCreateTalk`
+  stale probe threshold from `12s` to `6s`, and capped `MeshManager.openMeshDestinationStream`
+  timeout to `3s`.
+
+### Protocol `313.70` alignment & upstream `v3.5.5` Mesh improvements
+- Capped `-look quic` outbound datagram size to `1250 B` (`TsubasaEngine.lookQUICMaxWire`, matching
+  official `tsubasa 313.70` `mimic.DefaultShape.Datagram`) in `dialUDP`, `applyCalibration`, and
+  `.shapeCfg`.
+- Updated `SiteChooser.siteNames` to the 29 Akamai HTTP/3 + PQ sites from official `tsubasa 313.70`.
+- Ported upstream `v3.5.5` `WholeStreamBox` / `sendWholePacket` / `deliverWholePacket` for Mesh ICMP
+  (`ip:`) forwarding and routed Mesh TUN packets by protocol (TCP -> `LocalTCPBridge`, UDP ->
+  `MeshUDPBridge`, ICMP/other -> `sendWholePacket`).
+- Added the 5 direct BitTorrent DHT IPv4 fallback seeds (`MeshDHTNode.bootstrapFallbackIPs`) with
+  parallel 3s-bounded DNS resolution in `MeshRuntime.ensureDHTNode()`.
+- Bumped `engineVersion` to `3.8.5-swift`, `runsName` to `yamabiko-ios 313.70`, and iOS app to
+  `3.8.5 (Build 67)`.
+
 ## [3.8.4] - 2026-12-29
 
 ### Mesh multi-session split-brain & short stream token fixes

@@ -40,7 +40,10 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.8.4-swift"
+    public static let engineVersion = "3.8.5-swift"
+
+    /// Official `tsubasa 313.70` QUIC-look browser datagram ceiling (`mimic.DefaultShape.Datagram`).
+    public static let lookQUICMaxWire = 1250
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -1299,6 +1302,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.haveCalib ? (st.calibWin, st.calibMaxWire) : (DropWindow(), cfg.maxWire)
         }
         let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveMaxWire = (lookLower == "quic") ? min(savedMaxWire, Self.lookQUICMaxWire) : savedMaxWire
+        let calibMaxWire = (lookLower == "quic") ? min(cfg.maxWire, Self.lookQUICMaxWire) : cfg.maxWire
         let effectiveLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1318,7 +1323,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             ioQueue: ioQueue,
             logger: logger,
             makeLink: { session, hsRttMs, activeOverhead in
-                let l = try TsubasaLink(session: session, win: savedWin, maxWire: savedMaxWire, policy: .auto)
+                let l = try TsubasaLink(session: session, win: savedWin, maxWire: effectiveMaxWire, policy: .auto)
                 l.setHandshakeRTT(Double(hsRttMs) / 1000.0)
                 if cfg.fecEnabled {
                     l.enableFEC(maxGen: cfg.fecGen, redundancy: cfg.fecMin)
@@ -1352,7 +1357,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }() : nil
 
         let calibrator = SizeWindowCalibrator(
-            settings: SizeWindowCalibrator.Settings(maxWire: cfg.maxWire),
+            settings: SizeWindowCalibrator.Settings(maxWire: calibMaxWire),
             sendReq: { [weak self] gen, specs in
                 self?.sendCalibrationProbeReq(gen: gen, specs: specs) ?? false
             },
@@ -1477,14 +1482,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Make-before-break: drain old UDP sockets for 2s before closing.
         retireOldTransport(oldTransport)
         let obfsTag = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look:\(lookLower)"
-        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(savedMaxWire) streams=\(hasStreams ? "v2-stripes" : "off")")
+        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(effectiveMaxWire) streams=\(hasStreams ? "v2-stripes" : "off")")
         if !hasStreams {
             logger.log("server does not announce Wire v2 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
         }
 
-        // CRITICAL for 4G/5G cellular MTU: immediately push FieldShape(win, maxWire=1360) + FieldAddrs4 + FieldPlace!
+        // CRITICAL for 4G/5G cellular MTU: immediately push FieldShape(win, maxWire=1360/1250) + FieldAddrs4 + FieldPlace!
         var path0SentCount = 1 // handshake
-        if let shapeWire = link.encodeShapeCfg(win: savedWin, maxWire: savedMaxWire) {
+        if let shapeWire = link.encodeShapeCfg(win: savedWin, maxWire: effectiveMaxWire) {
             wire.send(shapeWire)
             path0SentCount += 1
         }
@@ -1775,18 +1780,20 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     private func applyCalibration(win: DropWindow, maxWire: Int) {
-        let (link, transport) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport) in
+        let (link, transport, clampedMaxWire) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Int) in
+            let lookLower = st.config?.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let clamped = (lookLower == "quic") ? min(maxWire, Self.lookQUICMaxWire) : maxWire
             st.haveCalib = true
             st.calibWin = win
-            st.calibMaxWire = maxWire
-            return (st.link, st.transport)
+            st.calibMaxWire = clamped
+            return (st.link, st.transport, clamped)
         }
         guard let link else { return }
-        try? link.setWindow(win, maxWire: maxWire)
-        if case .udp(let wire) = transport, let w = link.encodeShapeCfg(win: win, maxWire: maxWire) {
+        try? link.setWindow(win, maxWire: clampedMaxWire)
+        if case .udp(let wire) = transport, let w = link.encodeShapeCfg(win: win, maxWire: clampedMaxWire) {
             wire.send(w)
         }
-        logger.log("calibrated: shaping wire [\(win.lo),\(win.hi)] maxWire=\(maxWire)")
+        logger.log("calibrated: shaping wire [\(win.lo),\(win.hi)] maxWire=\(clampedMaxWire)")
     }
 
     private func establishStream(endpoint: ServerEndpoint, psk: Data, cfg: TunnelConfig) throws {
@@ -2002,7 +2009,9 @@ public final class TsubasaEngine: @unchecked Sendable {
 
                 case .shapeCfg(let win, let maxWire):
                     sawRealProgress = true
-                    try? link.setWindow(win, maxWire: maxWire)
+                    let lookLower = stateLock.withLock { $0.config?.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" }
+                    let clamped = (lookLower == "quic") ? min(maxWire, Self.lookQUICMaxWire) : maxWire
+                    try? link.setWindow(win, maxWire: clamped)
 
                 case .ack(let path, let num):
                     // Server explicitly acknowledged our uplink packet(s) -> uplink is alive.

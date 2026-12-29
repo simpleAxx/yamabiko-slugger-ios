@@ -137,6 +137,16 @@ public final class MeshDHTNode: @unchecked Sendable {
         "dht.libtorrent.org:25401",
     ]
 
+    /// Direct IPv4 fallback seeds for the 4 official BitTorrent DHT bootstrap routers,
+    /// ensuring immediate DHT bootstrap even when system DNS is poisoned or slow behind a VPN.
+    public static let bootstrapFallbackIPs: [MeshAddrPort] = [
+        MeshAddrPort(ip: MeshIP(v4: 87, 98, 162, 88), port: 6881),     // dht.transmissionbt.com
+        MeshAddrPort(ip: MeshIP(v4: 212, 129, 33, 59), port: 6881),    // dht.transmissionbt.com
+        MeshAddrPort(ip: MeshIP(v4: 185, 157, 221, 247), port: 25401), // dht.libtorrent.org
+        MeshAddrPort(ip: MeshIP(v4: 52, 72, 53, 129), port: 6881),     // router.bittorrent.com
+        MeshAddrPort(ip: MeshIP(v4: 52, 72, 45, 48), port: 6881),      // router.utorrent.com
+    ]
+
     public static let maxValueBytes = 996
     public static let copies = 8
     public static let wide = 12
