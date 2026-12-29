@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.3-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.4-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1475,5 +1475,179 @@ final class TsubasaCoreTests: XCTestCase {
 
         XCTAssertEqual(kept.count, 2, "Should keep VoIP UDP:443 and non-443 UDP while dropping MitM & FakeIP UDP:443")
         XCTAssertEqual(kept, [voipPkt, dnsPkt])
+    }
+
+    func testMeshClientIPv6AdvertisedAsSeen() {
+        let clientV6 = MeshRuntime.advertisedPlaceFlags(isIPv6: true, isPublicServer: false)
+        XCTAssertTrue(clientV6.seen)
+        XCTAssertFalse(clientV6.near)
+
+        let serverV6 = MeshRuntime.advertisedPlaceFlags(isIPv6: true, isPublicServer: true)
+        XCTAssertFalse(serverV6.seen)
+        XCTAssertFalse(serverV6.near)
+
+        let lanV4 = MeshRuntime.advertisedPlaceFlags(isIPv6: false, isPublicServer: false)
+        XCTAssertFalse(lanV4.seen)
+        XCTAssertTrue(lanV4.near)
+    }
+
+    func testTsubasaLinkShortStreamExpandsFromHeardTokens() throws {
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let caps = TsubasaCrypto.capStream | TsubasaCrypto.cap312
+        let initr = try TsubasaInitiator(psk: psk, caps: caps)
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let hello = try initr.makeHello()
+        let (respHello, respSess) = try resp.accept(hello: hello)
+        let initSess = try initr.finish(response: respHello)
+
+        let clientLink = try TsubasaLink(session: initSess, maxWire: 1360)
+        let serverLink = try TsubasaLink(session: respSess, maxWire: 1360)
+        let token: UInt32 = 0x8123_4567
+
+        // 1. Server sends full TypeStream frame so client records `token` in `heardTokens` ONLY (`saidTokens` stays empty).
+        let fullWire = try serverLink.encodeStream(token: token, packet: Data("init".utf8), filler: false)
+        let (_, evs1) = try clientLink.decodeWithPath(fullWire)
+        guard case .stream(let gotTok1, let gotData1) = evs1.first(where: { if case .stream = $0 { return true }; return false }) else {
+            return XCTFail("Expected full .stream event on clientLink")
+        }
+        XCTAssertEqual(gotTok1, token)
+        XCTAssertEqual(gotData1, Data("init".utf8))
+
+        // 2. Server sends a Cap312 TypeStreamShort frame before client ever sends that token; client MUST expand via `heardTokens`.
+        let banner = Data("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n".utf8)
+        let shortPlain = FrameCodec.buildStreamShort(token: token, data: banner)
+        let shortWire = respSess.seal(path: 0, plaintext: shortPlain)
+        let (_, evs2) = try clientLink.decodeWithPath(shortWire)
+        guard case .stream(let gotTok2, let gotData2) = evs2.first(where: { if case .stream = $0 { return true }; return false }) else {
+            return XCTFail("Expected short .stream event expanded from heardTokens")
+        }
+        XCTAssertEqual(gotTok2, token)
+        XCTAssertEqual(gotData2, banner)
+    }
+
+    func testMeshLocalTCPBridgeReceivesServerFirstBanner() throws {
+        let banner = Data("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n".utf8)
+        XCTAssertEqual(banner.count, 42)
+
+        final class ConnBox: @unchecked Sendable {
+            var client: StreamConn?
+            var server: StreamConn?
+        }
+        let box = ConnBox()
+        let clientConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                box.server?.receive(pkt, path: 0)
+                return true
+            },
+            overhead: 64,
+            maxPacket: { 1100 },
+            streamWindow: MeshRuntime.nonExitStreamWindow,
+            connWindow: MeshRuntime.nonExitConnWindow,
+            sendBuffer: MeshRuntime.nonExitSendBuffer,
+            maxRecvSpan: MeshRuntime.nonExitMaxRecvSpan,
+            maxRecvSets: MeshRuntime.nonExitMaxRecvSets,
+            initialRTTSeconds: 0.02,
+            initialMSS: 1100
+        ))
+        let serverConn = StreamConn(config: StreamConfig(
+            client: false,
+            send: { pkt, _ in
+                box.client?.receive(pkt, path: 0)
+                return true
+            },
+            overhead: 64,
+            maxPacket: { 1100 },
+            streamWindow: MeshRuntime.nonExitStreamWindow,
+            connWindow: MeshRuntime.nonExitConnWindow,
+            sendBuffer: MeshRuntime.nonExitSendBuffer,
+            maxRecvSpan: MeshRuntime.nonExitMaxRecvSpan,
+            maxRecvSets: MeshRuntime.nonExitMaxRecvSets,
+            initialRTTSeconds: 0.02,
+            initialMSS: 1100
+        ))
+        box.client = clientConn
+        box.server = serverConn
+        defer {
+            clientConn.close()
+            serverConn.close()
+        }
+
+        // Server accepts immediately and sends banner before client sends any payload (server-first SSH).
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let remote = try? serverConn.accept(timeoutSeconds: 3.0) {
+                try? remote.write(banner)
+            }
+        }
+
+        let synAckSem = DispatchSemaphore(value: 0)
+        let bannerSem = DispatchSemaphore(value: 0)
+        let captured = OSAllocatedUnfairLock<(synAckSeq: UInt32?, gotBanner: Data)>(initialState: (nil, Data()))
+
+        func makeTCPPacket(srcIP: [UInt8], srcPort: UInt16, dstIP: [UInt8], dstPort: UInt16, seq: UInt32, ack: UInt32, flags: UInt8) -> Data {
+            var pkt = [UInt8](repeating: 0, count: 40)
+            pkt[0] = 0x45
+            pkt[2] = 0; pkt[3] = 40
+            pkt[6] = 0x40; pkt[8] = 64; pkt[9] = 6
+            for i in 0..<4 { pkt[12 + i] = srcIP[i]; pkt[16 + i] = dstIP[i] }
+            pkt[20] = UInt8(srcPort >> 8); pkt[21] = UInt8(srcPort & 0xFF)
+            pkt[22] = UInt8(dstPort >> 8); pkt[23] = UInt8(dstPort & 0xFF)
+            pkt[24] = UInt8((seq >> 24) & 0xFF); pkt[25] = UInt8((seq >> 16) & 0xFF)
+            pkt[26] = UInt8((seq >> 8) & 0xFF); pkt[27] = UInt8(seq & 0xFF)
+            pkt[28] = UInt8((ack >> 24) & 0xFF); pkt[29] = UInt8((ack >> 16) & 0xFF)
+            pkt[30] = UInt8((ack >> 8) & 0xFF); pkt[31] = UInt8(ack & 0xFF)
+            pkt[32] = 0x50; pkt[33] = flags
+            pkt[34] = 0xFF; pkt[35] = 0xFF
+            return Data(pkt)
+        }
+
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            openStream: { _ in try clientConn.open(addr: ":22") },
+            defaultAction: "mesh",
+            deliverToTUN: { pkts in
+                for p in pkts where p.count >= 40 && p[p.startIndex + 9] == 6 {
+                    let b = p.startIndex
+                    let ihl = Int(p[b] & 0x0F) * 4
+                    let tcpHdr = Int((p[b + ihl + 12] >> 4) & 0x0F) * 4
+                    let flags = p[b + ihl + 13]
+                    if (flags & 0x12) == 0x12 {
+                        let seq = (UInt32(p[b + ihl + 4]) << 24)
+                            | (UInt32(p[b + ihl + 5]) << 16)
+                            | (UInt32(p[b + ihl + 6]) << 8)
+                            | UInt32(p[b + ihl + 7])
+                        let first = captured.withLock { st -> Bool in
+                            let wasNil = st.synAckSeq == nil
+                            st.synAckSeq = seq
+                            return wasNil
+                        }
+                        if first { synAckSem.signal() }
+                    }
+                    let payStart = b + ihl + tcpHdr
+                    if payStart < p.endIndex {
+                        let payload = Data(p[payStart..<p.endIndex])
+                        let done = captured.withLock { st -> Bool in
+                            st.gotBanner.append(payload)
+                            return st.gotBanner.count >= banner.count
+                        }
+                        if done { bannerSem.signal() }
+                    }
+                }
+            }
+        )
+        defer { bridge.stop() }
+
+        let clientIP: [UInt8] = [10, 9, 0, 34]
+        let peerIP: [UInt8] = [10, 177, 154, 210]
+        let clientISN: UInt32 = 1000
+        _ = bridge.interceptOutbound([makeTCPPacket(srcIP: clientIP, srcPort: 54321, dstIP: peerIP, dstPort: 22, seq: clientISN, ack: 0, flags: 0x02)], allowNewStreams: true)
+        XCTAssertEqual(synAckSem.wait(timeout: .now() + 2.0), .success, "Expected SYN-ACK from LocalTCPBridge")
+
+        let serverISS = try XCTUnwrap(captured.withLock { $0.synAckSeq })
+        _ = bridge.interceptOutbound([makeTCPPacket(srcIP: clientIP, srcPort: 54321, dstIP: peerIP, dstPort: 22, seq: clientISN &+ 1, ack: serverISS &+ 1, flags: 0x10)], allowNewStreams: true)
+        XCTAssertEqual(bannerSem.wait(timeout: .now() + 3.0), .success, "Expected server-first SSH banner from Mesh LocalTCPBridge")
+
+        let received = captured.withLock { $0.gotBanner }
+        XCTAssertEqual(received, banner)
     }
 }

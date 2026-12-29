@@ -1214,6 +1214,8 @@ private final class TunnelIPCServer: @unchecked Sendable {
                     self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
                 } else if target.hasPrefix("/flows") {
                     self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.flowsSnapshot()))
+                } else if target.hasPrefix("/route-trace") {
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(TunnelTraceLog.shared.snapshot()))
                 } else if target.hasPrefix("/names") {
                     self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.namesSnapshot()))
                 } else if target.hasPrefix("/try") {

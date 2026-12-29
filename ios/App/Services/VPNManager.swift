@@ -1281,7 +1281,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.2"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.4"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1345,6 +1345,7 @@ final class VPNManager {
         defer { uploadingLogs = false }
         do {
             if vpnStatus == .connected {
+                await refreshLogs()
                 await refreshFlows()
                 let trace = await queryTunnelIPC(cmd: "route-trace")
                 if let d = trace.data, let decoded = try? JSONDecoder().decode([String].self, from: d) {
@@ -1355,7 +1356,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.2"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.4"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)

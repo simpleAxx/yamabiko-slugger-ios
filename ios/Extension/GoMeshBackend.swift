@@ -235,9 +235,14 @@ final class GoMeshBackend: @unchecked Sendable {
             if p.isSelf {
                 selfIP = p.inside
             } else if !p.inside.isEmpty {
-                let modeLabel = p.direct ? "直连" : "中继"
-                let rttSuffix = p.rttMs > 0 ? " (\(modeLabel) \(Int(p.rttMs.rounded()))ms)" : " (\(modeLabel))"
-                peerEntries.append("\(p.name)\(rttSuffix)|\(p.inside)")
+                let statusSuffix: String
+                if !p.online {
+                    statusSuffix = " (离线)"
+                } else {
+                    let modeLabel = p.direct ? "直连" : "中继"
+                    statusSuffix = p.rttMs > 0 ? " (\(modeLabel) \(Int(p.rttMs.rounded()))ms)" : " (\(modeLabel))"
+                }
+                peerEntries.append("\(p.name)\(statusSuffix)|\(p.inside)")
             }
         }
         peerEntries.sort()

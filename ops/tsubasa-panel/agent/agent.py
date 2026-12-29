@@ -1,0 +1,1697 @@
+#!/usr/bin/env python3
+import datetime as dt
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import concurrent.futures
+import struct
+import threading
+import urllib.request
+
+CONF_PATH = "/etc/tsubasa/agent.json"
+TUN_ENV = "/etc/tsubasa/tun.env"
+PEERS_PATH = "/etc/tsubasa/peers.toml"
+PEERS_NEXT_PATH = "/etc/tsubasa/peers-next.toml"
+PORTHOP_NFT = "/etc/tsubasa/porthop.nft"
+QUOTA_CONF = "/etc/tsubasa/quota.conf"
+QUOTA_STATE_DIR = "/var/lib/tsubasa-quota"
+QUOTA_STATE = "/var/lib/tsubasa-quota/state.json"
+QUOTA_LOCK = "/var/lib/tsubasa-quota/LOCKED"
+AGENT_STATE = "/var/lib/tsubasa-quota/agent_state.json"
+CTL_SOCK = "/run/tsubasa/control.sock"
+CTL_NEXT_SOCK = "/run/tsubasa-next/control.sock"
+MAIN_BIN = "/usr/local/bin/tsubasa-tun"
+NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
+NEXT_ENV = "/etc/tsubasa/tun-next.env"
+NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
+REPO = "AFK-in-RL/tsubasa"
+AGENT_VERSION = "2.3"
+OUTBOUND_DNS_BIND = "127.0.0.153"
+OUTBOUND_DNS_PORT = 53
+OUTBOUND_RESOLV = "/etc/tsubasa/resolv.outbound.conf"
+OUTBOUND_NFT = "/etc/tsubasa/outbound.nft"
+OUTBOUND_DROPIN = "/etc/systemd/system/tsubasa-tun.service.d/outbound.conf"
+OUTBOUND_NEXT_DROPIN = "/etc/systemd/system/tsubasa-tun-next.service.d/outbound.conf"
+VALID_OUTBOUND_POLICIES = ("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only")
+AGENT_PY = "/usr/local/sbin/tsubasa-agent.py"
+EXIT_TOML = "/etc/tsubasa/exit.toml"
+PORTHOP_SVC = "/etc/systemd/system/tsubasa-porthop.service"
+
+
+def log(msg):
+    print(f"[{dt.datetime.now().isoformat(timespec='seconds')}] {msg}", flush=True)
+
+
+def load_json(path, default=None):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def atomic_save_text(path, text, mode=0o600):
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_save_json(path, data, mode=0o600):
+    atomic_save_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=mode)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=5):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+def unix_req(sock_path, method, path):
+    if not os.path.exists(sock_path):
+        return None, None
+    try:
+        conn = UnixHTTPConnection(sock_path, timeout=5)
+        conn.request(method, path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        conn.close()
+        return resp.status, body
+    except Exception:
+        return None, None
+
+
+def read_env_file(path):
+    res = {}
+    if not os.path.exists(path):
+        return res
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            res[k.strip()] = v.strip().strip('"').strip("'")
+    return res
+
+
+def write_env_file(path, data):
+    lines = [f"{k}={v}" for k, v in data.items()]
+    atomic_save_text(path, "\n".join(lines) + "\n", mode=0o600)
+
+
+def read_nic_bytes(iface):
+    base = f"/sys/class/net/{iface}/statistics"
+    try:
+        with open(f"{base}/rx_bytes", "r", encoding="utf-8") as f:
+            rx = int(f.read().strip())
+        with open(f"{base}/tx_bytes", "r", encoding="utf-8") as f:
+            tx = int(f.read().strip())
+        return rx, tx
+    except Exception:
+        return 0, 0
+
+
+def detect_default_iface():
+    for args in (["ip", "-4", "route", "show", "default"], ["ip", "-6", "route", "show", "default"]):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+            m = re.search(r"\bdev\s+(\S+)", r.stdout or "")
+            if m and os.path.isdir(f"/sys/class/net/{m.group(1)}"):
+                return m.group(1)
+        except Exception:
+            pass
+    return "eth0"
+
+
+def resolve_iface(iface):
+    if iface and os.path.isdir(f"/sys/class/net/{iface}"):
+        return iface, False
+    return detect_default_iface(), True
+
+
+def detect_main_port():
+    env = read_env_file(TUN_ENV)
+    if env.get("YAMABIKO_PORT"):
+        try:
+            return int(env["YAMABIKO_PORT"])
+        except ValueError:
+            pass
+    flags = env.get("TSUBASA_FLAGS", "")
+    m = re.search(r"-listen\s+\S*:(\d+)", flags)
+    if m:
+        return int(m.group(1))
+    if os.path.exists(EXIT_TOML):
+        try:
+            txt = open(EXIT_TOML, "r", encoding="utf-8").read()
+            m2 = re.search(r'^\s*listen\s*=\s*"[^"]*:(\d+)"', txt, re.MULTILINE)
+            if m2:
+                return int(m2.group(1))
+        except Exception:
+            pass
+    return 15300
+
+
+def detect_stage_port():
+    if not os.path.exists(NEXT_ENV):
+        return 0
+    env = read_env_file(NEXT_ENV)
+    if env.get("YAMABIKO_STAGE_PORT"):
+        try:
+            return int(env["YAMABIKO_STAGE_PORT"])
+        except ValueError:
+            pass
+    flags = env.get("TSUBASA_FLAGS", "")
+    m = re.search(r"-listen\s+\S*:(\d+)", flags)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+
+def compute_mem_tuning():
+    total_mb = 1024
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    total_mb = kb // 1024
+                    break
+    except Exception:
+        pass
+    if total_mb <= 768:
+        return ("120MiB", "50", "16M")
+    if total_mb <= 2048:
+        return ("400MiB", "80", "32M")
+    return ("600MiB", "100", "")
+
+
+def bin_supports_flag(bin_path, flag_name):
+    try:
+        r = subprocess.run([bin_path, "-h"], capture_output=True, text=True, timeout=5)
+        return flag_name in (r.stdout + r.stderr)
+    except Exception:
+        return False
+
+
+def detect_mesh_dir(env_path=TUN_ENV):
+    try:
+        env = read_env_file(env_path)
+        flags = env.get("TSUBASA_FLAGS", "")
+        toks = shlex.split(flags) if flags else []
+        i = 0
+        while i < len(toks):
+            if toks[i] == "-mesh" and i + 1 < len(toks):
+                d = (toks[i + 1] or "").strip()
+                if d:
+                    return d
+                i += 2
+                continue
+            i += 1
+    except Exception:
+        pass
+    if os.path.isdir("/etc/tsubasa/mesh"):
+        return "/etc/tsubasa/mesh"
+    return ""
+
+
+def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir=""):
+    lm = (look_mode or "").strip().lower()
+    ln = (look_name or "").strip() or "www.cloudflare.com"
+    obfs = obfs if obfs in ("tls", "none", "off") else "tls"
+    parts = [f"-mode server -listen :{port}"]
+    if tun_iface:
+        parts.append(f"-tun {tun_iface}")
+    parts.append(f"-tun-addr {tun_addr} -gateway -multi -peers {peers_path} -streams -fec")
+    if lm == "quic" and bin_supports_flag(bin_path, "-look"):
+        site = ln if ":" in ln else f"{ln}:443"
+        parts.append(f"-look quic -look-site {site}")
+    elif obfs != "off":
+        parts.append(f"-obfs -obfs-prefix {obfs}")
+    _, _, cw = compute_mem_tuning()
+    if cw and bin_supports_flag(bin_path, "-conn-window"):
+        parts.append(f"-conn-window {cw}")
+    parts.append(f"-control unix:{ctl_sock}")
+    md = (mesh_dir or "").strip()
+    if md and bin_supports_flag(bin_path, "-mesh"):
+        parts.append(f"-mesh {md}")
+    return " ".join(parts)
+
+
+def detect_obfs_prefix():
+    env = read_env_file(TUN_ENV)
+    if env.get("YAMABIKO_OBFS_PREFIX") in ("tls", "none", "off"):
+        return env["YAMABIKO_OBFS_PREFIX"]
+    flags = env.get("TSUBASA_FLAGS", "")
+    if "-obfs" in flags:
+        m = re.search(r"-obfs-prefix\s+(\S+)", flags)
+        if m and m.group(1) in ("tls", "none"):
+            return m.group(1)
+        return "tls"
+    if os.path.exists(EXIT_TOML):
+        try:
+            txt = open(EXIT_TOML, "r", encoding="utf-8").read()
+            if re.search(r'^\s*obfs\s*=\s*false', txt, re.MULTILINE):
+                return "off"
+            m = re.search(r'^\s*obfs-prefix\s*=\s*"([^"]+)"', txt, re.MULTILINE)
+            if m and m.group(1) in ("tls", "none"):
+                return m.group(1)
+        except Exception:
+            pass
+    return "tls"
+
+
+def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0):
+    lines = [
+        "table inet tsubasa_hop {",
+        "    chain prerouting {",
+        "        type nat hook prerouting priority dstnat; policy accept;",
+    ]
+    if stage_port and int(stage_port) > 0 and int(stage_port) != int(main_port):
+        lines.append(f'        iifname "{iface}" udp dport {int(stage_port)} accept')
+    lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
+    lines.extend([
+        "    }",
+        "}",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def sync_porthop_nft(iface, hop_range, main_port, stage_port=0):
+    hop_range = (hop_range or "").strip()
+    iface, _ = resolve_iface(iface)
+    if not hop_range or hop_range.lower() == "none":
+        if os.path.exists(PORTHOP_SVC):
+            subprocess.run(["systemctl", "stop", "tsubasa-porthop.service"], check=False)
+            subprocess.run(["systemctl", "disable", "tsubasa-porthop.service"], check=False)
+        return False
+
+    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0))
+    file_changed = (not os.path.exists(PORTHOP_NFT)) or open(PORTHOP_NFT, "r", encoding="utf-8").read() != nft_txt
+    if file_changed:
+        atomic_save_text(PORTHOP_NFT, nft_txt, mode=0o644)
+
+    hop_unit = (
+        "[Unit]\n"
+        f"Description=Tsubasa UDP Port Hopping ({hop_range} -> {int(main_port)})\n"
+        "After=network-online.target tsubasa-tun.service\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        f"ExecStart=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true; nft -f {PORTHOP_NFT}'\n"
+        "ExecStop=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true'\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    unit_changed = (not os.path.exists(PORTHOP_SVC)) or open(PORTHOP_SVC, "r", encoding="utf-8").read() != hop_unit
+    if unit_changed:
+        atomic_save_text(PORTHOP_SVC, hop_unit, mode=0o644)
+        os.makedirs(PORTHOP_SVC + ".d", exist_ok=True)
+        atomic_save_text(
+            PORTHOP_SVC + ".d/quota.conf",
+            f"[Unit]\nConditionPathExists=!{QUOTA_LOCK}\n",
+            mode=0o644,
+        )
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+    need_live_apply = file_changed or unit_changed
+    if not need_live_apply and not os.path.exists(QUOTA_LOCK):
+        r = subprocess.run(["nft", "list", "table", "inet", "tsubasa_hop"], capture_output=True, text=True)
+        live_out = r.stdout or ""
+        if r.returncode != 0:
+            need_live_apply = True
+        elif stage_port and int(stage_port) > 0 and int(stage_port) != int(main_port):
+            accept_pat = f"udp dport {int(stage_port)} accept"
+            redir_pat = f"redirect to :{int(main_port)}"
+            if accept_pat not in live_out or redir_pat not in live_out or live_out.find(accept_pat) > live_out.find(redir_pat):
+                need_live_apply = True
+        elif f"redirect to :{int(main_port)}" not in live_out:
+            need_live_apply = True
+
+    if need_live_apply and not os.path.exists(QUOTA_LOCK):
+        subprocess.run(["systemctl", "enable", "tsubasa-porthop.service"], check=False)
+        subprocess.run(["sh", "-c", f"nft delete table inet tsubasa_hop 2>/dev/null || true; nft -f {PORTHOP_NFT}"], check=False)
+        log(f"[PORTHOP] synced nftables ({iface}, hop={hop_range} -> :{main_port}, bypass_stage={stage_port or 0})")
+        return True
+    return False
+
+
+def detect_ips():
+    ipv4 = ""
+    ipv6 = ""
+    for url, is_v6 in (("https://api.ipify.org", False), ("https://api64.ipify.org", True)):
+        cmd = ["curl", "-6" if is_v6 else "-4", "-fsSL", "--max-time", "4", url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+            val = r.stdout.strip().strip("[]")
+            if is_v6 and ":" in val:
+                ipv6 = val
+            elif (not is_v6) and val and ":" not in val:
+                ipv4 = val
+        except Exception:
+            pass
+    if not ipv4:
+        r = subprocess.run(["ip", "-4", "addr", "show", "scope", "global"], capture_output=True, text=True)
+        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", r.stdout)
+        if m:
+            ipv4 = m.group(1)
+    if not ipv6:
+        r = subprocess.run(["ip", "-6", "addr", "show", "scope", "global"], capture_output=True, text=True)
+        m = re.search(r"inet6\s+([0-9a-fA-F:]+)/", r.stdout)
+        if m:
+            ipv6 = m.group(1)
+    return ipv4, ipv6
+
+
+def get_bin_version(bin_path):
+    if not os.path.exists(bin_path):
+        return "", 0, 0
+    try:
+        r = subprocess.run([bin_path, "-version"], capture_output=True, text=True, timeout=5)
+        out = (r.stdout + r.stderr).strip().splitlines()[0]
+        m = re.search(r"(\d+)\.(\d+)", out)
+        ver = f"{m.group(1)}.{m.group(2)}" if m else out
+        gen = int(m.group(1)) if m else 0
+        mw = re.search(r"wire protocol\s+(\d+)", out)
+        wire = int(mw.group(1)) if mw else 0
+        return ver, gen, wire
+    except Exception:
+        return "", 0, 0
+
+
+def detect_arch():
+    m = os.uname().machine
+    if m in ("x86_64", "amd64"):
+        return "amd64"
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    raise RuntimeError(f"unsupported arch: {m}")
+
+
+def systemctl_state(unit):
+    r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+    return (r.stdout or "").strip() or "inactive"
+
+
+def get_cycle_start(date_obj, reset_day):
+    reset_day = max(1, min(28, int(reset_day or 1)))
+    year, month = date_obj.year, date_obj.month
+    if date_obj.day < reset_day:
+        if month == 1:
+            year -= 1
+            month = 12
+        else:
+            month -= 1
+    return dt.date(year, month, reset_day)
+
+
+def get_next_reset(cycle_start, reset_day):
+    reset_day = max(1, min(28, int(reset_day or 1)))
+    year, month = cycle_start.year, cycle_start.month
+    if month == 12:
+        year += 1
+        month = 1
+    else:
+        month += 1
+    return dt.date(year, month, reset_day)
+
+
+def update_local_quota(quota_cfg):
+    raw_iface = quota_cfg.get("interface") or "eth0"
+    iface, _ = resolve_iface(raw_iface)
+    limit_gb = float(quota_cfg.get("limit_gb", 1000))
+    mode = (quota_cfg.get("mode") or "both").lower()
+    reset_day = max(1, min(28, int(quota_cfg.get("reset_day", 1))))
+    units = int(quota_cfg.get("units", 1000))
+    limit_bytes = int(round(limit_gb * (units ** 3))) if limit_gb > 0 else 0
+
+    now = dt.datetime.now()
+    cycle_start = get_cycle_start(now.date(), reset_day)
+    cycle_key = cycle_start.isoformat()
+    next_reset = get_next_reset(cycle_start, reset_day).isoformat()
+    cur_rx, cur_tx = read_nic_bytes(iface)
+
+    st = load_json(QUOTA_STATE)
+    if not st:
+        st = {
+            "cycle_key": cycle_key,
+            "next_reset": next_reset,
+            "cycle_rx": cur_rx,
+            "cycle_tx": cur_tx,
+            "last_rx": cur_rx,
+            "last_tx": cur_tx,
+            "stopped_by_quota": False,
+            "locked_at": "",
+            "updated_at": now.isoformat(timespec="seconds"),
+            "history": [],
+        }
+    else:
+        delta_rx = (cur_rx - st.get("last_rx", 0)) if cur_rx >= st.get("last_rx", 0) else cur_rx
+        delta_tx = (cur_tx - st.get("last_tx", 0)) if cur_tx >= st.get("last_tx", 0) else cur_tx
+        st["last_rx"] = cur_rx
+        st["last_tx"] = cur_tx
+        if st.get("cycle_key") != cycle_key:
+            hist = list(st.get("history", []))
+            hist.append({
+                "cycle_key": st.get("cycle_key"),
+                "rx_bytes": st.get("cycle_rx", 0),
+                "tx_bytes": st.get("cycle_tx", 0),
+                "stopped_by_quota": bool(st.get("stopped_by_quota", False)),
+                "archived_at": now.isoformat(timespec="seconds"),
+            })
+            st["history"] = hist[-24:]
+            was_locked = bool(st.get("stopped_by_quota", False)) or os.path.exists(QUOTA_LOCK)
+            st["cycle_key"] = cycle_key
+            st["next_reset"] = next_reset
+            st["cycle_rx"] = delta_rx
+            st["cycle_tx"] = delta_tx
+            st["stopped_by_quota"] = False
+            st["locked_at"] = ""
+            if was_locked:
+                if os.path.exists(QUOTA_LOCK):
+                    os.unlink(QUOTA_LOCK)
+                subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
+                if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+                    subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
+                log(f"[QUOTA] cycle rolled over to {cycle_key}, unlocked and started")
+        else:
+            st["next_reset"] = next_reset
+            st["cycle_rx"] = int(st.get("cycle_rx", 0)) + delta_rx
+            st["cycle_tx"] = int(st.get("cycle_tx", 0)) + delta_tx
+        st["updated_at"] = now.isoformat(timespec="seconds")
+
+    used = st["cycle_rx"] if mode == "rx" else (st["cycle_tx"] if mode == "tx" else st["cycle_rx"] + st["cycle_tx"])
+    exceeded = (limit_bytes > 0) and (used >= limit_bytes)
+    if exceeded:
+        need_stop = (not st.get("stopped_by_quota", False)) or (not os.path.exists(QUOTA_LOCK))
+        st["stopped_by_quota"] = True
+        if not st.get("locked_at"):
+            st["locked_at"] = now.isoformat(timespec="seconds")
+        atomic_save_text(QUOTA_LOCK, f"quota exceeded at {st['locked_at']}\n", mode=0o644)
+        if need_stop:
+            subprocess.run(["systemctl", "stop", "tsubasa-porthop.service", "tsubasa-tun.service", "tsubasa-tun-next.service"], check=False)
+            log(f"[QUOTA] limit exceeded ({used}/{limit_bytes}), locked and stopped services")
+    else:
+        if st.get("stopped_by_quota", False) or os.path.exists(QUOTA_LOCK):
+            if os.path.exists(QUOTA_LOCK):
+                os.unlink(QUOTA_LOCK)
+            st["stopped_by_quota"] = False
+            st["locked_at"] = ""
+            subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
+            if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+                subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
+            log("[QUOTA] usage below limit, unlocked and started")
+
+    atomic_save_json(QUOTA_STATE, st, mode=0o644)
+    # Keep /etc/tsubasa/quota.conf aligned with panel settings
+    qconf_txt = (
+        f"INTERFACE={iface}\n"
+        f"LIMIT_GB={limit_gb}\n"
+        f"MODE={mode}\n"
+        f"RESET_DAY={reset_day}\n"
+        f"UNITS={units}\n"
+        f'SERVICES="tsubasa-tun.service tsubasa-porthop.service"\n'
+    )
+    if (not os.path.exists(QUOTA_CONF)) or open(QUOTA_CONF, "r", encoding="utf-8").read() != qconf_txt:
+        atomic_save_text(QUOTA_CONF, qconf_txt, mode=0o644)
+    return st, iface
+
+
+def collect_instance_metrics(sock_path):
+    users = []
+    code, body = unix_req(sock_path, "GET", "/v1/users")
+    if code == 200 and body:
+        try:
+            rows = json.loads(body) or []
+        except Exception:
+            rows = []
+        for r in rows:
+            name = r.get("name") or ""
+            if not name or name.startswith("_disabled_"):
+                continue
+            users.append({
+                "name": name,
+                "bytes_from_client": int(r.get("bytes_from_client", 0)),
+                "bytes_to_client": int(r.get("bytes_to_client", 0)),
+                "sessions": int(r.get("sessions", 0)),
+                "flows": int(r.get("flows", 0)),
+            })
+    flows = 0
+    code, body = unix_req(sock_path, "GET", "/v1/flows")
+    if code == 200 and body:
+        try:
+            flows = len(json.loads(body) or [])
+        except Exception:
+            pass
+    return users, flows
+
+
+def apply_peers(peers_toml, peers_hash):
+    ast = load_json(AGENT_STATE, {}) or {}
+    if ast.get("peers_hash") == peers_hash and os.path.exists(PEERS_PATH):
+        return [], []
+    atomic_save_text(PEERS_PATH, peers_toml, mode=0o600)
+    final_main = []
+    final_stage = []
+    if os.path.exists(NEXT_SVC):
+        atomic_save_text(PEERS_NEXT_PATH, peers_toml, mode=0o600)
+    for sock, target in ((CTL_SOCK, final_main), (CTL_NEXT_SOCK, final_stage)):
+        code, body = unix_req(sock, "POST", "/v1/reload")
+        if code == 200 and body:
+            try:
+                res = json.loads(body)
+                for fn in (res.get("final") or []):
+                    target.append(fn)
+            except Exception:
+                pass
+            log(f"[PEERS] reloaded via {sock}: {body.strip()}")
+        elif code is not None:
+            log(f"[PEERS] reload warning on {sock}: {code} {body}")
+    ast["peers_hash"] = peers_hash
+    atomic_save_json(AGENT_STATE, ast)
+    return final_main, final_stage
+
+
+def migrate_flags_for_bin(bin_path, flags_str):
+    r = subprocess.run([bin_path, "-h"], capture_output=True, text=True, timeout=5)
+    bh = r.stdout + r.stderr
+    drop_tcp = ("-tcp-masquerade" not in bh)
+    toks = shlex.split(flags_str)
+    kept = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if drop_tcp and t in ("-tcp-listen", "-tcp-cert", "-tcp-key", "-tcp-masquerade"):
+            i += 2
+            continue
+        if t == "-obfs-prefix" and i + 1 < len(toks) and toks[i + 1] not in ("tls", "none"):
+            kept.extend(["-obfs-prefix", "tls"])
+            i += 2
+            continue
+        kept.append(t)
+        i += 1
+    return " ".join(kept)
+
+
+def ensure_peers_flag(env_path, peers_file, ctl_sock):
+    env = read_env_file(env_path)
+    flags = env.get("TSUBASA_FLAGS", "")
+    toks = shlex.split(flags) if flags else []
+    new_toks = []
+    i = 0
+    has_peers = False
+    has_ctl = False
+    has_multi = False
+    while i < len(toks):
+        t = toks[i]
+        if t == "-peers" and i + 1 < len(toks):
+            new_toks.extend(["-peers", peers_file])
+            has_peers = True
+            i += 2
+            continue
+        if t == "-control" and i + 1 < len(toks):
+            new_toks.extend(["-control", f"unix:{ctl_sock}"])
+            has_ctl = True
+            i += 2
+            continue
+        if t == "-multi":
+            has_multi = True
+        new_toks.append(t)
+        i += 1
+    if not has_multi:
+        new_toks.append("-multi")
+    if not has_peers:
+        new_toks.extend(["-peers", peers_file])
+    if not has_ctl:
+        new_toks.extend(["-control", f"unix:{ctl_sock}"])
+    env["TSUBASA_FLAGS"] = " ".join(new_toks)
+    write_env_file(env_path, env)
+
+
+def download_tsubasa_release(version_tag, dest_path):
+    arch = detect_arch()
+    if version_tag and version_tag != "latest":
+        tag = version_tag if version_tag.startswith("v") else f"v{version_tag}"
+    else:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "tsubasa-agent/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tag = json.loads(resp.read().decode("utf-8"))["tag_name"]
+    ver = tag.lstrip("v")
+    asset = f"tsubasa-{ver}-linux-{arch}.tar.gz"
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{asset}"
+    sums_url = f"https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS-{ver}"
+
+    tmpdir = tempfile.mkdtemp(prefix="tsb_dl_")
+    try:
+        arc = os.path.join(tmpdir, asset)
+        subprocess.run(["curl", "-fsSL", "--max-time", "120", url, "-o", arc], check=True)
+        try:
+            sums_p = os.path.join(tmpdir, "SHA256SUMS")
+            subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
+            expected = ""
+            with open(sums_p, "r", encoding="utf-8") as sf:
+                for line in sf:
+                    if line.strip().endswith(f" {asset}"):
+                        expected = line.strip().split()[0]
+                        break
+            if expected:
+                h = hashlib.sha256()
+                with open(arc, "rb") as af:
+                    for chunk in iter(lambda: af.read(65536), b""):
+                        h.update(chunk)
+                if h.hexdigest() != expected:
+                    raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
+        except subprocess.CalledProcessError:
+            pass
+        subprocess.run(["tar", "-xzf", arc, "-C", tmpdir], check=True)
+        found = ""
+        for root, _, files in os.walk(tmpdir):
+            if "tsubasa-tun" in files:
+                found = os.path.join(root, "tsubasa-tun")
+                break
+        if not found:
+            raise RuntimeError("tsubasa-tun binary not found in archive")
+        shutil.copy2(found, dest_path + ".new")
+        os.chmod(dest_path + ".new", 0o755)
+        os.replace(dest_path + ".new", dest_path)
+        return ver
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+
+def normalize_outbound_policy(val):
+    s = str(val or "auto").strip().lower()
+    return s if s in VALID_OUTBOUND_POLICIES else "auto"
+
+
+def _read_host_nameservers():
+    servers = []
+    seen = set()
+    try:
+        with open("/etc/resolv.conf", "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                if len(parts) >= 2 and parts[0].lower() == "nameserver":
+                    ns = parts[1].strip()
+                    if ns == OUTBOUND_DNS_BIND or "%" in ns or ns in seen:
+                        continue
+                    try:
+                        fam = socket.AF_INET6 if ":" in ns else socket.AF_INET
+                        socket.inet_pton(fam, ns)
+                    except OSError:
+                        continue
+                    seen.add(ns)
+                    servers.append(ns)
+    except Exception:
+        pass
+    if not servers:
+        servers = ["1.1.1.1", "8.8.8.8"]
+    return servers
+
+
+def _parse_dns_question(pkt):
+    if len(pkt) < 17:
+        return None
+    qdcount = struct.unpack("!H", pkt[4:6])[0]
+    if qdcount < 1:
+        return None
+    idx = 12
+    labels = []
+    end = len(pkt)
+    while idx < end:
+        ln = pkt[idx]
+        if ln == 0:
+            idx += 1
+            break
+        if (ln & 0xC0) != 0:
+            return None
+        idx += 1
+        if idx + ln > end:
+            return None
+        labels.append(pkt[idx:idx + ln].decode("ascii", errors="ignore").lower())
+        idx += ln
+    else:
+        return None
+    if idx + 4 > end:
+        return None
+    qtype, qclass = struct.unpack("!HH", pkt[idx:idx + 4])
+    q_end = idx + 4
+    return ".".join(labels), qtype, qclass, q_end
+
+
+def _build_dns_empty_noerror(req_pkt, q_end):
+    txid = req_pkt[0:2]
+    req_flags = struct.unpack("!H", req_pkt[2:4])[0]
+    rd = req_flags & 0x0100
+    flags = 0x8080 | rd  # QR=1, RA=1, RCODE=0 (NOERROR), preserve RD
+    hdr = txid + struct.pack("!HHHHH", flags, 1, 0, 0, 0)
+    return hdr + req_pkt[12:q_end]
+
+
+def _build_dns_query(qname, qtype):
+    txid = os.urandom(2)
+    hdr = txid + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
+    q = bytearray()
+    for lbl in qname.strip(".").split("."):
+        b = lbl.encode("ascii", errors="ignore")[:63]
+        if not b:
+            continue
+        q.append(len(b))
+        q.extend(b)
+    q.append(0)
+    q.extend(struct.pack("!HH", qtype, 1))
+    return hdr + bytes(q)
+
+
+class OutboundPolicyDNS:
+    def __init__(self, bind_ip=OUTBOUND_DNS_BIND, bind_port=OUTBOUND_DNS_PORT):
+        self.bind_ip = bind_ip
+        self.bind_port = bind_port
+        self.policy = "auto"
+        self._lock = threading.Lock()
+        self._running = False
+        self._udp_sock = None
+        self._tcp_sock = None
+        self._threads = []
+        self._pool = None
+        self._cache = {}
+        self._cache_ttl = 30.0
+        self._cache_max = 2048
+
+    def set_policy(self, policy):
+        pol = normalize_outbound_policy(policy)
+        with self._lock:
+            changed = (pol != self.policy)
+            self.policy = pol
+            if changed:
+                self._cache.clear()
+        if pol == "auto":
+            self.stop()
+        else:
+            self.start()
+
+    def start(self):
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="ob-dns")
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp.bind((self.bind_ip, self.bind_port))
+            udp.settimeout(0.5)
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind((self.bind_ip, self.bind_port))
+            tcp.listen(32)
+            tcp.settimeout(0.5)
+            self._udp_sock = udp
+            self._tcp_sock = tcp
+            t_udp = threading.Thread(target=self._udp_loop, name="ob-dns-udp", daemon=True)
+            t_tcp = threading.Thread(target=self._tcp_loop, name="ob-dns-tcp", daemon=True)
+            self._threads = [t_udp, t_tcp]
+            t_udp.start()
+            t_tcp.start()
+            log(f"[OUTBOUND] local DNS proxy started on {self.bind_ip}:{self.bind_port} (policy={self.policy})")
+
+    def stop(self):
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            udp = self._udp_sock
+            tcp = self._tcp_sock
+            pool = self._pool
+            threads = list(self._threads)
+            self._udp_sock = None
+            self._tcp_sock = None
+            self._pool = None
+            self._threads = []
+            self._cache.clear()
+        for s in (udp, tcp):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        for t in threads:
+            try:
+                t.join(timeout=1.5)
+            except Exception:
+                pass
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        log("[OUTBOUND] local DNS proxy stopped")
+
+    def _forward_udp(self, raw_pkt, timeout=1.5):
+        nameservers = _read_host_nameservers()
+        for ns in nameservers:
+            fam = socket.AF_INET6 if ":" in ns else socket.AF_INET
+            s = None
+            try:
+                s = socket.socket(fam, socket.SOCK_DGRAM)
+                s.settimeout(timeout)
+                s.sendto(raw_pkt, (ns, 53))
+                resp, _ = s.recvfrom(4096)
+                if len(resp) >= 12 and resp[0:2] == raw_pkt[0:2]:
+                    return resp
+            except Exception:
+                continue
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        return None
+
+    def _has_records(self, qname, qtype):
+        key = (qname, qtype)
+        now = time.monotonic()
+        with self._lock:
+            ent = self._cache.get(key)
+            if ent is not None and ent[1] > now:
+                return ent[0]
+        q_pkt = _build_dns_query(qname, qtype)
+        resp = self._forward_udp(q_pkt, timeout=1.2)
+        if not resp or len(resp) < 12:
+            return False
+        flags, _, ancount = struct.unpack("!HHH", resp[2:8])
+        rcode = flags & 0x000F
+        has = (rcode == 0 and ancount > 0)
+        with self._lock:
+            if len(self._cache) >= self._cache_max:
+                self._cache.clear()
+            self._cache[key] = (has, now + self._cache_ttl)
+        return has
+
+    def handle_query(self, raw_pkt):
+        parsed = _parse_dns_question(raw_pkt)
+        if not parsed:
+            return self._forward_udp(raw_pkt)
+        qname, qtype, qclass, q_end = parsed
+        with self._lock:
+            pol = self.policy
+        if qclass == 1 and qtype in (1, 28) and pol != "auto":
+            if pol == "ipv4_only" and qtype == 28:
+                return _build_dns_empty_noerror(raw_pkt, q_end)
+            if pol == "ipv6_only" and qtype == 1:
+                return _build_dns_empty_noerror(raw_pkt, q_end)
+            if pol == "ipv4_first" and qtype == 28:
+                if self._has_records(qname, 1):
+                    return _build_dns_empty_noerror(raw_pkt, q_end)
+            if pol == "ipv6_first" and qtype == 1:
+                if self._has_records(qname, 28):
+                    return _build_dns_empty_noerror(raw_pkt, q_end)
+        resp = self._forward_udp(raw_pkt)
+        if resp and qclass == 1 and qtype in (1, 28) and len(resp) >= 12:
+            flags, _, ancount = struct.unpack("!HHH", resp[2:8])
+            if (flags & 0x000F) == 0:
+                now = time.monotonic()
+                with self._lock:
+                    if len(self._cache) >= self._cache_max:
+                        self._cache.clear()
+                    self._cache[(qname, qtype)] = (ancount > 0, now + self._cache_ttl)
+        return resp
+
+    def _udp_loop(self):
+        while self._running:
+            sock = self._udp_sock
+            pool = self._pool
+            if sock is None or pool is None:
+                break
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self._running:
+                    break
+                continue
+            try:
+                pool.submit(self._serve_udp, sock, data, addr)
+            except RuntimeError:
+                break
+
+    def _serve_udp(self, sock, data, addr):
+        try:
+            resp = self.handle_query(data)
+            if resp:
+                sock.sendto(resp, addr)
+        except Exception:
+            pass
+
+    def _tcp_loop(self):
+        while self._running:
+            sock = self._tcp_sock
+            pool = self._pool
+            if sock is None or pool is None:
+                break
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self._running:
+                    break
+                continue
+            try:
+                pool.submit(self._serve_tcp, conn)
+            except RuntimeError:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                break
+
+    def _recv_exact(self, conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve_tcp(self, conn):
+        try:
+            conn.settimeout(3.0)
+            ln_raw = self._recv_exact(conn, 2)
+            if not ln_raw:
+                return
+            ln = struct.unpack("!H", ln_raw)[0]
+            if ln < 12 or ln > 4096:
+                return
+            data = self._recv_exact(conn, ln)
+            if not data:
+                return
+            resp = self.handle_query(data)
+            if resp:
+                conn.sendall(struct.pack("!H", len(resp)) + resp)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_OUTBOUND_DNS = OutboundPolicyDNS()
+
+
+def _build_outbound_nft_text(policy):
+    if policy not in ("ipv4_only", "ipv6_only"):
+        return ""
+    has_next = os.path.exists(NEXT_SVC)
+    if policy == "ipv4_only":
+        rules_out = [
+            '    socket cgroupv2 level 2 "system.slice/tsubasa-tun.service" meta l4proto tcp ct state new ip6 daddr != { ::1, fe80::/10, fc00::/7 } reject with tcp reset',
+        ]
+        if has_next:
+            rules_out.append(
+                '    socket cgroupv2 level 2 "system.slice/tsubasa-tun-next.service" meta l4proto tcp ct state new ip6 daddr != { ::1, fe80::/10, fc00::/7 } reject with tcp reset'
+            )
+        rules_fwd = [
+            '    iifname "tsub*" ip6 daddr != { fe80::/10, fc00::/7 } reject with icmpv6 admin-prohibited',
+        ]
+    else:  # ipv6_only
+        rules_out = [
+            '    socket cgroupv2 level 2 "system.slice/tsubasa-tun.service" meta l4proto tcp ct state new ip daddr != { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject with tcp reset',
+        ]
+        if has_next:
+            rules_out.append(
+                '    socket cgroupv2 level 2 "system.slice/tsubasa-tun-next.service" meta l4proto tcp ct state new ip daddr != { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject with tcp reset'
+            )
+        rules_fwd = [
+            '    iifname "tsub*" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } reject with icmp host-prohibited',
+        ]
+    return (
+        "table inet tsubasa_outbound {\n"
+        "  chain output {\n"
+        "    type filter hook output priority 0; policy accept;\n"
+        + "\n".join(rules_out) + "\n"
+        "  }\n"
+        "  chain forward {\n"
+        "    type filter hook forward priority 0; policy accept;\n"
+        + "\n".join(rules_fwd) + "\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def sync_outbound_policy(policy, allow_restart=True):
+    pol = normalize_outbound_policy(policy)
+    real_resolv = os.path.realpath("/etc/resolv.conf")
+    dropin_changed = False
+
+    try:
+        if pol == "auto":
+            _OUTBOUND_DNS.set_policy("auto")
+            subprocess.run(["nft", "delete", "table", "inet", "tsubasa_outbound"], check=False, capture_output=True)
+            if os.path.exists(OUTBOUND_NFT):
+                os.unlink(OUTBOUND_NFT)
+            for dp in (OUTBOUND_DROPIN, OUTBOUND_NEXT_DROPIN):
+                if os.path.exists(dp):
+                    os.unlink(dp)
+                    dropin_changed = True
+            if dropin_changed:
+                subprocess.run(["systemctl", "daemon-reload"], check=False)
+                if allow_restart and not os.path.exists(QUOTA_LOCK):
+                    subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+                    if os.path.exists(NEXT_SVC) and systemctl_state("tsubasa-tun-next.service") == "active":
+                        subprocess.run(["systemctl", "restart", "tsubasa-tun-next.service"], check=False)
+            return True, f"outbound_policy=auto (restarted={dropin_changed and allow_restart})"
+
+        # Non-auto: ensure local DNS proxy is listening BEFORE service reads resolv.outbound.conf
+        resolv_txt = f"nameserver {OUTBOUND_DNS_BIND}\noptions edns0\n"
+        if (not os.path.exists(OUTBOUND_RESOLV)) or open(OUTBOUND_RESOLV, "r", encoding="utf-8").read() != resolv_txt:
+            atomic_save_text(OUTBOUND_RESOLV, resolv_txt, mode=0o644)
+
+        _OUTBOUND_DNS.set_policy(pol)
+
+        # Apply or remove strict nftables table
+        nft_txt = _build_outbound_nft_text(pol)
+        if nft_txt:
+            cur_nft = open(OUTBOUND_NFT, "r", encoding="utf-8").read() if os.path.exists(OUTBOUND_NFT) else ""
+            need_nft_apply = (cur_nft != nft_txt)
+            if not need_nft_apply:
+                r = subprocess.run(["nft", "list", "table", "inet", "tsubasa_outbound"], capture_output=True, text=True)
+                need_nft_apply = (r.returncode != 0)
+            if need_nft_apply:
+                atomic_save_text(OUTBOUND_NFT, nft_txt, mode=0o644)
+                subprocess.run(
+                    ["sh", "-c", f"nft delete table inet tsubasa_outbound 2>/dev/null || true; nft -f {OUTBOUND_NFT}"],
+                    check=True,
+                )
+        else:
+            subprocess.run(["nft", "delete", "table", "inet", "tsubasa_outbound"], check=False, capture_output=True)
+            if os.path.exists(OUTBOUND_NFT):
+                os.unlink(OUTBOUND_NFT)
+
+        # Manage systemd BindReadOnlyPaths drop-in
+        dropin_txt = (
+            "[Service]\n"
+            f"BindReadOnlyPaths={OUTBOUND_RESOLV}:{real_resolv}\n"
+        )
+        targets = [OUTBOUND_DROPIN]
+        if os.path.exists(NEXT_SVC):
+            targets.append(OUTBOUND_NEXT_DROPIN)
+        for dp in targets:
+            cur_dp = open(dp, "r", encoding="utf-8").read() if os.path.exists(dp) else ""
+            if cur_dp != dropin_txt:
+                atomic_save_text(dp, dropin_txt, mode=0o644)
+                dropin_changed = True
+
+        if dropin_changed:
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
+            if allow_restart and not os.path.exists(QUOTA_LOCK):
+                subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+                if os.path.exists(NEXT_SVC) and systemctl_state("tsubasa-tun-next.service") == "active":
+                    subprocess.run(["systemctl", "restart", "tsubasa-tun-next.service"], check=False)
+            log(f"[OUTBOUND] applied drop-in & restarted tsubasa-tun (policy={pol})")
+        return True, f"outbound_policy={pol} (restarted={dropin_changed and allow_restart})"
+    except Exception as e:
+        log(f"[OUTBOUND] sync failed (policy={pol}): {e}")
+        return False, str(e)
+
+
+def execute_task(task):
+    ttype = task.get("task_type", "")
+    payload = json.loads(task.get("payload_json") or "{}")
+    log(f"[TASK] #{task['id']} {ttype}")
+
+    if ttype == "restart":
+        if os.path.exists(QUOTA_LOCK):
+            return False, "当前处于超额停服锁定状态"
+        subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=True)
+        if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+            subprocess.run(["systemctl", "restart", "tsubasa-porthop.service"], check=False)
+        return True, "已重启 tsubasa-tun"
+
+    if ttype == "start":
+        if os.path.exists(QUOTA_LOCK):
+            return False, "当前处于超额停服锁定状态"
+        subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=True)
+        if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+            subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
+        return True, "已启动 tsubasa-tun"
+
+    if ttype == "stop":
+        subprocess.run(["systemctl", "stop", "tsubasa-porthop.service", "tsubasa-tun.service"], check=False)
+        return True, "已停止 tsubasa-tun"
+
+    if ttype == "disable":
+        subprocess.run(["systemctl", "stop", "tsubasa-porthop.service", "tsubasa-tun.service"], check=False)
+        subprocess.run(["systemctl", "disable", "tsubasa-porthop.service", "tsubasa-tun.service"], check=False)
+        return True, "已停用服务并取消开机自启"
+
+    if ttype == "enable":
+        subprocess.run(["systemctl", "enable", "tsubasa-tun.service"], check=False)
+        if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+            subprocess.run(["systemctl", "enable", "tsubasa-porthop.service"], check=False)
+        if not os.path.exists(QUOTA_LOCK):
+            subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
+            if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+                subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
+        return True, "已启用开机自启"
+
+    if ttype == "reload_peers":
+        code, body = unix_req(CTL_SOCK, "POST", "/v1/reload")
+        return (code == 200), f"reload -> {code}: {body}"
+
+    if ttype == "fetch_logs":
+        lines = int(payload.get("lines", 80))
+        r = subprocess.run(["journalctl", "-u", "tsubasa-tun.service", "-n", str(lines), "--no-pager"], capture_output=True, text=True)
+        return True, (r.stdout or r.stderr)[-3500:]
+
+    if ttype == "quota_reset":
+        iface, _ = resolve_iface(payload.get("interface") or "eth0")
+        cur_rx, cur_tx = read_nic_bytes(iface)
+        st = load_json(QUOTA_STATE, {}) or {}
+        st["cycle_rx"] = 0
+        st["cycle_tx"] = 0
+        st["last_rx"] = cur_rx
+        st["last_tx"] = cur_tx
+        st["stopped_by_quota"] = False
+        st["locked_at"] = ""
+        st["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+        atomic_save_json(QUOTA_STATE, st, mode=0o644)
+        if os.path.exists(QUOTA_LOCK):
+            os.unlink(QUOTA_LOCK)
+        subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
+        if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
+            subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
+        return True, "本周期节点流量已清零并解除锁定"
+
+    if ttype == "quota_unlock":
+        if os.path.exists(QUOTA_LOCK):
+            os.unlink(QUOTA_LOCK)
+        st = load_json(QUOTA_STATE, {}) or {}
+        st["stopped_by_quota"] = False
+        st["locked_at"] = ""
+        atomic_save_json(QUOTA_STATE, st, mode=0o644)
+        subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
+        return True, "已解除锁定并启动服务"
+
+    if ttype == "update_config":
+        port = int(payload.get("port", 15300))
+        hop = (payload.get("hop_range") or "").strip()
+        obfs = (payload.get("obfs_prefix") or "tls").strip()
+        if obfs not in ("tls", "none", "off"):
+            obfs = "tls"
+        tun_addr = (payload.get("tun_addr") or "10.9.0.1/24").strip()
+        iface = (payload.get("interface") or "eth0").strip()
+
+        look_mode = (payload.get("look_mode") or "").strip().lower()
+        look_name = (payload.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        flags = build_server_flags(MAIN_BIN, port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV))
+        gl, gc, _ = compute_mem_tuning()
+
+        env = read_env_file(TUN_ENV)
+        env.pop("TSUBASA_PASSWORD", None)
+        env["GOMEMLIMIT"] = gl
+        env["GOGC"] = gc
+        env["TSUBASA_FLAGS"] = flags
+        env["YAMABIKO_PORT"] = str(port)
+        env["YAMABIKO_HOP"] = hop
+        env["YAMABIKO_TUN_ADDR"] = tun_addr
+        env["YAMABIKO_OBFS_PREFIX"] = obfs
+        env["YAMABIKO_LOOK_MODE"] = look_mode
+        env["YAMABIKO_LOOK_NAME"] = look_name
+        write_env_file(TUN_ENV, env)
+
+        cur_stage_port = detect_stage_port() if os.path.exists(NEXT_SVC) else 0
+        sync_porthop_nft(iface, hop, port, stage_port=cur_stage_port)
+
+        if "outbound_policy" in payload:
+            sync_outbound_policy(payload.get("outbound_policy") or "auto", allow_restart=False)
+            ast = load_json(AGENT_STATE, {}) or {}
+            sc = ast.get("server_cfg") or {}
+            sc["outbound_policy"] = normalize_outbound_policy(payload.get("outbound_policy"))
+            ast["server_cfg"] = sc
+            atomic_save_json(AGENT_STATE, ast)
+
+        if not os.path.exists(QUOTA_LOCK):
+            subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=True)
+        return True, f"配置已更新 (port={port}, hop={hop or 'none'}, obfs={obfs}, outbound={normalize_outbound_policy(payload.get('outbound_policy'))})"
+
+    if ttype == "upgrade_same_gen":
+        target_ver = payload.get("version") or "latest"
+        bak = MAIN_BIN + ".bak"
+        old_ver, old_gen, _ = get_bin_version(MAIN_BIN)
+        if os.path.exists(MAIN_BIN):
+            shutil.copy2(MAIN_BIN, bak)
+        old_env_txt = open(TUN_ENV, "r", encoding="utf-8").read() if os.path.exists(TUN_ENV) else ""
+        try:
+            subprocess.run(["systemctl", "stop", "tsubasa-tun.service"], check=False)
+            new_ver = download_tsubasa_release(target_ver, MAIN_BIN)
+            env = read_env_file(TUN_ENV)
+            env["TSUBASA_FLAGS"] = migrate_flags_for_bin(MAIN_BIN, env.get("TSUBASA_FLAGS", ""))
+            write_env_file(TUN_ENV, env)
+            if not os.path.exists(QUOTA_LOCK):
+                subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=True)
+                time.sleep(2.5)
+                if systemctl_state("tsubasa-tun.service") != "active":
+                    raise RuntimeError("新版本启动失败，执行自动回滚")
+            return True, f"已升级: {old_ver} -> {new_ver}"
+        except Exception as e:
+            if os.path.exists(bak):
+                shutil.copy2(bak, MAIN_BIN)
+                os.chmod(MAIN_BIN, 0o755)
+            if old_env_txt:
+                atomic_save_text(TUN_ENV, old_env_txt, mode=0o600)
+            if not os.path.exists(QUOTA_LOCK):
+                subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+            return False, f"升级失败已回滚至 {old_ver}: {e}"
+
+    if ttype == "stage_major_upgrade":
+        target_ver = payload.get("version") or "latest"
+        stage_port = int(payload.get("stage_port", 15400))
+        stage_tun = payload.get("stage_tun_addr") or "10.99.0.1/24"
+        ast = load_json(AGENT_STATE, {}) or {}
+        srv_cfg = ast.get("server_cfg") or {}
+        main_port = int(payload.get("main_port") or srv_cfg.get("port") or detect_main_port())
+        hop_range = payload.get("hop_range") if "hop_range" in payload else (srv_cfg.get("hop_range") or "")
+        iface = payload.get("interface") or srv_cfg.get("interface") or "eth0"
+
+        new_ver = download_tsubasa_release(target_ver, NEXT_BIN)
+        if os.path.exists(PEERS_PATH):
+            shutil.copy2(PEERS_PATH, PEERS_NEXT_PATH)
+            os.chmod(PEERS_NEXT_PATH, 0o600)
+        obfs = payload.get("obfs_prefix") or detect_obfs_prefix()
+        if obfs not in ("tls", "none", "off"):
+            obfs = "tls"
+        look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
+        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        flags = build_server_flags(NEXT_BIN, stage_port, stage_tun, PEERS_NEXT_PATH, CTL_NEXT_SOCK, obfs, look_mode, look_name, tun_iface="tsubnext0", mesh_dir="")
+        gl, gc, _ = compute_mem_tuning()
+        write_env_file(NEXT_ENV, {
+            "GOMEMLIMIT": gl,
+            "GOGC": gc,
+            "YAMABIKO_STAGE_PORT": str(stage_port),
+            "YAMABIKO_STAGE_TUN": stage_tun,
+            "YAMABIKO_LOOK_MODE": look_mode,
+            "YAMABIKO_LOOK_NAME": look_name,
+            "TSUBASA_FLAGS": flags,
+        })
+        unit = (
+            "[Unit]\n"
+            f"Description=Tsubasa Next-Gen Staging Server (port {stage_port})\n"
+            "After=network-online.target\n"
+            f"ConditionPathExists=!{QUOTA_LOCK}\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "RuntimeDirectory=tsubasa-next\n"
+            "RuntimeDirectoryMode=0750\n"
+            f"EnvironmentFile={NEXT_ENV}\n"
+            f"ExecStart=/bin/sh -c 'exec {NEXT_BIN} $TSUBASA_FLAGS'\n"
+            "Restart=on-failure\n"
+            "RestartSec=5s\n"
+            "LimitNOFILE=65536\n"
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n"
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+        atomic_save_text(NEXT_SVC, unit, mode=0o644)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "enable", "--now", "tsubasa-tun-next.service"], check=True)
+        time.sleep(2.5)
+        if systemctl_state("tsubasa-tun-next.service") != "active":
+            r = subprocess.run(["journalctl", "-u", "tsubasa-tun-next.service", "-n", "15", "--no-pager"], capture_output=True, text=True)
+            subprocess.run(["systemctl", "disable", "--now", "tsubasa-tun-next.service"], check=False)
+            return False, f"双端口新代实例启动失败: {r.stdout[-500:]}"
+        # Bypass porthop redirection for stage_port so packets reach tsubasa-tun-next
+        sync_porthop_nft(iface, hop_range, main_port, stage_port=stage_port)
+        return True, f"已在端口 {stage_port} 并行启动新代实例 {new_ver}（已放行端口跳跃规则）"
+
+    if ttype == "close_old_port":
+        if not os.path.exists(NEXT_BIN):
+            return False, "未找到待提升的新代二进制 tsubasa-tun-next"
+        stage_port = int(payload.get("stage_port") or detect_stage_port())
+        if stage_port <= 0:
+            return False, "未检测到有效的新服务端口 stage_port"
+        ast = load_json(AGENT_STATE, {}) or {}
+        srv_cfg = ast.get("server_cfg") or {}
+        tun_addr = payload.get("tun_addr") or srv_cfg.get("tun_addr") or read_env_file(TUN_ENV).get("YAMABIKO_TUN_ADDR") or "10.9.0.1/24"
+        obfs = payload.get("obfs_prefix") or srv_cfg.get("obfs_prefix") or detect_obfs_prefix()
+        if obfs not in ("tls", "none", "off"):
+            obfs = "tls"
+        hop_range = payload.get("hop_range") if "hop_range" in payload else (srv_cfg.get("hop_range") or "")
+        iface = payload.get("interface") or srv_cfg.get("interface") or "eth0"
+        old_port = int(srv_cfg.get("port") or detect_main_port())
+
+        # Flush final metrics from both instances before stopping them
+        final_main, _ = collect_instance_metrics(CTL_SOCK)
+        final_stage, _ = collect_instance_metrics(CTL_NEXT_SOCK)
+
+        bak = MAIN_BIN + ".bak"
+        if os.path.exists(MAIN_BIN):
+            shutil.copy2(MAIN_BIN, bak)
+        old_env_txt = open(TUN_ENV, "r", encoding="utf-8").read() if os.path.exists(TUN_ENV) else ""
+
+        subprocess.run(["systemctl", "stop", "tsubasa-tun.service"], check=False)
+        subprocess.run(["systemctl", "stop", "tsubasa-tun-next.service"], check=False)
+        subprocess.run(["systemctl", "disable", "tsubasa-tun-next.service"], check=False)
+        shutil.move(NEXT_BIN, MAIN_BIN)
+        os.chmod(MAIN_BIN, 0o755)
+
+        look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
+        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        flags = build_server_flags(MAIN_BIN, stage_port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV))
+        gl, gc, _ = compute_mem_tuning()
+        env = read_env_file(TUN_ENV)
+        env.pop("TSUBASA_PASSWORD", None)
+        env["GOMEMLIMIT"] = gl
+        env["GOGC"] = gc
+        env["YAMABIKO_PORT"] = str(stage_port)
+        env["YAMABIKO_HOP"] = hop_range
+        env["YAMABIKO_TUN_ADDR"] = tun_addr
+        env["YAMABIKO_OBFS_PREFIX"] = obfs
+        env["YAMABIKO_LOOK_MODE"] = look_mode
+        env["YAMABIKO_LOOK_NAME"] = look_name
+        env["TSUBASA_FLAGS"] = flags
+        write_env_file(TUN_ENV, env)
+
+        for p in (NEXT_SVC, NEXT_ENV, PEERS_NEXT_PATH):
+            if os.path.exists(p):
+                os.unlink(p)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+        if not os.path.exists(QUOTA_LOCK):
+            subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=True)
+            time.sleep(2.0)
+            if systemctl_state("tsubasa-tun.service") != "active":
+                if os.path.exists(bak):
+                    shutil.copy2(bak, MAIN_BIN)
+                    os.chmod(MAIN_BIN, 0o755)
+                if old_env_txt:
+                    atomic_save_text(TUN_ENV, old_env_txt, mode=0o600)
+                subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+                return False, f"提升新端口 :{stage_port} 失败，已自动回滚到旧服务 :{old_port}", {
+                    "final_main_users": final_main,
+                    "final_stage_users": final_stage,
+                }
+
+        sync_porthop_nft(iface, hop_range, stage_port, stage_port=0)
+        ver, gen, _ = get_bin_version(MAIN_BIN)
+        return True, f"已关闭旧端口 :{old_port}，新版本 {ver} 已接管服务端口 :{stage_port}", {
+            "new_port": stage_port,
+            "new_version": ver,
+            "new_generation": gen,
+            "final_main_users": final_main,
+            "final_stage_users": final_stage,
+        }
+
+    if ttype == "finalize_major_upgrade":
+        if not os.path.exists(NEXT_BIN):
+            return False, "未找到待切换的新代二进制 tsubasa-tun-next"
+        ast = load_json(AGENT_STATE, {}) or {}
+        srv_cfg = ast.get("server_cfg") or {}
+        main_port = int(srv_cfg.get("port") or detect_main_port())
+        hop_range = srv_cfg.get("hop_range") or ""
+        iface = srv_cfg.get("interface") or "eth0"
+
+        final_main, _ = collect_instance_metrics(CTL_SOCK)
+        final_stage, _ = collect_instance_metrics(CTL_NEXT_SOCK)
+
+        bak = MAIN_BIN + ".bak"
+        if os.path.exists(MAIN_BIN):
+            shutil.copy2(MAIN_BIN, bak)
+        subprocess.run(["systemctl", "stop", "tsubasa-tun-next.service", "tsubasa-tun.service"], check=False)
+        subprocess.run(["systemctl", "disable", "tsubasa-tun-next.service"], check=False)
+        shutil.move(NEXT_BIN, MAIN_BIN)
+        os.chmod(MAIN_BIN, 0o755)
+        env = read_env_file(TUN_ENV)
+        env["TSUBASA_FLAGS"] = migrate_flags_for_bin(MAIN_BIN, env.get("TSUBASA_FLAGS", ""))
+        write_env_file(TUN_ENV, env)
+        for p in (NEXT_SVC, NEXT_ENV, PEERS_NEXT_PATH):
+            if os.path.exists(p):
+                os.unlink(p)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        if not os.path.exists(QUOTA_LOCK):
+            subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=True)
+            time.sleep(2.0)
+            if systemctl_state("tsubasa-tun.service") != "active":
+                shutil.copy2(bak, MAIN_BIN)
+                os.chmod(MAIN_BIN, 0o755)
+                subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+                return False, "切回主端口失败，已自动回滚旧版本", {
+                    "final_main_users": final_main,
+                    "final_stage_users": final_stage,
+                }
+        sync_porthop_nft(iface, hop_range, main_port, stage_port=0)
+        ver, gen, _ = get_bin_version(MAIN_BIN)
+        return True, f"已完成跨代切换并下线临时实例，当前版本 {ver}", {
+            "new_version": ver,
+            "new_generation": gen,
+            "final_main_users": final_main,
+            "final_stage_users": final_stage,
+        }
+
+    if ttype == "abort_major_upgrade":
+        ast = load_json(AGENT_STATE, {}) or {}
+        srv_cfg = ast.get("server_cfg") or {}
+        main_port = int(srv_cfg.get("port") or detect_main_port())
+        hop_range = srv_cfg.get("hop_range") or ""
+        iface = srv_cfg.get("interface") or "eth0"
+
+        final_stage, _ = collect_instance_metrics(CTL_NEXT_SOCK)
+        subprocess.run(["systemctl", "stop", "tsubasa-tun-next.service"], check=False)
+        subprocess.run(["systemctl", "disable", "tsubasa-tun-next.service"], check=False)
+        for p in (NEXT_SVC, NEXT_ENV, PEERS_NEXT_PATH, NEXT_BIN):
+            if os.path.exists(p):
+                os.unlink(p)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        sync_porthop_nft(iface, hop_range, main_port, stage_port=0)
+        return True, "已中止跨代升级并清理临时实例", {
+            "final_stage_users": final_stage,
+        }
+
+    if ttype == "self_update_agent":
+        conf = load_json(CONF_PATH) or {}
+        panel_url = (conf.get("panel_url") or "").rstrip("/")
+        if not panel_url:
+            return False, "缺少 panel_url"
+        tmp = AGENT_PY + ".tmp"
+        subprocess.run(["curl", "-fsSL", "--max-time", "20", f"{panel_url}/agent/agent.py", "-o", tmp], check=True)
+        subprocess.run([sys.executable, "-m", "py_compile", tmp], check=True)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, AGENT_PY)
+        return True, "Agent 脚本已更新，即将重启", {"restart_agent": True}
+
+    return False, f"未知任务类型: {ttype}"
+
+
+def api_post(panel_url, token, path, payload, timeout=15):
+    url = panel_url.rstrip("/") + path
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "tsubasa-agent/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_once(conf, pending_final_main=None, pending_final_stage=None):
+    panel_url = conf["panel_url"]
+    token = conf["agent_token"]
+    ast = load_json(AGENT_STATE, {}) or {}
+    quota_cfg = ast.get("quota_cfg") or load_local_quota_conf()
+
+    qst, resolved_iface = update_local_quota(quota_cfg)
+    main_users, main_flows = collect_instance_metrics(CTL_SOCK)
+    stage_status = systemctl_state("tsubasa-tun-next.service") if os.path.exists(NEXT_SVC) else "none"
+    stage_ver, stage_gen, _ = get_bin_version(NEXT_BIN) if os.path.exists(NEXT_BIN) else ("", 0, 0)
+    stage_port = detect_stage_port() if os.path.exists(NEXT_SVC) else 0
+    stage_users, stage_flows = collect_instance_metrics(CTL_NEXT_SOCK) if (stage_status == "active" or os.path.exists(CTL_NEXT_SOCK)) else ([], 0)
+
+    ver, gen, wire = get_bin_version(MAIN_BIN)
+    ipv4, ipv6 = detect_ips()
+    env = read_env_file(TUN_ENV)
+    svc_status = systemctl_state("tsubasa-tun.service")
+    main_port = detect_main_port()
+
+    payload = {
+        "agent_version": AGENT_VERSION,
+        "detected_interface": resolved_iface,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "version": ver,
+        "generation": gen,
+        "wire_protocol": wire,
+        "service_status": svc_status,
+        "stage_status": stage_status,
+        "stage_version": stage_ver,
+        "stage_generation": stage_gen,
+        "stage_port": stage_port,
+        "port": main_port,
+        "hop_range": env.get("YAMABIKO_HOP") or "",
+        "obfs_prefix": detect_obfs_prefix(),
+        "look_mode": env.get("YAMABIKO_LOOK_MODE") or "",
+        "look_name": env.get("YAMABIKO_LOOK_NAME") or "",
+        "tun_addr": env.get("YAMABIKO_TUN_ADDR") or "10.9.0.1/24",
+        "quota": {
+            "cycle_key": qst.get("cycle_key", ""),
+            "rx": qst.get("cycle_rx", 0),
+            "tx": qst.get("cycle_tx", 0),
+            "locked": bool(qst.get("stopped_by_quota", False)) or os.path.exists(QUOTA_LOCK),
+            "history": qst.get("history", [])[-6:],
+        },
+        "users": main_users,
+        "stage_users": stage_users,
+        "final_users": pending_final_main or [],
+        "final_stage_users": pending_final_stage or [],
+        "active_flows": main_flows + stage_flows,
+        "main_flows": main_flows,
+        "stage_flows": stage_flows,
+    }
+
+    resp = api_post(panel_url, token, "/api/agent/heartbeat", payload)
+    new_final_main = []
+    new_final_stage = []
+    if resp.get("quota_cfg"):
+        ast["quota_cfg"] = resp["quota_cfg"]
+    if resp.get("server_cfg"):
+        ast["server_cfg"] = resp["server_cfg"]
+        sc = resp["server_cfg"]
+        if stage_status == "active" and stage_port > 0 and (sc.get("hop_range") or ""):
+            sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port)
+        sync_outbound_policy(sc.get("outbound_policy") or "auto", allow_restart=True)
+    if resp.get("quota_cfg") or resp.get("server_cfg"):
+        atomic_save_json(AGENT_STATE, ast)
+    if resp.get("peers_toml") and resp.get("peers_hash"):
+        new_final_main, new_final_stage = apply_peers(resp["peers_toml"], resp["peers_hash"])
+
+    need_restart_agent = False
+    for task in (resp.get("tasks") or []):
+        meta = {}
+        try:
+            res = execute_task(task)
+            if isinstance(res, tuple) and len(res) == 3:
+                ok, out, meta = res
+            else:
+                ok, out = res
+        except Exception as e:
+            ok, out = False, str(e)
+        if meta.get("restart_agent"):
+            need_restart_agent = True
+        try:
+            api_post(panel_url, token, "/api/agent/task_result", {
+                "task_id": task["id"],
+                "status": "done" if ok else "failed",
+                "output": out,
+                "meta": meta,
+            })
+        except Exception as e:
+            log(f"[ERR] report task #{task['id']} failed: {e}")
+
+    if need_restart_agent:
+        log("[AGENT] restarting self after update...")
+        os.execv(sys.executable, [sys.executable, AGENT_PY])
+
+    return new_final_main, new_final_stage
+
+
+def load_local_quota_conf():
+    env = read_env_file(QUOTA_CONF)
+    return {
+        "interface": env.get("INTERFACE", "eth0"),
+        "limit_gb": float(env.get("LIMIT_GB", 1000)),
+        "mode": env.get("MODE", "both"),
+        "reset_day": int(env.get("RESET_DAY", 1)),
+        "units": int(env.get("UNITS", 1000)),
+    }
+
+
+def main():
+    os.makedirs(QUOTA_STATE_DIR, exist_ok=True)
+    conf = load_json(CONF_PATH)
+    if not conf:
+        log(f"missing {CONF_PATH}")
+        sys.exit(1)
+
+    interval = int(conf.get("interval", 30))
+    pending_final_main = []
+    pending_final_stage = []
+    log(f"tsubasa-agent v{AGENT_VERSION} started -> {conf['panel_url']} (interval={interval}s)")
+    try:
+        _init_ast = load_json(AGENT_STATE, {}) or {}
+        _init_pol = (_init_ast.get('server_cfg') or {}).get('outbound_policy') or 'auto'
+        if normalize_outbound_policy(_init_pol) != 'auto':
+            sync_outbound_policy(_init_pol, allow_restart=False)
+    except Exception as _e:
+        log(f'[OUTBOUND] startup restore failed: {_e}')
+
+    while True:
+        try:
+            pending_final_main, pending_final_stage = run_once(
+                conf,
+                pending_final_main=pending_final_main,
+                pending_final_stage=pending_final_stage,
+            )
+        except urllib.error.HTTPError as e:
+            log(f"[WARN] heartbeat HTTP {e.code}: {e.reason}")
+            try:
+                ast = load_json(AGENT_STATE, {}) or {}
+                update_local_quota(ast.get("quota_cfg") or load_local_quota_conf())
+            except Exception:
+                pass
+        except Exception as e:
+            log(f"[WARN] heartbeat failed: {e}")
+            try:
+                ast = load_json(AGENT_STATE, {}) or {}
+                update_local_quota(ast.get("quota_cfg") or load_local_quota_conf())
+            except Exception:
+                pass
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    main()

@@ -778,6 +778,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var lastAnyPeerRXAt: Date = Date()
         var lastDoorRecoveryAt: Date = Date(timeIntervalSince1970: 0)
         var silentDoorRecoveryCount: Int = 0
+        var lastDecodeErrorLogAt: Date = Date(timeIntervalSince1970: 0)
     }
 
     public let dir: MeshDir
@@ -795,6 +796,7 @@ public final class MeshRuntime: @unchecked Sendable {
     private let localKeeperHandler: (@Sendable (_ method: String, _ path: String, _ body: Data) -> (Int, Data))?
     private let bindInterfaceIndex: (@Sendable () -> UInt32?)?
     private let canUseDHTNow: (@Sendable () -> Bool)?
+    private let logger: (@Sendable (String) -> Void)?
     private let advertiseSeen: Bool
 
     public init(
@@ -807,6 +809,7 @@ public final class MeshRuntime: @unchecked Sendable {
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         localKeeperHandler: (@Sendable (_ method: String, _ path: String, _ body: Data) -> (Int, Data))? = nil,
         onWholePacket: (@Sendable (Data) -> Void)? = nil,
+        logger: (@Sendable (String) -> Void)? = nil,
         onMapChanged: (@Sendable () -> Void)? = nil
     ) {
         self.dir = dir
@@ -816,6 +819,7 @@ public final class MeshRuntime: @unchecked Sendable {
         self.canUseDHTNow = canUseDHTNow
         self.localKeeperHandler = localKeeperHandler
         self.onWholePacket = onWholePacket
+        self.logger = logger
         self.onMapChanged = onMapChanged
 
         map.setFinds(findEnabled)
@@ -987,8 +991,8 @@ public final class MeshRuntime: @unchecked Sendable {
     }
 
     public func stop() {
-        let (talksToClose, besideToClose, farewells, finalMap) = stateLock.withLock { st -> ([TalkBox], [TalkBox], [(PeerSession, Data)], MeshMap?) in
-            guard st.running else { return ([], [], [], nil) }
+        let (talksToClose, besideToClose, farewells, keepOvers, finalMap) = stateLock.withLock { st -> ([TalkBox], [TalkBox], [(PeerSession, Data)], [(PeerSession, Data)], MeshMap?) in
+            guard st.running else { return ([], [], [], [], nil) }
             st.running = false
             let t1 = Array(st.talks.values)
             let t2 = Array(st.besideTalks.values)
@@ -1002,16 +1006,25 @@ public final class MeshRuntime: @unchecked Sendable {
                     }
                 }
             }
+            var koWires: [(PeerSession, Data)] = []
+            for (_, list) in st.peerSessions {
+                for s in list {
+                    koWires.append((s, s.link.encodeKeepOver(anew: false)))
+                }
+            }
             st.talks.removeAll()
             st.besideTalks.removeAll()
             st.sessionsBySID.removeAll()
             st.peerSessions.removeAll()
             st.pendingDials.removeAll()
-            return (t1, t2, fwWires, st.map)
+            return (t1, t2, fwWires, koWires, st.map)
         }
         tickTimer?.cancel()
         tickTimer = nil
         for (sess, wire) in farewells {
+            sendSealed(wire, on: sess)
+        }
+        for (sess, wire) in keepOvers {
             sendSealed(wire, on: sess)
         }
         for t in talksToClose { t.conn.close() }
@@ -1060,7 +1073,7 @@ public final class MeshRuntime: @unchecked Sendable {
             guard running else { return }
             self.door.rebindAfterNetworkChange(bindInterface: true)
             let now = Date()
-            let (farewells, talksToClose) = self.stateLock.withLock { st -> ([(PeerSession, Data)], [TalkBox]) in
+            let (farewells, keepOvers, talksToClose) = self.stateLock.withLock { st -> ([(PeerSession, Data)], [(PeerSession, Data)], [TalkBox]) in
                 let t1 = Array(st.talks.values)
                 let t2 = Array(st.besideTalks.values)
                 let fwPkt = StreamConn.farewell()
@@ -1069,6 +1082,12 @@ public final class MeshRuntime: @unchecked Sendable {
                     if let sess = self.bestSessionLocked(&st, for: t.peerID),
                        let wire = try? sess.link.encodeStream(token: t.token, packet: fwPkt, filler: true) {
                         fwWires.append((sess, wire))
+                    }
+                }
+                var koWires: [(PeerSession, Data)] = []
+                for (_, list) in st.peerSessions {
+                    for s in list {
+                        koWires.append((s, s.link.encodeKeepOver(anew: false)))
                     }
                 }
                 st.talks.removeAll()
@@ -1087,9 +1106,12 @@ public final class MeshRuntime: @unchecked Sendable {
                 st.lastDoorRecoveryAt = now
                 st.silentDoorRecoveryCount = 0
                 self.refreshLocalReachedLocked(&st, now: now, force: true)
-                return (fwWires, t1 + t2)
+                return (fwWires, koWires, t1 + t2)
             }
             for (sess, wire) in farewells {
+                self.sendSealed(wire, on: sess)
+            }
+            for (sess, wire) in keepOvers {
                 self.sendSealed(wire, on: sess)
             }
             for tb in talksToClose {
@@ -1524,9 +1546,19 @@ public final class MeshRuntime: @unchecked Sendable {
         return true
     }
 
+    /// Returns `(seen, near)` flags matching upstream Go `door.go:263`:
+    /// non-server (client/NAT) nodes advertise global IPv6 with `seen: true` so public servers
+    /// do not treat them as static listeners and flip `makes()`.
+    static func advertisedPlaceFlags(isIPv6: Bool, isPublicServer: Bool) -> (seen: Bool, near: Bool) {
+        if isIPv6 {
+            return (seen: !isPublicServer, near: false)
+        }
+        return (seen: false, near: true)
+    }
+
     /// Enumerates physical interface global unicast IPv6 (`2000::/3`) and private LAN IPv4 addresses
     /// paired with `door.localPort` so peers can establish direct IPv6 / LAN P2P tunnels.
-    private static func localInterfacePlaces(port: UInt16) -> [MeshPlace] {
+    private static func localInterfacePlaces(port: UInt16, isPublicServer: Bool) -> [MeshPlace] {
         guard port > 0 else { return [] }
         var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrsPtr) == 0, let first = ifaddrsPtr else { return [] }
@@ -1560,7 +1592,8 @@ public final class MeshRuntime: @unchecked Sendable {
                 if let ip = MeshIP(bytes: raw) {
                     let ap = MeshAddrPort(ip: ip, port: port)
                     if seenAddrs.insert(ap).inserted {
-                        v6Places.append(MeshPlace(addr: ap, seen: false, near: false))
+                        let fl = advertisedPlaceFlags(isIPv6: true, isPublicServer: isPublicServer)
+                        v6Places.append(MeshPlace(addr: ap, seen: fl.seen, near: fl.near))
                     }
                 }
             } else if fam == AF_INET {
@@ -1572,7 +1605,8 @@ public final class MeshRuntime: @unchecked Sendable {
                 if isLan {
                     let ap = MeshAddrPort(ip: ip, port: port)
                     if seenAddrs.insert(ap).inserted {
-                        v4LanPlaces.append(MeshPlace(addr: ap, seen: false, near: true))
+                        let fl = advertisedPlaceFlags(isIPv6: false, isPublicServer: isPublicServer)
+                        v4LanPlaces.append(MeshPlace(addr: ap, seen: fl.seen, near: fl.near))
                     }
                 }
             }
@@ -1589,11 +1623,12 @@ public final class MeshRuntime: @unchecked Sendable {
         st.lastLocalPort = port
         st.lastLocalAddrScan = now
 
+        let isPublicServer = !(st.map.node(st.map.selfID)?.cert.at.isEmpty ?? true)
         var places: [MeshPlace] = []
         if advertiseSeen, let agreed = MeshWireHelpers.agreedReflexive(st.seenReflexive) {
             places.append(MeshPlace(addr: agreed, seen: true, near: false))
         }
-        for p in Self.localInterfacePlaces(port: port) {
+        for p in Self.localInterfacePlaces(port: port, isPublicServer: isPublicServer) {
             if !places.contains(where: { $0.addr == p.addr }) {
                 places.append(p)
             }
@@ -1608,7 +1643,7 @@ public final class MeshRuntime: @unchecked Sendable {
         let me = st.map.node(st.map.asID)
         let peer = st.map.node(peerID)
         let myPublic = !(me?.cert.at.isEmpty ?? true)
-        let peerPublic = !(peer?.cert.at.isEmpty ?? true)
+        let peerPublic = !(peer?.cert.at.isEmpty ?? true) || (peer?.said.at.contains(where: { !$0.seen && !$0.near }) ?? false)
         if myPublic != peerPublic {
             return !myPublic // NATted node initiates to public node
         }
@@ -1731,22 +1766,18 @@ public final class MeshRuntime: @unchecked Sendable {
                 w.rebindDoorMode = useBoundIface
             }
 
-            // 2. Keepalive + due declarations + TypeMap gossip on active sessions
-            for (pid, list) in st.peerSessions {
+            // 2. Keepalive + due declarations + TypeMap gossip on canonical best session only
+            for (pid, _) in st.peerSessions {
+                guard let best = bestSessionLocked(&st, for: pid) else { continue }
                 let digest = m.digestFor(pid)
                 let half = halfLocked(&st, for: pid)
-                // Send FieldHave & keepalive on ALL live sessions for this peer so dual relayed sessions
-                // never starve the peer's active session or trigger a TypeMap gossip storm.
-                for s in list where !s.link.isSilent {
-                    s.link.sayHave(digest: digest.raw, half: half)
-                    for pkt in s.link.tell() {
-                        w.toSend.append((pkt, s))
-                    }
-                    if now.timeIntervalSince(s.lastTX) >= 10.0 {
-                        w.toSend.append((s.link.keepalive(), s))
-                    }
+                best.link.sayHave(digest: digest.raw, half: half)
+                for pkt in best.link.tell() {
+                    w.toSend.append((pkt, best))
                 }
-                guard let best = bestSessionLocked(&st, for: pid) else { continue }
+                if now.timeIntervalSince(best.lastTX) >= 10.0 {
+                    w.toSend.append((best.link.keepalive(), best))
+                }
                 let rttNs = Int64(max(best.link.minRTTSeconds(), best.link.handshakeRTTSeconds()) * 1e9)
                 m.measured(MeshLink(to: pid, rttNs: rttNs, loss: best.link.inboundLoss(), rate: best.link.btlBwBytesPerSec(), via: !best.isDirect), now: now)
 
@@ -1775,8 +1806,8 @@ public final class MeshRuntime: @unchecked Sendable {
             for n in m.allNodes() where n.id != m.selfID {
                 guard let psk = m.shared(with: n.id) else { continue }
                 let existingSessions = st.peerSessions[n.id] ?? []
-                let hasFreshDirect = existingSessions.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 15.0 }
-                let hasFreshAny = existingSessions.contains { !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 15.0 }
+                let hasFreshDirect = existingSessions.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 22.0 }
+                let hasFreshAny = existingSessions.contains { !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 22.0 }
                 if hasFreshDirect {
                     st.pendingDials = st.pendingDials.filter { $0.key.peerID != n.id }
                     continue
@@ -2131,34 +2162,51 @@ public final class MeshRuntime: @unchecked Sendable {
         link.setHandshakeRTT(Date().timeIntervalSince(pending.startedAt))
 
         let ps = PeerSession(peerID: pending.peerID, psk: pending.psk, mine: true, link: link, shaper: shaper, remoteAddr: remoteAddr, relayBy: relayBy)
-        let initWires: [Data] = stateLock.withLock { st in
+        let now = Date()
+        let (initWires, retireWires, talkToWake, accepted): ([Data], [(PeerSession, Data)], TalkBox?, Bool) = stateLock.withLock { st in
+            let prev = st.peerSessions[pending.peerID] ?? []
+            var retiring: [(PeerSession, Data)] = []
             if relayBy == nil {
                 st.pendingDials = st.pendingDials.filter { $0.key.peerID != pending.peerID }
-                // Direct session established: drop superseded relayed sessions for this peer.
-                let prev = st.peerSessions[pending.peerID] ?? []
+                // Single canonical direct session per peer: retire ALL previous sessions (relayed and old direct).
+                for old in prev {
+                    st.sessionsBySID.removeValue(forKey: old.link.id)
+                    retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                }
+                st.peerSessions[pending.peerID] = [ps]
+            } else {
+                st.pendingDials.removeValue(forKey: DialKey(peerID: pending.peerID, isRelay: true, target: nil))
+                let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
+                if hasFreshDirect {
+                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                }
                 var kept: [PeerSession] = []
                 for old in prev {
-                    if old.isDirect { kept.append(old) }
-                    else { st.sessionsBySID.removeValue(forKey: old.link.id) }
+                    if old.isDirect {
+                        kept.append(old)
+                    } else {
+                        st.sessionsBySID.removeValue(forKey: old.link.id)
+                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                    }
                 }
                 kept.append(ps)
                 st.peerSessions[pending.peerID] = kept
-            } else {
-                st.pendingDials.removeValue(forKey: DialKey(peerID: pending.peerID, isRelay: true, target: nil))
-                st.peerSessions[pending.peerID, default: []].append(ps)
             }
             st.sessionsBySID[link.id] = ps
-            st.map.up(pending.peerID, now: Date())
+            st.map.up(pending.peerID, now: now)
             let digest = st.map.digestFor(pending.peerID)
             let half = halfLocked(&st, for: pending.peerID)
             link.sayHave(digest: digest.raw, half: half)
-            return link.tell()
+            return (link.tell(), retiring, st.talks[pending.peerID], true)
         }
+        for (oldSess, koWire) in retireWires { sendSealed(koWire, on: oldSess) }
+        guard accepted else { return }
         if let pqFrames = try? link.pqInitiate(), !pqFrames.isEmpty {
             for f in pqFrames { sendSealed(f, on: ps) }
         } else {
             for w in initWires { sendSealed(w, on: ps) }
         }
+        talkToWake?.conn.astray()
         onMapChanged?()
     }
 
@@ -2175,34 +2223,69 @@ public final class MeshRuntime: @unchecked Sendable {
         }
 
         let ps = PeerSession(peerID: peerID, psk: psk, mine: false, link: link, shaper: shaper, remoteAddr: remoteAddr, relayBy: relayBy)
-        let initWires: [Data] = stateLock.withLock { st in
+        let now = Date()
+        let (initWires, retireWires, talkToWake, accepted): ([Data], [(PeerSession, Data)], TalkBox?, Bool) = stateLock.withLock { st in
+            let prev = st.peerSessions[peerID] ?? []
+            var retiring: [(PeerSession, Data)] = []
             if relayBy == nil {
                 st.pendingDials = st.pendingDials.filter { $0.key.peerID != peerID }
-                let prev = st.peerSessions[peerID] ?? []
+                // Single canonical direct session per peer: retire ALL previous sessions (relayed and old direct).
+                for old in prev {
+                    st.sessionsBySID.removeValue(forKey: old.link.id)
+                    retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                }
+                st.peerSessions[peerID] = [ps]
+            } else {
+                let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
+                if hasFreshDirect {
+                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                }
                 var kept: [PeerSession] = []
                 for old in prev {
-                    if old.isDirect { kept.append(old) }
-                    else { st.sessionsBySID.removeValue(forKey: old.link.id) }
+                    if old.isDirect {
+                        kept.append(old)
+                    } else {
+                        st.sessionsBySID.removeValue(forKey: old.link.id)
+                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                    }
                 }
                 kept.append(ps)
                 st.peerSessions[peerID] = kept
-            } else {
-                st.peerSessions[peerID, default: []].append(ps)
             }
             st.sessionsBySID[link.id] = ps
-            st.map.up(peerID, now: Date())
+            st.map.up(peerID, now: now)
             let digest = st.map.digestFor(peerID)
             let half = halfLocked(&st, for: peerID)
             link.sayHave(digest: digest.raw, half: half)
-            return link.tell()
+            return (link.tell(), retiring, st.talks[peerID], true)
         }
+        for (oldSess, koWire) in retireWires { sendSealed(koWire, on: oldSess) }
+        guard accepted else { return }
         for w in initWires { sendSealed(w, on: ps) }
+        talkToWake?.conn.astray()
         onMapChanged?()
     }
 
     private func processSessionInner(_ inner: Data, on ps: PeerSession) {
         let wasPQPending = ps.link.isPQPending
-        guard let (path, events) = try? ps.link.decodeWithPath(inner) else { return }
+        let path: UInt8
+        let events: [LinkEvent]
+        do {
+            let decoded = try ps.link.decodeWithPath(inner)
+            path = decoded.path
+            events = decoded.events
+        } catch {
+            let shouldLog = stateLock.withLock { st -> Bool in
+                let now = Date()
+                guard now.timeIntervalSince(st.lastDecodeErrorLogAt) >= 1.0 else { return false }
+                st.lastDecodeErrorLogAt = now
+                return true
+            }
+            if shouldLog {
+                logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id): \(error.localizedDescription)")
+            }
+            return
+        }
         let now = Date()
         ps.lastRX = now
         stateLock.withLock {
@@ -2213,6 +2296,7 @@ public final class MeshRuntime: @unchecked Sendable {
             for w in ps.link.tell() { sendSealed(w, on: ps) }
         }
 
+        var wakeConns: [StreamConn] = []
         for ev in events {
             switch ev {
             case .reply(let frames):
@@ -2226,6 +2310,37 @@ public final class MeshRuntime: @unchecked Sendable {
                 if let rep = ps.link.tellOn(path: p) {
                     sendSealed(rep, on: ps)
                 }
+
+            case .keepOver:
+                let becameEmpty = stateLock.withLock { st -> Bool in
+                    st.sessionsBySID.removeValue(forKey: ps.link.id)
+                    if var list = st.peerSessions[ps.peerID] {
+                        list.removeAll { $0 === ps }
+                        if list.isEmpty {
+                            st.peerSessions.removeValue(forKey: ps.peerID)
+                            st.map.down(ps.peerID, now: now)
+                            return true
+                        } else {
+                            st.peerSessions[ps.peerID] = list
+                        }
+                    }
+                    return false
+                }
+                if becameEmpty {
+                    onMapChanged?()
+                    ioQueue.async { [weak self] in self?.maintenanceTick() }
+                }
+
+            case .ack:
+                let conns = stateLock.withLock { st -> [StreamConn] in
+                    var out: [StreamConn] = []
+                    if let tb = st.talks[ps.peerID] { out.append(tb.conn) }
+                    for (k, tb) in st.besideTalks where k.peerID == ps.peerID {
+                        out.append(tb.conn)
+                    }
+                    return out
+                }
+                wakeConns.append(contentsOf: conns)
 
             case .have(let digestRaw, let peerHalf):
                 guard let d = MeshDigest(data: digestRaw) else { continue }
@@ -2311,6 +2426,9 @@ public final class MeshRuntime: @unchecked Sendable {
             default:
                 break
             }
+        }
+        for conn in wakeConns {
+            conn.wake()
         }
     }
 
@@ -2527,7 +2645,10 @@ public final class MeshRuntime: @unchecked Sendable {
             maxRecvSets: isExit ? nil : Self.nonExitMaxRecvSets,
             maxDatagramsInBytes: isExit ? nil : Self.nonExitDatagramBytes,
             maxDatagramsYetBytes: isExit ? nil : min(64 << 10, Self.nonExitDatagramBytes),
-            idleTimeoutSeconds: isBeside && !isClient ? 120.0 : 0.0
+            idleTimeoutSeconds: isBeside && !isClient ? 120.0 : 0.0,
+            log: { [weak self] msg in
+                self?.logger?("mesh-stream[\(peerID.hexString.prefix(6))]: \(msg)")
+            }
         )
         let conn = StreamConn(config: cfg)
         return TalkBox(peerID: peerID, token: token, isClient: isClient, isBeside: isBeside, isExitBudget: isExit, conn: conn, peerHalf: spec.peerHalf)
@@ -3392,6 +3513,7 @@ public final class MeshManager: @unchecked Sendable {
                 let deliver = self?.lock.withLock { $0.deliverToTUN }
                 deliver?([pkt])
             },
+            logger: logger,
             onMapChanged: onChanged
         )
         let ip = lock.withLock { $0.adapterIP }

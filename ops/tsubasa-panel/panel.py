@@ -136,6 +136,53 @@ def server_upgrade_info(s_row):
         return {}
 
 
+
+VALID_OUTBOUND_POLICIES = ("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only")
+MESH_COMPANION_BLOCK_RE = re.compile(
+    r"[ \t]*# <MESH_COMPANION_BEGIN>.*?# <MESH_COMPANION_END>[ \t]*\r?\n?",
+    re.S,
+)
+
+
+def normalize_outbound_policy(val):
+    s = str(val or "auto").strip().lower()
+    return s if s in VALID_OUTBOUND_POLICIES else "auto"
+
+
+def user_allows_mesh(u_row):
+    if u_row is None:
+        return False
+    keys = u_row.keys() if hasattr(u_row, "keys") else ()
+    raw_m = u_row["allow_mesh"] if "allow_mesh" in keys else None
+    if raw_m is None:
+        uname = (u_row["username"] if "username" in keys else "") or ""
+        return uname.strip().lower() == "admin"
+    try:
+        return int(raw_m or 0) != 0
+    except Exception:
+        return False
+
+
+def is_mesh_release_file(rel_path):
+    low = (rel_path or "").replace("\\", "/").strip().lower()
+    base = os.path.basename(low)
+    return (
+        low.startswith("tsubasa-mesh/")
+        or "/tsubasa-mesh/" in low
+        or "start-mesh" in base
+        or base == "mesh.toml"
+    )
+
+
+def render_client_file_bytes(rel_path, raw_bytes, allow_mesh):
+    if allow_mesh or (rel_path or "").strip().lower() != "manager.ps1":
+        return raw_bytes
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    stripped = MESH_COMPANION_BLOCK_RE.sub("", text)
+    return (b"\xef\xbb\xbf" if has_bom else b"") + stripped.encode("utf-8")
+
+
 def version_tuple(v):
     if not v:
         return None
@@ -1040,6 +1087,7 @@ def build_nodes_txt(conn, u_row, sub_prefix, client_gen=0, client_ver="", status
     lines = [
         f"# user={u_row['username']}",
         f"# autostart={'true' if u_row['autostart'] else 'false'}",
+        f"# allow-mesh={'true' if user_allows_mesh(u_row) else 'false'}",
     ]
     tip = (u_row["tun_ip"] or "none").strip()
     if tip and tip != "none":
@@ -1215,17 +1263,27 @@ def build_manifest_for_user(conn, u_row, sub_prefix):
         for r in crows:
             selected[r["rel_path"]] = dict(r)
 
+    allow_mesh = user_allows_mesh(u_row)
     files = []
     for rel, r in sorted(selected.items()):
+        if not allow_mesh and is_mesh_release_file(rel):
+            continue
         # Cross-generation safety gate for yamabiko.exe
         if rel.lower() == "yamabiko.exe" and r.get("generation"):
             if not can_push_generation_to_user(conn, u_row, int(r["generation"])):
                 continue
+        file_sha = r["sha256"]
+        if not allow_mesh and rel.lower() == "manager.ps1":
+            fpath = os.path.join(db.FILES_DIR, r["storage_name"])
+            if os.path.isfile(fpath):
+                with open(fpath, "rb") as rf:
+                    rendered = render_client_file_bytes(rel, rf.read(), allow_mesh=False)
+                file_sha = sha256_bytes(rendered)
         url = f"{public_url}{sub_prefix}/files/{urllib.parse.quote(rel, safe='/')}"
         entry = {
             "path": rel,
             "url": url,
-            "sha256": r["sha256"],
+            "sha256": file_sha,
         }
         if r.get("version"):
             entry["version"] = r["version"]
@@ -1527,6 +1585,7 @@ def serialize_server(conn, s):
     d["suggested_stage_port"] = suggest_stage_port(s["port"], s["hop_range"])
     d["enable_ipv4"] = 1 if d.get("enable_ipv4") is None else int(d["enable_ipv4"])
     d["enable_ipv6"] = 1 if d.get("enable_ipv6") is None else int(d["enable_ipv6"])
+    d["outbound_policy"] = normalize_outbound_policy(d.get("outbound_policy"))
     d["used_bytes"] = (d["quota_rx"] or 0) if d["quota_mode"] == "rx" else ((d["quota_tx"] or 0) if d["quota_mode"] == "tx" else (d["quota_rx"] or 0) + (d["quota_tx"] or 0))
     return d
 
@@ -2036,6 +2095,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self._serve_local_file(rule_path, ctype, is_head=is_head)
                 return self.send_text(404, "Not Found")
 
+            allow_mesh = user_allows_mesh(u)
+            if not allow_mesh and is_mesh_release_file(rel):
+                return self.send_text(404, "Not Found")
+
             channel = (u["channel"] or "stable").lower()
             r = None
             if channel == "canary":
@@ -2049,6 +2112,26 @@ class PanelHandler(BaseHTTPRequestHandler):
             ctype = mimetypes.guess_type(rel)[0] or "application/octet-stream"
             if rel.lower().endswith((".ps1", ".bat", ".cmd", ".txt", ".toml")):
                 ctype = "text/plain; charset=utf-8"
+            if not allow_mesh and rel.lower() == "manager.ps1":
+                if not os.path.isfile(fpath):
+                    return self.send_text(404, "Not Found")
+                with open(fpath, "rb") as rf:
+                    rendered = render_client_file_bytes(rel, rf.read(), allow_mesh=False)
+                etag = f'"{sha256_bytes(rendered)[:16]}"'
+                if self.headers.get("If-None-Match", "") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(rendered)))
+                self.end_headers()
+                if not is_head:
+                    self.wfile.write(rendered)
+                return
             return self._serve_local_file(fpath, ctype, is_head=is_head, etag=f'"{r["sha256"][:16]}"')
         finally:
             conn.close()
@@ -2282,6 +2365,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                     "obfs_prefix": srv["obfs_prefix"] or "tls",
                                     "look_mode": (srv["look_mode"] if "look_mode" in srv.keys() else "") or "",
                                     "look_name": (srv["look_name"] if "look_name" in srv.keys() else "") or "",
+                                    "outbound_policy": normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"),
                                 }
                                 conn.execute(
                                     "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
@@ -2326,6 +2410,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             "obfs_prefix": srv["obfs_prefix"] or "tls",
                                     "look_mode": (srv["look_mode"] if "look_mode" in srv.keys() else "") or "",
                                     "look_name": (srv["look_name"] if "look_name" in srv.keys() else "") or "",
+                                    "outbound_policy": normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"),
                         },
                         "tasks": task_list,
                     })
@@ -2583,9 +2668,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "节点名称不能为空"})
                     tok = secrets.token_urlsafe(32)
                     cur = conn.execute(
-                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, tun_addr, interface,
+                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, tun_addr, interface, outbound_policy,
                            enabled, sort_order, quota_limit_gb, quota_mode, quota_reset_day, quota_units, group_tag, notes, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             name, tok,
                             (b.get("ipv4") or "").strip(),
@@ -2599,6 +2684,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             ((b.get("look_name") or "").strip() or ("www.cloudflare.com" if (b.get("look_mode") or "").strip().lower() == "quic" else "")),
                             (b.get("tun_addr") or "10.9.0.1/24").strip(),
                             (b.get("interface") or "eth0").strip(),
+                            normalize_outbound_policy(b.get("outbound_policy")),
                             1 if b.get("enabled", True) else 0,
                             int(b.get("sort_order") or 100),
                             float(b.get("quota_limit_gb", 1000)),
@@ -2637,8 +2723,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                         new_ln = (b.get("look_name", cur_ln) or "").strip() or ("www.cloudflare.com" if new_lm == "quic" else "")
                         new_tun = (b.get("tun_addr", srv["tun_addr"]) or "10.9.0.1/24").strip()
                         new_iface = (b.get("interface", srv["interface"]) or "eth0").strip()
+                        cur_out = normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto")
+                        new_out = normalize_outbound_policy(b.get("outbound_policy", cur_out))
                         conn.execute(
-                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, tun_addr=?, interface=?,
+                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, tun_addr=?, interface=?, outbound_policy=?,
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
                             (
@@ -2647,7 +2735,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 (b.get("ipv6", srv["ipv6"]) or "").strip().strip("[]"),
                                 1 if b.get("enable_ipv4", bool(srv["enable_ipv4"] if srv["enable_ipv4"] is not None else 1)) else 0,
                                 1 if b.get("enable_ipv6", bool(srv["enable_ipv6"] if srv["enable_ipv6"] is not None else 1)) else 0,
-                                new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface,
+                                new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out,
                                 1 if b.get("enabled", bool(srv["enabled"])) else 0,
                                 int(b.get("sort_order", srv["sort_order"])),
                                 float(b.get("quota_limit_gb", srv["quota_limit_gb"])),
@@ -2659,10 +2747,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 sid,
                             ),
                         )
-                        if (new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface) != (srv["port"], srv["hop_range"], srv["obfs_prefix"], cur_lm, cur_ln, srv["tun_addr"], srv["interface"]):
+                        if (new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out) != (srv["port"], srv["hop_range"], srv["obfs_prefix"], cur_lm, cur_ln, srv["tun_addr"], srv["interface"], cur_out):
                             conn.execute(
                                 "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
-                                (sid, "update_config", json.dumps({"port": new_port, "hop_range": new_hop, "obfs_prefix": new_obfs, "look_mode": new_lm, "look_name": new_ln, "tun_addr": new_tun, "interface": new_iface}), db.now_iso()),
+                                (sid, "update_config", json.dumps({"port": new_port, "hop_range": new_hop, "obfs_prefix": new_obfs, "look_mode": new_lm, "look_name": new_ln, "tun_addr": new_tun, "interface": new_iface, "outbound_policy": new_out}), db.now_iso()),
                             )
                         db.log_audit(conn, actor, "update_server", srv["name"], "", ip)
                         srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
@@ -2726,6 +2814,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         payload.setdefault("obfs_prefix", srv["obfs_prefix"] or "tls")
                         payload.setdefault("look_mode", (srv["look_mode"] if "look_mode" in srv.keys() else "") or "")
                         payload.setdefault("look_name", (srv["look_name"] if "look_name" in srv.keys() else "") or "")
+                        payload.setdefault("outbound_policy", normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"))
                     if ttype == "close_old_port":
                         upg = server_upgrade_info(srv)
                         payload.setdefault("stage_port", int(upg.get("stage_port") or 0))
@@ -2735,6 +2824,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         payload.setdefault("obfs_prefix", srv["obfs_prefix"] or "tls")
                         payload.setdefault("look_mode", (srv["look_mode"] if "look_mode" in srv.keys() else "") or "")
                         payload.setdefault("look_name", (srv["look_name"] if "look_name" in srv.keys() else "") or "")
+                        payload.setdefault("outbound_policy", normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"))
                     cur = conn.execute(
                         "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
                         (sid, ttype, json.dumps(payload, ensure_ascii=False), db.now_iso()),
@@ -3355,6 +3445,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         base_low = os.path.basename(safe_rel).lower()
                         if base_low in PROTECTED_RELS or base_low in ("readme.md", "switch-exit.bat") or base_low.endswith((".log", ".pid", ".bak")):
                             continue
+                        if not user_allows_mesh(u) and is_mesh_release_file(safe_rel):
+                            continue
                         if safe_rel.lower() == "yamabiko.exe" and r.get("generation"):
                             if not can_push_generation_to_user(conn, u, int(r["generation"])):
                                 continue
@@ -3372,8 +3464,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                     spooled = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
                     try:
                         with zipfile.ZipFile(spooled, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                            allow_mesh = user_allows_mesh(u)
                             for rel, fpath in pack_items:
-                                zf.write(fpath, arcname=prefix + rel)
+                                if not allow_mesh and rel.lower() == "manager.ps1":
+                                    with open(fpath, "rb") as rf:
+                                        zf.writestr(prefix + rel, render_client_file_bytes(rel, rf.read(), allow_mesh=False))
+                                else:
+                                    zf.write(fpath, arcname=prefix + rel)
                             toml_bytes = build_user_toml(u, sub_url, crlf=True).encode("utf-8")
                             zf.writestr(prefix + "yamabiko-v2rayn.toml", toml_bytes)
                         spooled.seek(0, os.SEEK_END)

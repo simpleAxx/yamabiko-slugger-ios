@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.4] - 2026-12-29
+
+### Mesh multi-session split-brain & short stream token fixes
+- Fixed client/NAT global IPv6 address advertisement in `MeshRuntime` to mark `seen: true`
+  (matching upstream `door.go:263`) so public VPS peers no longer flip `makes()` and open
+  competing direct sessions.
+- Aligned `shouldInitiateLocked` with upstream `mesh.go:646` (accounting for peer advertised
+  non-seen, non-near addresses).
+- Enforced a single canonical direct session per peer in `completeOutboundSession` and
+  `completeInboundSession`, retiring superseded sessions with `encodeKeepOver(anew: false)`
+  and calling `astray()` on live talks.
+- Added `.keepOver` and `.ack` handling plus rate-limited decode-error logging and
+  `StreamConfig.log` wiring in `MeshRuntime`; raised `hasFreshDirect` redial cutoff from
+  `15s` to `22s` and restricted periodic keepalive/`FieldHave` emission to the canonical
+  best session.
+- Sent `encodeKeepOver(anew: false)` on active peer sessions in `MeshRuntime.stop()` and
+  `forceReconnectAll()`.
+- Added `heardTokens` fallback in `TsubasaLink.expand(_:)` for `TypeStreamShort` frames so
+  server-first stream replies never fail token expansion.
+- Fixed `GoMeshBackend.telemetryInfo()` to display offline peers as `离线` instead of `中继`.
+
+### Diagnostics completeness
+- Updated `VPNManager.uploadErrorLogs()` to call `await refreshLogs()` alongside
+  `await refreshFlows()` before building diagnostic reports.
+- Added `/route-trace` endpoint to `TunnelIPCServer` in `PacketTunnelProvider.swift`.
+
 ## [3.8.3] - 2026-12-29
 
 ### Upstream v3.5.2–v3.5.4 selective backport (iOS data-plane, cellular UDP & 0 Hz power)

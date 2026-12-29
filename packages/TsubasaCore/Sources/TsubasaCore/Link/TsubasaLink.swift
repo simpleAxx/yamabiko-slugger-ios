@@ -1713,7 +1713,8 @@ public final class TsubasaLink: @unchecked Sendable {
         }
         switch f.type {
         case .stream:
-            guard let fullTok = saidTokens.ending(UInt8(truncatingIfNeeded: f.token)) else {
+            let byte = UInt8(truncatingIfNeeded: f.token)
+            guard let fullTok = saidTokens.ending(byte) ?? heardTokens.ending(byte) else {
                 return false
             }
             f.token = fullTok

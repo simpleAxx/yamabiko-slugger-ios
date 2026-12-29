@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("TSUBASA_PANEL_DATA", os.path.join(BASE_DIR, "data"))
+FILES_DIR = os.path.join(DATA_DIR, "files")
+DB_PATH = os.path.join(DATA_DIR, "panel.db")
+
+_db_lock = threading.RLock()
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
+
+
+def now_dt():
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+
+
+def get_cycle_start(date_obj, reset_day):
+    reset_day = max(1, min(28, int(reset_day or 1)))
+    year, month = date_obj.year, date_obj.month
+    if date_obj.day < reset_day:
+        if month == 1:
+            year -= 1
+            month = 12
+        else:
+            month -= 1
+    return dt.date(year, month, reset_day)
+
+
+def get_next_reset(cycle_start, reset_day):
+    reset_day = max(1, min(28, int(reset_day or 1)))
+    year, month = cycle_start.year, cycle_start.month
+    if month == 12:
+        year += 1
+        month = 1
+    else:
+        month += 1
+    return dt.date(year, month, reset_day)
+
+
+def parse_generation(version_str):
+    if not version_str:
+        return 0
+    s = str(version_str).strip().lstrip("vV")
+    num = ""
+    for ch in s:
+        if ch.isdigit():
+            num += ch
+        else:
+            break
+    if not num:
+        return 0
+    try:
+        return int(num)
+    except ValueError:
+        return 0
+
+
+def hash_password(password, salt_hex=None):
+    if not salt_hex:
+        salt_hex = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        200000,
+    )
+    return f"pbkdf2$200000${salt_hex}${dk.hex()}"
+
+
+def verify_password(password, stored):
+    if not stored or not stored.startswith("pbkdf2$"):
+        return False
+    try:
+        _, iters_s, salt_hex, expected_hex = stored.split("$", 3)
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iters_s),
+        )
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:
+        return False
+
+
+def get_conn():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(FILES_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=10000")
+    return conn
+
+
+def init_db():
+    with _db_lock:
+        conn = get_conn()
+        try:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    agent_token TEXT NOT NULL UNIQUE,
+                    ipv4 TEXT DEFAULT '',
+                    ipv6 TEXT DEFAULT '',
+                    port INTEGER DEFAULT 15300,
+                    hop_range TEXT DEFAULT '15000-15999',
+                    obfs_prefix TEXT DEFAULT 'tls',
+                    look_mode TEXT DEFAULT '',
+                    look_name TEXT DEFAULT '',
+                    outbound_policy TEXT DEFAULT 'auto',
+                    tun_addr TEXT DEFAULT '10.9.0.1/24',
+                    interface TEXT DEFAULT 'eth0',
+                    version TEXT DEFAULT '',
+                    generation INTEGER DEFAULT 0,
+                    wire_protocol INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    sort_order INTEGER DEFAULT 100,
+                    quota_limit_gb REAL DEFAULT 1000,
+                    quota_mode TEXT DEFAULT 'both',
+                    quota_reset_day INTEGER DEFAULT 1,
+                    quota_units INTEGER DEFAULT 1000,
+                    quota_cycle_key TEXT DEFAULT '',
+                    quota_rx INTEGER DEFAULT 0,
+                    quota_tx INTEGER DEFAULT 0,
+                    quota_locked INTEGER DEFAULT 0,
+                    online INTEGER DEFAULT 0,
+                    last_seen TEXT DEFAULT '',
+                    service_status TEXT DEFAULT 'unknown',
+                    active_sessions INTEGER DEFAULT 0,
+                    active_flows INTEGER DEFAULT 0,
+                    upgrade_json TEXT DEFAULT '{}',
+                    group_tag TEXT DEFAULT '',
+                    notes TEXT DEFAULT '',
+                    created_at TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL,
+                    sub_token TEXT NOT NULL UNIQUE,
+                    tun_ip TEXT DEFAULT 'none',
+                    enabled INTEGER DEFAULT 1,
+                    expires_at TEXT DEFAULT '',
+                    quota_limit_gb REAL DEFAULT 0,
+                    quota_reset_day INTEGER DEFAULT 1,
+                    quota_cycle_key TEXT DEFAULT '',
+                    quota_used_bytes INTEGER DEFAULT 0,
+                    quota_exceeded INTEGER DEFAULT 0,
+                    channel TEXT DEFAULT 'stable',
+                    pinned_version TEXT DEFAULT '',
+                    autostart INTEGER DEFAULT 1,
+                    allowed_server_ids TEXT DEFAULT '[]',
+                    last_client_version TEXT DEFAULT '',
+                    last_client_gen INTEGER DEFAULT 0,
+                    last_client_host TEXT DEFAULT '',
+                    last_manager_version TEXT DEFAULT '',
+                    last_client_seen TEXT DEFAULT '',
+                    notes TEXT DEFAULT '',
+                    created_at TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS user_server_traffic (
+                    user_id INTEGER NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    cycle_key TEXT NOT NULL,
+                    bytes_up INTEGER DEFAULT 0,
+                    bytes_down INTEGER DEFAULT 0,
+                    last_raw_up INTEGER DEFAULT 0,
+                    last_raw_down INTEGER DEFAULT 0,
+                    sessions INTEGER DEFAULT 0,
+                    flows INTEGER DEFAULT 0,
+                    updated_at TEXT DEFAULT '',
+                    PRIMARY KEY (user_id, server_id, cycle_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS traffic_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    entity_name TEXT NOT NULL,
+                    cycle_key TEXT NOT NULL,
+                    bytes_rx INTEGER DEFAULT 0,
+                    bytes_tx INTEGER DEFAULT 0,
+                    exceeded INTEGER DEFAULT 0,
+                    archived_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS server_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id INTEGER NOT NULL,
+                    task_type TEXT NOT NULL,
+                    payload_json TEXT DEFAULT '{}',
+                    status TEXT DEFAULT 'pending',
+                    output TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    started_at TEXT DEFAULT '',
+                    finished_at TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS client_releases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    storage_name TEXT NOT NULL,
+                    version TEXT DEFAULT '',
+                    generation INTEGER DEFAULT 0,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    enabled INTEGER DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(channel, rel_path)
+                );
+
+                CREATE TABLE IF NOT EXISTS client_deletes (
+                    rel_path TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tailscale_nodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    auth_key TEXT NOT NULL,
+                    control_url TEXT DEFAULT '',
+                    hostname TEXT DEFAULT '',
+                    tailnet_domain TEXT DEFAULT '',
+                    routes TEXT DEFAULT '100.64.0.0/10',
+                    exit_node TEXT DEFAULT '',
+                    ephemeral INTEGER DEFAULT 1,
+                    accept_routes INTEGER DEFAULT 1,
+                    enabled INTEGER DEFAULT 1,
+                    sort_order INTEGER DEFAULT 100,
+                    created_at TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT DEFAULT 'system',
+                    action TEXT NOT NULL,
+                    target TEXT DEFAULT '',
+                    detail TEXT DEFAULT '',
+                    ip TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS client_error_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER DEFAULT 0,
+                    username TEXT DEFAULT '',
+                    device_id TEXT DEFAULT '',
+                    host TEXT DEFAULT '',
+                    client_version TEXT DEFAULT '',
+                    ip TEXT DEFAULT '',
+                    report TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_device_ips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    device_id TEXT NOT NULL,
+                    host TEXT DEFAULT '',
+                    tun_ip TEXT NOT NULL,
+                    last_seen TEXT DEFAULT '',
+                    UNIQUE(user_id, device_id)
+                );
+            """)
+
+            # Idempotent schema migrations for existing databases
+            def _ensure_col(table, col, ddl):
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+            _ensure_col("servers", "enable_ipv4", "INTEGER DEFAULT 1")
+            _ensure_col("servers", "enable_ipv6", "INTEGER DEFAULT 1")
+            _ensure_col("users", "preferred_node", "TEXT DEFAULT ''")
+            _ensure_col("users", "ip_mode", "TEXT DEFAULT 'both'")
+            _ensure_col("users", "disabled_endpoints", "TEXT DEFAULT '[]'")
+            _ensure_col("user_server_traffic", "stage_bytes_up", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "stage_bytes_down", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "last_stage_raw_up", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "last_stage_raw_down", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "stage_sessions", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "stage_flows", "INTEGER DEFAULT 0")
+            _ensure_col("users", "max_devices", "INTEGER DEFAULT 0")
+            _ensure_col("users", "bound_devices", "TEXT DEFAULT '[]'")
+            _ensure_col("users", "pw_rotate_hours", "INTEGER DEFAULT 0")
+            _ensure_col("users", "pw_rotated_at", "TEXT DEFAULT ''")
+            _ensure_col("users", "prev_password", "TEXT DEFAULT ''")
+            _ensure_col("users", "prev_password_until", "TEXT DEFAULT ''")
+            _ensure_col("users", "allow_tailscale", "INTEGER DEFAULT 0")
+            _ensure_col("users", "allow_mesh", "INTEGER DEFAULT 0")
+            _ensure_col("servers", "look_mode", "TEXT DEFAULT ''")
+            _ensure_col("servers", "look_name", "TEXT DEFAULT ''")
+            _ensure_col("servers", "outbound_policy", "TEXT DEFAULT 'auto'")
+            _ensure_col("user_server_traffic", "last_prev_raw_up", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "last_prev_raw_down", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "last_stage_prev_raw_up", "INTEGER DEFAULT 0")
+            _ensure_col("user_server_traffic", "last_stage_prev_raw_down", "INTEGER DEFAULT 0")
+            conn.execute("UPDATE users SET allow_tailscale=1 WHERE lower(username)='admin' AND allow_tailscale IS NULL")
+            conn.execute("UPDATE users SET allow_tailscale=0 WHERE lower(username)!='admin' AND allow_tailscale IS NULL")
+            conn.execute("UPDATE users SET allow_mesh=1 WHERE lower(username)='admin' AND allow_mesh IS NULL")
+            conn.execute("UPDATE users SET allow_mesh=0 WHERE lower(username)!='admin' AND allow_mesh IS NULL")
+
+            # Seed defaults
+            if not _get_setting(conn, "session_secret"):
+                _set_setting(conn, "session_secret", secrets.token_hex(32))
+            if not _get_setting(conn, "public_url"):
+                _set_setting(conn, "public_url", "https://serve-sub.999330.xyz")
+            if not _get_setting(conn, "default_autostart"):
+                _set_setting(conn, "default_autostart", "1")
+            if not _get_setting(conn, "admin_password_hash"):
+                init_pw = os.environ.get("TSUBASA_ADMIN_PASSWORD") or secrets.token_urlsafe(14)
+                _set_setting(conn, "admin_password_hash", hash_password(init_pw))
+                # Write initial password once to data/.initial_admin_password (0600) so operator can read it
+                pw_file = os.path.join(DATA_DIR, ".initial_admin_password")
+                with open(pw_file, "w", encoding="utf-8") as f:
+                    f.write(init_pw + "\n")
+                os.chmod(pw_file, 0o600)
+            if not _get_setting(conn, "github_cache_json"):
+                _set_setting(conn, "github_cache_json", "{}")
+            if not _get_setting(conn, "legacy_sub_token"):
+                _set_setting(conn, "legacy_sub_token", "9bQZ5Mh2YYO8ZzMx8oSSlwed58nueOBG")
+        finally:
+            conn.close()
+
+
+def _get_setting(conn, key, default=""):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _set_setting(conn, key, value):
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def get_setting(key, default=""):
+    conn = get_conn()
+    try:
+        return _get_setting(conn, key, default)
+    finally:
+        conn.close()
+
+
+def set_setting(key, value):
+    with _db_lock:
+        conn = get_conn()
+        try:
+            _set_setting(conn, key, value)
+        finally:
+            conn.close()
+
+
+def log_audit(conn, actor, action, target="", detail="", ip=""):
+    conn.execute(
+        "INSERT INTO audit_logs(actor, action, target, detail, ip, created_at) VALUES(?,?,?,?,?,?)",
+        (actor, action, str(target), str(detail)[:1000], ip, now_iso()),
+    )
+
+
+def next_free_tun_ip(conn):
+    rows = conn.execute("SELECT tun_ip FROM users").fetchall()
+    used = {"10.9.0.1"}
+    for r in rows:
+        ip = (r["tun_ip"] or "").strip().split("/")[0]
+        if ip and ip != "none":
+            used.add(ip)
+    for host in range(2, 255):
+        cand = f"10.9.0.{host}"
+        if cand not in used:
+            return cand
+    return "none"
