@@ -412,12 +412,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 if cmd == "ping" {
                     completionHandler(Data("pong".utf8))
-                } else if cmd == "ts:start" {
-                    _ = self.tsBackend.forceStartNow()
-                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
-                } else if cmd == "ts:stop" {
-                    _ = self.tsBackend.forceStopNow()
-                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
                 } else if cmd == "logs" {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {
