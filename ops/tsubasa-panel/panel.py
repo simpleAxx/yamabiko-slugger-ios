@@ -241,8 +241,80 @@ def build_mesh_ip_map(conn):
     return ip_map
 
 
+def get_mesh_exit_nodes(conn):
+    """Returns (canonical_names_by_lower_dict, fallback_used) for nodes with 'exit' right."""
+    out = {}
+    try:
+        st = mesh_get_status(conn)
+        nodes = st.get("nodes") or []
+        if nodes:
+            for n in nodes:
+                rights = str(n.get("rights") or "").strip().lower()
+                if rights == "out":
+                    continue
+                rset = {r.strip() for r in rights.split(",") if r.strip()}
+                name = str(n.get("name") or "").strip()
+                if name and "exit" in rset:
+                    out[name.lower()] = name
+            return out, False
+    except Exception:
+        pass
+    for r in conn.execute("SELECT name FROM servers WHERE enabled=1").fetchall():
+        nm = str(r["name"] or "").strip()
+        if nm:
+            out[nm.lower()] = nm
+    return out, True
+
+
+def validate_mesh_exit_target(conn, raw_spec):
+    spec = sanitize_exit_mesh_node(raw_spec)
+    if not spec:
+        return False, "请指定有效的 Mesh 出口节点"
+    if ">" in spec:
+        parts = [p.strip() for p in spec.split(">")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return False, f"Mesh 出口格式无效: {spec}"
+        by_name, target = parts[0], parts[1]
+        if by_name.lower() == target.lower():
+            return False, f"Mesh 中继与出口不能相同: {spec}"
+    else:
+        target = spec
+    exit_nodes, _ = get_mesh_exit_nodes(conn)
+    if target.lower() not in exit_nodes:
+        return False, f"节点 {target} 没有 exit 出口权限或不存在（仅支持具备 exit 权限的节点）"
+    return True, spec
+
+
+def pexit_port_for_server(server_row, proxy_id):
+    keys = server_row.keys() if hasattr(server_row, "keys") else ()
+    hop = (server_row["hop_range"] if "hop_range" in keys else "") or ""
+    hr = parse_hop_range(hop)
+    pid = int(proxy_id or 0)
+    if hr and (hr[1] - hr[0] >= 100):
+        return hr[1] - (pid % 50)
+    return 16200 + (pid % 800)
+
+
+def pexit_local_fwd_port(proxy_id):
+    return 19100 + (int(proxy_id or 0) % 800)
+
+
+def pexit_tun_subnet_octet(proxy_id):
+    return 1 + (int(proxy_id or 0) % 250)
+
+
+def pexit_tun_addr(proxy_id):
+    return f"10.98.{pexit_tun_subnet_octet(proxy_id)}.1/24"
+
+
+def pexit_user_ip(proxy_id, user_id):
+    return f"10.98.{pexit_tun_subnet_octet(proxy_id)}.{2 + (int(user_id or 0) % 250)}"
+
+
 def resolve_effective_user_server_exit(conn, u_row, s_row, mesh_ip_map=None):
-    """Returns (source, exit_mode, exit_mesh_node, exit_proxy_dict, exit_ip)."""
+    """Returns (source, exit_mode, exit_mesh_node, exit_proxy_dict, exit_ip, exit_name).
+    exit_ip is always the real public IPv4 (or proxy host), never a 10.x.x.x Mesh inside IP.
+    """
     u_keys = u_row.keys() if hasattr(u_row, "keys") else ()
     node_exits = parse_user_node_exits(u_row["node_exits_json"] if "node_exits_json" in u_keys else "{}")
     sid_key = str(s_row["id"])
@@ -289,18 +361,17 @@ def resolve_effective_user_server_exit(conn, u_row, s_row, mesh_ip_map=None):
         mode, mesh_node, proxy_id, exit_proxy = resolve_server_exit_cfg(conn, s_row)
 
     exit_ip = ""
+    exit_name = ""
     if mode == "mesh" and mesh_node:
         target = mesh_node.split(">")[-1].strip()
-        if mesh_ip_map is None:
-            mesh_ip_map = build_mesh_ip_map(conn)
-        exit_ip = mesh_ip_map.get(target, "")
-        if not exit_ip:
-            srow = conn.execute("SELECT ipv4 FROM servers WHERE lower(name)=?", (target.lower(),)).fetchone()
-            if srow and srow["ipv4"]:
-                exit_ip = str(srow["ipv4"]).strip()
+        exit_name = target
+        srow = conn.execute("SELECT ipv4 FROM servers WHERE lower(name)=?", (target.lower(),)).fetchone()
+        if srow and srow["ipv4"]:
+            exit_ip = str(srow["ipv4"]).strip()
     elif mode == "proxy" and exit_proxy:
         exit_ip = (exit_proxy.get("host") or "").strip()
-    return source, mode, mesh_node, exit_proxy, exit_ip
+        exit_name = (exit_proxy.get("name") or exit_ip).strip()
+    return source, mode, mesh_node, exit_proxy, exit_ip, exit_name
 
 
 def sanitize_exit_mesh_node(val):
@@ -952,18 +1023,63 @@ def get_or_alloc_device_tun_ip(conn, u_row, device_id, host=""):
     return chosen
 
 
+def build_user_proxy_exits_for_server(conn, server_row):
+    """Builds per-proxy sidecar configs for users whose effective exit is a user-level custom proxy
+    different from server_row's own exit proxy."""
+    srv_mode, _, srv_pid, _ = resolve_server_exit_cfg(conn, server_row)
+    users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    groups = {}
+    for u in users:
+        if not user_is_active(u) or not user_can_use_server(u, server_row):
+            continue
+        ex_src, ex_mode, _, ex_proxy, _, _ = resolve_effective_user_server_exit(conn, u, server_row)
+        if ex_src == "user" and ex_mode == "proxy" and ex_proxy:
+            pid = int(ex_proxy["id"])
+            if srv_mode == "proxy" and pid == srv_pid:
+                continue
+            groups.setdefault(pid, {"proxy": ex_proxy, "users": []})["users"].append(u)
+
+    result = []
+    for pid in sorted(groups.keys()):
+        g = groups[pid]
+        lines = []
+        for u in g["users"]:
+            uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
+            pw_esc = u["password"].replace("\\", "\\\\").replace('"', '\\"')
+            uip = pexit_user_ip(pid, u["id"])
+            lines.append(f"[{uname}]")
+            lines.append(f'password = "{pw_esc}"')
+            lines.append(f'ips = ["{uip}/32"]')
+            lines.append("")
+            if has_active_prev_password(u):
+                prev_esc = u["prev_password"].replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(f"[{uname}__prev]")
+                lines.append(f'password = "{prev_esc}"')
+                lines.append('ips = "none"')
+                lines.append("")
+        ptxt = "\n".join(lines).rstrip() + "\n"
+        result.append({
+            "proxy_id": pid,
+            "port": pexit_port_for_server(server_row, pid),
+            "local_fwd_port": pexit_local_fwd_port(pid),
+            "tun_iface": f"tsubp{pid}",
+            "tun_addr": pexit_tun_addr(pid),
+            "peers_toml": ptxt,
+            "peers_hash": sha256_bytes(ptxt.encode("utf-8")),
+            "proxy": g["proxy"],
+        })
+    return result
+
+
 def build_peers_toml_for_server(conn, server_row):
     users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    enabled_servers = conn.execute("SELECT * FROM servers WHERE enabled=1").fetchall()
+    srv_name_lc = (server_row["name"] or "").strip().lower()
+    srv_mode, _, srv_pid, _ = resolve_server_exit_cfg(conn, server_row)
     lines = []
     count = 0
-    for u in users:
-        if not user_is_active(u):
-            continue
-        allowed = get_allowed_server_ids(u)
-        if allowed and server_row["id"] not in allowed:
-            continue
-        uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
-        pw_esc = u["password"].replace("\\", "\\\\").replace('"', '\\"')
+
+    def append_ips_peer(uname, pw_esc, u, u_prev_esc=None):
         tip = (u["tun_ip"] or "none").strip()
         if tip != "none" and "/" not in tip:
             tip = f"{tip}/32"
@@ -975,14 +1091,59 @@ def build_peers_toml_for_server(conn, server_row):
         else:
             lines.append(f'ips = "{tip}"')
         lines.append("")
-        count += 1
-        # Keep previous password valid during grace window (ips=none avoids TUN IP collision)
-        if has_active_prev_password(u):
-            prev_esc = u["prev_password"].replace("\\", "\\\\").replace('"', '\\"')
+        if u_prev_esc is not None:
             lines.append(f"[{uname}__prev]")
-            lines.append(f'password = "{prev_esc}"')
+            lines.append(f'password = "{u_prev_esc}"')
             lines.append('ips = "none"')
             lines.append("")
+
+    for u in users:
+        if not user_is_active(u):
+            continue
+        uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
+        pw_esc = u["password"].replace("\\", "\\\\").replace('"', '\\"')
+        prev_esc = u["prev_password"].replace("\\", "\\\\").replace('"', '\\"') if has_active_prev_password(u) else None
+
+        if user_can_use_server(u, server_row):
+            ex_src, ex_mode, ex_mesh, ex_proxy, _, _ = resolve_effective_user_server_exit(conn, u, server_row)
+            # Users assigned a per-user custom proxy exit connect to that proxy's sidecar port only.
+            if ex_src == "user" and ex_mode == "proxy" and ex_proxy and (srv_mode != "proxy" or int(ex_proxy["id"]) != srv_pid):
+                continue
+            # Mesh exits (server-level inherit OR user-level override) are enforced per-user via native `to =`.
+            if ex_mode == "mesh" and ex_mesh:
+                target = ex_mesh.split(">")[-1].strip()
+                if target.lower() != srv_name_lc:
+                    to_esc = ex_mesh.replace("\\", "\\\\").replace('"', '\\"')
+                    lines.append(f"[{uname}]")
+                    lines.append(f'password = "{pw_esc}"')
+                    lines.append(f'to = "{to_esc}"')
+                    lines.append("")
+                    if prev_esc is not None:
+                        lines.append(f"[{uname}__prev]")
+                        lines.append(f'password = "{prev_esc}"')
+                        lines.append(f'to = "{to_esc}"')
+                        lines.append("")
+                    count += 1
+                    continue
+            append_ips_peer(uname, pw_esc, u, prev_esc)
+            count += 1
+        else:
+            # Allow exit server to terminate sealed packets handed on from another authorized entry server.
+            is_exit_target = False
+            for s_entry in enabled_servers:
+                if int(s_entry["id"]) == int(server_row["id"]):
+                    continue
+                if not user_can_use_server(u, s_entry):
+                    continue
+                _, e_mode, e_mesh, _, _, _ = resolve_effective_user_server_exit(conn, u, s_entry)
+                if e_mode == "mesh" and e_mesh:
+                    if e_mesh.split(">")[-1].strip().lower() == srv_name_lc:
+                        is_exit_target = True
+                        break
+            if is_exit_target:
+                append_ips_peer(uname, pw_esc, u, prev_esc)
+                count += 1
+
     if count == 0:
         # tsubasa-tun rejects empty peers.toml
         dummy_pw = secrets.token_urlsafe(32)
@@ -994,7 +1155,7 @@ def build_peers_toml_for_server(conn, server_row):
     return text, sha256_bytes(text.encode("utf-8"))
 
 
-def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip="", is_ipv6=False, hop_range="", look_mode="", look_name="", exit_spec="", exit_ip="", server_exit_ip=""):
+def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip="", is_ipv6=False, hop_range="", look_mode="", look_name="", exit_spec="", exit_ip="", server_exit_ip="", server_exit_name=""):
     enc_pw = urllib.parse.quote(password, safe="")
     enc_name = urllib.parse.quote(name, safe="")
     h = host.strip().strip("[]")
@@ -1018,8 +1179,11 @@ def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip=""
         q_parts.append(f"exit={urllib.parse.quote(exit_spec, safe='')}")
     if exit_ip:
         q_parts.append(f"exit_ip={urllib.parse.quote(exit_ip, safe='')}")
-    elif server_exit_ip:
-        q_parts.append(f"server_exit_ip={urllib.parse.quote(server_exit_ip, safe='')}")
+    else:
+        if server_exit_ip:
+            q_parts.append(f"server_exit_ip={urllib.parse.quote(server_exit_ip, safe='')}")
+        if server_exit_name:
+            q_parts.append(f"server_exit_name={urllib.parse.quote(server_exit_name, safe='')}")
     qs = ("?" + "&".join(q_parts)) if q_parts else ""
     return f"tsubasa://{enc_pw}@{host_part}:{int(port)}{qs}#{enc_name}"
 
@@ -1043,6 +1207,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
         use_gen = s["generation"]
         use_ver = s["version"]
         use_hop = (s["hop_range"] or "").strip()
+        use_tun_ip = (tun_ip_override or u_row["tun_ip"])
         # Generation / version-aware routing during dual-port upgrade staging
         if upg.get("stage_status") == "active" and client_matches_stage(s, upg, client_gen=client_gen, client_ver=eff_ver):
             use_port = int(upg.get("stage_port") or s["port"])
@@ -1050,22 +1215,25 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
             use_ver = upg.get("stage_version") or str(use_gen)
             use_hop = (upg.get("stage_hop_range") or "").strip()
 
-        ex_src, ex_mode, ex_mesh, ex_proxy, ex_ip = resolve_effective_user_server_exit(conn, u_row, s, mesh_ip_map)
+        srv_mode, _, srv_pid, _ = resolve_server_exit_cfg(conn, s)
+        ex_src, ex_mode, ex_mesh, ex_proxy, ex_ip, ex_name = resolve_effective_user_server_exit(conn, u_row, s, mesh_ip_map)
+        # All panel-configured exits are now enforced server-side (never leak exit= or proxy creds to clients).
         exit_spec_val = ""
         exit_ip_val = ""
-        server_exit_ip_val = ""
-        if ex_src == "user":
-            if ex_mode == "mesh" and ex_mesh:
-                if ">" in ex_mesh or ex_mesh.lower() == (s["name"] or "").strip().lower():
-                    exit_spec_val = f"mesh:{ex_mesh}"
-                else:
-                    exit_spec_val = f"mesh:{s['name']}>{ex_mesh}"
-                exit_ip_val = ex_ip
-            elif ex_mode == "proxy" and ex_proxy:
-                exit_spec_val = ex_proxy.get("uri") or ""
-                exit_ip_val = ex_ip
-        elif ex_mode in ("mesh", "proxy") and ex_ip:
-            server_exit_ip_val = ex_ip
+        server_exit_ip_val = ex_ip if ex_mode in ("mesh", "proxy") else ""
+        server_exit_name_val = ex_name if ex_mode in ("mesh", "proxy") else ""
+
+        if ex_src == "user" and ex_mode == "proxy" and ex_proxy and (srv_mode != "proxy" or int(ex_proxy["id"]) != srv_pid):
+            use_port = pexit_port_for_server(s, ex_proxy["id"])
+            use_hop = ""
+            use_tun_ip = pexit_user_ip(ex_proxy["id"], u_row["id"])
+        else:
+            p_exits = build_user_proxy_exits_for_server(conn, s)
+            if p_exits and use_hop:
+                hr = parse_hop_range(use_hop)
+                if hr and (hr[1] - hr[0] >= 100):
+                    if any(hr[0] <= pe["port"] <= hr[1] for pe in p_exits):
+                        use_hop = f"{hr[0]}-{hr[1] - 50}"
 
         en_v4 = bool(int(s["enable_ipv4"]) if "enable_ipv4" in s.keys() and s["enable_ipv4"] is not None else 1)
         en_v6 = bool(int(s["enable_ipv6"]) if "enable_ipv6" in s.keys() and s["enable_ipv6"] is not None else 1)
@@ -1084,8 +1252,9 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "version": use_ver,
                 "exit_source": ex_src,
                 "exit_mode": ex_mode,
-                "exit_ip": exit_ip_val or server_exit_ip_val,
-                "link": format_tsubasa_link(u_row["password"], s["ipv4"], use_port, s["name"], s["obfs_prefix"], (tun_ip_override or u_row["tun_ip"]), is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val),
+                "exit_ip": server_exit_ip_val,
+                "exit_name": server_exit_name_val,
+                "link": format_tsubasa_link(u_row["password"], s["ipv4"], use_port, s["name"], s["obfs_prefix"], use_tun_ip, is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
             })
 
         ep_v6 = f"{s['id']}:ipv6"
@@ -1103,8 +1272,9 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "version": use_ver,
                 "exit_source": ex_src,
                 "exit_mode": ex_mode,
-                "exit_ip": exit_ip_val or server_exit_ip_val,
-                "link": format_tsubasa_link(u_row["password"], s["ipv6"], use_port, label, s["obfs_prefix"], (tun_ip_override or u_row["tun_ip"]), is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val),
+                "exit_ip": server_exit_ip_val,
+                "exit_name": server_exit_name_val,
+                "link": format_tsubasa_link(u_row["password"], s["ipv6"], use_port, label, s["obfs_prefix"], use_tun_ip, is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
             })
 
     if preferred_key:
@@ -2635,6 +2805,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 )
 
                     peers_toml, peers_hash = build_peers_toml_for_server(conn, srv)
+                    user_proxy_exits = build_user_proxy_exits_for_server(conn, srv)
                     hb_exit_mode, hb_exit_mesh, hb_exit_pid, hb_exit_proxy = resolve_server_exit_cfg(conn, srv)
 
                     tasks = conn.execute(
@@ -2650,6 +2821,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "peers_toml": peers_toml,
                         "peers_hash": peers_hash,
+                        "user_proxy_exits": user_proxy_exits,
+                        "pexit_reserved_ports": sorted({int(x["port"]) for x in user_proxy_exits}),
                         "quota_cfg": {
                             "interface": srv["interface"] or "eth0",
                             "limit_gb": float(srv["quota_limit_gb"]),
@@ -2992,6 +3165,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                         new_epid = int(b.get("exit_proxy_id", cur_epid) or 0)
                         if new_emode != "mesh":
                             new_emesh = ""
+                        else:
+                            ok_ex, msg_ex = validate_mesh_exit_target(conn, new_emesh)
+                            if not ok_ex:
+                                return self.send_json(400, {"error": msg_ex})
+                            new_emesh = msg_ex
                         if new_emode != "proxy":
                             new_epid = 0
                         conn.execute(
@@ -3378,9 +3556,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                     u_epid = int(b.get("exit_proxy_id") or 0) if u_emode == "proxy" else 0
                     if u_emode == "mesh" and not u_emesh:
                         u_emode = "inherit"
+                    elif u_emode == "mesh":
+                        ok_ex, msg_ex = validate_mesh_exit_target(conn, u_emesh)
+                        if not ok_ex:
+                            return self.send_json(400, {"error": msg_ex})
+                        u_emesh = msg_ex
                     if u_emode == "proxy" and u_epid <= 0:
                         u_emode = "inherit"
-                    u_node_exits = json.dumps(sanitize_user_node_exits(b.get("node_exits"), conn), ensure_ascii=False)
+                    cleaned_ne = sanitize_user_node_exits(b.get("node_exits"), conn)
+                    for ne_k, ne_v in cleaned_ne.items():
+                        if ne_v.get("exit_mode") == "mesh":
+                            ok_ex, msg_ex = validate_mesh_exit_target(conn, ne_v.get("exit_mesh_node"))
+                            if not ok_ex:
+                                return self.send_json(400, {"error": msg_ex})
+                            ne_v["exit_mesh_node"] = msg_ex
+                    u_node_exits = json.dumps(cleaned_ne, ensure_ascii=False)
                     now_s = db.now_iso()
                     cur = conn.execute(
                         """INSERT INTO users(username, password, sub_token, tun_ip, enabled, expires_at, quota_limit_gb,
@@ -3437,10 +3627,25 @@ class PanelHandler(BaseHTTPRequestHandler):
                         u_epid = int(b.get("exit_proxy_id", cur_u_epid) or 0) if u_emode == "proxy" else 0
                         if u_emode == "mesh" and not u_emesh:
                             u_emode = "inherit"
+                        elif u_emode == "mesh":
+                            ok_ex, msg_ex = validate_mesh_exit_target(conn, u_emesh)
+                            if not ok_ex:
+                                return self.send_json(400, {"error": msg_ex})
+                            u_emesh = msg_ex
                         if u_emode == "proxy" and u_epid <= 0:
                             u_emode = "inherit"
                         cur_ne = u["node_exits_json"] if "node_exits_json" in uk else "{}"
-                        u_node_exits = json.dumps(sanitize_user_node_exits(b["node_exits"], conn), ensure_ascii=False) if "node_exits" in b else (cur_ne or "{}")
+                        if "node_exits" in b:
+                            cleaned_ne = sanitize_user_node_exits(b["node_exits"], conn)
+                            for ne_k, ne_v in cleaned_ne.items():
+                                if ne_v.get("exit_mode") == "mesh":
+                                    ok_ex, msg_ex = validate_mesh_exit_target(conn, ne_v.get("exit_mesh_node"))
+                                    if not ok_ex:
+                                        return self.send_json(400, {"error": msg_ex})
+                                    ne_v["exit_mesh_node"] = msg_ex
+                            u_node_exits = json.dumps(cleaned_ne, ensure_ascii=False)
+                        else:
+                            u_node_exits = cur_ne or "{}"
                         conn.execute(
                             """UPDATE users SET password=?, tun_ip=?, enabled=?, expires_at=?, quota_limit_gb=?,
                                quota_reset_day=?, quota_exceeded=?, channel=?, autostart=?, allowed_server_ids=?,

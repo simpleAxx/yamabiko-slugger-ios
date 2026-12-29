@@ -633,7 +633,7 @@ function openServerModal(id = null) {
       </div>
       <div class="form-group" id="sv_exit_mesh_wrap" style="${s.exit_mode==='mesh'?'':'display:none'}"><label>目标组网节点（支持 BY&gt;NAME 两跳）</label>
         <input id="sv_exit_mesh_node" list="sv_mesh_node_list" value="${esc(s.exit_mesh_node || '')}" placeholder="如 jp-cloud 或 de-oracle>jp-cloud">
-        <datalist id="sv_mesh_node_list">${((cache.mesh&&cache.mesh.nodes)||[]).filter(n=>n.name&&n.name!==s.name).map(n=>`<option value="${esc(n.name)}"></option>`).join("")}</datalist>
+        <datalist id="sv_mesh_node_list">${((cache.mesh&&cache.mesh.nodes)||[]).filter(n=>n.name&&n.name!==s.name&&n.rights!=='out'&&String(n.rights||'').split(',').map(x=>x.trim()).includes('exit')).map(n=>`<option value="${esc(n.name)}"></option>`).join("")}</datalist>
       </div>
       <div class="form-group" id="sv_exit_proxy_wrap" style="${s.exit_mode==='proxy'?'':'display:none'}"><label>选择自定义代理</label>
         <select id="sv_exit_proxy_id">
@@ -811,7 +811,7 @@ function openUserModal(id = null) {
     channel:"stable", autostart:1, allowed_server_ids:[], preferred_node:"", ip_mode:"both", disabled_endpoints:[],
     max_devices:1, pw_rotate_hours:0, allow_tailscale:0, allow_mesh:0, exit_mode:"inherit", exit_mesh_node:"", exit_proxy_id:0, node_exits:{}, notes:""
   };
-  const exitCapableMesh = ((cache.mesh && cache.mesh.nodes) || []).filter(n => n.name && n.rights !== 'out' && String(n.rights || '').includes('exit'));
+  const exitCapableMesh = ((cache.mesh && cache.mesh.nodes) || []).filter(n => n.name && n.rights !== 'out' && String(n.rights || '').split(',').map(x => x.trim()).includes('exit'));
   const proxyList = (cache.proxies || []).filter(p => Number(p.enabled) !== 0);
   const uNodeExits = u.node_exits || {};
   const nodeExitRows = cache.servers.map(s => {

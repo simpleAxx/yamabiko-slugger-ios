@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.8.7-swift"
+    public static let engineVersion = "3.8.8-swift"
 
     /// Official `tsubasa 313.70` QUIC-look browser datagram ceiling (`mimic.DefaultShape.Datagram`).
     public static let lookQUICMaxWire = 1250

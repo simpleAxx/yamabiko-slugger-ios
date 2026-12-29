@@ -347,7 +347,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var nodeType: NodeType
     public var proxyUsername: String
     public var exitSpec: String // "" | "mesh:<NAME or BY>NAME>" | "proxy:<nodeID>" | "proxy_uri:<uri>"
-    public var exitIP: String   // Optional informational exit IP pushed by panel (or display cache)
+    public var exitIP: String   // Optional real public IPv4 / proxy host pushed by panel
+    public var exitLabel: String // Optional exit node name / proxy name pushed by panel
+    public var localExitOverride: Bool // true when user explicitly picked exitSpec inside the app
 
     enum CodingKeys: String, CodingKey {
         case id, source, name, server, password
@@ -375,6 +377,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case proxyUsername = "proxy_username"
         case exitSpec = "exit_spec"
         case exitIP = "exit_ip"
+        case exitLabel = "exit_label"
+        case localExitOverride = "local_exit_override"
     }
 
     public static func emptyTemplate(source: NodeSource = .manual) -> NodeConfig {
@@ -440,7 +444,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         nodeType: NodeType = .tsubasa,
         proxyUsername: String = "",
         exitSpec: String = "",
-        exitIP: String = ""
+        exitIP: String = "",
+        exitLabel: String = "",
+        localExitOverride: Bool = false
     ) {
         self.id = id
         self.source = source
@@ -473,6 +479,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.proxyUsername = proxyUsername
         self.exitSpec = exitSpec
         self.exitIP = exitIP
+        self.exitLabel = exitLabel
+        self.localExitOverride = localExitOverride
     }
 
     public init(from decoder: Decoder) throws {
@@ -510,6 +518,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
         exitSpec = try c.decodeIfPresent(String.self, forKey: .exitSpec) ?? ""
         exitIP = try c.decodeIfPresent(String.self, forKey: .exitIP) ?? ""
+        exitLabel = try c.decodeIfPresent(String.self, forKey: .exitLabel) ?? ""
+        localExitOverride = try c.decodeIfPresent(Bool.self, forKey: .localExitOverride) ?? false
     }
 
     public var obfsDisplayName: String {
@@ -601,8 +611,16 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             items.append(URLQueryItem(name: "exit", value: String(exTrimmed.dropFirst(10))))
         }
         let exIPTrimmed = exitIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !exIPTrimmed.isEmpty {
+        let exLabelTrimmed = exitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !exTrimmed.isEmpty && !exIPTrimmed.isEmpty {
             items.append(URLQueryItem(name: "exit_ip", value: exIPTrimmed))
+        } else {
+            if !exIPTrimmed.isEmpty {
+                items.append(URLQueryItem(name: "server_exit_ip", value: exIPTrimmed))
+            }
+            if !exLabelTrimmed.isEmpty {
+                items.append(URLQueryItem(name: "server_exit_name", value: exLabelTrimmed))
+            }
         }
         var queryPart = ""
         if !items.isEmpty {
@@ -764,6 +782,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         if !v.isEmpty { n.exitIP = v }
                     case "server_exit_ip":
                         if !v.isEmpty && n.exitIP.isEmpty { n.exitIP = v }
+                    case "server_exit_name", "exit_name":
+                        if !v.isEmpty { n.exitLabel = v }
                     default:
                         break
                     }

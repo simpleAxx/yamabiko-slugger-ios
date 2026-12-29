@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.7-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.8-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1821,5 +1821,52 @@ final class TsubasaCoreTests: XCTestCase {
         )
         XCTAssertGreaterThan(freshDirect, freshRelay)
         XCTAssertGreaterThan(freshRelay, staleDirect)
+    }
+
+    func testMeshPQFirstSayHaveDeferredUntilUpgraded() throws {
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let initr = try TsubasaInitiator(psk: psk, caps: MeshRuntime.meshCaps)
+        let resp = try TsubasaResponder(psk: psk, caps: MeshRuntime.meshCaps)
+        let hello = try initr.makeHello()
+        let (reply, srvSess) = try resp.accept(hello: hello)
+        let cliSess = try initr.finish(response: reply)
+
+        let cliLink = try TsubasaLink(session: cliSess, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvSess, maxWire: 1360)
+        let pqFrames = try cliLink.pqInitiate()
+        XCTAssertFalse(pqFrames.isEmpty)
+        XCTAssertTrue(cliLink.isPQPending)
+
+        // Calling sayHave while PQ is pending must not emit pre-PQ packets yet.
+        let digest = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        cliLink.sayHave(digest: digest, half: 0x1234_5678)
+        XCTAssertTrue(cliLink.tell().isEmpty)
+
+        // Drive PQ handshake to completion.
+        var toCli: [Data] = []
+        for f in pqFrames {
+            for ev in try srvLink.decode(f) {
+                if case .reply(let frames) = ev { toCli.append(contentsOf: frames) }
+            }
+        }
+        for f in toCli {
+            _ = try cliLink.decode(f)
+        }
+        XCTAssertFalse(cliLink.isPQPending)
+
+        // Immediately after PQ finishes, tell() emits FieldHave and server receives exact digest + half.
+        let postPQ = cliLink.tell()
+        XCTAssertFalse(postPQ.isEmpty)
+        var gotHave = false
+        for w in postPQ {
+            for ev in try srvLink.decode(w) {
+                if case .have(let d, let h) = ev {
+                    XCTAssertEqual(d, digest)
+                    XCTAssertEqual(h, 0x1234_5678)
+                    gotHave = true
+                }
+            }
+        }
+        XCTAssertTrue(gotHave)
     }
 }

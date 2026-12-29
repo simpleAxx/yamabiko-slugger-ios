@@ -288,6 +288,25 @@ final class VPNManager {
         return (nil, nil, "")
     }
 
+    private func isPrivateMeshIP(_ ip: String) -> Bool {
+        let s = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasPrefix("10.") else { return false }
+        let parts = s.split(separator: ".")
+        return parts.count == 4 && parts.allSatisfy { Int($0) != nil }
+    }
+
+    private func publicHostForMeshTarget(_ target: String) -> String? {
+        let want = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !want.isEmpty else { return nil }
+        for n in config.nodes where n.nodeType == .tsubasa {
+            let normName = n.name.lowercased().replacingOccurrences(of: "-v6", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if normName == want, let host = ServerEndpoint.parse(n.server)?.host, !host.isEmpty, !isPrivateMeshIP(host) {
+                return host
+            }
+        }
+        return nil
+    }
+
     func exitDisplayLabel(for node: NodeConfig) -> String? {
         if node.nodeType == .socks5 || node.nodeType == .http { return nil }
         let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -307,7 +326,10 @@ final class VPNManager {
                 return "代理:\(pNode.name)"
             }
         }
-        if !node.exitIP.isEmpty {
+        if !node.exitLabel.isEmpty {
+            return "出口:\(node.exitLabel)"
+        }
+        if !node.exitIP.isEmpty && !isPrivateMeshIP(node.exitIP) {
             return "出口:\(node.exitIP)"
         }
         return nil
@@ -321,29 +343,15 @@ final class VPNManager {
             let target = (raw.split(separator: ">").last.map(String.init) ?? raw)
                 .replacingOccurrences(of: ".internal", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if let peers = telemetry?.meshPeers {
-                for entry in peers {
-                    let parts = entry.split(separator: "|").map(String.init)
-                    guard parts.count >= 2 else { continue }
-                    let rawLabel = parts[0]
-                    let peerName: String = {
-                        if let r = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
-                            return String(rawLabel[..<r.lowerBound])
-                        }
-                        return rawLabel
-                    }()
-                    if peerName.lowercased() == target.lowercased() && !parts[1].isEmpty {
-                        return parts[1]
-                    }
-                }
+            if let pub = publicHostForMeshTarget(target) {
+                return pub
             }
-            if !node.exitIP.isEmpty { return node.exitIP }
             return target.isEmpty ? nil : target
         }
         if spec.lowercased().hasPrefix("proxy:") {
             let tid = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
             if let pNode = config.nodes.first(where: { $0.id == tid }) {
-                return ServerEndpoint.parse(pNode.server)?.host ?? pNode.server
+                return ServerEndpoint.parse(pNode.server)?.host ?? pNode.name
             }
         }
         if spec.lowercased().hasPrefix("proxy_uri:") {
@@ -351,10 +359,14 @@ final class VPNManager {
             if let host = URLComponents(string: u)?.host, !host.isEmpty {
                 return host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             }
-            if !node.exitIP.isEmpty { return node.exitIP }
+            if !node.exitLabel.isEmpty { return node.exitLabel }
+            if !node.exitIP.isEmpty && !isPrivateMeshIP(node.exitIP) { return node.exitIP }
         }
-        if !node.exitIP.isEmpty {
+        if !node.exitIP.isEmpty && !isPrivateMeshIP(node.exitIP) {
             return node.exitIP
+        }
+        if !node.exitLabel.isEmpty {
+            return node.exitLabel
         }
         return nil
     }
@@ -433,6 +445,7 @@ final class VPNManager {
     func setNodeExit(_ node: NodeConfig, exitSpec: String) async {
         guard let idx = config.nodes.firstIndex(where: { $0.id == node.id }) else { return }
         config.nodes[idx].exitSpec = exitSpec
+        config.nodes[idx].localExitOverride = !exitSpec.isEmpty
         let updated = config.nodes[idx]
         saveConfig()
         let label = exitDisplayLabel(for: updated) ?? "直连出口"
@@ -899,10 +912,12 @@ final class VPNManager {
             let oldByServer = Dictionary(oldSubNodes.map { ($0.server, $0) }, uniquingKeysWith: { a, _ in a })
             var nextSubNodes = parsed.nodes
             for i in nextSubNodes.indices {
+                let hasServerExit = !nextSubNodes[i].exitIP.isEmpty || !nextSubNodes[i].exitLabel.isEmpty
                 if nextSubNodes[i].exitSpec.isEmpty,
                    let old = oldByName[nextSubNodes[i].name] ?? oldByServer[nextSubNodes[i].server],
-                   !old.exitSpec.isEmpty {
+                   old.localExitOverride, !old.exitSpec.isEmpty, !hasServerExit {
                     nextSubNodes[i].exitSpec = old.exitSpec
+                    nextSubNodes[i].localExitOverride = true
                 }
             }
             let manualNodes = config.nodes.filter { $0.source == .manual }

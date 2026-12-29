@@ -38,7 +38,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.5"
+AGENT_VERSION = "2.6"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -298,7 +298,7 @@ def detect_obfs_prefix():
     return "tls"
 
 
-def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0):
+def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
     lines = [
         "table inet tsubasa_hop {",
         "    chain prerouting {",
@@ -306,6 +306,10 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0):
     ]
     if stage_port and int(stage_port) > 0 and int(stage_port) != int(main_port):
         lines.append(f'        iifname "{iface}" udp dport {int(stage_port)} accept')
+    excl = sorted({int(p) for p in (exclude_ports or []) if int(p) > 0})
+    if excl:
+        pset = ", ".join(str(p) for p in excl)
+        lines.append(f'        iifname "{iface}" udp dport {{ {pset} }} return')
     lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
     lines.extend([
         "    }",
@@ -314,7 +318,7 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0):
     return "\n".join(lines) + "\n"
 
 
-def sync_porthop_nft(iface, hop_range, main_port, stage_port=0):
+def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
     hop_range = (hop_range or "").strip()
     iface, _ = resolve_iface(iface)
     if not hop_range or hop_range.lower() == "none":
@@ -323,7 +327,7 @@ def sync_porthop_nft(iface, hop_range, main_port, stage_port=0):
             subprocess.run(["systemctl", "disable", "tsubasa-porthop.service"], check=False)
         return False
 
-    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0))
+    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0), exclude_ports=exclude_ports)
     file_changed = (not os.path.exists(PORTHOP_NFT)) or open(PORTHOP_NFT, "r", encoding="utf-8").read() != nft_txt
     if file_changed:
         atomic_save_text(PORTHOP_NFT, nft_txt, mode=0o644)
@@ -1306,26 +1310,71 @@ def _resolve_proxy_ips(host):
     return sorted(v4)
 
 
-def sync_proxy_exit(exit_mode, exit_proxy):
-    mode = (exit_mode or "direct").strip().lower()
-    if mode != "proxy" or not exit_proxy or not exit_proxy.get("host") or not int(exit_proxy.get("port") or 0):
-        _PROXY_EXIT.set_proxy(None)
+_USER_PROXY_FORWARDERS = {}
+_LAST_PEXIT_CG_INODES = {}
+
+
+def _current_unit_cgroup_inode(unit_name):
+    for p in (
+        f"/sys/fs/cgroup/system.slice/{unit_name}",
+        f"/sys/fs/cgroup/unified/system.slice/{unit_name}",
+    ):
+        try:
+            return os.stat(p).st_ino
+        except OSError:
+            pass
+    return 0
+
+
+def _pexit_unit_name(pid):
+    return f"tsubasa-pexit-{int(pid)}.service"
+
+
+def _pexit_peers_path(pid):
+    return f"/etc/tsubasa/peers-pexit-{int(pid)}.toml"
+
+
+def _pexit_sock_path(pid):
+    return f"/run/tsubasa/pexit-{int(pid)}.sock"
+
+
+def _rewrite_proxy_exit_nft(server_exit_mode, server_exit_proxy, user_proxy_exits):
+    rules = []
+    bypass = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+
+    srv_mode = (server_exit_mode or "direct").strip().lower()
+    if srv_mode == "proxy" and server_exit_proxy and server_exit_proxy.get("host") and int(server_exit_proxy.get("port") or 0):
+        for ip4 in _resolve_proxy_ips(server_exit_proxy["host"]):
+            if ip4 not in bypass:
+                bypass.append(ip4)
+        rules.append(f'    socket cgroupv2 level 2 "system.slice/tsubasa-tun.service" meta l4proto tcp redirect to :{PROXY_EXIT_PORT}')
+
+    for item in (user_proxy_exits or []):
+        pid = int(item.get("proxy_id") or 0)
+        p = item.get("proxy") or {}
+        fwd_port = int(item.get("local_fwd_port") or 0)
+        if pid <= 0 or fwd_port <= 0 or not p.get("host") or not int(p.get("port") or 0):
+            continue
+        for ip4 in _resolve_proxy_ips(p["host"]):
+            if ip4 not in bypass:
+                bypass.append(ip4)
+        unit = _pexit_unit_name(pid)
+        rules.append(f'    socket cgroupv2 level 2 "system.slice/{unit}" meta l4proto tcp redirect to :{fwd_port}')
+
+    if not rules:
         subprocess.run(["nft", "delete", "table", "inet", "tsubasa_proxy_exit"], check=False, capture_output=True)
         if os.path.exists(PROXY_EXIT_NFT):
             os.unlink(PROXY_EXIT_NFT)
         return
-    _PROXY_EXIT.set_proxy(exit_proxy)
-    bypass = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
-    for ip4 in _resolve_proxy_ips(exit_proxy["host"]):
-        if ip4 not in bypass:
-            bypass.append(ip4)
+
     bset = ", ".join(bypass)
+    rules_txt = "\n".join(rules)
     nft_txt = (
         "table inet tsubasa_proxy_exit {\n"
         "  chain output {\n"
         "    type nat hook output priority -100; policy accept;\n"
         f"    ip daddr {{ {bset} }} return\n"
-        f'    socket cgroupv2 level 2 "system.slice/tsubasa-tun.service" meta l4proto tcp redirect to :{PROXY_EXIT_PORT}\n'
+        f"{rules_txt}\n"
         "  }\n"
         "}\n"
     )
@@ -1342,12 +1391,150 @@ def sync_proxy_exit(exit_mode, exit_proxy):
         )
 
 
+def sync_proxy_exit(exit_mode, exit_proxy, user_proxy_exits=None):
+    mode = (exit_mode or "direct").strip().lower()
+    if mode != "proxy" or not exit_proxy or not exit_proxy.get("host") or not int(exit_proxy.get("port") or 0):
+        _PROXY_EXIT.set_proxy(None)
+    else:
+        _PROXY_EXIT.set_proxy(exit_proxy)
+    _rewrite_proxy_exit_nft(mode, exit_proxy, user_proxy_exits)
+
+
+def sync_user_proxy_exits(server_cfg, user_proxy_exits):
+    items = user_proxy_exits or []
+    active_pids = set()
+    daemon_reload = False
+
+    sc = server_cfg or {}
+    obfs = (sc.get("obfs_prefix") or detect_obfs_prefix() or "tls").strip()
+    look_mode = (sc.get("look_mode") or "").strip().lower()
+    look_name = (sc.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+
+    for item in items:
+        pid = int(item.get("proxy_id") or 0)
+        port = int(item.get("port") or 0)
+        fwd_port = int(item.get("local_fwd_port") or 0)
+        tun_iface = (item.get("tun_iface") or f"tsubp{pid}").strip()
+        tun_addr = (item.get("tun_addr") or f"10.98.{(1 + pid % 250)}.1/24").strip()
+        peers_toml = item.get("peers_toml") or ""
+        proxy_cfg = item.get("proxy") or {}
+        if pid <= 0 or port <= 0 or fwd_port <= 0 or not peers_toml or not proxy_cfg.get("host"):
+            continue
+        active_pids.add(pid)
+
+        fwd = _USER_PROXY_FORWARDERS.get(pid)
+        if fwd is None or fwd.port != fwd_port:
+            fwd = OutboundProxyForwarder(fwd_port)
+            _USER_PROXY_FORWARDERS[pid] = fwd
+        fwd.set_proxy(proxy_cfg)
+
+        ppath = _pexit_peers_path(pid)
+        spath = _pexit_sock_path(pid)
+        unit = _pexit_unit_name(pid)
+        upath = f"/etc/systemd/system/{unit}"
+
+        cur_peers = open(ppath, "r", encoding="utf-8").read() if os.path.exists(ppath) else ""
+        peers_changed = (cur_peers != peers_toml)
+        if peers_changed:
+            atomic_save_text(ppath, peers_toml, mode=0o600)
+
+        flags = build_server_flags(
+            MAIN_BIN, port, tun_addr, ppath, f"unix:{spath}",
+            obfs=obfs, look_mode=look_mode, look_name=look_name,
+            tun_iface=tun_iface, mesh_dir="", exit_out="",
+        )
+        # Keep sidecar memory footprint tight
+        flags = re.sub(r"-conn-window\s+\S+", "-conn-window 8M", flags)
+        if "-conn-window" not in flags:
+            flags += " -conn-window 8M"
+
+        unit_txt = (
+            "[Unit]\n"
+            f"Description=Tsubasa Per-User Proxy Exit Sidecar (proxy #{pid})\n"
+            "After=network-online.target tsubasa-tun.service\n"
+            "Wants=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "RuntimeDirectory=tsubasa\n"
+            "RuntimeDirectoryMode=0750\n"
+            "Environment=GOMEMLIMIT=48MiB\n"
+            "Environment=GOGC=50\n"
+            f"ExecStart={flags}\n"
+            "ExecReload=/bin/kill -HUP $MAINPID\n"
+            "Restart=on-failure\n"
+            "RestartSec=5s\n"
+            "LimitNOFILE=65536\n"
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n"
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+        cur_unit = open(upath, "r", encoding="utf-8").read() if os.path.exists(upath) else ""
+        unit_changed = (cur_unit != unit_txt)
+        if unit_changed:
+            atomic_save_text(upath, unit_txt, mode=0o644)
+            daemon_reload = True
+
+        st = systemctl_state(unit)
+        if daemon_reload:
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
+            daemon_reload = False
+        if unit_changed or st != "active":
+            if not os.path.exists(QUOTA_LOCK):
+                subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+                if unit_changed and st == "active":
+                    subprocess.run(["systemctl", "restart", unit], check=False)
+                log(f"[PEXIT] started {unit} listen=:{port} tun={tun_iface} fwd=:{fwd_port}")
+        elif peers_changed:
+            code, body = unix_req(spath, "POST", "/v1/reload")
+            log(f"[PEXIT] reloaded peers on {unit}: code={code} body={str(body)[:120]}")
+
+    # Cleanup stale sidecar units no longer needed
+    for fname in os.listdir("/etc/systemd/system"):
+        m = re.match(r"^tsubasa-pexit-(\d+)\.service$", fname)
+        if not m:
+            continue
+        old_pid = int(m.group(1))
+        if old_pid in active_pids:
+            continue
+        unit = f"tsubasa-pexit-{old_pid}.service"
+        subprocess.run(["systemctl", "disable", "--now", unit], check=False)
+        for fp in (f"/etc/systemd/system/{unit}", _pexit_peers_path(old_pid)):
+            try:
+                if os.path.exists(fp):
+                    os.unlink(fp)
+            except OSError:
+                pass
+        fwd = _USER_PROXY_FORWARDERS.pop(old_pid, None)
+        if fwd is not None:
+            fwd.set_proxy(None)
+        _LAST_PEXIT_CG_INODES.pop(old_pid, None)
+        daemon_reload = True
+        log(f"[PEXIT] removed unused {unit}")
+    if daemon_reload:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+    _rewrite_proxy_exit_nft(sc.get("exit_mode") or "direct", sc.get("exit_proxy"), items)
+
+
 def reload_cgroup_nft_if_changed():
     global _LAST_TUN_CG_INODE
     cur = _current_tun_cgroup_inode()
-    if cur <= 0 or cur == _LAST_TUN_CG_INODE:
+    changed = False
+    if cur > 0 and cur != _LAST_TUN_CG_INODE:
+        _LAST_TUN_CG_INODE = cur
+        changed = True
+    for fname in os.listdir("/etc/systemd/system"):
+        m = re.match(r"^tsubasa-pexit-(\d+)\.service$", fname)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        ino = _current_unit_cgroup_inode(fname)
+        if ino > 0 and ino != _LAST_PEXIT_CG_INODES.get(pid, 0):
+            _LAST_PEXIT_CG_INODES[pid] = ino
+            changed = True
+    if not changed:
         return
-    _LAST_TUN_CG_INODE = cur
     if os.path.exists(OUTBOUND_NFT):
         subprocess.run(
             ["sh", "-c", f"nft delete table inet tsubasa_outbound 2>/dev/null || true; nft -f {OUTBOUND_NFT}"],
@@ -1530,7 +1717,8 @@ def execute_task(task):
         exit_mode = (payload.get("exit_mode") or "direct").strip().lower()
         exit_mesh_node = (payload.get("exit_mesh_node") or "").strip()
         exit_proxy = payload.get("exit_proxy")
-        exit_out = exit_mesh_node if (exit_mode == "mesh" and exit_mesh_node) else ""
+        # Mesh exits (server-level inherit & user-level overrides) are enforced per-user via peers.toml `to =`
+        exit_out = ""
         flags = build_server_flags(MAIN_BIN, port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV), exit_out=exit_out)
         gl, gc, _ = compute_mem_tuning()
 
@@ -1844,6 +2032,28 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
 
     qst, resolved_iface = update_local_quota(quota_cfg)
     main_users, main_flows = collect_instance_metrics(CTL_SOCK)
+    # Merge traffic metrics from active per-user proxy exit sidecars
+    pexit_by_name = {u.get("name"): u for u in main_users if u.get("name")}
+    for fname in os.listdir("/etc/systemd/system"):
+        m = re.match(r"^tsubasa-pexit-(\d+)\.service$", fname)
+        if not m:
+            continue
+        psock = _pexit_sock_path(int(m.group(1)))
+        if not os.path.exists(psock):
+            continue
+        pu, pf = collect_instance_metrics(psock)
+        main_flows += pf
+        for u in pu:
+            nm = u.get("name")
+            if not nm:
+                continue
+            if nm in pexit_by_name:
+                dst = pexit_by_name[nm]
+                for k in ("bytes_from_client", "bytes_to_client", "flows", "sessions"):
+                    dst[k] = int(dst.get(k) or 0) + int(u.get(k) or 0)
+            else:
+                pexit_by_name[nm] = dict(u)
+                main_users.append(pexit_by_name[nm])
     stage_status = systemctl_state("tsubasa-tun-next.service") if os.path.exists(NEXT_SVC) else "none"
     stage_ver, stage_gen, _ = get_bin_version(NEXT_BIN) if os.path.exists(NEXT_BIN) else ("", 0, 0)
     stage_port = detect_stage_port() if os.path.exists(NEXT_SVC) else 0
@@ -1898,11 +2108,15 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
     if resp.get("server_cfg"):
         ast["server_cfg"] = resp["server_cfg"]
         sc = resp["server_cfg"]
-        if stage_status == "active" and stage_port > 0 and (sc.get("hop_range") or ""):
-            sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port)
+        u_pexits = resp.get("user_proxy_exits") or []
+        excl_ports = resp.get("pexit_reserved_ports") or []
+        if (sc.get("hop_range") or "") and (excl_ports or (stage_status == "active" and stage_port > 0)):
+            sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port, exclude_ports=excl_ports)
         sync_outbound_policy(sc.get("outbound_policy") or "auto", allow_restart=True)
-        sync_proxy_exit(sc.get("exit_mode") or "direct", sc.get("exit_proxy"))
+        sync_proxy_exit(sc.get("exit_mode") or "direct", sc.get("exit_proxy"), user_proxy_exits=u_pexits)
+        sync_user_proxy_exits(sc, u_pexits)
         reload_cgroup_nft_if_changed()
+        ast["user_proxy_exits"] = u_pexits
     if resp.get("quota_cfg") or resp.get("server_cfg"):
         atomic_save_json(AGENT_STATE, ast)
     if resp.get("peers_toml") and resp.get("peers_hash"):

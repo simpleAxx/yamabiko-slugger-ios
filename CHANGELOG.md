@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.8] - 2026-12-30
+
+### Server-side per-user exit enforcement (`panel.py` & `agent.py v2.6`)
+- Validated Mesh exit targets against live nodes holding the `exit` right in `POST /users`, `PUT /users/<id>`, `PUT /servers/<id>`, and panel UI dropdowns (rejecting non-exit peers like `win-asu`).
+- Enforced all panel-configured Mesh exits (server-level `inherit` and user-level global/per-node overrides) natively per-user in `peers.toml` via `to = "<spec>"` (automatically adding `ips` on target exit servers even when not in `allowed_server_ids`), removing `exit_out` server-wide `-out` overrides.
+- Added isolated per-proxy `tsubasa-pexit-<pid>.service` sidecars + cgroupv2 `nftables` redirect rules and `porthop.nft` port exclusions in `agent.py v2.6` for user-level custom SOCKS5/HTTP exits, merging sidecar user/flow metrics into heartbeats.
+- Stopped emitting `exit=` / proxy credentials in `tsubasa://` subscriptions; panels now emit `server_exit_ip=` (real public IPv4 or proxy host) and `server_exit_name=`.
+
+### iOS node list exit display & Mesh reachability stability
+- Updated `NodeConfig` (`exitLabel`, `localExitOverride`, `server_exit_name` parsing) and `VPNManager` (`exitDisplayIP` / `exitDisplayLabel`) so node rows show real public IP or node name instead of `10.x.x.x` Mesh inside IPs; prevented stale subscription-pushed `exitSpec` values from causing double-hops after upgrading.
+- Fixed `MeshRuntime` PQ-first `sayHave()` timing (call `pqInitiate()` before `sayHave()`/`tell()`), canonical session stability (preventing multi-session split-brain & duplicate dials), `overHalf` + `rotateClosedTalk()` on `GONE` (preventing dead token reuse loops), wake-up talk cleanup when sessions are dropped in `setDeviceSleeping(false)`, and rate-limited drop logging in `sendTalkPacket` / `case .stream`.
+
 ## [3.8.7] - 2026-12-30
 
 ### Mesh exit routing reliability & 2-hop relay fixes
