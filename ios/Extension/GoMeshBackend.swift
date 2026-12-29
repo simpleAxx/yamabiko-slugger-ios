@@ -91,6 +91,18 @@ final class GoMeshBackend: @unchecked Sendable {
         mgr?.setDeviceSleeping(sleeping)
     }
 
+    /// Forces an in-tunnel Mesh reconnect (rebinds UDP door, refreshes sessions & /32 routes)
+    /// without tearing down the parent VPN tunnel.
+    func reconnectNow() {
+        let mgr = lock.withLock { st -> MeshManager? in
+            st.lastCIDRs = []
+            return st.manager
+        }
+        guard let mgr else { return }
+        mgr.forceReconnectAll()
+        publishCIDRs()
+    }
+
     /// Intercepts outbound IPv4 packets targeting Mesh peers (`10.x.y.z`, TCP/UDP/ICMP)
     /// and returns remaining non-Mesh packets for normal proxy/direct routing.
     func interceptOutbound(_ packets: [Data]) -> [Data] {
@@ -272,6 +284,60 @@ final class GoMeshBackend: @unchecked Sendable {
         )
         let hasPersisted = mgr.store.primaryDir.isIn
 
+        if hasPersisted {
+            // Fast path: start immediately from persisted identity (no 9s invite stall).
+            if lock.withLock({ $0.stopping }) { return }
+            mgr.loadAndStart()
+            mgr.attachTUN(adapterIP: tunIP, mtu: mtu, deliverToTUN: onPackets)
+            let stoppedNow = lock.withLock { st -> Bool in
+                if st.stopping { return true }
+                st.manager = mgr
+                st.onCIDRsChanged = onCIDRsChanged
+                st.statusText = "已启动 (Swift原生)，同步拓扑中..."
+                return false
+            }
+            if stoppedNow {
+                mgr.detachTUN()
+                mgr.stop()
+                return
+            }
+            publishCIDRs()
+            logger("mesh: native Swift Mesh fast-started from persisted identity (adapterIP=\(tunIP), mtu=\(mtu))")
+
+            if let url = URL(string: inviteURL) {
+                let (status, invite) = fetchInviteSync(url: url)
+                if lock.withLock({ $0.stopping }) { return }
+                if status == 403 {
+                    lock.withLock { st in
+                        st.manager = nil
+                        st.statusText = "未开启组网权限 (403)"
+                    }
+                    mgr.detachTUN()
+                    mgr.stop()
+                    logger("mesh: denied by serve-hub (403); native Mesh disabled")
+                    return
+                }
+                let loadedState = mgr.statusSnapshot().state
+                if (loadedState == "out" || loadedState == "late"),
+                   status == 200,
+                   let line = invite, line.hasPrefix("tsubasa-join:") {
+                    let cleanName = MeshCert.sanitizeName(deviceName.isEmpty ? MeshDir.defaultHostName() : deviceName)
+                    do {
+                        logger("mesh: persisted identity is \(loadedState); archiving it and re-joining with fresh invitation")
+                        try mgr.leave()
+                        try mgr.join(line: line, name: cleanName)
+                        mgr.attachTUN(adapterIP: tunIP, mtu: mtu, deliverToTUN: onPackets)
+                        publishCIDRs()
+                        logger("mesh: native Swift Mesh re-joined as \(cleanName)")
+                    } catch {
+                        lock.withLock { $0.statusText = "入网失败: \(error.localizedDescription.prefix(40))" }
+                        logger("mesh: native re-join failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
+
         var fetchedInvite: String? = nil
         if let url = URL(string: inviteURL) {
             let (status, invite) = fetchInviteSync(url: url)
@@ -281,43 +347,29 @@ final class GoMeshBackend: @unchecked Sendable {
                 return
             } else if status == 200, let invite, invite.hasPrefix("tsubasa-join:") {
                 fetchedInvite = invite
-            } else if !hasPersisted {
+            } else {
                 lock.withLock { $0.statusText = "拉取邀请码失败 (HTTP \(status))" }
                 logger("mesh: invite fetch failed (HTTP \(status)) and no cached identity")
                 return
             }
-        } else if !hasPersisted {
+        } else {
             return
         }
 
         if lock.withLock({ $0.stopping }) { return }
 
-        mgr.loadAndStart()
-        let loadedState = mgr.statusSnapshot().state
-        // `isActive` only means a primary directory exists. A persisted identity which the
-        // owner revoked (or whose invitation expired) is still "active" in that sense, yet it
-        // can never exchange traffic again. The panel deliberately issues a fresh short-lived
-        // invitation on every subscription fetch, so discard the dead identity and re-join.
-        let needsFreshJoin = !mgr.isActive || loadedState == "out" || loadedState == "late"
-        if needsFreshJoin {
-            if let line = fetchedInvite {
-                let cleanName = MeshCert.sanitizeName(deviceName.isEmpty ? MeshDir.defaultHostName() : deviceName)
-                do {
-                    if mgr.isActive {
-                        logger("mesh: persisted identity is \(loadedState); archiving it and re-joining with fresh invitation")
-                        try mgr.leave()
-                    }
-                    try mgr.join(line: line, name: cleanName)
-                    logger("mesh: native Swift Mesh joined as \(cleanName)")
-                } catch {
-                    lock.withLock { $0.statusText = "入网失败: \(error.localizedDescription.prefix(40))" }
-                    logger("mesh: native join failed: \(error.localizedDescription)")
-                    return
-                }
-            } else if !mgr.isActive {
-                lock.withLock { $0.statusText = "等待入网邀请码" }
-                return
-            }
+        guard let line = fetchedInvite else {
+            lock.withLock { $0.statusText = "等待入网邀请码" }
+            return
+        }
+        let cleanName = MeshCert.sanitizeName(deviceName.isEmpty ? MeshDir.defaultHostName() : deviceName)
+        do {
+            try mgr.join(line: line, name: cleanName)
+            logger("mesh: native Swift Mesh joined as \(cleanName)")
+        } catch {
+            lock.withLock { $0.statusText = "入网失败: \(error.localizedDescription.prefix(40))" }
+            logger("mesh: native join failed: \(error.localizedDescription)")
+            return
         }
 
         mgr.attachTUN(adapterIP: tunIP, mtu: mtu, deliverToTUN: onPackets)

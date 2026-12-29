@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.2] - 2026-12-29
+
+### Background Mesh watchdog & instant in-tunnel reconnect
+- Added an all-peers-silent UDP door watchdog in `MeshRuntime.maintenanceTick()` (after 20s
+  with zero inbound Mesh packets from any peer, rebinds `MeshDoor` alternating between active
+  `NWPath` physical interface binding and unbound mode to recover from silently defunct iOS
+  cellular/Wi-Fi sockets).
+- Replaced 60s idle talk destruction (`halves` rotation on healthy sessions) with
+  `StreamConn.rest()`, preserving `talkToken` stability with Go `tsubasa 313.05` peers while
+  still reclaiming scratch memory.
+- Bound `MeshDoor` to the live `NWPathMonitor` active egress interface (`pdp_ip0` on 5G, `en0`
+  on Wi-Fi) instead of blindly ranking `en0` first via `getifaddrs()`.
+- Fast-started `GoMeshBackend` from persisted identity with async invite validation/403 check
+  (eliminating the 9s blocking stall).
+- Added in-tunnel `mesh:reconnect` IPC command (both XPC and loopback) plus a **重连组网**
+  action row in `NodesView` so Mesh can be reset cleanly without disconnecting the main VPN.
+- Refreshed active Mesh `/32` `NEIPv4Settings` routes on `PacketTunnelProvider.wake()`.
+
 ## [3.8.1] - 2026-12-29
 
 ### Background Mesh disconnect fix

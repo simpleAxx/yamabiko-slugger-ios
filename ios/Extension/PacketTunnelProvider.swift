@@ -31,6 +31,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var ipcServer: TunnelIPCServer?
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let latestNWPathLock = OSAllocatedUnfairLock<Network.NWPath?>(initialState: nil)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
@@ -112,7 +113,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ipcToken = (proto.providerConfiguration?["ipc_token"] as? String) ?? ""
         ipcServer?.stop()
         if !ipcToken.isEmpty {
-            let srv = TunnelIPCServer(port: 19876, token: ipcToken, engine: engine)
+            let srv = TunnelIPCServer(
+                port: 19876,
+                token: ipcToken,
+                engine: engine,
+                onMeshReconnect: { [weak self] in
+                    self?.goMeshBackend.reconnectNow()
+                }
+            )
             srv.start()
             ipcServer = srv
         } else {
@@ -192,7 +200,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     tunIP: tunIP,
                     mtu: mtu,
                     bindInterfaceIndex: { [weak self] in
-                        self?.detectPhysicalInterface()?.index
+                        guard let self else { return nil }
+                        let livePath = self.latestNWPathLock.withLock { $0 }
+                        return self.detectPhysicalInterface(from: livePath)?.index
                     },
                     onPackets: { [weak self] pkts in
                         self?.writePacketsToFlow(pkts)
@@ -363,6 +373,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathObservation = nil
         nwPathMonitor?.cancel()
         nwPathMonitor = nil
+        latestNWPathLock.withLock { $0 = nil }
         lastNWPathSig = ""
         lastNEPathSig = ""
 
@@ -382,8 +393,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     public override func wake() {
         tunnelQueue.async { [weak self] in
-            self?.engine.handleWake()
-            self?.goMeshBackend.setDeviceSleeping(false)
+            guard let self else { return }
+            self.engine.handleWake()
+            self.goMeshBackend.setDeviceSleeping(false)
+            if !self.meshRoutes.isEmpty {
+                self.scheduleMeshRouteRefresh()
+            }
         }
     }
 
@@ -412,6 +427,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 if cmd == "ping" {
                     completionHandler(Data("pong".utf8))
+                } else if cmd == "mesh:reconnect" {
+                    self.goMeshBackend.reconnectNow()
+                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
                 } else if cmd == "logs" {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {
@@ -520,6 +538,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
+            self.latestNWPathLock.withLock { $0 = path }
             self.tunnelQueue.async {
                 let stopping = self.stoppingLock.withLock { $0 }
                 guard !stopping else { return }
@@ -943,13 +962,20 @@ private final class TunnelIPCServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
     private let engine: TsubasaEngine
+    private let onMeshReconnect: (@Sendable () -> Void)?
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
     private var listener: NWListener?
 
-    init(port: UInt16, token: String, engine: TsubasaEngine) {
+    init(
+        port: UInt16,
+        token: String,
+        engine: TsubasaEngine,
+        onMeshReconnect: (@Sendable () -> Void)? = nil
+    ) {
         self.port = port
         self.token = token
         self.engine = engine
+        self.onMeshReconnect = onMeshReconnect
     }
 
     func start() {
@@ -1019,6 +1045,9 @@ private final class TunnelIPCServer: @unchecked Sendable {
             do {
                 if target == "/ping" {
                     self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
+                } else if target.hasPrefix("/mesh-reconnect") {
+                    self.onMeshReconnect?()
+                    self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
                 } else if target.hasPrefix("/logs") {
                     self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
                 } else if target.hasPrefix("/flows") {

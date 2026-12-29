@@ -447,6 +447,22 @@ final class VPNManager {
         }
     }
 
+    /// Triggers an instant in-tunnel Mesh reconnect (rebinds UDP door, resets sessions/talks,
+    /// and refreshes /32 routes) without disconnecting the parent VPN tunnel.
+    func reconnectMesh() async {
+        guard isConnectedOrConnecting else {
+            showToast("请先连接 VPN")
+            return
+        }
+        let res = await queryTunnelIPC(cmd: "mesh:reconnect")
+        if let data = res.data, let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) {
+            telemetry = snap
+            showToast("已触发组网重连")
+        } else {
+            showToast("组网重连失败：\(res.error ?? "无响应")")
+        }
+    }
+
     /// Selects a node and seamlessly switches the active VPN tunnel if already connected.
     func switchNode(_ node: NodeConfig) async {
         let wasDifferent = config.activeID != node.id
@@ -1265,7 +1281,7 @@ final class VPNManager {
 
     func buildDiagnosticReportText() -> String {
         var lines: [String] = []
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.2"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let verDisplay = build.isEmpty ? ver : "\(ver) (b\(build))"
         lines.append("Yamabiko iOS Diagnostic Report")
@@ -1339,7 +1355,7 @@ final class VPNManager {
             req.httpMethod = "POST"
             req.assumesHTTP3Capable = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.1"
+            let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.2"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
             req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1730,6 +1746,8 @@ final class VPNManager {
             url = URL(string: "http://127.0.0.1:19876/flows")
         } else if cmd == "names" {
             url = URL(string: "http://127.0.0.1:19876/names")
+        } else if cmd == "mesh:reconnect" {
+            url = URL(string: "http://127.0.0.1:19876/mesh-reconnect")
         } else if cmd.hasPrefix("try:") {
             let domain = String(cmd.dropFirst(4))
             var comps = URLComponents(string: "http://127.0.0.1:19876/try")

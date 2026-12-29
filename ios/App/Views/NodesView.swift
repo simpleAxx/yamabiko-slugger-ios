@@ -14,6 +14,7 @@ struct NodesView: View {
     @State private var editingNode: NodeConfig?
     @State private var showNewNodeSheet = false
     @State private var searchText = ""
+    @State private var reconnectingMesh = false
 
     private var trimmedSearch: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -177,6 +178,22 @@ struct NodesView: View {
                 }
                 .frame(minHeight: 30)
                 .disabled(vpn.isBusy)
+
+                if vpn.config.meshEnabled && vpn.isConnectedOrConnecting {
+                    HIGActionRow(
+                        title: reconnectingMesh ? "正在重连组网…" : "重连组网",
+                        icon: "arrow.triangle.2.circlepath",
+                        iconColor: .cyan,
+                        isLoading: reconnectingMesh
+                    ) {
+                        reconnectingMesh = true
+                        Task {
+                            await vpn.reconnectMesh()
+                            reconnectingMesh = false
+                        }
+                    }
+                    .disabled(reconnectingMesh || vpn.isBusy)
+                }
 
                 if vpn.config.meshEnabled, !filteredMeshPeers.isEmpty {
                     HIGCollapsibleHeaderRow(

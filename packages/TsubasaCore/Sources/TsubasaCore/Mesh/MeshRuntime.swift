@@ -356,7 +356,7 @@ public final class MeshDoor: @unchecked Sendable {
 
     /// Lazily binds the door socket (reusing it once open). Optionally binds a specific forwarded port.
     @discardableResult
-    public func ensureOpen(port: UInt16 = 0) throws -> UInt16 {
+    public func ensureOpen(port: UInt16 = 0, bindInterface: Bool = true) throws -> UInt16 {
         try lock.withLock { st in
             if st.closed { throw MeshError.notInNetwork }
             if st.fd >= 0 && (port == 0 || st.boundPort == port) {
@@ -392,7 +392,7 @@ public final class MeshDoor: @unchecked Sendable {
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
-            if let ifIdx = bindInterfaceIndex?(), ifIdx > 0 {
+            if bindInterface, let ifIdx = bindInterfaceIndex?(), ifIdx > 0 {
                 var idx = ifIdx
                 _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
                 if isV6 {
@@ -487,7 +487,7 @@ public final class MeshDoor: @unchecked Sendable {
     }
 
     /// Rebinds the door socket after an OS network transition (Wi-Fi <-> 5G / Ethernet).
-    public func rebindAfterNetworkChange() {
+    public func rebindAfterNetworkChange(bindInterface: Bool = true) {
         let port = lock.withLock { st -> UInt16? in
             guard st.fd >= 0 && !st.closed else { return nil }
             let p = st.boundPort
@@ -497,7 +497,7 @@ public final class MeshDoor: @unchecked Sendable {
             return p
         }
         if port != nil {
-            _ = try? ensureOpen(port: 0)
+            _ = try? ensureOpen(port: 0, bindInterface: bindInterface)
         }
     }
 
@@ -775,6 +775,9 @@ public final class MeshRuntime: @unchecked Sendable {
         var adapterIP: MeshIP = MeshIP(v4: 10, 9, 0, 2)
         var sleepStartedAt: Date? = nil
         var lastStaleFarewellAt: [UInt32: Date] = [:]
+        var lastAnyPeerRXAt: Date = Date()
+        var lastDoorRecoveryAt: Date = Date(timeIntervalSince1970: 0)
+        var silentDoorRecoveryCount: Int = 0
     }
 
     public let dir: MeshDir
@@ -926,7 +929,7 @@ public final class MeshRuntime: @unchecked Sendable {
 
                     let fwPkt = StreamConn.farewell()
                     for (pid, tb) in st.talks {
-                        if tb.conn.isClosed || (sleepDur >= 15.0 && tb.conn.openStreamCount == 0) {
+                        if tb.conn.isClosed {
                             st.talks.removeValue(forKey: pid)
                             closeQueue.append(tb)
                             if let sess = self.bestSessionLocked(&st, for: pid),
@@ -943,12 +946,15 @@ public final class MeshRuntime: @unchecked Sendable {
                                 }
                             }
                         } else {
+                            if sleepDur >= 15.0 && tb.conn.openStreamCount == 0 {
+                                tb.conn.rest()
+                            }
                             wakeQueue.append(tb)
                         }
                     }
 
                     for (tk, tb) in st.besideTalks {
-                        if tb.conn.isClosed || (sleepDur >= 15.0 && tb.conn.openStreamCount == 0) {
+                        if tb.conn.isClosed {
                             st.besideTalks.removeValue(forKey: tk)
                             closeQueue.append(tb)
                             if let sess = self.bestSessionLocked(&st, for: tb.peerID),
@@ -956,6 +962,9 @@ public final class MeshRuntime: @unchecked Sendable {
                                 sendQueue.append((wire, sess))
                             }
                         } else {
+                            if sleepDur >= 15.0 && tb.conn.openStreamCount == 0 {
+                                tb.conn.rest()
+                            }
                             wakeQueue.append(tb)
                         }
                     }
@@ -1019,12 +1028,14 @@ public final class MeshRuntime: @unchecked Sendable {
     public func handleNetworkPathChange() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.door.rebindAfterNetworkChange()
+            self.door.rebindAfterNetworkChange(bindInterface: true)
             self.stateLock.withLock { st in
                 st.seenReflexive.removeAll()
                 st.lastDHTSearch.removeAll()
                 st.lastLocalAddrScan = Date(timeIntervalSince1970: 0)
                 st.lastLocalPort = 0
+                st.lastAnyPeerRXAt = Date()
+                st.silentDoorRecoveryCount = 0
                 self.refreshLocalReachedLocked(&st, now: Date(), force: true)
                 // Mark inbound sessions stale and re-initiate outbound dials
                 for (_, list) in st.peerSessions {
@@ -1035,6 +1046,57 @@ public final class MeshRuntime: @unchecked Sendable {
                     }
                 }
             }
+            self.maintenanceTick()
+        }
+    }
+
+    /// Forces a clean in-place Mesh reconnect: rebinds the UDP door socket, retires all
+    /// sessions and talks with `fGone`, rotates talk halves, refreshes advertised addresses,
+    /// and immediately re-dials all peers without tearing down the parent VPN tunnel.
+    public func forceReconnectAll() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let running = self.stateLock.withLock { $0.running }
+            guard running else { return }
+            self.door.rebindAfterNetworkChange(bindInterface: true)
+            let now = Date()
+            let (farewells, talksToClose) = self.stateLock.withLock { st -> ([(PeerSession, Data)], [TalkBox]) in
+                let t1 = Array(st.talks.values)
+                let t2 = Array(st.besideTalks.values)
+                let fwPkt = StreamConn.farewell()
+                var fwWires: [(PeerSession, Data)] = []
+                for t in t1 + t2 {
+                    if let sess = self.bestSessionLocked(&st, for: t.peerID),
+                       let wire = try? sess.link.encodeStream(token: t.token, packet: fwPkt, filler: true) {
+                        fwWires.append((sess, wire))
+                    }
+                }
+                st.talks.removeAll()
+                st.besideTalks.removeAll()
+                for pid in st.peerSessions.keys {
+                    st.map.down(pid, now: now)
+                    st.halves[pid] = UInt32.random(in: 1...UInt32.max)
+                }
+                st.peerSessions.removeAll()
+                st.sessionsBySID.removeAll()
+                st.pendingDials.removeAll()
+                st.seenReflexive.removeAll()
+                st.lastLocalAddrScan = Date(timeIntervalSince1970: 0)
+                st.lastLocalPort = 0
+                st.lastAnyPeerRXAt = now
+                st.lastDoorRecoveryAt = now
+                st.silentDoorRecoveryCount = 0
+                self.refreshLocalReachedLocked(&st, now: now, force: true)
+                return (fwWires, t1 + t2)
+            }
+            for (sess, wire) in farewells {
+                self.sendSealed(wire, on: sess)
+            }
+            for tb in talksToClose {
+                tb.conn.close()
+            }
+            self.maintenanceTick()
+            self.onMapChanged?()
         }
     }
 
@@ -1562,6 +1624,7 @@ public final class MeshRuntime: @unchecked Sendable {
 
     private struct TickWork {
         var openDoor: Bool = false
+        var rebindDoorMode: Bool? = nil
         var toSend: [(Data, PeerSession)] = []
         var knocks: [MeshAddrPort] = []
         var dialJobs: [(MeshID, Data, MeshAddrPort?, MeshID?)] = []
@@ -1624,6 +1687,48 @@ public final class MeshRuntime: @unchecked Sendable {
                 } else {
                     st.peerSessions[pid] = alive
                 }
+            }
+
+            // 1b. All-peers-silent UDP door watchdog: recovers from silently defunct iOS UDP sockets
+            // where sendto() returns success (errno=0) yet recvfrom() delivers nothing.
+            if m.allNodes().count > 1,
+               now.timeIntervalSince(st.lastAnyPeerRXAt) >= 20.0,
+               now.timeIntervalSince(st.lastDoorRecoveryAt) >= 20.0 {
+                st.lastDoorRecoveryAt = now
+                st.silentDoorRecoveryCount += 1
+                // Alternate bound (active NWPath interface) vs unbound socket to survive IP_BOUND_IF quirks.
+                let useBoundIface = (st.silentDoorRecoveryCount % 2 == 1)
+                st.seenReflexive.removeAll()
+                st.pendingDials.removeAll()
+                for (pid, list) in st.peerSessions {
+                    var kept: [PeerSession] = []
+                    for s in list {
+                        if now.timeIntervalSince(s.lastRX) > 15.0 {
+                            st.sessionsBySID.removeValue(forKey: s.link.id)
+                        } else {
+                            kept.append(s)
+                        }
+                    }
+                    if kept.isEmpty {
+                        st.peerSessions.removeValue(forKey: pid)
+                        m.down(pid, now: now)
+                        if let tb = st.talks.removeValue(forKey: pid) {
+                            w.expiredTalks.append(tb)
+                        }
+                        let staleBesideKeys = st.besideTalks.keys.filter { $0.peerID == pid }
+                        for bk in staleBesideKeys {
+                            if let tb = st.besideTalks.removeValue(forKey: bk) {
+                                w.expiredTalks.append(tb)
+                            }
+                        }
+                        st.halves[pid] = UInt32.random(in: 1...UInt32.max)
+                    } else {
+                        st.peerSessions[pid] = kept
+                    }
+                }
+                st.lastLocalAddrScan = Date(timeIntervalSince1970: 0)
+                st.lastLocalPort = 0
+                w.rebindDoorMode = useBoundIface
             }
 
             // 2. Keepalive + due declarations + TypeMap gossip on active sessions
@@ -1704,12 +1809,11 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
             }
 
-            // 4. iOS Jetsam idle & closed talk reaper (rotate half and send fGone on retirement)
+            // 4. iOS Jetsam closed talk cleanup + idle rest() (preserve healthy talkToken)
             let fwPkt = StreamConn.farewell()
             for (pid, tb) in st.talks {
                 let isExit = (pid == st.activeExitPeerID)
-                let shouldReap = tb.conn.isClosed || (!isExit && tb.conn.openStreamCount == 0 && now.timeIntervalSince(tb.lastActiveAt) >= Self.idleTalkReapSeconds)
-                if shouldReap {
+                if tb.conn.isClosed {
                     st.talks.removeValue(forKey: pid)
                     w.expiredTalks.append(tb)
                     if let sess = bestSessionLocked(&st, for: pid),
@@ -1725,6 +1829,9 @@ public final class MeshRuntime: @unchecked Sendable {
                             w.toSend.append((wire, s))
                         }
                     }
+                } else if !isExit && tb.conn.openStreamCount == 0 && now.timeIntervalSince(tb.lastActiveAt) >= Self.idleTalkReapSeconds {
+                    tb.conn.rest()
+                    tb.lastActiveAt = now
                 }
             }
             for (tk, tb) in st.besideTalks where tb.conn.isClosed {
@@ -1751,7 +1858,12 @@ public final class MeshRuntime: @unchecked Sendable {
             return w
         }
 
-        if work.openDoor {
+        if let bindIface = work.rebindDoorMode {
+            door.rebindAfterNetworkChange(bindInterface: bindIface)
+            stateLock.withLock { st in
+                refreshLocalReachedLocked(&st, now: now, force: true)
+            }
+        } else if work.openDoor {
             _ = try? door.ensureOpen()
         }
         for (wire, sess) in work.toSend {
@@ -2091,8 +2203,12 @@ public final class MeshRuntime: @unchecked Sendable {
     private func processSessionInner(_ inner: Data, on ps: PeerSession) {
         let wasPQPending = ps.link.isPQPending
         guard let (path, events) = try? ps.link.decodeWithPath(inner) else { return }
-        ps.lastRX = Date()
         let now = Date()
+        ps.lastRX = now
+        stateLock.withLock {
+            $0.lastAnyPeerRXAt = now
+            $0.silentDoorRecoveryCount = 0
+        }
         if wasPQPending && !ps.link.isPQPending {
             for w in ps.link.tell() { sendSealed(w, on: ps) }
         }
@@ -2877,6 +2993,16 @@ public final class MeshManager: @unchecked Sendable {
             return arr
         }
         for rt in runtimes { rt.setDeviceSleeping(sleeping) }
+    }
+
+    public func forceReconnectAll() {
+        let runtimes = lock.withLock { st -> [MeshRuntime] in
+            var arr: [MeshRuntime] = []
+            if let p = st.primary { arr.append(p) }
+            arr.append(contentsOf: st.shared.values)
+            return arr
+        }
+        for rt in runtimes { rt.forceReconnectAll() }
     }
 
     /// Attaches a TUN adapter for outbound `10.a.b.c` / `Behind` TCP interception & `ip:` delivery.
