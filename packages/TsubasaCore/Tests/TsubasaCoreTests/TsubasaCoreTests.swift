@@ -1383,15 +1383,18 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testStreamConnQueuesResetForLateDataOnClosedClientStream() throws {
-        let sentBox = OSAllocatedUnfairLock<[Data]>(initialState: [])
-        let resetSem = DispatchSemaphore(value: 0)
+        let initialResetSent = DispatchSemaphore(value: 0)
+        let stoppedResetSem = DispatchSemaphore(value: 0)
         let conn = StreamConn(config: StreamConfig(
             client: true,
             send: { pkt, _ in
-                sentBox.withLock { $0.append(pkt) }
-                if let parsed = StreamWireCodec.parsePacket(pkt),
-                   parsed.frames.contains(where: { $0.type == .reset && $0.id == 1 && $0.code == StreamResetCode.stopped }) {
-                    resetSem.signal()
+                if let parsed = StreamWireCodec.parsePacket(pkt) {
+                    if parsed.frames.contains(where: { $0.type == .reset && $0.id == 1 && $0.code == StreamResetCode.normal }) {
+                        initialResetSent.signal()
+                    }
+                    if parsed.frames.contains(where: { $0.type == .reset && $0.id == 1 && $0.code == StreamResetCode.stopped }) {
+                        stoppedResetSem.signal()
+                    }
                 }
                 return true
             },
@@ -1401,21 +1404,26 @@ final class TsubasaCoreTests: XCTestCase {
         ))
         defer { conn.close() }
 
-        // Open and immediately reset/close client stream id=1 so it is forgotten or absent.
+        // Open and immediately reset client stream id=1.
         let s = try conn.open(addr: "example.com:443")
         XCTAssertEqual(s.id, 1)
         s.reset(code: StreamResetCode.normal)
+        XCTAssertEqual(initialResetSent.wait(timeout: .now() + 2.0), .success)
 
-        // Wait briefly for stream 1 to be reaped into `forgotten`.
+        // Acknowledge packet 1 (carrying fReset) via TALLY so stream 1 is reaped into `forgotten`.
+        var ackBuf: [UInt8] = []
+        StreamTallyCodec.appendTally(&ackBuf, StreamTally(largest: 1, settled: 2, next: 2))
+        conn.receive(StreamWireCodec.reportPart(ackBuf))
         Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertEqual(conn.openStreamCount, 0, "Stream 1 should be reaped after its reset is acknowledged")
 
-        // Inject inbound fStream payload for client-owned stream id=1 from the server.
+        // Inject inbound fStream payload for the already-reaped client stream id=1.
         var b: [UInt8] = []
         StreamWireCodec.appendUvarint(&b, 1) // pn
         StreamWireCodec.appendUvarint(&b, 0) // below
         StreamWireCodec.appendStream(&b, id: 1, off: 0, data: Data(repeating: 0x42, count: 256), fin: false)
         conn.receive(Data(b))
 
-        XCTAssertEqual(resetSem.wait(timeout: .now() + 3.0), .success, "Expected StreamConn to send fReset(stopped) for late server data on closed client stream")
+        XCTAssertEqual(stoppedResetSem.wait(timeout: .now() + 3.0), .success, "Expected StreamConn to send fReset(stopped) for late server data on closed client stream")
     }
 }
