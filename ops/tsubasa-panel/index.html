@@ -756,13 +756,21 @@ function renderUsers() {
           const rotBadge = u.pw_rotate_hours > 0 ? `<span class="badge b-purp" style="margin-top:2px">轮换 ${u.pw_rotate_hours}h</span> ` : "";
           const graceBadge = u.has_prev_password ? `<span class="badge b-warn" style="margin-top:2px">宽限中</span> ` : "";
           const meshBadge = Number(u.allow_mesh) === 1 ? `<span class="badge b-ok" style="margin-top:2px">Mesh组网</span> ` : "";
+          const uExitBadge = (() => {
+            if (u.exit_mode === 'mesh' && u.exit_mesh_node) return `<span class="badge b-purp" style="margin-top:2px">全局出口:${esc(u.exit_mesh_node)}</span> `;
+            if (u.exit_mode === 'proxy') return `<span class="badge b-purp" style="margin-top:2px">全局代理:${esc(u.exit_proxy_name || ('#' + u.exit_proxy_id))}</span> `;
+            if (u.exit_mode === 'direct') return `<span class="badge b-mute" style="margin-top:2px">全局直出</span> `;
+            return "";
+          })();
+          const neCnt = Object.keys(u.node_exits || {}).length;
+          const neBadge = neCnt > 0 ? `<span class="badge b-info" style="margin-top:2px">单节点出口×${neCnt}</span> ` : "";
           return `
           <tr>
             <td>
               <b>${esc(u.username)}</b>
               <div class="muted mono">TUN: ${esc(u.tun_ip)}</div>
               ${prefLabel ? `<div class="muted" style="font-size:11px">首选: ${esc(prefLabel)}</div>` : ""}
-              ${meshBadge}${devBadge}${rotBadge}${graceBadge}${ipTag ? `<span class="badge b-warn" style="margin-top:2px">${ipTag}</span> ` : ""}${disCnt > 0 ? `<span class="badge b-err" style="margin-top:2px">禁用${disCnt}项</span>` : ""}
+              ${meshBadge}${uExitBadge}${neBadge}${devBadge}${rotBadge}${graceBadge}${ipTag ? `<span class="badge b-warn" style="margin-top:2px">${ipTag}</span> ` : ""}${disCnt > 0 ? `<span class="badge b-err" style="margin-top:2px">禁用${disCnt}项</span>` : ""}
             </td>
             <td>
               ${u.quota_exceeded ? '<span class="badge b-err">超额熔断</span>' : u.active ? '<span class="badge b-ok">正常</span>' : '<span class="badge b-mute">已禁用/过期</span>'}
@@ -801,8 +809,33 @@ function openUserModal(id = null) {
   const u = id ? cache.users.find(x => x.id === id) : {
     username:"", password:"", tun_ip:"", enabled:1, expires_at:"", quota_limit_gb:0, quota_reset_day:1,
     channel:"stable", autostart:1, allowed_server_ids:[], preferred_node:"", ip_mode:"both", disabled_endpoints:[],
-    max_devices:1, pw_rotate_hours:0, allow_tailscale:0, allow_mesh:0, notes:""
+    max_devices:1, pw_rotate_hours:0, allow_tailscale:0, allow_mesh:0, exit_mode:"inherit", exit_mesh_node:"", exit_proxy_id:0, node_exits:{}, notes:""
   };
+  const exitCapableMesh = ((cache.mesh && cache.mesh.nodes) || []).filter(n => n.name && n.rights !== 'out' && String(n.rights || '').includes('exit'));
+  const proxyList = (cache.proxies || []).filter(p => Number(p.enabled) !== 0);
+  const uNodeExits = u.node_exits || {};
+  const nodeExitRows = cache.servers.map(s => {
+    const cur = uNodeExits[String(s.id)] || null;
+    let curVal = "inherit";
+    if (cur) {
+      if (cur.exit_mode === "direct") curVal = "direct";
+      else if (cur.exit_mode === "mesh" && cur.exit_mesh_node) curVal = `mesh:${cur.exit_mesh_node}`;
+      else if (cur.exit_mode === "proxy" && cur.exit_proxy_id) curVal = `proxy:${cur.exit_proxy_id}`;
+    }
+    const meshOpts = exitCapableMesh.map(n => `<option value="mesh:${esc(n.name)}" ${curVal === 'mesh:' + n.name ? 'selected' : ''}>Mesh: ${esc(n.name)}${n.ip ? ' (' + esc(n.ip) + ')' : ''}</option>`).join("");
+    const proxyOpts = proxyList.map(p => `<option value="proxy:${p.id}" ${curVal === 'proxy:' + p.id ? 'selected' : ''}>代理: ${esc(p.name)} (${esc(p.host)})</option>`).join("");
+    return `<div style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12px">
+      <b style="min-width:110px">${esc(s.name)}</b>
+      <select class="u_node_exit" data-sid="${s.id}" style="flex:1;padding:4px 8px;font-size:12px">
+        <optgroup label="默认">
+          <option value="inherit" ${curVal === 'inherit' ? 'selected' : ''}>跟随用户全局 / 节点默认</option>
+          <option value="direct" ${curVal === 'direct' ? 'selected' : ''}>强制直出</option>
+        </optgroup>
+        ${meshOpts ? `<optgroup label="Mesh 组网出口">${meshOpts}</optgroup>` : ""}
+        ${proxyOpts ? `<optgroup label="自定义代理出口">${proxyOpts}</optgroup>` : ""}
+      </select>
+    </div>`;
+  }).join("");
   const rotCur = Number(u.pw_rotate_hours || 0);
   const rotOpts = [
     [0, "关闭"],
@@ -875,6 +908,27 @@ function openUserModal(id = null) {
       </div>
     </div>
     <div class="form-group"><label>可用节点（全不选 = 默认允许全部节点）</label><div class="checkbox-list">${srvChecks || '<span class="muted">暂无节点</span>'}</div></div>
+    <div class="form-row">
+      <div class="form-group"><label>用户全局出口策略</label>
+        <select id="u_exit_mode" onchange="toggleUserExitUI()">
+          <option value="inherit" ${(u.exit_mode||'inherit')==='inherit'?'selected':''}>跟随节点默认</option>
+          <option value="direct" ${u.exit_mode==='direct'?'selected':''}>强制直出</option>
+          <option value="mesh" ${u.exit_mode==='mesh'?'selected':''}>Mesh 组网出口</option>
+          <option value="proxy" ${u.exit_mode==='proxy'?'selected':''}>自定义代理出口</option>
+        </select>
+      </div>
+      <div class="form-group" id="u_exit_mesh_wrap" style="${u.exit_mode==='mesh'?'':'display:none'}"><label>全局 Mesh 出口节点</label>
+        <input id="u_exit_mesh_node" list="u_mesh_node_list" value="${esc(u.exit_mesh_node || '')}" placeholder="如 jp-cloud 或 jp-aliyun>jp-cloud">
+        <datalist id="u_mesh_node_list">${exitCapableMesh.map(n => `<option value="${esc(n.name)}"></option>`).join("")}</datalist>
+      </div>
+      <div class="form-group" id="u_exit_proxy_wrap" style="${u.exit_mode==='proxy'?'':'display:none'}"><label>全局自定义代理出口</label>
+        <select id="u_exit_proxy_id">
+          <option value="0">-- 请选择 --</option>
+          ${proxyList.map(p => `<option value="${p.id}" ${Number(u.exit_proxy_id)===Number(p.id)?'selected':''}>${esc(p.name)} (${esc((p.protocol||'socks5').toUpperCase())} ${esc(p.host)}:${p.port})</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>单节点独立出口覆盖（优先于用户全局与节点默认）</label><div style="background:var(--card2);padding:8px 12px;border-radius:6px">${nodeExitRows || '<span class="muted">暂无节点</span>'}</div></div>
     <div class="form-group"><label>单独禁用指定节点的 IPv4 / IPv6（仅影响此用户）</label><div style="background:var(--card2);padding:8px 12px;border-radius:6px">${epChecks || '<span class="muted">暂无节点</span>'}</div></div>
     <div class="form-group"><label>备注</label><input id="u_notes" value="${esc(u.notes)}"></div>
     <div class="modal-foot">
@@ -883,12 +937,28 @@ function openUserModal(id = null) {
       <button class="btn" id="u_save_btn" onclick="saveUser(${id || 'null'})">保存</button>
     </div>`);
 }
+function toggleUserExitUI() {
+  const mode = document.getElementById("u_exit_mode")?.value || "inherit";
+  const mw = document.getElementById("u_exit_mesh_wrap");
+  const pw = document.getElementById("u_exit_proxy_wrap");
+  if (mw) mw.style.display = mode === "mesh" ? "" : "none";
+  if (pw) pw.style.display = mode === "proxy" ? "" : "none";
+}
 async function saveUser(id) {
   const btn = document.getElementById("u_save_btn");
   if (btn && btn.disabled) return;
   if (btn) btn.disabled = true;
   const allowed = Array.from(document.querySelectorAll(".u_srv:checked")).map(x => Number(x.value));
   const disEps = Array.from(document.querySelectorAll(".u_dis_ep:checked")).map(x => x.value);
+  const nodeExits = {};
+  for (const sel of document.querySelectorAll(".u_node_exit")) {
+    const sid = sel.dataset.sid;
+    const val = sel.value || "inherit";
+    if (!sid || val === "inherit") continue;
+    if (val === "direct") nodeExits[sid] = { exit_mode: "direct", exit_mesh_node: "", exit_proxy_id: 0 };
+    else if (val.startsWith("mesh:")) nodeExits[sid] = { exit_mode: "mesh", exit_mesh_node: val.slice(5), exit_proxy_id: 0 };
+    else if (val.startsWith("proxy:")) nodeExits[sid] = { exit_mode: "proxy", exit_mesh_node: "", exit_proxy_id: Number(val.slice(6) || 0) };
+  }
   const body = {
     username: document.getElementById("u_name").value,
     password: document.getElementById("u_pw").value,
@@ -906,6 +976,10 @@ async function saveUser(id) {
     enabled: document.getElementById("u_en").value === "1",
     max_devices: Math.max(0, Number(document.getElementById("u_maxdev").value || 0)),
     pw_rotate_hours: Math.max(0, Number(document.getElementById("u_rot").value || 0)),
+    exit_mode: document.getElementById("u_exit_mode")?.value || "inherit",
+    exit_mesh_node: (document.getElementById("u_exit_mesh_node")?.value || "").trim(),
+    exit_proxy_id: Number(document.getElementById("u_exit_proxy_id")?.value || 0),
+    node_exits: nodeExits,
     allowed_server_ids: allowed,
     notes: document.getElementById("u_notes").value,
   };

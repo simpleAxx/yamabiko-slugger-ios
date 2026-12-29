@@ -346,7 +346,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var dns: [String]
     public var nodeType: NodeType
     public var proxyUsername: String
-    public var exitSpec: String // "" | "mesh:<NAME or BY>NAME>" | "proxy:<nodeID>"
+    public var exitSpec: String // "" | "mesh:<NAME or BY>NAME>" | "proxy:<nodeID>" | "proxy_uri:<uri>"
+    public var exitIP: String   // Optional informational exit IP pushed by panel (or display cache)
 
     enum CodingKeys: String, CodingKey {
         case id, source, name, server, password
@@ -373,6 +374,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case nodeType = "node_type"
         case proxyUsername = "proxy_username"
         case exitSpec = "exit_spec"
+        case exitIP = "exit_ip"
     }
 
     public static func emptyTemplate(source: NodeSource = .manual) -> NodeConfig {
@@ -437,7 +439,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         nodeType: NodeType = .tsubasa,
         proxyUsername: String = "",
-        exitSpec: String = ""
+        exitSpec: String = "",
+        exitIP: String = ""
     ) {
         self.id = id
         self.source = source
@@ -469,6 +472,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.nodeType = nodeType
         self.proxyUsername = proxyUsername
         self.exitSpec = exitSpec
+        self.exitIP = exitIP
     }
 
     public init(from decoder: Decoder) throws {
@@ -505,6 +509,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         nodeType = try c.decodeIfPresent(NodeType.self, forKey: .nodeType) ?? .tsubasa
         proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
         exitSpec = try c.decodeIfPresent(String.self, forKey: .exitSpec) ?? ""
+        exitIP = try c.decodeIfPresent(String.self, forKey: .exitIP) ?? ""
     }
 
     public var obfsDisplayName: String {
@@ -588,6 +593,16 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let effectiveSNI = !lookNameTrimmed.isEmpty ? lookNameTrimmed : sniTrimmed
         if !effectiveSNI.isEmpty {
             items.append(URLQueryItem(name: "sni", value: effectiveSNI))
+        }
+        let exTrimmed = exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if exTrimmed.lowercased().hasPrefix("mesh:") {
+            items.append(URLQueryItem(name: "exit", value: exTrimmed))
+        } else if exTrimmed.lowercased().hasPrefix("proxy_uri:") {
+            items.append(URLQueryItem(name: "exit", value: String(exTrimmed.dropFirst(10))))
+        }
+        let exIPTrimmed = exitIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !exIPTrimmed.isEmpty {
+            items.append(URLQueryItem(name: "exit_ip", value: exIPTrimmed))
         }
         var queryPart = ""
         if !items.isEmpty {
@@ -738,6 +753,17 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         if !v.isEmpty { n.tunAddr = v }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
+                    case "exit":
+                        let vl = v.lowercased()
+                        if vl.hasPrefix("mesh:") {
+                            n.exitSpec = v
+                        } else if vl.hasPrefix("socks5://") || vl.hasPrefix("socks5h://") || vl.hasPrefix("http://") || vl.hasPrefix("https://") {
+                            n.exitSpec = "proxy_uri:\(v)"
+                        }
+                    case "exit_ip":
+                        if !v.isEmpty { n.exitIP = v }
+                    case "server_exit_ip":
+                        if !v.isEmpty && n.exitIP.isEmpty { n.exitIP = v }
                     default:
                         break
                     }

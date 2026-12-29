@@ -84,6 +84,7 @@ final class VPNManager {
     var ruleVersion: String = "未导入"
     var ruleCount: Int = 0
     var isUpdatingRules: Bool = false
+    var appliedRulesFingerprint: String = ""
 
     // Subscription, diagnostics, MitM & rule extensions
     var refreshingSub: Bool = false
@@ -152,6 +153,7 @@ final class VPNManager {
         loadConfigWithMigration()
         syncImportedRuleStatus()
         loadCachedListRules()
+        appliedRulesFingerprint = currentRulesFingerprint
         Task {
             await loadOrRefreshManager()
             await autoRefreshSubscriptionIfNeeded()
@@ -231,8 +233,43 @@ final class VPNManager {
         }
         let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         if spec.lowercased().hasPrefix("mesh:") {
-            let meshName = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            var meshName = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !meshName.isEmpty && !meshName.contains(">") {
+                // Auto-prepend entry VPS Mesh name when available so traffic routes Entry -> Exit
+                let cleanNodeName = node.name.lowercased().replacingOccurrences(of: "-v6", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let peers = telemetry?.meshPeers {
+                    for entry in peers {
+                        let rawLabel = entry.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
+                        let peerName: String = {
+                            if let r = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
+                                return String(rawLabel[..<r.lowerBound])
+                            }
+                            return rawLabel
+                        }()
+                        if peerName.lowercased() == cleanNodeName && peerName.lowercased() != meshName.lowercased() {
+                            meshName = "\(peerName)>\(meshName)"
+                            break
+                        }
+                    }
+                }
+            }
             return (nil, nil, meshName)
+        }
+        if spec.lowercased().hasPrefix("proxy_uri:") {
+            let uriStr = String(spec.dropFirst(10)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let comps = URLComponents(string: uriStr), let host = comps.host, !host.isEmpty {
+                let sch = (comps.scheme ?? "socks5").lowercased()
+                let isHTTP = sch == "http" || sch == "https"
+                let port = UInt16(comps.port ?? (isHTTP ? (sch == "https" ? 443 : 8080) : 1080))
+                let cp = UpstreamProxyConfig(
+                    protocol: isHTTP ? "http" : "socks5",
+                    host: host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+                    port: port,
+                    username: comps.user ?? "",
+                    password: comps.password ?? ""
+                )
+                return (nil, cp, "")
+            }
         }
         if spec.lowercased().hasPrefix("proxy:") {
             let targetID = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -258,13 +295,80 @@ final class VPNManager {
             let m = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
             return m.isEmpty ? nil : "组网:\(m)"
         }
+        if spec.lowercased().hasPrefix("proxy_uri:") {
+            let u = String(spec.dropFirst(10))
+            if let host = URLComponents(string: u)?.host, !host.isEmpty {
+                return "代理:\(host)"
+            }
+        }
         if spec.lowercased().hasPrefix("proxy:") {
             let tid = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
             if let pNode = config.nodes.first(where: { $0.id == tid }) {
                 return "代理:\(pNode.name)"
             }
         }
+        if !node.exitIP.isEmpty {
+            return "出口:\(node.exitIP)"
+        }
         return nil
+    }
+
+    func exitDisplayIP(for node: NodeConfig) -> String? {
+        if node.nodeType == .socks5 || node.nodeType == .http { return nil }
+        let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if spec.lowercased().hasPrefix("mesh:") {
+            let raw = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = (raw.split(separator: ">").last.map(String.init) ?? raw)
+                .replacingOccurrences(of: ".internal", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let peers = telemetry?.meshPeers {
+                for entry in peers {
+                    let parts = entry.split(separator: "|").map(String.init)
+                    guard parts.count >= 2 else { continue }
+                    let rawLabel = parts[0]
+                    let peerName: String = {
+                        if let r = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
+                            return String(rawLabel[..<r.lowerBound])
+                        }
+                        return rawLabel
+                    }()
+                    if peerName.lowercased() == target.lowercased() && !parts[1].isEmpty {
+                        return parts[1]
+                    }
+                }
+            }
+            if !node.exitIP.isEmpty { return node.exitIP }
+            return target.isEmpty ? nil : target
+        }
+        if spec.lowercased().hasPrefix("proxy:") {
+            let tid = String(spec.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pNode = config.nodes.first(where: { $0.id == tid }) {
+                return ServerEndpoint.parse(pNode.server)?.host ?? pNode.server
+            }
+        }
+        if spec.lowercased().hasPrefix("proxy_uri:") {
+            let u = String(spec.dropFirst(10)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let host = URLComponents(string: u)?.host, !host.isEmpty {
+                return host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            }
+            if !node.exitIP.isEmpty { return node.exitIP }
+        }
+        if !node.exitIP.isEmpty {
+            return node.exitIP
+        }
+        return nil
+    }
+
+    var currentRulesFingerprint: String {
+        let rulesPart = config.customRules.map { "\($0.enabled ? 1 : 0)|\($0.kind.rawValue)|\($0.value)|\($0.action)|\($0.noResolve ? 1 : 0)" }.joined(separator: ";")
+        let cidrsPart = config.directCIDRs.joined(separator: ",")
+        let modsPart = config.modules.map { "\($0.id)|\($0.enabled ? 1 : 0)|\($0.updatedAt)|\($0.rules.count)|\($0.rewrites.count)|\($0.scripts.count)" }.joined(separator: ";")
+        let mitmPart = "\(config.mitm.enabled ? 1 : 0)|\(config.mitm.skipVerify ? 1 : 0)|\(config.mitm.caFingerprint)|\(config.mitm.hostnames.joined(separator: ","))|\(config.mitm.rewrites.map { "\($0.enabled ? 1 : 0):\($0.kind.rawValue):\($0.pattern):\($0.replacement)" }.joined(separator: ","))"
+        return "\(config.fakeIPEnabled ? 1 : 0)#\(config.fakeIPFilter.joined(separator: ","))#\(config.geoipCNCount)#\(config.geoipCNPackedBase64.count)#\(rulesPart)#\(cidrsPart)#\(modsPart)#\(mitmPart)"
+    }
+
+    var hasPendingRuleChanges: Bool {
+        !appliedRulesFingerprint.isEmpty && currentRulesFingerprint != appliedRulesFingerprint
     }
 
     private func buildTunnelConfig(for node: NodeConfig) async -> (config: TunnelConfig?, error: String?) {
@@ -436,7 +540,8 @@ final class VPNManager {
             if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
                 provCfg["custom_rules_z"] = compressed
             }
-            provCfg["mesh_enabled"] = config.meshEnabled
+            appliedRulesFingerprint = currentRulesFingerprint
+            provCfg["mesh_enabled"] = config.meshEnabled || !tunnelCfg.meshExitSpec.isEmpty
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
                 var comps = URLComponents(url: subURL, resolvingAgainstBaseURL: false)
@@ -789,21 +894,32 @@ final class VPNManager {
 
             var needReconnect = false
             let prevActive = activeNode
+            let oldSubNodes = config.nodes.filter { $0.source == .subscription }
+            let oldByName = Dictionary(oldSubNodes.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+            let oldByServer = Dictionary(oldSubNodes.map { ($0.server, $0) }, uniquingKeysWith: { a, _ in a })
+            var nextSubNodes = parsed.nodes
+            for i in nextSubNodes.indices {
+                if nextSubNodes[i].exitSpec.isEmpty,
+                   let old = oldByName[nextSubNodes[i].name] ?? oldByServer[nextSubNodes[i].server],
+                   !old.exitSpec.isEmpty {
+                    nextSubNodes[i].exitSpec = old.exitSpec
+                }
+            }
             let manualNodes = config.nodes.filter { $0.source == .manual }
-            config.nodes = parsed.nodes + manualNodes
+            config.nodes = nextSubNodes + manualNodes
 
             // Keep previously active node if still present; otherwise pick first (panel preferred_node).
             if let prev = prevActive, prev.source == .subscription {
-                if let match = parsed.nodes.first(where: { $0.name == prev.name }) ?? parsed.nodes.first(where: { $0.server == prev.server }) {
+                if let match = nextSubNodes.first(where: { $0.name == prev.name }) ?? nextSubNodes.first(where: { $0.server == prev.server }) {
                     config.activeID = match.id
-                    if match.password != prev.password || match.server != prev.server || match.portHop != prev.portHop {
+                    if match.password != prev.password || match.server != prev.server || match.portHop != prev.portHop || match.exitSpec != prev.exitSpec {
                         needReconnect = isConnectedOrConnecting
                     }
-                } else if let first = parsed.nodes.first {
+                } else if let first = nextSubNodes.first {
                     config.activeID = first.id
                     needReconnect = isConnectedOrConnecting
                 }
-            } else if prevActive == nil, let first = parsed.nodes.first {
+            } else if prevActive == nil, let first = nextSubNodes.first {
                 config.activeID = first.id
             }
 

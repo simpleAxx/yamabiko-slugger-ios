@@ -263,6 +263,7 @@ struct RulesView: View {
                             Task { await vpn.reconnect() }
                         }
                         .font(.subheadline)
+                        .disabled(!vpn.hasPendingRuleChanges || vpn.isBusy)
                     }
                 }
             }

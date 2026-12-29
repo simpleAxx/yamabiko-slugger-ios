@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.6-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.8.7-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1783,5 +1783,43 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(roundTripped.standaloneProxy, s5Cfg)
         XCTAssertEqual(roundTripped.chainedProxy, httpCfg)
         XCTAssertEqual(roundTripped.meshExitSpec, "jp-cloud")
+    }
+
+    func testMeshExitSpecParsingAndSessionPreferenceScore() {
+        let relayed = MeshWireHelpers.parseExitSpec("jp-aliyun>jp-cloud.internal")
+        XCTAssertEqual(relayed?.target, "jp-cloud")
+        XCTAssertEqual(relayed?.relay, "jp-aliyun")
+
+        let direct = MeshWireHelpers.parseExitSpec("hk-hytron.internal")
+        XCTAssertEqual(direct?.target, "hk-hytron")
+        XCTAssertNil(direct?.relay)
+
+        let bare = MeshWireHelpers.parseExitSpec("racknerd")
+        XCTAssertEqual(bare?.target, "racknerd")
+        XCTAssertNil(bare?.relay)
+
+        XCTAssertNil(MeshWireHelpers.parseExitSpec(""))
+        XCTAssertNil(MeshWireHelpers.parseExitSpec("bad name>jp-cloud"))
+
+        let freshDirect = MeshRuntime.sessionPreferenceScore(
+            isDirect: true,
+            peerHasSaidHave: true,
+            lastRXAge: 2.0,
+            matchesInitiator: true
+        )
+        let freshRelay = MeshRuntime.sessionPreferenceScore(
+            isDirect: false,
+            peerHasSaidHave: true,
+            lastRXAge: 2.0,
+            matchesInitiator: true
+        )
+        let staleDirect = MeshRuntime.sessionPreferenceScore(
+            isDirect: true,
+            peerHasSaidHave: true,
+            lastRXAge: 30.0,
+            matchesInitiator: true
+        )
+        XCTAssertGreaterThan(freshDirect, freshRelay)
+        XCTAssertGreaterThan(freshRelay, staleDirect)
     }
 }

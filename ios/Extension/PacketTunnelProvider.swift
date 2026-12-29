@@ -65,6 +65,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeSettingsIncludeFakeIP = false
     private var activeSettingsIncludeBypass = true
     private var configuredFakeIPEnabled = false
+    private var lastMeshInviteURL = ""
+    private var lastMeshDeviceName = "iphone"
     private var meshSettingsRefreshItem: DispatchWorkItem?
 
     public override func startTunnel(
@@ -108,15 +110,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         configuredFakeIPEnabled = customPayload.fakeIPEnabled
         let isStandalone = (config.standaloneProxy != nil)
-        let useFakeIP = isStandalone || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
+        let needsMeshExit = !config.meshExitSpec.isEmpty
+        let useFakeIP = isStandalone || needsMeshExit || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
         engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
-        if config.isRuleMode || config.isDirectMode || isStandalone {
+        if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
             }
-            engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: config.isDirectMode && !isStandalone)
+            engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: config.isDirectMode && !isStandalone && !needsMeshExit)
         } else {
             engine.setDirectDialer(nil, enforceCustomRules: false, defaultDirect: false)
         }
@@ -141,6 +144,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let meshInviteURL = (proto.providerConfiguration?["mesh_invite_url"] as? String) ?? ""
         let meshDeviceName = (proto.providerConfiguration?["mesh_device_name"] as? String) ?? "iphone"
         let meshEnabledCfg = (proto.providerConfiguration?["mesh_enabled"] as? Bool) ?? true
+        lastMeshInviteURL = meshInviteURL
+        lastMeshDeviceName = meshDeviceName
         let ipcToken = (proto.providerConfiguration?["ipc_token"] as? String) ?? ""
         ipcServer?.stop()
         if !ipcToken.isEmpty {
@@ -204,20 +209,20 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             // Use selective FakeIP (MitM/rewrite/module hostnames only) so non-MitM domestic
             // domains receive real IPs and bypass utun via excludedRoutes (or native routes in Direct mode).
-            // Standalone SOCKS5/HTTP mode requires full FakeIP so TCP flows carry target hostnames.
-            let useSelectiveFastPath = !isStandalone && useFakeIP
-            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone)")
-            if config.isRuleMode || config.isDirectMode || isStandalone {
+            // Standalone SOCKS5/HTTP & Mesh exit modes require full FakeIP so TCP flows carry target hostnames.
+            let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
+            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone) meshExit=\(config.meshExitSpec)")
+            if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    strictPrivacyDNS: (config.isDirectMode && !isStandalone) ? false : config.strictPrivacyDNS,
+                    strictPrivacyDNS: (config.isDirectMode && !isStandalone && !needsMeshExit) ? false : config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
-                    directModeOnly: config.isDirectMode && !isStandalone,
+                    directModeOnly: config.isDirectMode && !isStandalone && !needsMeshExit,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -247,6 +252,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
             }
+            if needsMeshExit && !self.goMeshBackend.isStarted && !self.lastMeshInviteURL.isEmpty {
+                let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
+                self.goMeshBackend.start(
+                    inviteURL: self.lastMeshInviteURL,
+                    deviceName: self.lastMeshDeviceName,
+                    tunIP: tunIP,
+                    mtu: 1280,
+                    bindInterfaceIndex: { [weak self] in
+                        guard let self else { return nil }
+                        let livePath = self.latestNWPathLock.withLock { $0 }
+                        return self.detectPhysicalInterface(from: livePath)?.index
+                    },
+                    onPackets: { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    },
+                    onCIDRsChanged: { [weak self] cidrs in
+                        guard let self else { return }
+                        self.tunnelQueue.async {
+                            guard self.meshRoutes != cidrs else { return }
+                            self.meshRoutes = cidrs
+                            TunnelTraceLog.shared.record("route-refresh", "meshCIDRs=\(cidrs.joined(separator: ","))")
+                            self.scheduleMeshRouteRefresh()
+                        }
+                    },
+                    logger: { [weak self] msg in
+                        self?.engine.logExternal(msg)
+                    }
+                )
+            }
             self.goMeshBackend.setExit(engineConfig.meshExitSpec)
 
             do {
@@ -262,13 +296,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.makeErrorWithLogs(code: 1002, message: error.localizedDescription))
                 return
             }
-            let meshActive = meshEnabledCfg && !meshInviteURL.isEmpty
+            let meshActive = (meshEnabledCfg || needsMeshExit) && !meshInviteURL.isEmpty
             self.engine.setMeshStatusProvider { [weak self] in
                 guard let self else { return ("", []) }
                 let info = self.goMeshBackend.telemetryInfo()
                 return (info.status, info.peers)
             }
-            if meshActive {
+            if meshActive && !self.goMeshBackend.isStarted {
                 let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
                 // Keep GoMeshBackend strictly at MTU 1280 (independent from high-speed 4064B utun).
                 self.goMeshBackend.start(
@@ -385,18 +419,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             let isStandalone = (newConfig.standaloneProxy != nil)
-            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone {
+            let needsMeshExit = !newConfig.meshExitSpec.isEmpty
+            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone || needsMeshExit {
                 let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                     DirectTCPEndpoint(addr: addr)
                 }
-                self.engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: newConfig.isDirectMode && !isStandalone)
+                self.engine.setDirectDialer(directDialer, enforceCustomRules: true, defaultDirect: newConfig.isDirectMode && !isStandalone && !needsMeshExit)
             } else {
                 self.engine.setDirectDialer(nil, enforceCustomRules: false, defaultDirect: false)
             }
 
-            let useFakeIP = isStandalone || ((newConfig.isRuleMode || newConfig.isDirectMode) && self.configuredFakeIPEnabled)
-            let useSelectiveFastPath = !isStandalone && useFakeIP
-            if prevConfig?.standaloneProxy != newConfig.standaloneProxy || self.activeSettingsIncludeFakeIP != useFakeIP {
+            let useFakeIP = isStandalone || needsMeshExit || ((newConfig.isRuleMode || newConfig.isDirectMode) && self.configuredFakeIPEnabled)
+            let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
+            if prevConfig?.standaloneProxy != newConfig.standaloneProxy || prevConfig?.meshExitSpec != newConfig.meshExitSpec || self.activeSettingsIncludeFakeIP != useFakeIP {
                 needSettingsUpdate = true
             }
             let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
@@ -405,17 +440,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return old
             }
             prevInt?.stop()
-            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone {
+            if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone || needsMeshExit {
                 let vdns = SplitRules.virtualDNSIP(for: newConfig.tunAddr)
                 let remoteDNS = newConfig.dns.first ?? "1.1.1.1"
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    strictPrivacyDNS: (newConfig.isDirectMode && !isStandalone) ? false : newConfig.strictPrivacyDNS,
+                    strictPrivacyDNS: (newConfig.isDirectMode && !isStandalone && !needsMeshExit) ? false : newConfig.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
-                    directModeOnly: newConfig.isDirectMode && !isStandalone,
+                    directModeOnly: newConfig.isDirectMode && !isStandalone && !needsMeshExit,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -444,6 +479,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.engine.setMeshExitOpener { [weak self] addr in
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
+            }
+            if needsMeshExit && !self.goMeshBackend.isStarted && !self.lastMeshInviteURL.isEmpty {
+                let tunIP = newConfig.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
+                self.goMeshBackend.start(
+                    inviteURL: self.lastMeshInviteURL,
+                    deviceName: self.lastMeshDeviceName,
+                    tunIP: tunIP,
+                    mtu: 1280,
+                    bindInterfaceIndex: { [weak self] in
+                        guard let self else { return nil }
+                        let livePath = self.latestNWPathLock.withLock { $0 }
+                        return self.detectPhysicalInterface(from: livePath)?.index
+                    },
+                    onPackets: { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    },
+                    onCIDRsChanged: { [weak self] cidrs in
+                        guard let self else { return }
+                        self.tunnelQueue.async {
+                            guard self.meshRoutes != cidrs else { return }
+                            self.meshRoutes = cidrs
+                            TunnelTraceLog.shared.record("route-refresh", "meshCIDRs=\(cidrs.joined(separator: ","))")
+                            self.scheduleMeshRouteRefresh()
+                        }
+                    },
+                    logger: { [weak self] msg in
+                        self?.engine.logExternal(msg)
+                    }
+                )
             }
             self.goMeshBackend.setExit(engineConfig.meshExitSpec)
 
@@ -1238,7 +1302,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
-        let activeDNS = (config.isRuleMode || config.standaloneProxy != nil)
+        let activeDNS = (config.isRuleMode || config.standaloneProxy != nil || !config.meshExitSpec.isEmpty)
             ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
             : dnsServers
         let dns = NEDNSSettings(servers: activeDNS)

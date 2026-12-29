@@ -108,6 +108,10 @@ final class GoMeshBackend: @unchecked Sendable {
         return try mgr.openExitStream(addr: addr)
     }
 
+    var isStarted: Bool {
+        lock.withLock { !$0.stopping && $0.manager != nil }
+    }
+
     func stop() {
         let mgr = lock.withLock { st -> MeshManager? in
             st.stopping = true
@@ -282,7 +286,7 @@ final class GoMeshBackend: @unchecked Sendable {
                     let modeLabel = p.direct ? "直连" : "中继"
                     statusSuffix = p.rttMs > 0 ? " (\(modeLabel) \(Int(p.rttMs.rounded()))ms)" : " (\(modeLabel))"
                 }
-                peerEntries.append("\(p.name)\(statusSuffix)|\(p.inside)")
+                peerEntries.append("\(p.name)\(statusSuffix)|\(p.inside)\(p.canExit ? "|exit" : "")")
             }
         }
         peerEntries.sort()

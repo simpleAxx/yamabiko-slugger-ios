@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [3.8.7] - 2026-12-30
+
+### Mesh exit routing reliability & 2-hop relay fixes
+- Fixed `MeshRuntime` forced-relay exit routing (`BY>NAME.internal`): tracked `relayBy` on `TalkSpec`/`TalkBox`, added `preferredRelay` selection in `bestSessionLocked`, preserved forced-relay sessions against `hasFreshDirect` pruning in `maintenanceTick`/`completeOutboundSession`/`completeInboundSession`, proactively dialed forced relays, triggered immediate `maintenanceTick()` in `selectExit`, and lowered `MeshManager.openExitStream` timeout from `8s` to `1.5s`.
+- Enabled `LocalTCPBridge` in `TsubasaEngine.establishStream` (TCP/TLS fallback) when `meshExitSpec` or `chainedProxy` is configured (`engineVersion = "3.8.7-swift"`).
+- Forced full FakeIP DNS and auto-started `GoMeshBackend` in `PacketTunnelProvider` whenever `meshExitSpec` is set (both `startTunnel` and `hotSwitchTunnel`).
+- Tagged exit-capable Mesh peers (`|exit`) in `GoMeshBackend.telemetryInfo()` and filtered `NodeExitPickerSheet` to exit-capable peers only (excluding non-exit devices like `win-asu`).
+
+### Node list IP/exit display, Rules apply guard & Panel per-user exits
+- Simplified `NodesView` node rows: removed protocol badges and displayed `<nodeIP>` or `<nodeIP> → <exitIP>`.
+- Added `VPNManager.hasPendingRuleChanges` fingerprint guard so the `RulesView` "应用并重连" button stays disabled until rules, modules, or MitM settings change.
+- Added panel per-user global exit (`exit_mode` / `exit_mesh_node` / `exit_proxy_id`) and per-node exit overrides (`node_exits_json`) in `ops/tsubasa-panel` (`db.py`, `panel.py`, `index.html`), appending `exit=`, `exit_ip=`, and `server_exit_ip=` query parameters to `tsubasa://` subscriptions.
+- Extended `NodeConfig` (`exitIP`, `exit=` / `exit_ip=` / `server_exit_ip=` parsing) and `VPNManager` (`proxy_uri:` support, automatic `Entry>Exit` Mesh relay formatting, and local `exitSpec` preservation across subscription refreshes).
+
 ## [3.8.6] - 2026-12-29
 
 ### Seamless in-tunnel switching & custom proxy / Mesh exit chaining

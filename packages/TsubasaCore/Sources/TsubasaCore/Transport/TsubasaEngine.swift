@@ -40,7 +40,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.8.6-swift"
+    public static let engineVersion = "3.8.7-swift"
 
     /// Official `tsubasa 313.70` QUIC-look browser datagram ceiling (`mimic.DefaultShape.Datagram`).
     public static let lookQUICMaxWire = 1250
@@ -871,6 +871,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             let avail: Bool
             if st.transport.isDatagram, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
+                avail = true
+            } else if st.tcpBridge != nil && (st.config?.meshExitSpec.isEmpty == false || st.config?.chainedProxy != nil) {
                 avail = true
             } else {
                 avail = false
@@ -1924,7 +1926,37 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.link = link
             st.calibrator = nil
             st.activeStream = nil
-            st.tcpBridge = nil
+            let needsBridge = (!cfg.meshExitSpec.isEmpty || cfg.chainedProxy != nil)
+            if needsBridge {
+                let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
+                let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
+                let vdnsIP = (isRule || !cfg.meshExitSpec.isEmpty) ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
+                let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
+                let directCfg = directDialerLock.withLock { $0 }
+                let dnsResolver = dnsResolverLock.withLock { $0.resolver }
+                st.tcpBridge = LocalTCPBridge(
+                    tunMTU: cfg.tunMTU,
+                    virtualDNSIP: vdnsIP,
+                    remoteDNSIP: remoteDNSIP,
+                    mitmEngine: mitmLock.withLock { $0.engine },
+                    openStream: { [weak self] addr in
+                        guard let self else { throw StreamError.closed }
+                        return try self.openConfiguredProxyStream(addr: addr)
+                    },
+                    openDirect: directCfg.dialer,
+                    resolveDomesticIPv4: dnsResolver,
+                    enforceCustomRules: directCfg.enforceCustomRules,
+                    defaultDirect: directCfg.defaultDirect,
+                    logger: { [weak self] msg in
+                        self?.logger.log(msg)
+                    },
+                    deliverToTUN: { [weak self] pkts in
+                        self?.deliverFromBridge(pkts)
+                    }
+                )
+            } else {
+                st.tcpBridge = nil
+            }
             st.streamRTTMs = Double(rttMs)
             st.udpCanaryLinkID = 0
             st.udpCanaryVerified = true

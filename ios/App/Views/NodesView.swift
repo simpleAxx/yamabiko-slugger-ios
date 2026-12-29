@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaCore
 import UIKit
 import YamabikoShared
 
@@ -360,7 +361,9 @@ struct NodesView: View {
     private func nodeRow(_ node: NodeConfig) -> some View {
         let isSelected = vpn.activeNode?.id == node.id
         let probe = vpn.probeResults[node.id]
-        let exitLabel = vpn.exitDisplayLabel(for: node)
+        let nodeHost = ServerEndpoint.parse(node.server)?.host ?? node.server
+        let exitIP = vpn.exitDisplayIP(for: node)
+        let addressLine = (exitIP != nil && !exitIP!.isEmpty) ? "\(nodeHost) → \(exitIP!)" : nodeHost
 
         return HStack(spacing: 10) {
             Button {
@@ -379,15 +382,11 @@ struct NodesView: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        HStack(spacing: 4) {
-                            HIGPill(text: node.obfsShortName, color: node.nodeType == .tsubasa ? accent : .indigo)
-                            if node.pqEnabled && node.nodeType == .tsubasa {
-                                HIGPill(text: "PQ", color: .secondary)
-                            }
-                            if let exitLabel {
-                                HIGPill(text: exitLabel, color: .cyan)
-                            }
-                        }
+                        Text(addressLine)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
 
@@ -450,12 +449,14 @@ struct NodesView: View {
         let name: String
         let meta: String
         let ip: String
+        let canExit: Bool
     }
 
     private func parseMeshPeer(_ entry: String) -> MeshPeerItem {
-        let parts = entry.split(separator: "|", maxSplits: 1).map(String.init)
+        let parts = entry.split(separator: "|").map(String.init)
         let rawLabel = parts.first ?? entry
         let peerIP = parts.count > 1 ? parts[1] : ""
+        let canExit = parts.count > 2 && parts[2].lowercased() == "exit"
         let (peerName, peerMeta): (String, String) = {
             if let openRange = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
                 let name = String(rawLabel[..<openRange.lowerBound])
@@ -464,7 +465,7 @@ struct NodesView: View {
             }
             return (rawLabel, "")
         }()
-        return MeshPeerItem(id: peerName, name: peerName, meta: peerMeta, ip: peerIP)
+        return MeshPeerItem(id: peerName, name: peerName, meta: peerMeta, ip: peerIP, canExit: canExit)
     }
 }
 
@@ -558,12 +559,13 @@ private struct NodeExitPickerSheet: View {
                 }
 
                 Section {
-                    if meshPeers.isEmpty {
-                        Text("连接 VPN 并启用 Mesh 组网后可选择组网设备作为出口")
+                    let exitPeers = meshPeers.filter(\.canExit)
+                    if exitPeers.isEmpty {
+                        Text("连接 VPN 并启用 Mesh 组网后可选择具备 exit 权限的组网节点")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(meshPeers) { peer in
+                        ForEach(exitPeers) { peer in
                             exitRow(
                                 title: peer.name,
                                 subtitle: peer.ip.isEmpty ? "\(peer.name).internal" : peer.ip,
