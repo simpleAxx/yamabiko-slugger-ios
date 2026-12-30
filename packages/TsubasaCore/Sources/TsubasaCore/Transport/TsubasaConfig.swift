@@ -30,6 +30,14 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var fecMax: Int
     public var fecTarget: Double
     public var fecHARQ: Bool
+    /// Repairs-per-generation ask cap, official `FECConfig.maxR()` semantics
+    /// (v313.91 `relay/config.go`): unset means a full generation, an explicit
+    /// value is clamped to the generation size. The old fixed cap of 4 left
+    /// residual loss unrecovered at ~15% line loss (ask stuck at 4/gen).
+    public var fecMaxR: Int {
+        let gen = fecGen > 0 ? fecGen : 16
+        return fecMax > 0 ? min(fecMax, gen) : gen
+    }
     public var reorder: Bool
     public var keepalive: String
     public var dns: [String]
@@ -109,7 +117,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         fecEnabled: Bool = true,
         fecGen: Int = 16,
         fecMin: Int = 1,
-        fecMax: Int = 4,
+        fecMax: Int = 0, // 0 = fecGen (official FECConfig.maxR)
         fecTarget: Double = 0.001,
         fecHARQ: Bool = true,
         reorder: Bool = true,
@@ -178,7 +186,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
         fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
         fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
-        fecMax = try c.decodeIfPresent(Int.self, forKey: .fecMax) ?? 4
+        fecMax = try c.decodeIfPresent(Int.self, forKey: .fecMax) ?? 0
         fecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
         fecHARQ = try c.decodeIfPresent(Bool.self, forKey: .fecHARQ) ?? true
         reorder = try c.decodeIfPresent(Bool.self, forKey: .reorder) ?? true

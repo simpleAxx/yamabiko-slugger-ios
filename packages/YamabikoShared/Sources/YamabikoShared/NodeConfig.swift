@@ -866,7 +866,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             fecEnabled: fecEnabled,
             fecGen: fecGen,
             fecMin: fecMin,
-            fecMax: 4,
+            fecMax: 0, // 0 = fecGen (official maxR)
             fecTarget: fecTarget,
             fecHARQ: fecHARQ,
             reorder: reorder,

@@ -305,7 +305,21 @@ final class AlongLinkState {
     private var lastAskAt: ContinuousClock.Instant? = nil
     private var prevLots: [NackEntry] = []
     private var arrivalsSinceAsk: Int = 0
-    private var lateMaxSec: Double = 0
+    // Official `lateness` (link/link.go v313.91): most-late of the last two
+    // 512-arrival spans; wait is that times 9/8. The old never-decaying
+    // lateMax pinned the ask wait at its historical worst forever.
+    private var lateMostSec: Double = 0
+    private var lateWasSec: Double = 0
+    private var lateSpanCount: Int = 0
+    private func lateArrived() {
+        lateSpanCount += 1
+        if lateSpanCount >= 512 {
+            lateWasSec = lateMostSec
+            lateMostSec = 0
+            lateSpanCount = 0
+        }
+    }
+    private var lateWaitSec: Double { max(lateMostSec, lateWasSec) * 9.0 / 8.0 }
 
     // Counters
     var repairsMade: UInt64 = 0
@@ -374,23 +388,27 @@ final class AlongLinkState {
                 tailFlushedAt = now
                 let w = fates.weather(activePaths: activePaths, now: now)
                 if w.loss > 0 {
+                    // Official `flushAlong` (link/along.go v313.91): emit the
+                    // largest single-horizon deficit, not the sum over
+                    // horizons (the sum multiplied tail repairs several-fold).
                     let horizonK = max(1, sent.since(lastAt - streamDurationFromSeconds(Self.soonSec)))
-                    var emitted = 0
+                    var n = 0
                     var j = 1
-                    while j <= horizonK && emitted < Self.atOnceMax {
+                    while j <= horizonK {
                         let miss = min(0.002 * Double(j), 0.01)
                         let need = FECMath.enough(loss: w.loss, clump: w.clump, k: j, miss: miss)
-                        while emitted < need && emitted < Self.atOnceMax {
-                            if let rep = sent.repair(last: lastN, k: j, share: max(share, 0.25), reads: reads) {
-                                out.append(FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: lastN), how: rep.how, coded: rep.coded))
-                                repairsMade &+= 1
-                                emitted += 1
-                            } else {
-                                break
-                            }
+                        n = max(n, min(need, Self.atOnceMax))
+                        j += 1 + j / 4
+                    }
+                    let coverK = max(1, sent.since(now - streamDurationFromSeconds(Self.coverSec)))
+                    let flushShare = share + Double(n) / Double(coverK)
+                    for _ in 0..<n {
+                        if let rep = sent.repair(last: lastN, k: coverK, share: flushShare, reads: reads) {
+                            out.append(FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: lastN), how: rep.how, coded: rep.coded))
+                            repairsMade &+= 1
+                        } else {
+                            break
                         }
-                        if j == horizonK { break }
-                        j = min(j * 2, horizonK)
                     }
                     if FECMath.enough(loss: w.loss, clump: w.clump, k: 1, miss: 0.002) > 0 {
                         burstDueAt = lastAt + streamDurationFromSeconds(Self.laterSec)
@@ -416,10 +434,10 @@ final class AlongLinkState {
 
     func onSource(num: UInt32, inner: Data, now: ContinuousClock.Instant) -> (deliver: [Data], recovered: [Data]) {
         arrivalsSinceAsk += 1
+        lateArrived()
         let res = came.source(n: num, payload: inner, now: now)
         if res.late > .zero {
-            let lSec = durationSeconds(res.late)
-            if lSec > lateMaxSec { lateMaxSec = min(lSec, 0.100) }
+            lateMostSec = max(lateMostSec, durationSeconds(res.late))
         }
         let deliver = res.first ? [inner] : []
         return (deliver, res.recovered)
@@ -427,6 +445,7 @@ final class AlongLinkState {
 
     func onRepair(last: UInt16, how: UInt16, coded: Data, now: ContinuousClock.Instant) -> [Data] {
         arrivalsSinceAsk += 1
+        lateArrived()
         return came.repair(last: last, how: how, coded: coded, now: now)
     }
 
@@ -441,7 +460,7 @@ final class AlongLinkState {
             roundAt = nil
         }
 
-        let waitSec = max(Self.asksEverySec, lateMaxSec)
+        let waitSec = max(Self.asksEverySec, lateWaitSec)
         let cutoff = now - streamDurationFromSeconds(waitSec)
         let cap = max(Self.lotMax, arrivalsSinceAsk)
 
@@ -504,7 +523,7 @@ final class AlongLinkState {
             hasAnsweredLot = true
             answeredLot = lot
             for _ in 0..<want {
-                if let rep = sent.repair(last: targetLast, k: span, share: max(share, 0.25), reads: reads) {
+                if let rep = sent.repair(last: targetLast, k: span, share: Double(want) / Double(span), reads: Self.readsMax) {
                     out.append(FrameCodec.buildRepair(last: last16, how: rep.how, coded: rep.coded))
                     harqTokens -= 1.0
                     harqAnswered &+= 1

@@ -2678,6 +2678,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         dataAge: Double,
         lastData: ContinuousClock.Instant
     ) {
+        link.setFECLateGrace(rttSeconds: link.slowestRTT())
         let (loss, symbols) = link.inboundLossSample()
         let peerK = Int(link.peerGenerationSize() + 0.5)
         let k = peerK >= 1 ? min(peerK, FECConstants.maxGenK) : cfg.fecGen
@@ -2685,10 +2686,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         if symbols < 8 {
             r = cfg.fecMin
         } else if symbols < 32 {
-            r = FECMath.repairsFor(p: loss, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: min(2, cfg.fecMax))
+            r = FECMath.repairsFor(p: loss, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: min(2, cfg.fecMaxR))
         } else {
             let p = FECMath.wilsonUpper(p: loss, n: symbols, z: 1.645)
-            r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMax)
+            r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMaxR)
         }
 
         let shouldSend: Bool = stateLock.withLock { st in
@@ -3172,7 +3173,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         if c.paths < 1 || c.paths > TsubasaCrypto.maxPaths { c.paths = 4 }
         if c.fecGen <= 0 { c.fecGen = 16 }
         if c.fecMin <= 0 { c.fecMin = 1 }
-        if c.fecMax <= 0 || c.fecMax > c.fecGen { c.fecMax = min(4, c.fecGen) }
+        if c.fecMax < 0 || c.fecMax > c.fecGen { c.fecMax = 0 } // 0 = fecGen (official maxR)
         if c.fecTarget <= 0 { c.fecTarget = 0.001 }
         if c.obfsPrefix.isEmpty { c.obfsPrefix = "quic" }
         if c.transport.isEmpty { c.transport = "auto" }

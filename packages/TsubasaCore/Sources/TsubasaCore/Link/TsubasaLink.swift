@@ -1302,6 +1302,9 @@ public final class TsubasaLink: @unchecked Sendable {
         return sum
     }
 
+    /// Slowest active path's min RTT, seconds (0 until measured).
+    public func slowestRTT() -> Double { slowestRTTSeconds() }
+
     private func slowestRTTSeconds() -> Double {
         var m = 0.0
         for id in pathSet.activeIDs() {
@@ -1314,6 +1317,11 @@ public final class TsubasaLink: @unchecked Sendable {
     public func inboundLoss() -> Double { decodeLock.withLock { $0.dec?.loss() ?? 0 } }
     public func inboundLossSample() -> (loss: Double, symbols: Int) { decodeLock.withLock { $0.dec?.lossSample() ?? (0, 0) } }
     public func peerGenerationSize() -> Double { decodeLock.withLock { $0.dec?.sourceK() ?? 0 } }
+
+    /// RTT-adaptive FEC late grace on the generation decoder (no-op in Along mode).
+    public func setFECLateGrace(rttSeconds: Double) {
+        decodeLock.withLock { $0.dec?.setLateGrace(rttSeconds: rttSeconds) }
+    }
     public func deliveryStats() -> (delivered: UInt64, recovered: UInt64) { counterLock.withLock { ($0.nDelivered, $0.nRecovered) } }
     public func repairStats() -> (gens: UInt64, sources: UInt64, repairs: UInt64, redundancy: Int, answered: UInt64) {
         if let alongStats: (UInt64, UInt64, UInt64, Int, UInt64) = alongLock.withLock({ st in

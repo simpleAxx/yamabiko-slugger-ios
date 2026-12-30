@@ -4,7 +4,7 @@ import XCTest
 
 /// Capability-bit wiring checks (`Cap312`/`CapTwoKeys`/`CapWaits`/
 /// `CapDatagramPacket`/`CapAnyCut`/`CapProbed`/`CapElsewhere`) against
-/// Go 313.71 `crypto/crypto.go` semantics.
+/// Go v313.91 `crypto/crypto.go` semantics.
 final class CapsWiringTests: XCTestCase {
 
     func testAdvertisedCapabilitiesMatchImplementedSubset() {
@@ -16,10 +16,13 @@ final class CapsWiringTests: XCTestCase {
         ] {
             XCTAssertEqual(all & cap, cap)
         }
-        // Go 313.71 bits 23...27 (Named/Thirds/Brief/Runs/Outsiders) are not
-        // implemented here and must stay unadvertised.
-        let newer: UInt64 = (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27)
+        // Go v313.91 bits 23...28 (Named/Thirds/Brief/Runs/Outsiders/Credit)
+        // are not implemented here and must stay unadvertised.
+        let newer: UInt64 = (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28)
         XCTAssertEqual(all & newer, 0)
+        XCTAssertEqual(TsubasaCrypto.capCredit, 1 << 28)
+        XCTAssertEqual(TsubasaCrypto.officialCapabilities31391, 0x1FFD_9199)
+        XCTAssertEqual(all | newer, TsubasaCrypto.officialCapabilities31391)
         XCTAssertEqual(all, 0x007D_9199)
         // Mesh advertises only what its talk path implements: no TwoKeys/Elsewhere.
         XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capTwoKeys, 0)
@@ -142,5 +145,43 @@ final class CapsWiringTests: XCTestCase {
     func testWaitsIdleBounds() {
         XCTAssertEqual(StreamConfig.idleTimeoutWaitsSeconds, 24.0 * 3600.0)
         XCTAssertEqual(StreamConfig.idleTimeoutDefaultSeconds, 120.0)
+    }
+}
+
+
+/// FEC generation ask-cap + late-grace alignment with official v313.91.
+final class FECGeneration31391Tests: XCTestCase {
+
+    func testAskCapDefaultsToFullGeneration() {
+        var cfg = TunnelConfig(server: "h:1", pskHex: String(repeating: "00", count: 32))
+        XCTAssertEqual(cfg.fecMax, 0)
+        XCTAssertEqual(cfg.fecMaxR, cfg.fecGen)
+        cfg.fecMax = 4
+        XCTAssertEqual(cfg.fecMaxR, 4)
+        cfg.fecMax = 999
+        XCTAssertEqual(cfg.fecMaxR, cfg.fecGen)
+    }
+
+    func testAskAt15PercentLossExceedsOldCapOf4() {
+        // The observed field state: ~15% inbound loss, ask pinned at 4/gen.
+        let p = FECMath.wilsonUpper(p: 0.15, n: 4096, z: 1.645)
+        let capped = FECMath.repairsFor(p: p, k: 16, target: 0.001, minR: 1, maxR: 4)
+        let official = FECMath.repairsFor(p: p, k: 16, target: 0.001, minR: 1, maxR: 16)
+        XCTAssertEqual(capped, 4)
+        XCTAssertGreaterThan(official, 4)
+        XCTAssertLessThanOrEqual(official, 16)
+    }
+
+    func testLateGraceRTTAdaptiveClamp() {
+        let dec = FECDecoder()
+        XCTAssertEqual(dec.currentLateGrace, .milliseconds(200))
+        dec.setLateGrace(rttSeconds: 0.04) // 2.5*40ms=100ms -> floor
+        XCTAssertEqual(dec.currentLateGrace, .milliseconds(200))
+        dec.setLateGrace(rttSeconds: 0.2) // 500ms
+        XCTAssertEqual(dec.currentLateGrace, .milliseconds(500))
+        dec.setLateGrace(rttSeconds: 2.0) // -> ceiling
+        XCTAssertEqual(dec.currentLateGrace, .milliseconds(1000))
+        dec.setLateGrace(rttSeconds: 0) // ignored
+        XCTAssertEqual(dec.currentLateGrace, .milliseconds(1000))
     }
 }

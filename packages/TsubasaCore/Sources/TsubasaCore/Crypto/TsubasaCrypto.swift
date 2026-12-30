@@ -71,10 +71,21 @@ public enum TsubasaCrypto {
     public static let capProbed: UInt64 = 1 << 21
     /// v313.33 `CapElsewhere`: server shares spare ports (`fieldSpare = 6`) and answers per-flow look sites.
     public static let capElsewhere: UInt64 = 1 << 22
+    // v313.70/313.90 capability bits 23...28 (`crypto/crypto.go` at v313.91).
+    // Defined for peer-capability recognition; none is implemented here yet, so
+    // none is advertised (advertising would invite FieldBrief/FieldCredit etc.).
+    public static let capNamed: UInt64 = 1 << 23      // dns:RESOLVER/NAME:PORT streams
+    public static let capThirds: UInt64 = 1 << 24     // handshake read in thirds
+    public static let capBrief: UInt64 = 1 << 25      // short-form path report (FieldBrief)
+    public static let capRuns: UInt64 = 1 << 26       // carried traffic in bursts (with CapCarry)
+    public static let capOutsiders: UInt64 = 1 << 27  // mesh ViaOutsider hand-on
+    public static let capCredit: UInt64 = 1 << 28     // per-path flow credit (FieldCredit, 313.90)
+    /// Go v313.91 `crypto.Capabilities` (`0x1FFD_9199`), for reference only.
+    public static let officialCapabilities31391: UInt64 = 0x1FFD_9199
     /// Advertised tunnel capabilities (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
-    /// This is a subset of Go 313.71 `crypto.Capabilities` (`0x0FFD_9199`): bits 23...27
-    /// (`CapNamed`/`CapThirds`/`CapBrief`/`CapRuns`/`CapOutsiders`) are not implemented
-    /// here and are deliberately not advertised.
+    /// This is the implemented subset of Go v313.91 `crypto.Capabilities`
+    /// (`0x1FFD_9199`): bits 23...28 are not implemented here and are
+    /// deliberately not advertised.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
         | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
