@@ -871,7 +871,7 @@ def infer_user_server_family(u_row, s_row, bound_devices=None):
     return "", ""
 
 
-def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr=""):
+def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr="", update_status="", update_at=""):
     # Serialize bind decisions: re-read the user row inside BEGIN IMMEDIATE so
     # concurrent subscription fetches cannot both pass the max_devices check
     # on a stale bound_devices snapshot (previously no lock/txn at all here).
@@ -887,6 +887,7 @@ def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manage
             conn, fresh or u_row, device_id, host, ip, real_ipv4=real_ipv4,
             manager_ver=manager_ver, client_ver=client_ver, active_node=active_node,
             active_family=active_family, active_addr=active_addr,
+            update_status=update_status, update_at=update_at,
             _eff_ip=eff_ip, _eff_region=eff_region,
         )
         if own_txn:
@@ -898,13 +899,17 @@ def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manage
         raise
 
 
-def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr="", _eff_ip=None, _eff_region=None):
+def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr="", update_status="", update_at="", _eff_ip=None, _eff_region=None):
     keys = u_row.keys() if hasattr(u_row, "keys") else ()
     max_dev = int((u_row["max_devices"] if "max_devices" in keys else 0) or 0)
     dev_id = (device_id or "").strip()[:80]
     host_s = (host or "").strip()[:80]
     mgr_s = (manager_ver or "").strip()[:32]
     cli_s = (client_ver or "").strip()[:32]
+    # Client update health (manager >=2.18 X-Update-Status header):
+    # ok:* / error:* / rollback:* plus its local timestamp.
+    upd_s = "".join(ch for ch in (update_status or "") if 32 <= ord(ch) < 127).strip()[:200]
+    upd_at_s = "".join(ch for ch in (update_at or "") if 32 <= ord(ch) < 127).strip()[:40]
     act_sid, act_sname, act_fam = resolve_active_inbound_server(conn, active_node, active_family, active_addr)
     act_node_s = (active_node or act_sname or "").strip()[:80]
     act_addr_s = (active_addr or "").strip()[:120]
@@ -922,6 +927,9 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
                     d["manager_version"] = mgr_s
                 if cli_s:
                     d["client_version"] = cli_s
+                if upd_s:
+                    d["update_status"] = upd_s
+                    d["update_status_at"] = upd_at_s
                 if act_sname or act_fam:
                     d["active_server_id"] = act_sid
                     d["active_server_name"] = act_sname
@@ -952,6 +960,8 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
                 "ip_region": eff_region,
                 "manager_version": mgr_s,
                 "client_version": cli_s,
+                "update_status": upd_s,
+                "update_status_at": upd_at_s,
                 "active_server_id": act_sid,
                 "active_server_name": act_sname,
                 "active_node": act_node_s,
@@ -978,6 +988,8 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
             "ip_region": eff_region,
             "manager_version": mgr_s,
             "client_version": cli_s,
+            "update_status": upd_s,
+            "update_status_at": upd_at_s,
             "active_server_id": act_sid,
             "active_server_name": act_sname,
             "active_node": act_node_s,
@@ -2541,7 +2553,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 c_act_node = (self.headers.get("X-Active-Node") or "").strip()[:80]
                 c_act_fam = (self.headers.get("X-Active-Family") or "").strip()[:16]
                 c_act_addr = (self.headers.get("X-Active-Addr") or "").strip()[:120]
-                dev_status, dev_msg = check_and_bind_device(conn, u, c_dev, c_host, self.client_ip(), real_ipv4=c_real_ipv4, manager_ver=c_mgr, client_ver=c_ver, active_node=c_act_node, active_family=c_act_fam, active_addr=c_act_addr)
+                c_upd_status = (self.headers.get("X-Update-Status") or "").strip()[:200]
+                c_upd_at = (self.headers.get("X-Update-At") or "").strip()[:40]
+                dev_status, dev_msg = check_and_bind_device(conn, u, c_dev, c_host, self.client_ip(), real_ipv4=c_real_ipv4, manager_ver=c_mgr, client_ver=c_ver, active_node=c_act_node, active_family=c_act_fam, active_addr=c_act_addr, update_status=c_upd_status, update_at=c_upd_at)
                 bump_state_rev("sub")
                 u = conn.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
                 if dev_status != "ok":
@@ -2569,6 +2583,16 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 conn.execute("UPDATE servers SET upgrade_json=? WHERE id=?", (json.dumps(upg, ensure_ascii=False), s_row["id"]))
                 eff_tun_ip = get_or_alloc_device_tun_ip(conn, u, c_dev, c_host) if c_dev else (u["tun_ip"] or "")
                 body = build_nodes_txt(conn, u, sub_prefix, client_gen=effective_gen, client_ver=effective_ver, tun_ip_override=eff_tun_ip)
+                # Old managers (<=2.14) check manifest at most every 6h when nodes
+                # returns 304, so a script update can sit unpulled for hours.
+                # If the client's manager is older than stable, append a marker
+                # line: body/ETag changes -> 200 -> client syncs manifest now.
+                if c_mgr:
+                    _mgr_row = conn.execute(
+                        "SELECT version, sha256 FROM client_releases WHERE channel='stable' AND rel_path='manager.ps1' AND enabled=1"
+                    ).fetchone()
+                    if _mgr_row and version_tuple(c_mgr) < version_tuple(_mgr_row["version"] or ""):
+                        body += f"# force-manifest-sync={(_mgr_row['sha256'] or '')[:16]}\n"
                 etag = f'"{sha256_bytes(body.encode("utf-8"))[:16]}"'
                 if self.headers.get("If-None-Match") == etag:
                     self.send_response(304)
@@ -3919,6 +3943,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                     import datetime as _dt
                     now = _dt.datetime.now(_dt.timezone.utc)
                     devices = []
+                    _bdev = {}
+                    for _u in conn.execute("SELECT id,bound_devices FROM users").fetchall():
+                        for _d in get_bound_devices(_u):
+                            _bdev[(_u["id"], _d.get("id"))] = _d
                     for r in conn.execute(
                         "SELECT d.device_id,d.host,d.tun_ip,d.last_seen,u.id AS uid,u.username,"
                         "u.quota_used_bytes,u.quota_limit_gb,u.enabled FROM user_device_ips d "
@@ -3932,6 +3960,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                             "username": r["username"], "user_enabled": bool(r["enabled"]),
                             "quota_used_bytes": r["quota_used_bytes"] or 0,
                             "quota_limit_gb": r["quota_limit_gb"] or 0,
+                            "manager_version": (_bdev.get((r["uid"], r["device_id"])) or {}).get("manager_version") or "",
+                            "client_version": (_bdev.get((r["uid"], r["device_id"])) or {}).get("client_version") or "",
+                            "update_status": (_bdev.get((r["uid"], r["device_id"])) or {}).get("update_status") or "",
+                            "update_status_at": (_bdev.get((r["uid"], r["device_id"])) or {}).get("update_status_at") or "",
                         })
                     mesh = mesh_get_status(conn)
                     return self.send_json(200, {

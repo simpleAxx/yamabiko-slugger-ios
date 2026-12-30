@@ -1,13 +1,14 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("start", "stop", "cleanup", "restart", "status", "switch", "check-update", "watch")]
+    [ValidateSet("start", "stop", "cleanup", "restart", "status", "switch", "check-update", "watch", "selftest")]
     [string]$Action = "start",
 
     [Parameter(Position = 1)]
     [string]$Target = "",
 
     [switch]$Silent,
-    [switch]$SkipSelfUpdate
+    [switch]$SkipSelfUpdate,
+    [switch]$NotifyResult
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,13 +21,14 @@ $ErrLogPath = Join-Path $BaseDir "yamabiko.log.err"
 $PidFile = Join-Path $BaseDir "yamabiko.pid"
 $WatchPidFile = Join-Path $BaseDir "yamabiko-watch.pid"
 $StateFile = Join-Path $BaseDir ".state.json"
+$UpdateLogPath = Join-Path $BaseDir "update.log"
 
 $SocksHost = "127.0.0.1"
 $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.14"
+$ManagerVersion = "2.18"
 $script:CachedRealIpv4 = ""
 $script:CurlPath = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 
@@ -103,6 +105,10 @@ function Get-State {
         lastManifestUrl      = ""
         lastRealIpv4         = ""
         lastRealIpv4At       = ""
+        lastSuccessfulSync   = ""
+        lastUpdateStatus     = ""
+        lastUpdateAt         = ""
+        updateFailStreak     = 0
         managedFiles         = @()
         cachedNodes          = @()
     }
@@ -126,6 +132,91 @@ function Save-State {
     param([Parameter(Mandatory)]$State)
     $json = $State | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText($StateFile, $json, $Utf8NoBom)
+}
+
+function Write-UpdateLog {
+    param([Parameter(Mandatory)][string]$Message)
+    try {
+        if ((Test-Path $UpdateLogPath -PathType Leaf) -and ((Get-Item $UpdateLogPath).Length -gt 524288)) {
+            Move-Item -Path $UpdateLogPath -Destination "$UpdateLogPath.1" -Force -ErrorAction SilentlyContinue
+        }
+        $line = "[{0}] [manager {1}] {2}`r`n" -f (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"), $ManagerVersion, $Message
+        if (-not (Test-Path $UpdateLogPath -PathType Leaf)) {
+            [System.IO.File]::WriteAllText($UpdateLogPath, $line, $Utf8Bom)
+        } else {
+            [System.IO.File]::AppendAllText($UpdateLogPath, $line, $Utf8NoBom)
+        }
+    } catch { }
+}
+
+function Set-UpdateStatus {
+    # Status is reported to the panel via the X-Update-Status header, so it
+    # must stay short ASCII; the human-readable detail goes to update.log.
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$Status,
+        [string]$LogMessage = "",
+        [switch]$IsFailure
+    )
+    $clean = ($Status -replace '[^\x20-\x7E]', '?')
+    if ($clean.Length -gt 180) { $clean = $clean.Substring(0, 180) }
+    $State.lastUpdateStatus = $clean
+    $State.lastUpdateAt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    if ($IsFailure) {
+        $State.updateFailStreak = [int]$State.updateFailStreak + 1
+    } elseif ($clean -like "ok*") {
+        $State.updateFailStreak = 0
+    }
+    if ($LogMessage) { Write-UpdateLog -Message $LogMessage }
+}
+
+function Rotate-FileBackup {
+    # Keep the two most recent backups: <file>.bak and <file>.bak2.
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path $Path -PathType Leaf)) { return }
+    $bak = "$Path.bak"
+    $bak2 = "$Path.bak2"
+    try {
+        if (Test-Path $bak -PathType Leaf) {
+            Move-Item -Path $bak -Destination $bak2 -Force
+        }
+        Copy-Item -Path $Path -Destination $bak -Force
+    } catch {
+        Write-UpdateLog -Message "备份轮换失败 $Path：$($_.Exception.Message)"
+    }
+}
+
+function Test-ScriptSelfTest {
+    # Run a candidate manager script with the internal selftest action.
+    # Only scripts >= 2.18 understand it; older ones fail ValidateSet,
+    # which correctly counts as a failed self-check.
+    param([Parameter(Mandatory)][string]$ScriptFile)
+    $psExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
+    try {
+        $res = Invoke-SilentProcess -FilePath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $ScriptFile, "selftest", "-Silent") -TimeoutMs 30000
+        $out = ("$($res.StdOut) $($res.StdErr)").Trim()
+        return [PSCustomObject]@{
+            Ok     = ($res.ExitCode -eq 0 -and $out -match 'SELFTEST OK')
+            Output = $out
+        }
+    } catch {
+        return [PSCustomObject]@{ Ok = $false; Output = $_.Exception.Message }
+    }
+}
+
+function Test-ForceFullSync {
+    # Version/config lagging > 24h (or never synced): ignore the 304 etag
+    # shortcut and the 15-minute manifest throttle, sync everything now.
+    param([Parameter(Mandatory)]$State)
+    if ($SkipSelfUpdate) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$State.lastSuccessfulSync)) { return $true }
+    try {
+        $last = [datetime]::Parse([string]$State.lastSuccessfulSync)
+        return (((Get-Date) - $last).TotalHours -gt 24)
+    } catch {
+        return $true
+    }
 }
 
 function Get-StringHash {
@@ -269,6 +360,130 @@ function Start-HiddenPowerShellProcess {
         throw "Failed to start hidden PowerShell"
     }
     return $proc
+}
+
+function Start-DetachedProcess {
+    # Start a console program fully detached from this console:
+    # CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP, no console at all,
+    # stdin from NUL, stdout/stderr redirected to files. Closing the
+    # launching console can therefore never send CTRL_CLOSE_EVENT /
+    # a terminated signal to the child (main proxy / Mesh).
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string]$Arguments = "",
+        [string]$WorkingDirectory = "",
+        [string]$StdOutFile = "",
+        [string]$StdErrFile = ""
+    )
+    if (-not ("YamabikoDetached" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class YamabikoDetached
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES
+    {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles,
+        uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess,
+        uint dwShareMode, ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private static IntPtr OpenHandle(string path, bool write)
+    {
+        var sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(sa);
+        sa.bInheritHandle = true;
+        // GENERIC_WRITE=0x40000000 GENERIC_READ=0x80000000, share R/W, CREATE_ALWAYS=2 / OPEN_EXISTING=3
+        IntPtr h = CreateFileW(path, write ? 0x40000000u : 0x80000000u, 0x3u,
+            ref sa, write ? 2u : 3u, 0x80u, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateFile " + path);
+        return h;
+    }
+
+    public static int Start(string exe, string arguments, string workDir, string stdOutFile, string stdErrFile)
+    {
+        IntPtr hIn = IntPtr.Zero, hOut = IntPtr.Zero, hErr = IntPtr.Zero;
+        try
+        {
+            hIn = OpenHandle("NUL", false);
+            hOut = string.IsNullOrEmpty(stdOutFile) ? OpenHandle("NUL", true) : OpenHandle(stdOutFile, true);
+            hErr = string.IsNullOrEmpty(stdErrFile) ? hOut : OpenHandle(stdErrFile, true);
+            var si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(si);
+            si.dwFlags = 0x00000100 | 0x00000001; // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+            si.wShowWindow = 0; // SW_HIDE
+            si.hStdInput = hIn;
+            si.hStdOutput = hOut;
+            si.hStdError = hErr;
+            var cmd = new StringBuilder("\"" + exe + "\"" + (string.IsNullOrEmpty(arguments) ? "" : " " + arguments));
+            PROCESS_INFORMATION pi;
+            // CREATE_NO_WINDOW=0x08000000 | CREATE_NEW_PROCESS_GROUP=0x200
+            // (DETACHED_PROCESS makes powershell.exe exit immediately;
+            //  CREATE_NO_WINDOW gives no console at all, same isolation)
+            bool ok = CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, true,
+                0x08000000u | 0x00000200u, IntPtr.Zero,
+                string.IsNullOrEmpty(workDir) ? null : workDir, ref si, out pi);
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess " + exe);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return pi.dwProcessId;
+        }
+        finally
+        {
+            if (hIn != IntPtr.Zero) CloseHandle(hIn);
+            if (hOut != IntPtr.Zero) CloseHandle(hOut);
+            if (hErr != IntPtr.Zero && hErr != hOut) CloseHandle(hErr);
+        }
+    }
+}
+"@ | Out-Null
+    }
+    return [YamabikoDetached]::Start($FilePath, $Arguments, $WorkingDirectory, $StdOutFile, $StdErrFile)
 }
 
 function Write-Step {
@@ -854,8 +1069,10 @@ function Show-ResultPrompt {
     } else {
         $color = if ($Success) { "Green" } else { "Red" }
         Write-Host $Message -ForegroundColor $color
-        Write-Host ""
-        Read-Host "按回车键关闭窗口" | Out-Null
+        # Never block on Read-Host: a lingering foreground console invites
+        # closing it, which used to drop the proxy/Mesh. The core runs
+        # detached in the background; this window may close at any time.
+        Write-Host "（已在后台运行，可直接关闭窗口）" -ForegroundColor $color
     }
 }
 
@@ -1089,6 +1306,11 @@ function Download-HttpsBytes {
         if ($vi.Version) { $headersMap["X-Yamabiko-Version"] = $vi.Version }
         if ($vi.Generation -gt 0) { $headersMap["X-Yamabiko-Gen"] = [string]$vi.Generation }
         $headersMap["X-Manager-Version"] = $ManagerVersion
+        try {
+            $stHdr = Get-State
+            if ($stHdr.lastUpdateStatus) { $headersMap["X-Update-Status"] = [string]$stHdr.lastUpdateStatus }
+            if ($stHdr.lastUpdateAt) { $headersMap["X-Update-At"] = [string]$stHdr.lastUpdateAt }
+        } catch { }
         if ($env:COMPUTERNAME) { $headersMap["X-Client-Host"] = $env:COMPUTERNAME }
         $devId = Get-DeviceId
         if ($devId) { $headersMap["X-Device-Id"] = $devId }
@@ -1187,7 +1409,13 @@ function Resolve-SafeRelativePath {
     if ($norm -match '(^|\\)\.\.(\\|$)') { return $null }
 
     $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\') + '\'
-    $targetFull = [System.IO.Path]::GetFullPath((Join-Path $BaseDir $norm))
+    try {
+        $targetFull = [System.IO.Path]::GetFullPath((Join-Path $BaseDir $norm))
+    } catch {
+        # Corrupted state/manifest entry (illegal chars): skip it instead
+        # of aborting the whole sync, which would also block self-update.
+        return $null
+    }
     if (-not $targetFull.StartsWith($baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $null
     }
@@ -1266,6 +1494,12 @@ function Sync-Manifest {
         ".silent-check.vbs",
         "manager.ps1",
         "manager.ps1.bak",
+        "manager.ps1.bak2",
+        "manager-selftest.ps1",
+        "yamabiko.exe.bak",
+        "yamabiko.exe.bak2",
+        "update.log",
+        "update.log.1",
         "yamabiko.log",
         "yamabiko.log.err",
         "yamabiko.pid",
@@ -1383,9 +1617,8 @@ function Sync-Manifest {
                 if ($item.Relative -ieq "yamabiko.exe") {
                     Stop-YamabikoCore -KeepCheckTask
                     Start-Sleep -Milliseconds 400
-                    if (Test-Path $ExePath -PathType Leaf) {
-                        Copy-Item -Path $ExePath -Destination (Join-Path $BaseDir "yamabiko.exe.bak") -Force
-                    }
+                    Rotate-FileBackup -Path $ExePath
+                    Write-UpdateLog -Message "yamabiko.exe 更新前已备份（.bak/.bak2 保留最近 2 版）"
                     $result.RestartNeeded = $true
                     $result.ExeUpdated = $true
                 }
@@ -1395,6 +1628,8 @@ function Sync-Manifest {
             } catch {
                 if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
                 $errorsList.Add("$($item.Relative): $($_.Exception.Message)")
+                Set-UpdateStatus -State $State -Status "error:verify-or-download $($item.Relative)" -IsFailure `
+                    -LogMessage "文件更新失败，保留旧版，下次巡检自动重试：$($item.Relative)：$($_.Exception.Message)"
             }
         }
 
@@ -1454,16 +1689,27 @@ function Sync-Manifest {
         $State.managedFiles = @($newManaged)
         if ($errorsList.Count -gt 0) {
             $State.lastManifestStatus = "partial/error: $($errorsList -join '; ')"
+            Set-UpdateStatus -State $State -Status "error:manifest-partial ($($errorsList.Count) files)" -IsFailure `
+                -LogMessage "清单同步部分失败（保留旧版，下次巡检重试）：$($errorsList -join '; ')"
         } elseif ($result.UpdatedCount -gt 0 -or $result.DeletedCount -gt 0) {
             $State.lastManifestUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
             $State.lastManifestStatus = "synced (+$($result.UpdatedCount) / -$($result.DeletedCount))"
+            $State.lastSuccessfulSync = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            Set-UpdateStatus -State $State -Status "ok:synced +$($result.UpdatedCount) -$($result.DeletedCount)" `
+                -LogMessage "清单同步成功：更新 $($result.UpdatedCount) 个、删除 $($result.DeletedCount) 个文件"
         } else {
             $State.lastManifestStatus = "up-to-date ($($newManaged.Count) files)"
+            $State.lastSuccessfulSync = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            if ((-not [string]$State.lastUpdateStatus) -or [string]$State.lastUpdateStatus -like "error:*" -or [string]$State.lastUpdateStatus -like "rollback:*") {
+                Set-UpdateStatus -State $State -Status "ok:up-to-date" -LogMessage "清单同步恢复正常（已是最新）"
+            }
         }
         Save-State -State $State
         return $result
     } catch {
         $State.lastManifestStatus = "error: $($_.Exception.Message)"
+        Set-UpdateStatus -State $State -Status "error:manifest-sync" -IsFailure `
+            -LogMessage "清单同步失败，保留旧版，下次巡检自动重试：$($_.Exception.Message)"
         Save-State -State $State
         return $result
     }
@@ -1536,17 +1782,48 @@ function Update-SelfScript {
             throw "语法校验失败：$($parseErrors[0].Message)"
         }
 
-        # Backup current script and atomically replace
-        Copy-Item -Path $ScriptPath -Destination $bakPath -Force
+        # Startup self-check of the NEW script before it replaces the old
+        # one: a script that cannot even run selftest never goes live.
+        $selftestCopy = Join-Path $BaseDir "manager-selftest.ps1"
+        Copy-Item -Path $tmpPath -Destination $selftestCopy -Force
+        try {
+            $preCheck = Test-ScriptSelfTest -ScriptFile $selftestCopy
+        } finally {
+            Remove-Item $selftestCopy -Force -ErrorAction SilentlyContinue
+        }
+        if (-not $preCheck.Ok) {
+            throw "新版 manager 启动自检失败，保留旧版：$($preCheck.Output)"
+        }
+        Write-UpdateLog -Message "新版 manager 替换前自检通过：$($preCheck.Output)"
+
+        # Backup current script (keep .bak/.bak2) and atomically replace
+        Rotate-FileBackup -Path $ScriptPath
         Move-Item -Path $tmpPath -Destination $ScriptPath -Force
+
+        # Post-replace self-check: if the installed copy fails, roll back.
+        $postCheck = Test-ScriptSelfTest -ScriptFile $ScriptPath
+        if (-not $postCheck.Ok) {
+            if (Test-Path $bakPath -PathType Leaf) {
+                Copy-Item -Path $bakPath -Destination $ScriptPath -Force
+            }
+            $State.lastScriptStatus = "rollback: selftest failed after replace"
+            Set-UpdateStatus -State $State -Status "rollback:manager-selftest" -IsFailure `
+                -LogMessage "新版 manager 替换后自检失败，已自动回滚 .bak：$($postCheck.Output)"
+            Save-State -State $State
+            return $false
+        }
 
         $State.lastScriptUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         $State.lastScriptStatus = "updated"
+        Set-UpdateStatus -State $State -Status "ok:manager-updated" `
+            -LogMessage "manager 已更新并通过替换后自检：$($postCheck.Output)（旧版备份 .bak/.bak2）"
         Save-State -State $State
         return $true
     } catch {
         if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
         $State.lastScriptStatus = "error: $($_.Exception.Message)"
+        Set-UpdateStatus -State $State -Status "error:manager-update" -IsFailure `
+            -LogMessage "manager 更新失败，保留旧版，下次巡检自动重试：$($_.Exception.Message)"
         Save-State -State $State
         return $false
     }
@@ -1573,8 +1850,21 @@ function Invoke-UpdatedSelf {
         $argsList = @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, $Action)
         if (-not [string]::IsNullOrWhiteSpace($Target)) { $argsList += $Target }
         $argsList += @("-Silent", "-SkipSelfUpdate")
+        if ($NotifyResult) { $argsList += "-NotifyResult" }
         try {
             [void](Start-HiddenPowerShellProcess -PsArgs $argsList)
+        } catch { }
+        exit 0
+    }
+    if ($Action -in @("start", "restart", "check-update", "watch")) {
+        # Background actions must never resurrect a foreground console
+        # after a self-update.
+        $bgArgs = @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, $Action)
+        if (-not [string]::IsNullOrWhiteSpace($Target)) { $bgArgs += $Target }
+        $bgArgs += @("-Silent", "-SkipSelfUpdate")
+        if ($NotifyResult) { $bgArgs += "-NotifyResult" }
+        try {
+            [void](Start-HiddenPowerShellProcess -PsArgs $bgArgs)
         } catch { }
         exit 0
     }
@@ -1826,6 +2116,16 @@ function Ensure-MeshCompanion {
     }
 }
 
+function Test-MeshRunning {
+    # yamabiko 313.90 answers /status but 403s /mesh; either proves the
+    # Mesh control plane is up. Checking only /mesh made us spawn a
+    # duplicate Mesh on every start.
+    foreach ($u in @("http://127.0.0.1:9302/status", "http://127.0.0.1:9302/mesh")) {
+        try { $null = Invoke-RestMethod -Uri $u -TimeoutSec 2; return $true } catch { }
+    }
+    return $false
+}
+
 function Start-MeshCompanion {
     param([object]$Cloud = $null)
     if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
@@ -1838,20 +2138,22 @@ function Start-MeshCompanion {
     if ([string]::IsNullOrWhiteSpace($meshScript)) {
         return
     }
-    try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:9302/mesh" -TimeoutSec 2
-        return
-    } catch { }
+    if (Test-MeshRunning) { return }
 
     $meshName = Get-MeshDeviceName -MeshDir (Split-Path -Parent $meshScript)
     Write-Step "正在随代理启动本机 Mesh 组网 ($meshName)..." "Cyan"
     try {
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        $argsList = "-NoProfile -ExecutionPolicy Bypass -File `"$meshScript`" -Name `"$meshName`" -Quiet"
         if ($isAdmin) {
-            Start-Process -FilePath "powershell.exe" -ArgumentList $argsList -WindowStyle Hidden | Out-Null
+            # CreateNoWindow hidden process: no console to close, nothing
+            # for the Mesh child to inherit.
+            [void](Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $meshScript, "-Name", $meshName, "-Quiet"))
         } else {
-            Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $argsList | Out-Null
+            # Elevated launch must stay hidden too (UAC prompt still shows);
+            # a visible elevated console was the window whose closing
+            # terminated Mesh.
+            $argsList = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$meshScript`" -Name `"$meshName`" -Quiet"
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList $argsList | Out-Null
         }
     } catch {
         Write-Step "提示：Mesh 组网未启动（$($_.Exception.Message)），不影响主代理。" "Yellow"
@@ -1859,12 +2161,7 @@ function Start-MeshCompanion {
 }
 
 function Stop-MeshCompanion {
-    $running = $false
-    try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:9302/mesh" -TimeoutSec 1
-        $running = $true
-    } catch { }
-    if (-not $running) { return }
+    if (-not (Test-MeshRunning)) { return }
     try {
         Invoke-RestMethod -Uri "http://127.0.0.1:9302/quit" -Method Post -TimeoutSec 2 | Out-Null
     } catch { }
@@ -1889,24 +2186,37 @@ function Start-YamabikoCore {
         return [PSCustomObject]@{ Started = $true; AlreadyRunning = $true; Pid = $existing.Id; Error = "" }
     }
 
-    $proc = Start-Process -FilePath $ExePath `
-        -ArgumentList "-config", "`"$ConfigPath`"" `
-        -WorkingDirectory $BaseDir `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $LogPath `
-        -RedirectStandardError $ErrLogPath `
-        -PassThru
+    $corePid = 0
+    try {
+        # Detached from any console: closing a launcher window cannot
+        # terminate the main proxy.
+        $corePid = Start-DetachedProcess -FilePath $ExePath `
+            -Arguments "-config `"$ConfigPath`"" `
+            -WorkingDirectory $BaseDir `
+            -StdOutFile $LogPath `
+            -StdErrFile $ErrLogPath
+    } catch {
+        $proc = Start-Process -FilePath $ExePath `
+            -ArgumentList "-config", "`"$ConfigPath`"" `
+            -WorkingDirectory $BaseDir `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $LogPath `
+            -RedirectStandardError $ErrLogPath `
+            -PassThru
+        $corePid = $proc.Id
+    }
 
-    Set-Content -Path $PidFile -Value $proc.Id -Encoding ASCII
+    Set-Content -Path $PidFile -Value $corePid -Encoding ASCII
     Start-Sleep -Milliseconds 300
-    if ($proc.HasExited) {
+    $proc = Get-Process -Id $corePid -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.HasExited) {
         $errDetail = ""
         if (Test-Path $ErrLogPath) {
             $errDetail = (Get-Content -Path $ErrLogPath -Tail 10 -ErrorAction SilentlyContinue) -join "`n"
         }
         return [PSCustomObject]@{ Started = $false; Error = "yamabiko 启动失败并退出。$errDetail" }
     }
-    return [PSCustomObject]@{ Started = $true; AlreadyRunning = $false; Pid = $proc.Id; Error = "" }
+    return [PSCustomObject]@{ Started = $true; AlreadyRunning = $false; Pid = $corePid; Error = "" }
 }
 
 function Stop-YamabikoCore {
@@ -2001,7 +2311,7 @@ function Start-Workflow {
     $state = Get-State
     $cfg = Read-TomlInfo
     $isManual = (-not $Silent)
-    $shouldPrompt = $isManual -or (-not [bool]$state.firstRunNotified)
+    $shouldPrompt = $isManual -or $NotifyResult -or (-not [bool]$state.firstRunNotified)
 
     $state.lastCheck = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     $cloud = $null
@@ -2105,6 +2415,8 @@ function Start-Workflow {
                 Start-Sleep -Milliseconds 300
                 Copy-Item -Path $exeBak -Destination $ExePath -Force
                 $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
+                Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
+                    -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak"
                 try {
                     $rbCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
                     if ($rbCloud -and $rbCloud.Ok) { $cloud = $rbCloud }
@@ -2189,19 +2501,24 @@ function Invoke-CheckUpdate {
 
     try {
         $isHealthy = Test-CurrentConnection
-        $useEtag = if ($isHealthy -and $state.nodesEtag) { $state.nodesEtag } else { "" }
+        $forceFull = Test-ForceFullSync -State $state
+        if ($forceFull) {
+            Write-UpdateLog -Message "距上次成功同步已超 24 小时（lastSuccessfulSync=$($state.lastSuccessfulSync)），强制全量同步：忽略 304 与 15 分钟清单限制"
+        }
+        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull)) { $state.nodesEtag } else { "" }
         $cloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl -IfNoneMatch $useEtag
 
         if ($cloud.NotModified) {
-            # Healthy and nodes unchanged (HTTP 304): check manifest at most every 6 hours
-            $needManifest = $false
+            # Healthy and nodes unchanged (HTTP 304): check manifest at most
+            # every 15 minutes, unless lagging >24h (force full sync).
+            $needManifest = [bool]$forceFull
             if ((-not $SkipSelfUpdate) -and (-not [string]::IsNullOrWhiteSpace($state.lastManifestUrl))) {
                 if ([string]::IsNullOrWhiteSpace($state.lastManifestCheck)) {
                     $needManifest = $true
                 } else {
                     try {
                         $lastMt = [datetime]::Parse($state.lastManifestCheck)
-                        if (((Get-Date) - $lastMt).TotalHours -ge 6) { $needManifest = $true }
+                        if (((Get-Date) - $lastMt).TotalMinutes -ge 15) { $needManifest = $true }
                     } catch {
                         $needManifest = $true
                     }
@@ -2217,6 +2534,16 @@ function Invoke-CheckUpdate {
                     $fullCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
                     if ($fullCloud -and $fullCloud.Ok) {
                         $conn = Connect-WithFailover -Candidates $fullCloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $cfg.Active -DefaultTunAddr $fullCloud.TunAddr
+                        $exeBak304 = Join-Path $BaseDir "yamabiko.exe.bak"
+                        if ((-not $conn.Connected) -and $manifestRes.ExeUpdated -and (Test-Path $exeBak304 -PathType Leaf)) {
+                            Stop-YamabikoCore -KeepCheckTask
+                            Start-Sleep -Milliseconds 300
+                            Copy-Item -Path $exeBak304 -Destination $ExePath -Force
+                            $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
+                            Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
+                                -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak（304 路径）"
+                            $conn = Connect-WithFailover -Candidates $fullCloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $fullCloud.TunAddr
+                        }
                         $state.nodesHash = $fullCloud.NodesHash
                         $state.nodesCount = $fullCloud.ParsedNodes.Count
                         if ($fullCloud.Etag) { $state.nodesEtag = $fullCloud.Etag }
@@ -2284,6 +2611,9 @@ function Invoke-CheckUpdate {
         }
 
         $state.cachedNodes = @($cloud.ParsedNodes)
+        if ([string]::IsNullOrWhiteSpace($cloud.ManifestUrl) -and (-not $SkipSelfUpdate)) {
+            $state.lastSuccessfulSync = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        }
 
         $desiredMins = Get-DesiredCheckMinutes -Cloud $cloud
         if ($desiredMins -ne [int]$state.checkIntervalMinutes) {
@@ -2321,6 +2651,8 @@ function Invoke-CheckUpdate {
                 Start-Sleep -Milliseconds 300
                 Copy-Item -Path $exeBak -Destination $ExePath -Force
                 $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
+                Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
+                    -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak"
                 try {
                     $rbCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
                     if ($rbCloud -and $rbCloud.Ok) { $cloud = $rbCloud }
@@ -2352,25 +2684,97 @@ function Start-WatchLoop {
         return
     }
     [System.IO.File]::WriteAllText($WatchPidFile, [string]$PID, $Utf8NoBom)
+    Write-UpdateLog -Message "watchdog 已启动 (PID $PID)，守护核心进程与定时巡检"
     try {
         $firstIter = $true
-        while (Get-YamabikoProcess) {
-            $st = Get-State
-            $sleepMins = if ([int]$st.checkIntervalMinutes -gt 0) {
-                [Math]::Max(1, [Math]::Min(1440, [int]$st.checkIntervalMinutes))
+        $lastVersionCheck = [datetime]::MinValue
+        $coreAbsentSince = $null
+        $lastRelaunchAttempt = [datetime]::MinValue
+        $nextCheck = (Get-Date).AddMinutes(1)
+        while ($true) {
+            # Another watch took over (self-update) or stop removed our pid
+            # file: exit instead of fighting the new watchdog / resurrecting
+            # a core the user deliberately stopped.
+            try {
+                $curPid = ""
+                if (Test-Path $WatchPidFile -PathType Leaf) {
+                    $curPid = ((Get-Content -Path $WatchPidFile -ErrorAction SilentlyContinue | Select-Object -First 1) -as [string]).Trim()
+                }
+                if ($curPid -ne [string]$PID) { return }
+            } catch { }
+
+            # If manager.ps1 on disk is newer than this watchdog process
+            # (self-update happened in a start/check-update process), hand
+            # over to a fresh watchdog running the new code; otherwise the
+            # old in-memory code would guard forever.
+            if (((Get-Date) - $lastVersionCheck).TotalSeconds -ge 60) {
+                $lastVersionCheck = Get-Date
+                try {
+                    $diskText = [System.IO.File]::ReadAllText($ScriptPath, [System.Text.Encoding]::UTF8)
+                    $vm = [regex]::Match($diskText, '\$ManagerVersion\s*=\s*"(\d+)\.(\d+)"')
+                    if ($vm.Success) {
+                        $diskVer = [version]("$($vm.Groups[1].Value).$($vm.Groups[2].Value)")
+                        if ($diskVer -gt [version]$ManagerVersion) {
+                            Write-UpdateLog -Message "watchdog 检测到磁盘 manager $diskVer 高于自身 $ManagerVersion，移交新版 watchdog"
+                            $wp = Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, "watch", "-Silent", "-SkipSelfUpdate")
+                            [System.IO.File]::WriteAllText($WatchPidFile, [string]$wp.Id, $Utf8NoBom)
+                            return
+                        }
+                    }
+                } catch { }
+            }
+
+            $core = Get-YamabikoProcess
+            if ($core) {
+                if ($null -ne $coreAbsentSince) {
+                    Write-UpdateLog -Message "核心进程已恢复运行 (PID $($core.Id))"
+                    $coreAbsentSince = $null
+                }
             } else {
-                5
+                if ($null -eq $coreAbsentSince) {
+                    $coreAbsentSince = Get-Date
+                    Write-UpdateLog -Message "检测到核心进程退出，90 秒宽限后自动拉起（区分手动停止/切换节点）"
+                } elseif ((((Get-Date) - $coreAbsentSince).TotalSeconds -ge 90) -and (((Get-Date) - $lastRelaunchAttempt).TotalMinutes -ge 5)) {
+                    $stW = Get-State
+                    if ([string]$stW.lastSyncStatus -like "denied*") {
+                        Write-UpdateLog -Message "账号已被面板拒绝（$($stW.lastSyncStatus)），watchdog 不拉起核心进程"
+                        $lastRelaunchAttempt = Get-Date
+                    } else {
+                        $lastRelaunchAttempt = Get-Date
+                        Write-UpdateLog -Message "watchdog 自动拉起核心进程..."
+                        $startRes = Start-YamabikoCore
+                        if ($startRes.Started) {
+                            $coreAbsentSince = $null
+                            $nextCheck = (Get-Date).AddMinutes(1)
+                            Set-UpdateStatus -State $stW -Status "ok:core-relaunched-by-watchdog" `
+                                -LogMessage "watchdog 已拉起核心进程 (PID $($startRes.Pid))"
+                            Save-State -State $stW
+                        } else {
+                            Set-UpdateStatus -State $stW -Status "error:core-relaunch-failed" -IsFailure `
+                                -LogMessage "watchdog 拉起核心进程失败，5 分钟后重试：$($startRes.Error)"
+                            Save-State -State $stW
+                        }
+                    }
+                }
             }
-            $totalTicks = [int]($sleepMins * 6)
-            for ($i = 0; $i -lt $totalTicks; $i++) {
-                Start-Sleep -Seconds 10
-                if (-not (Get-YamabikoProcess)) { return }
+
+            if ((Get-Date) -ge $nextCheck) {
+                if ($core) {
+                    if ($firstIter) {
+                        $firstIter = $false
+                        $script:SkipSelfUpdate = $false
+                    }
+                    Invoke-CheckUpdate
+                }
+                $st = Get-State
+                $sleepMins = if ([int]$st.checkIntervalMinutes -gt 0) {
+                    [Math]::Max(1, [Math]::Min(1440, [int]$st.checkIntervalMinutes))
+                } else {
+                    5
+                }
+                $nextCheck = (Get-Date).AddMinutes($sleepMins)
             }
-            if ($firstIter) {
-                $firstIter = $false
-                $script:SkipSelfUpdate = $false
-            }
-            Invoke-CheckUpdate
+            Start-Sleep -Seconds 10
         }
     } finally {
         try {
@@ -2415,6 +2819,13 @@ function Show-Status {
     } else {
         "每 $(if ([int]$state.checkIntervalHours -gt 0) { $state.checkIntervalHours } else { 24 }) 小时"
     }
+    if ($state.lastUpdateStatus) {
+        Write-Host "更新状态   : $($state.lastUpdateStatus) ($($state.lastUpdateAt)) 连续失败 $($state.updateFailStreak) 次"
+    }
+    if ($state.lastSuccessfulSync) {
+        Write-Host "成功同步   : $($state.lastSuccessfulSync)（超 24 小时将强制全量同步）"
+    }
+    Write-Host "更新日志   : $UpdateLogPath"
     $wp = Get-WatchdogProcess
     Write-Host "巡检守护   : $(if ($wp) { "运行中 (PID $($wp.Id))" } else { '未运行' })"
     Write-Host "后台巡检   : $intervalText (兜底任务下次执行 $(if ($taskInfo) { $taskInfo.NextRunTime } else { '未注册' }))"
@@ -2549,6 +2960,27 @@ function Switch-Exit {
 
 # endregion
 
+# Manual start/restart (e.g. double-clicking the launcher .bat) must not
+# leave a foreground console running: hand off to a hidden silent copy of
+# ourselves and exit immediately, so there is no window to close and
+# nothing that can take the proxy/Mesh down with it. Interactive actions
+# (status/switch/stop/cleanup) stay in the foreground on purpose.
+if ($Action -in @("start", "restart") -and (-not $Silent)) {
+    try {
+        $bgArgs = @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, $Action)
+        if (-not [string]::IsNullOrWhiteSpace($Target)) { $bgArgs += $Target }
+        $bgArgs += @("-Silent", "-NotifyResult")
+        if ($SkipSelfUpdate) { $bgArgs += "-SkipSelfUpdate" }
+        [void](Start-HiddenPowerShellProcess -PsArgs $bgArgs)
+        Write-Host "Yamabiko 正在后台启动，可直接关闭窗口。" -ForegroundColor Green
+        exit 0
+    } catch {
+        # Hidden relaunch failed: fall through and run in the foreground
+        # rather than not starting at all.
+        Write-Host "提示：后台启动失败（$($_.Exception.Message)），改为前台启动。" -ForegroundColor Yellow
+    }
+}
+
 switch ($Action) {
     "start" {
         Start-Workflow
@@ -2578,6 +3010,24 @@ switch ($Action) {
     }
     "status" {
         Show-Status
+    }
+    "selftest" {
+        # Internal startup self-check used before/after self-update.
+        # No network, no side effects: version, state, config, key
+        # functions. Exit 0 + "SELFTEST OK" only when all pass.
+        $problems = @()
+        if ($ManagerVersion -notmatch '^\d+\.\d+$') { $problems += "bad ManagerVersion $ManagerVersion" }
+        try { $null = Get-State } catch { $problems += "state load failed: $($_.Exception.Message)" }
+        try { $null = Read-TomlInfo } catch { $problems += "config parse failed: $($_.Exception.Message)" }
+        foreach ($fn in @("Sync-Manifest", "Update-SelfScript", "Invoke-CheckUpdate", "Start-WatchLoop", "Start-YamabikoCore", "Write-UpdateLog", "Rotate-FileBackup")) {
+            if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { $problems += "missing function $fn" }
+        }
+        if ($problems.Count -gt 0) {
+            Write-Host "SELFTEST FAIL manager $ManagerVersion : $($problems -join '; ')"
+            exit 1
+        }
+        Write-Host "SELFTEST OK manager $ManagerVersion"
+        exit 0
     }
     "switch" {
         Switch-Exit -ExitName $Target

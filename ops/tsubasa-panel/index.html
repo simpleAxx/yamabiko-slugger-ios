@@ -1040,7 +1040,7 @@ function openUserDevicesModal(id) {
     return `<tr>
       <td class="mono">${esc(d.host || "-")}</td>
       <td class="mono muted">${esc((d.id || "").slice(0, 16))}… <button class="btn btn-sm btn-ghost" style="padding:1px 5px" onclick="copyClip('${dk}','已复制设备ID')">复制</button></td>
-      <td><div class="mono">${d.manager_version ? `manager <b>${esc(d.manager_version)}</b>` : '<span class="muted">未上报</span>'}</div>${d.client_version ? `<div class="muted mono" style="font-size:11px">yamabiko ${esc(d.client_version)}</div>` : ""}</td>
+      <td><div class="mono">${d.manager_version ? `manager <b>${esc(d.manager_version)}</b>` : '<span class="muted">未上报</span>'}</div>${d.client_version ? `<div class="muted mono" style="font-size:11px">yamabiko ${esc(d.client_version)}</div>` : ""}${d.update_status ? `<div class="mono" style="font-size:11px;color:${/^(error|rollback)/.test(d.update_status) ? "#f87171" : "#94a3b8"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</div>` : ""}</td>
       <td>${(d.active_server_name || d.active_node) ? `<div><b>${esc(d.active_server_name || d.active_node)}</b> ${renderFamilyBadge(d.active_family, "reported")}</div>` : '<span class="muted">待上报</span>'}</td>
       <td>${d.display_ip ? `<div class="mono">${esc(d.display_ip)}</div>${d.ip_region ? `<div class="muted" style="font-size:11px">${esc(d.ip_region)}</div>` : ""}` : '<span class="muted">待上报真实 IPv4</span>'}</td>
       <td class="mono muted">${esc((d.bound_at || "").slice(5, 16).replace("T", " "))}</td>
@@ -1464,6 +1464,7 @@ function renderMachines() {
     <td><b>${esc(d.host || "-")}</b><div class="muted">${esc(d.device_id)}</div></td>
     <td>${esc(d.username)}${d.user_enabled ? "" : ' <span class="badge b-warn">已禁用</span>'}</td>
     <td>${esc(d.tun_ip)}</td>
+    <td class="mono">${d.manager_version ? "manager "+esc(d.manager_version) : "未上报"}${d.client_version ? "<br><span class=\"muted\">yamabiko "+esc(d.client_version)+"</span>" : ""}${d.update_status ? `<br><span style="color:${/^(error|rollback)/.test(d.update_status) ? "#f87171" : "#94a3b8"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</span>` : ""}</td>
     <td>${esc(d.last_seen || "-")}</td>
     <td>${fmtGB(d.quota_used_bytes)}${d.quota_limit_gb ? " / " + d.quota_limit_gb + " GB" : ""}</td>
   </tr>`).join("") || '<tr><td colspan="6" class="muted">暂无设备</td></tr>';
@@ -1473,7 +1474,7 @@ function renderMachines() {
   </tr>`).join("") || '<tr><td colspan="4" class="muted">Mesh 未初始化或无节点</td></tr>';
   document.getElementById("tab-machines").innerHTML = `
     <div class="card"><h3>机器/设备（在线 ${m.online_count || 0} / 共 ${(m.devices || []).length}）</h3>
-    <div class="table-wrap"><table><thead><tr><th>状态</th><th>设备</th><th>用户</th><th>TUN IP</th><th>最后在线</th><th>本周期流量</th></tr></thead>
+    <div class="table-wrap"><table><thead><tr><th>状态</th><th>设备</th><th>用户</th><th>TUN IP</th><th>版本</th><th>最后在线</th><th>本周期流量</th></tr></thead>
     <tbody>${devRows}</tbody></table></div></div>
     <div class="card"><h3>Mesh 节点</h3>
     <div class="table-wrap"><table><thead><tr><th>名称</th><th>Mesh IP</th><th>权限</th><th>状态</th></tr></thead>
