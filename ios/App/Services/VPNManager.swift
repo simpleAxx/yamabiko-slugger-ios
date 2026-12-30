@@ -116,6 +116,8 @@ final class VPNManager {
     @ObservationIgnored private var plannedStopInProgress: Bool = false
     @ObservationIgnored private var desiredConnected: Bool = false
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var autoErrorUploadThrottle = ErrorLogUploadThrottle()
+    @ObservationIgnored private var autoErrorUploadTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt: Int = 0
     @ObservationIgnored private var pendingPostUpdateRecycle: Bool = false
     @ObservationIgnored private var lastRecordedIPCError: String?
@@ -127,6 +129,9 @@ final class VPNManager {
     @ObservationIgnored private let listCacheURL: URL
     @ObservationIgnored private var cachedListRules: [String: [RulePackRule]] = [:]
     @ObservationIgnored private let localCertServer = LocalCertServer()
+    /// Last MitM CA key storage outcome (shared/private Keychain vs plaintext
+    /// fallback), refreshed by `resolveMitMCAKey()`.
+    @ObservationIgnored private var mitmKeyOutcome: MitMCAKeyMigration.Outcome?
     @ObservationIgnored private var lastSubCheckAt: Date?
 
     private struct CachedRulePack: Codable {
@@ -857,6 +862,44 @@ final class VPNManager {
             errorLogs.removeFirst(errorLogs.count - 250)
         }
         problem = trimmed
+        scheduleAutoErrorLogUpload()
+    }
+
+    /// Effective diagnostic upload target: manual URL wins, otherwise derived
+    /// from the current subscription (panel) URL — zero extra configuration.
+    var effectiveErrorUploadURL: URL? {
+        ErrorLogUploadResolver.resolve(manualURL: config.errorUploadURL,
+                                       subscriptionURL: config.subscriptionURL)
+    }
+
+    /// Debounced, throttled, silent automatic upload after an error is
+    /// recorded. No toast/problem is surfaced for the automatic path, and it
+    /// never calls recordError, so it cannot retrigger itself.
+    private func scheduleAutoErrorLogUpload() {
+        guard config.errorUploadAutoEnabled, effectiveErrorUploadURL != nil else { return }
+        autoErrorUploadTask?.cancel()
+        autoErrorUploadTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self else { return }
+            await self.performAutoErrorLogUpload()
+        }
+    }
+
+    private func performAutoErrorLogUpload() async {
+        guard config.errorUploadAutoEnabled,
+              let url = effectiveErrorUploadURL, !uploadingLogs else { return }
+        // Fingerprint on timestamp-stripped recent errors so the same failure
+        // recurring does not re-upload an identical report.
+        let normalized = errorLogs.suffix(20).map { line -> String in
+            line.hasPrefix("[") ? String(line.drop(while: { $0 != "]" }).dropFirst()) : line
+        }.joined(separator: "\n")
+        let hash = ErrorLogUploadThrottle.fingerprint(normalized)
+        let now = Date()
+        guard autoErrorUploadThrottle.shouldUpload(reportHash: hash, now: now) else { return }
+        // Record the attempt up front: a failing endpoint must not be retried
+        // on every subsequent error inside the throttle window.
+        autoErrorUploadThrottle.recordUpload(reportHash: hash, now: now)
+        _ = await performErrorLogUpload(url: url, manual: false)
     }
 
     // MARK: - Subscription Sync (Panel Protocol + Layer 1 Device Binding + Layer 2 Rotation)
@@ -1109,10 +1152,14 @@ final class VPNManager {
             }
             let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
             let q = DispatchQueue(label: "yamabiko.probe.tcp")
-            var finished = false
+            let finished = OSAllocatedUnfairLock(initialState: false)
             let finish: (NodeProbeResult) -> Void = { r in
-                guard !finished else { return }
-                finished = true
+                let first = finished.withLock { flag -> Bool in
+                    if flag { return false }
+                    flag = true
+                    return true
+                }
+                guard first else { return }
                 conn.cancel()
                 continuation.resume(returning: r)
             }
@@ -1282,8 +1329,7 @@ final class VPNManager {
         var extraFakeIPFilter: [String] = config.fakeIPFilter
         // Always route error log upload host directly so diagnostics can still be uploaded
         // even when all proxy nodes are unreachable.
-        let uploadRaw = config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let uploadHost = URL(string: uploadRaw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let uploadHost = effectiveErrorUploadURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !uploadHost.isEmpty {
             entries.append(CustomRuleEntry(kind: "domain", value: uploadHost, action: "direct"))
             if !extraFakeIPFilter.contains(where: { $0.lowercased() == uploadHost }) {
@@ -1379,10 +1425,19 @@ final class VPNManager {
             }
         }
 
+        // The extension reads the CA key from the shared Keychain group, so
+        // providerConfiguration normally carries only cert + fingerprint. The
+        // key is embedded solely as a fallback when the shared group is
+        // unavailable (e.g. entitlement stripped by a re-signer).
+        let keyOutcome = resolveMitMCAKey()
+        let fingerprint = mitmCAFingerprint()
+        let hasUsableCA = !config.mitm.caCertPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !keyOutcome.keyPEM.isEmpty
         return MitMConfig(
-            enabled: config.mitm.enabled && config.mitm.hasCA,
+            enabled: config.mitm.enabled && hasUsableCA,
             caCertPEM: config.mitm.caCertPEM,
-            caKeyPEM: config.mitm.caKeyPEM,
+            caKeyPEM: keyOutcome.storedInSharedKeychain ? "" : keyOutcome.keyPEM,
+            caKeyFingerprint: fingerprint,
             hostnames: hostnames,
             skipVerify: config.mitm.skipVerify,
             rewrites: rewrites,
@@ -1482,7 +1537,11 @@ final class VPNManager {
             config.mitm.caKeyPEM = generated.keyPEM
             config.mitm.caFingerprint = generated.fingerprintSHA256
             saveConfig()
-            showToast("已生成新的 MitM 根证书")
+            if let outcome = mitmKeyOutcome, !outcome.legacyPlaintextRemovable {
+                showToast("已生成新的 MitM 根证书（Keychain 写入失败，私钥暂保留在本地配置中）")
+            } else {
+                showToast("已生成新的 MitM 根证书")
+            }
         } catch {
             recordError("生成根证书失败：\(error.localizedDescription)")
         }
@@ -1622,11 +1681,18 @@ final class VPNManager {
     }
 
     func uploadErrorLogs() async {
-        let urlStr = config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: urlStr) else {
-            problem = "请先在设置中填写有效的日志上传 URL"
+        guard let url = effectiveErrorUploadURL else {
+            problem = "未配置订阅地址，无法确定面板日志上传地址（也可在设置中手动填写上传 URL）"
             return
         }
+        _ = await performErrorLogUpload(url: url, manual: true)
+    }
+
+    /// Shared upload path. Manual uploads surface toast/problem; automatic
+    /// uploads are silent. Returns true on HTTP 2xx.
+    @discardableResult
+    private func performErrorLogUpload(url: URL, manual: Bool) async -> Bool {
+        guard !uploadingLogs else { return false }
         uploadingLogs = true
         defer { uploadingLogs = false }
         do {
@@ -1644,7 +1710,12 @@ final class VPNManager {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let uaVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.4"
             let uaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
-            req.setValue(uaBuild.isEmpty ? "Yamabiko-iOS/\(uaVer)" : "Yamabiko-iOS/\(uaVer)-b\(uaBuild)", forHTTPHeaderField: "User-Agent")
+            let versionTag = uaBuild.isEmpty ? uaVer : "\(uaVer)-b\(uaBuild)"
+            req.setValue("Yamabiko-iOS/\(versionTag)", forHTTPHeaderField: "User-Agent")
+            // Panel records these (client_version / device binding); the URL
+            // token remains the actual authentication.
+            req.setValue(versionTag, forHTTPHeaderField: "X-Yamabiko-Version")
+            req.setValue(DeviceIdentity.deviceID, forHTTPHeaderField: "X-Device-Id")
             let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
             if !auth.isEmpty {
                 req.setValue(auth, forHTTPHeaderField: "Authorization")
@@ -1662,12 +1733,14 @@ final class VPNManager {
             let (_, resp) = try await uploadSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
-                showToast("诊断日志已上传 (HTTP \(code))")
-            } else {
-                problem = "日志上传失败 (HTTP \(code))"
+                if manual { showToast("诊断日志已上传 (HTTP \(code))") }
+                return true
             }
+            if manual { problem = "日志上传失败 (HTTP \(code))" }
+            return false
         } catch {
-            problem = "日志上传失败：\(error.localizedDescription)"
+            if manual { problem = "日志上传失败：\(error.localizedDescription)" }
+            return false
         }
     }
 
@@ -2148,9 +2221,22 @@ final class VPNManager {
                         }
                     }
                 }
+                // Migrate a legacy plaintext MitM CA key into the Keychain
+                // (shared group, private fallback) before anything else reads
+                // the config. On Keychain failure the key stays in the file
+                // (see saveConfig) so the trusted CA is never lost.
+                let legacyKeyPEM = loaded.mitm.caKeyPEM
                 self.config = loaded
-                if url != configURL || healed {
-                    saveConfig()
+                let keyOutcome = resolveMitMCAKey()
+                if url != configURL || healed || keyOutcome.needsLegacyRewrite {
+                    let saved = saveConfig()
+                    // The legacy-path file still holds the plaintext key; once
+                    // the current config is safely written (key in Keychain, or
+                    // fallback copy in configURL), delete the old copy.
+                    if saved && url != configURL
+                        && !legacyKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        try? fm.removeItem(at: url)
+                    }
                 }
                 return
             }
@@ -2159,11 +2245,68 @@ final class VPNManager {
         saveConfig()
     }
 
-    private func saveConfig() {
+    /// SHA-256 fingerprint of the current CA cert.
+    private func mitmCAFingerprint() -> String {
+        // Prefer recomputing from the cert itself so a stale stored value can
+        // never mis-bind the Keychain record to the wrong certificate.
+        if let computed = MitMCAKeychain.fingerprint(certPEM: config.mitm.caCertPEM) {
+            return computed
+        }
+        return config.mitm.caFingerprint.lowercased()
+    }
+
+    /// Resolves the effective MitM CA key, migrating any plaintext copy into
+    /// the Keychain. No Keychain access happens when no CA exists, so users
+    /// who never enable MitM see no behavior change. Also backfills the
+    /// in-memory key from the Keychain after a stripped config was loaded.
+    @discardableResult
+    private func resolveMitMCAKey() -> MitMCAKeyMigration.Outcome {
+        let hasCert = !config.mitm.caCertPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasKey = !config.mitm.caKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasCert || hasKey else {
+            let empty = MitMCAKeyMigration.Outcome(
+                keyPEM: "",
+                storedInSharedKeychain: false,
+                storedInPrivateKeychain: false,
+                legacyPlaintextRemovable: true,
+                needsLegacyRewrite: false
+            )
+            mitmKeyOutcome = empty
+            return empty
+        }
+        let outcome = MitMCAKeyMigration.resolve(
+            legacyKeyPEM: config.mitm.caKeyPEM,
+            certFingerprint: mitmCAFingerprint(),
+            shared: MitMCAKeychain.sharedStore(),
+            privateStore: MitMCAKeychain.privateStore()
+        )
+        if config.mitm.caKeyPEM.isEmpty && !outcome.keyPEM.isEmpty {
+            config.mitm.caKeyPEM = outcome.keyPEM
+        }
+        if config.mitm.caFingerprint.isEmpty {
+            config.mitm.caFingerprint = mitmCAFingerprint()
+        }
+        mitmKeyOutcome = outcome
+        return outcome
+    }
+
+    /// Persists the config, stripping the MitM CA private key from disk once
+    /// it is verified in the Keychain. If every Keychain write fails the key
+    /// is kept in the file (legacy behavior) rather than losing the CA.
+    /// Returns whether the file write succeeded.
+    @discardableResult
+    private func saveConfig() -> Bool {
+        let outcome = resolveMitMCAKey()
+        var persisted = config
+        persisted.mitm.caKeyPEM = outcome.keyPEMToPersistInConfigFile
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let raw = try? enc.encode(config) {
-            try? raw.write(to: configURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard let raw = try? enc.encode(persisted) else { return false }
+        do {
+            try raw.write(to: configURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            return false
         }
     }
 }

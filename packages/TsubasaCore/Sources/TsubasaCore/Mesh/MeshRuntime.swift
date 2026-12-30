@@ -824,9 +824,17 @@ public final class MeshRuntime: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.yamabiko.mesh.io", qos: .userInitiated)
     private let dhtQueue = DispatchQueue(label: "com.yamabiko.mesh.dht", qos: .utility)
     private let acceptQueue = DispatchQueue(label: "com.yamabiko.mesh.accept", qos: .utility, attributes: .concurrent)
+    /// Assigned once in `init` before the runtime is published; never reassigned.
     private var door: MeshDoor!
-    private var tickTimer: DispatchSourceTimer?
-    private var dhtNode: MeshDHTNode?
+    /// `tickTimer`/`dhtNode` are touched from caller threads (`start`/`stop`),
+    /// `ioQueue` (sleep/wake, door datagrams) and `dhtQueue` (node creation),
+    /// so the references themselves are lock-guarded. Slow work (DHT bootstrap,
+    /// timer creation) stays outside the lock.
+    private struct Lifecycle {
+        var tickTimer: DispatchSourceTimer?
+        var dhtNode: MeshDHTNode?
+    }
+    private let lifecycleLock = OSAllocatedUnfairLock(initialState: Lifecycle())
     private let thingsFinder = MeshThingsFinder()
     private let onMapChanged: (@Sendable () -> Void)?
     private let onWholePacket: (@Sendable (Data) -> Void)?
@@ -912,7 +920,11 @@ public final class MeshRuntime: @unchecked Sendable {
     }
 
     private func armMaintenanceTimer() {
-        tickTimer?.cancel()
+        lifecycleLock.withLock { cur -> DispatchSourceTimer? in
+            let old = cur.tickTimer
+            cur.tickTimer = nil
+            return old
+        }?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
         // Keepalive/dial work is due in whole seconds. A 2 Hz unconditional tick kept the
         // extension awake in the background and amplified digest/topology chatter; 1 Hz is
@@ -921,7 +933,7 @@ public final class MeshRuntime: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             self?.maintenanceTick()
         }
-        self.tickTimer = timer
+        lifecycleLock.withLock { $0.tickTimer = timer }
         timer.resume()
     }
 
@@ -935,9 +947,12 @@ public final class MeshRuntime: @unchecked Sendable {
             guard running else { return }
             if sleeping {
                 self.stateLock.withLock { $0.sleepStartedAt = Date() }
-                self.tickTimer?.cancel()
-                self.tickTimer = nil
-            } else if self.tickTimer == nil {
+                self.lifecycleLock.withLock { cur -> DispatchSourceTimer? in
+                    let old = cur.tickTimer
+                    cur.tickTimer = nil
+                    return old
+                }?.cancel()
+            } else if self.lifecycleLock.withLock({ $0.tickTimer == nil }) {
                 let now = Date()
                 let sleepDur = self.stateLock.withLock { st -> TimeInterval in
                     let dur = st.sleepStartedAt.map { now.timeIntervalSince($0) } ?? 0
@@ -1091,8 +1106,11 @@ public final class MeshRuntime: @unchecked Sendable {
             st.pendingDials.removeAll()
             return (t1, t2, ws, fwWires, koWires, st.map)
         }
-        tickTimer?.cancel()
-        tickTimer = nil
+        lifecycleLock.withLock { cur -> DispatchSourceTimer? in
+            let old = cur.tickTimer
+            cur.tickTimer = nil
+            return old
+        }?.cancel()
         for (sess, wire) in farewells {
             sendSealed(wire, on: sess)
         }
@@ -1111,7 +1129,7 @@ public final class MeshRuntime: @unchecked Sendable {
             }
             s?.close()
         }
-        if let dhtNode {
+        if let dhtNode = lifecycleLock.withLock({ $0.dhtNode }) {
             dir.keepTable(dhtNode.knownNodes())
         }
         door.close()
@@ -2038,6 +2056,10 @@ public final class MeshRuntime: @unchecked Sendable {
                     for probe in sess.link.pathProbes() {
                         w.toSend.append((probe, sess))
                     }
+                    // `CapProbed` PMTU bursts queued on this link (see Engine fast tick).
+                    for probe in sess.link.reachProbes() {
+                        w.toSend.append((probe.wire, sess))
+                    }
                     let txAge = now.timeIntervalSince(sess.lastTX)
                     let rxAge = now.timeIntervalSince(sess.lastRX)
                     if txAge >= 10.0 || (rxAge >= 12.0 && txAge >= 2.0) {
@@ -2326,7 +2348,7 @@ public final class MeshRuntime: @unchecked Sendable {
 
     private func handleDoorDatagram(_ pkt: Data, from: MeshAddrPort) {
         // 1. Check BEP 5/43/44 DHT packets first (bencoded dict starting with 'd').
-        if let dht = dhtNode, !pkt.isEmpty, pkt[pkt.startIndex] == UInt8(ascii: "d"), dht.take(from: from, packet: pkt) {
+        if let dht = lifecycleLock.withLock({ $0.dhtNode }), !pkt.isEmpty, pkt[pkt.startIndex] == UInt8(ascii: "d"), dht.take(from: from, packet: pkt) {
             return
         }
         // Ignore 8..16B NAT hole-punching knock packets.
@@ -3410,7 +3432,7 @@ public final class MeshRuntime: @unchecked Sendable {
     }
 
     private func ensureDHTNode() -> MeshDHTNode {
-        if let existing = dhtNode { return existing }
+        if let existing = lifecycleLock.withLock({ $0.dhtNode }) { return existing }
         _ = try? door.ensureOpen()
         var seeds = dir.loadTable()
         for fallback in MeshDHTNode.bootstrapFallbackIPs where !seeds.contains(fallback) {
@@ -3458,8 +3480,13 @@ public final class MeshRuntime: @unchecked Sendable {
         let d = MeshDHTNode(send: { [weak self] to, pkt in
             _ = self?.door.send(pkt, to: to)
         }, known: seeds)
-        self.dhtNode = d
-        return d
+        // Creation is serialized on `dhtQueue`; publish under the lock so
+        // `ioQueue`/`stop()` readers never race the reference write.
+        return lifecycleLock.withLock { cur in
+            if let existing = cur.dhtNode { return existing }
+            cur.dhtNode = d
+            return d
+        }
     }
 
     private static func unpackLengthPrefixed(_ data: Data) -> [Data] {

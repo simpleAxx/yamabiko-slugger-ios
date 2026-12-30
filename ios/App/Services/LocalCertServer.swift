@@ -1,9 +1,15 @@
 import Foundation
 import Network
+import os
 
 /// Loopback HTTP server handing a generated `.mobileconfig` Root CA profile to Safari
 /// for native one-tap iOS installation.
-final class LocalCertServer {
+///
+/// `@unchecked Sendable` justification: all mutable state (`listener`, `payload`,
+/// `stopWork`) is confined to the serial `queue` — `start`/`stop` dispatch onto it,
+/// the listener and accepted connections are started on it, so their handlers and
+/// receive callbacks also run on it. Nothing touches the state off-queue.
+final class LocalCertServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "yamabiko.cert-server")
     private var listener: NWListener?
     private var payload = Data()
@@ -41,10 +47,14 @@ final class LocalCertServer {
                     params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
                     let listener = try NWListener(using: params)
                     self.listener = listener
-                    var resumed = false
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
                     let resumeOnce: (Result<URL, Error>) -> Void = { result in
-                        guard !resumed else { return }
-                        resumed = true
+                        let first = resumed.withLock { flag -> Bool in
+                            if flag { return false }
+                            flag = true
+                            return true
+                        }
+                        guard first else { return }
                         switch result {
                         case .success(let url): continuation.resume(returning: url)
                         case .failure(let err): continuation.resume(throwing: err)

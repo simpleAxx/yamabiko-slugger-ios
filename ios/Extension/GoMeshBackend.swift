@@ -456,19 +456,24 @@ final class GoMeshBackend: @unchecked Sendable {
         req.httpMethod = "GET"
 
         let sem = DispatchSemaphore(value: 0)
-        var statusCode = 0
-        var inviteLine: String? = nil
+        // Locked box: on wait timeout the completion may still fire afterwards,
+        // so bare captured `var`s would race with the reads below.
+        let box = OSAllocatedUnfairLock<(status: Int, invite: String?)>(initialState: (0, nil))
         session.dataTask(with: req) { data, resp, _ in
-            if let http = resp as? HTTPURLResponse { statusCode = http.statusCode }
-            if statusCode == 200,
-               let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let inv = obj["invite"] as? String {
-                inviteLine = inv.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            // Immutable locals: `withLock`'s closure is @Sendable, so capturing
+            // `var`s declared in this concurrently-executing handler warns.
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let inviteLine: String? = {
+                guard statusCode == 200,
+                      let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let inv = obj["invite"] as? String else { return nil }
+                return inv.trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+            box.withLock { $0 = (statusCode, inviteLine) }
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 9)
-        return (statusCode, inviteLine)
+        return box.withLock { $0 }
     }
 }

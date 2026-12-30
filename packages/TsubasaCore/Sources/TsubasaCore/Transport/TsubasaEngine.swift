@@ -47,7 +47,26 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
+    /// With `CapWaits` negotiated the peer keeps the stream connection for a day (`keptFor`), so the
+    /// 0-stream connection is likewise kept up to `StreamConfig.idleTimeoutWaitsSeconds` instead.
     private static let streamConnMaxIdleSeconds: Double = 110.0
+
+    /// Routing verdict for an inbound tunnel `.data` payload under `CapDatagramPacket`
+    /// (`relay/streams.go:parseDatagramPacket` + `Client.handUp`): a `0x01 | token | stream | payload`
+    /// packet for the active stream connection is delivered to that stream, one for any other
+    /// token is dropped (never handed to the TUN as an IP packet), and anything else is a
+    /// regular tunnel IP packet.
+    enum DatagramPacketRoute: Equatable {
+        case notDatagramPacket
+        case deliver(streamID: UInt64, payload: Data)
+        case drop
+    }
+
+    static func routeDatagramPacket(_ payload: Data, activeToken: UInt32?) -> DatagramPacketRoute {
+        guard let dg = DatagramPacketCodec.decode(payload) else { return .notDatagramPacket }
+        guard let activeToken, dg.token == activeToken else { return .drop }
+        return .deliver(streamID: dg.streamID, payload: dg.payload)
+    }
 
     /// Random spread (±30%) applied to each NAT keepalive beat to prevent periodic wire timing signatures.
     private static let keepaliveJitterSpread: Double = 0.30
@@ -680,7 +699,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard fast.running, let link = fast.link, let server = fast.server else { return nil }
         if let cur = fast.cur, !cur.conn.isClosed {
-            if !(cur.conn.openStreamCount == 0 && cur.conn.idleDurationSeconds > Self.streamConnMaxIdleSeconds) {
+            // `CapWaits`: both ends keep the stream connection for a day, so do not rotate
+            // a 0-stream connection after the plain 110s idle bound.
+            let maxIdle = link.hasCapability(TsubasaCrypto.capWaits)
+                ? StreamConfig.idleTimeoutWaitsSeconds
+                : Self.streamConnMaxIdleSeconds
+            if !(cur.conn.openStreamCount == 0 && cur.conn.idleDurationSeconds > maxIdle) {
                 return cur.conn
             }
         }
@@ -1449,6 +1473,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             shouldRunPeriodic: { [weak self] in
                 self?.isActiveForPeriodicWork() ?? false
             },
+            // `Cap312`: passive `Lengths` watching replaces periodic calibration sweeps
+            // (Go `calib.Settings.Watched`); `look()` is woken on a vanished length or
+            // a `PROBE(gen = 0)` from the peer. Strong capture is safe: the link never
+            // retains the calibrator, and both are replaced together on reconnect.
+            watched: { link.hasCapability(TsubasaCrypto.cap312) },
             log: { [weak self] msg in
                 self?.logger.log(msg)
             }
@@ -2041,8 +2070,8 @@ public final class TsubasaEngine: @unchecked Sendable {
     // MARK: - Inbound Packet Handling (Batched for High-Throughput & Minimal Lock/Syscall Overhead)
 
     private func handleInboundDatagramBatch(_ batch: [Data], isStream: Bool) {
-        let (link, transport, running, calibrator, activeStream) = stateLock.withLock {
-            ($0.link, $0.transport, $0.running, $0.calibrator, $0.activeStream)
+        let (link, transport, running, calibrator, activeStream, endpoint) = stateLock.withLock {
+            ($0.link, $0.transport, $0.running, $0.calibrator, $0.activeStream, $0.endpoint)
         }
         guard running, let link, !batch.isEmpty else { return }
 
@@ -2078,10 +2107,28 @@ public final class TsubasaEngine: @unchecked Sendable {
                 case .data(let payload, let seq, let ordered):
                     sawRealProgress = true
                     sawData = true
-                    if !isStream && ordered {
-                        orderedPayloads.append((seq: seq, payload: payload))
-                    } else {
-                        toDeliver.append(payload)
+                    // `CapDatagramPacket`: a stream's datagram may arrive as a tunnel
+                    // packet of its own. Demux it to the stream connection here;
+                    // without this it fell through to `deliverDown`, whose IPv4
+                    // filter silently dropped it (UDP-over-stream black hole).
+                    // It bypasses the IP reorder buffer: datagram order relative
+                    // to IP packets carries no meaning, and `deliverDatagram`
+                    // buffers early datagrams ahead of the stream's OPEN.
+                    switch Self.routeDatagramPacket(payload, activeToken: activeStream?.token) {
+                    case .deliver(let streamID, let dgPayload):
+                        if let activeStream, !activeStream.conn.isClosed {
+                            activeStream.conn.deliverDatagram(streamID: streamID, payload: dgPayload)
+                            streamBytesDown &+= UInt64(dgPayload.count)
+                            sawStreamFrame = true
+                        }
+                    case .drop:
+                        break
+                    case .notDatagramPacket:
+                        if !isStream && ordered {
+                            orderedPayloads.append((seq: seq, payload: payload))
+                        } else {
+                            toDeliver.append(payload)
+                        }
                     }
 
                 case .stream(let token, let data):
@@ -2165,18 +2212,41 @@ public final class TsubasaEngine: @unchecked Sendable {
                         sendWire(w, over: transport)
                     }
 
-                case .carry, .ports, .addrs, .place, .hops:
+                case .ports(let ports):
+                    // `CapElsewhere`: ports the server listens on / has to spare,
+                    // told later behind `FieldPorts`. Keep them for the next
+                    // handshake retry, as Go `Client.learnPorts` does.
+                    if let endpoint {
+                        SiteChooser.shared.keepFieldPorts(
+                            server: "\(endpoint.host):\(endpoint.port)",
+                            ports: ports
+                        )
+                    }
+
+                case .carry, .addrs, .place, .hops:
                     break
 
                 case .probe(let gen, let size):
                     sawRealProgress = true
                     sawProbe = true
-                    calibrator?.onProbe(gen: gen, size: size)
+                    if gen == 0 {
+                        // `Cap312`: the peer says some length no longer arrives
+                        // here; wake the calibrator for one sweep (Go `cal.Look`).
+                        calibrator?.look()
+                    } else {
+                        calibrator?.onProbe(gen: gen, size: size)
+                    }
                 }
             }
         }
 
         guard anyDecoded else { return }
+        // `Cap312` passive `Lengths`: a wire length stopped arriving at the peer.
+        // Wake the calibrator for one sweep to find the drop window (Go `tend`:
+        // `l.Vanished()` -> `cal.Look()`); the PMTU side is handled in the link.
+        if link.popVanishedLength() > 0 {
+            calibrator?.look()
+        }
         let progress = sawRealProgress
         let gotData = sawData
         let gotUDPKeepalive = sawUDPKeepalive
@@ -2473,6 +2543,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         // 3. Multi-path probes (active/initial only; idle & dead probes suppressed when !busy)
         for w in link.pathProbes() {
             sendWire(w, over: transport)
+        }
+
+        // 3b. `CapProbed` PMTU probe bursts queued by length signals / re-probe
+        // timers. Without draining, `pendingProbes` accumulated forever, the
+        // ceiling stayed at half wire size, and `hasPendingFastWork()` pinned
+        // this timer at 40 Hz.
+        for probe in link.reachProbes() {
+            sendWire(probe.wire, over: transport)
         }
 
         // 4. Wire v2 trailing TLV reports & declaration retries (emits strictly when due)

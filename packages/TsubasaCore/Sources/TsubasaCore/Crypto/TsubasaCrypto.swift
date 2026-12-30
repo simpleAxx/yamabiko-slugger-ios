@@ -71,7 +71,10 @@ public enum TsubasaCrypto {
     public static let capProbed: UInt64 = 1 << 21
     /// v313.33 `CapElsewhere`: server shares spare ports (`fieldSpare = 6`) and answers per-flow look sites.
     public static let capElsewhere: UInt64 = 1 << 22
-    /// Default `crypto.Capabilities` (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
+    /// Advertised tunnel capabilities (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
+    /// This is a subset of Go 313.71 `crypto.Capabilities` (`0x0FFD_9199`): bits 23...27
+    /// (`CapNamed`/`CapThirds`/`CapBrief`/`CapRuns`/`CapOutsiders`) are not implemented
+    /// here and are deliberately not advertised.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
         | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
@@ -951,7 +954,18 @@ public final class TsubasaResponder: @unchecked Sendable {
     private let seenLock = OSAllocatedUnfairLock<[Data: SeenEntry]>(initialState: [:])
     /// Optional lookup reporting whether a returning `PathJoin(back: true)` session ID is still live
     /// (writes `fieldHere = 1` if true / unset, or `0` if false).
-    public var hasSession: (@Sendable (UInt32) -> Bool)?
+    /// Lock-backed: settable from any thread while handshakes read it concurrently.
+    /// Nominal box (not a bare closure generic) per the `DeliverBox` rule in
+    /// `TsubasaEngine`: bare-closure `OSAllocatedUnfairLock` state can stack
+    /// reabstraction thunks on every `withLock { $0 }` read.
+    private struct HasSessionBox: Sendable {
+        var callback: (@Sendable (UInt32) -> Bool)?
+    }
+    private let hasSessionLock = OSAllocatedUnfairLock(initialState: HasSessionBox())
+    public var hasSession: (@Sendable (UInt32) -> Bool)? {
+        get { hasSessionLock.withLock { $0.callback } }
+        set { hasSessionLock.withLock { $0.callback = newValue } }
+    }
 
     public init(
         psk: Data,

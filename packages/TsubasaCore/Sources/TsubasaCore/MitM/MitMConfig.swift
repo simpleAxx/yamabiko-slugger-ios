@@ -87,7 +87,13 @@ public struct MitMScriptRule: Codable, Equatable, Sendable {
 public struct MitMConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var caCertPEM: String
+    /// CA private key. Empty when the key lives in the shared Keychain group
+    /// and only `caKeyFingerprint` travels via `providerConfiguration`; only
+    /// embedded as a fallback when the shared group is unavailable.
     public var caKeyPEM: String
+    /// SHA-256 fingerprint of `caCertPEM`, binding the Keychain key record to
+    /// this certificate. Empty in configs written by older versions.
+    public var caKeyFingerprint: String
     public var hostnames: [String]
     public var skipVerify: Bool
     public var rewrites: [RewriteRule]
@@ -98,6 +104,7 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         case enabled
         case caCertPEM = "ca_cert_pem"
         case caKeyPEM = "ca_key_pem"
+        case caKeyFingerprint = "ca_key_fingerprint"
         case hostnames
         case skipVerify = "skip_verify"
         case rewrites
@@ -109,6 +116,7 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         enabled: Bool = false,
         caCertPEM: String = "",
         caKeyPEM: String = "",
+        caKeyFingerprint: String = "",
         hostnames: [String] = [],
         skipVerify: Bool = false,
         rewrites: [RewriteRule] = [],
@@ -118,6 +126,7 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.caCertPEM = caCertPEM
         self.caKeyPEM = caKeyPEM
+        self.caKeyFingerprint = caKeyFingerprint
         self.hostnames = hostnames
         self.skipVerify = skipVerify
         self.rewrites = rewrites
@@ -130,6 +139,7 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         caCertPEM = try c.decodeIfPresent(String.self, forKey: .caCertPEM) ?? ""
         caKeyPEM = try c.decodeIfPresent(String.self, forKey: .caKeyPEM) ?? ""
+        caKeyFingerprint = try c.decodeIfPresent(String.self, forKey: .caKeyFingerprint) ?? ""
         hostnames = try c.decodeIfPresent([String].self, forKey: .hostnames) ?? []
         skipVerify = try c.decodeIfPresent(Bool.self, forKey: .skipVerify) ?? false
         rewrites = try c.decodeIfPresent([RewriteRule].self, forKey: .rewrites) ?? []
@@ -154,7 +164,7 @@ public struct MitMConfig: Codable, Equatable, Sendable {
                 && !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !$0.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return (enabled && hasCA && !hostnames.isEmpty) || hasActiveRewrites || hasActiveBody || hasActiveScripts
+        return (enabled && (hasCA || expectsKeychainCAKey) && !hostnames.isEmpty) || hasActiveRewrites || hasActiveBody || hasActiveScripts
     }
 
     /// Compresses `MitMConfig` (including scripts & body rewrites) with `zlib` + Base64

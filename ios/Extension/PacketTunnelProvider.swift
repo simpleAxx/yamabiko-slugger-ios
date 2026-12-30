@@ -125,15 +125,28 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // Load selective HTTPS MitM, URL/Body rewrites & JS scripts (prefer zlib-compressed `mitm_config_z`).
+        var decodedMitM: MitMConfig?
         if let mitmZ = proto.providerConfiguration?["mitm_config_z"] as? String,
            let mitmCfg = MitMConfig.decodeCompressed(mitmZ) {
-            engine.setMitMConfig(mitmCfg)
-            engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count) body=\(mitmCfg.bodyRewrites.count) scripts=\(mitmCfg.scripts.count)")
+            decodedMitM = mitmCfg
         } else if let mitmJSON = proto.providerConfiguration?["mitm_config"] as? String,
                   let mitmData = mitmJSON.data(using: .utf8),
                   let mitmCfg = try? decoder.decode(MitMConfig.self, from: mitmData) {
+            decodedMitM = mitmCfg
+        }
+        if let decodedMitM {
+            // The CA private key normally lives in the shared Keychain group
+            // and is not embedded in providerConfiguration; fetch and verify
+            // it here. On failure only HTTPS decryption is disabled (rewrites
+            // and the tunnel keep working) — never fail tunnel startup.
+            let (mitmCfg, keyResolved) = decodedMitM.resolvingCAKey(
+                sharedStore: decodedMitM.expectsKeychainCAKey ? MitMCAKeychain.sharedStore() : nil
+            )
+            if decodedMitM.expectsKeychainCAKey && !keyResolved {
+                engine.logExternal("mitm: CA key unavailable from shared keychain, HTTPS decryption disabled")
+            }
             engine.setMitMConfig(mitmCfg)
-            engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count)")
+            engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count) body=\(mitmCfg.bodyRewrites.count) scripts=\(mitmCfg.scripts.count)")
         } else {
             engine.setMitMConfig(nil)
         }
@@ -1394,7 +1407,8 @@ private final class TunnelIPCServer: @unchecked Sendable {
     private let onMeshReconnect: (@Sendable () -> Void)?
     private let onHotSwitch: (@Sendable (String, @escaping (Result<TelemetrySnapshot, Error>) -> Void) -> Void)?
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
-    private var listener: NWListener?
+    /// `start`/`stop` run on NE lifecycle threads; guard the listener reference.
+    private let listenerLock = OSAllocatedUnfairLock<NWListener?>(initialState: nil)
 
     init(
         port: UInt16,
@@ -1433,15 +1447,19 @@ private final class TunnelIPCServer: @unchecked Sendable {
                 self?.handle(conn)
             }
             l.start(queue: queue)
-            listener = l
+            listenerLock.withLock { $0 = l }
         } catch {
             engine.logExternal("tunnel: loopback ipc init error: \(error.localizedDescription)")
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
+        let old = listenerLock.withLock { cur -> NWListener? in
+            let old = cur
+            cur = nil
+            return old
+        }
+        old?.cancel()
     }
 
     private func handle(_ conn: NWConnection) {

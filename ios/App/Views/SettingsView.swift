@@ -92,7 +92,7 @@ struct SettingsView: View {
                     ) {
                         Task { await vpn.uploadErrorLogs() }
                     }
-                    .disabled(vpn.uploadingLogs || vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(vpn.uploadingLogs || vpn.effectiveErrorUploadURL == nil)
 
                     if let reportURL = vpn.buildDiagnosticReportURL() {
                         ShareLink(item: reportURL) {
@@ -115,13 +115,13 @@ struct SettingsView: View {
                             icon: "gearshape.2",
                             iconColor: .orange,
                             title: "诊断上传配置",
-                            subtitle: vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未配置" : "已配置上传地址"
+                            subtitle: vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vpn.effectiveErrorUploadURL == nil ? "未配置订阅" : "自动使用当前面板") : "已配置手动上传地址"
                         )
                     }
                 } header: {
                     Text("日志与诊断")
                 } footer: {
-                    Text("上传或导出前会自动脱敏所有密码与私钥。")
+                    Text("上传或导出前会自动脱敏所有密码与私钥。错误发生时会自动上传到当前订阅的面板服务器（节流去重，可在诊断上传配置中关闭）。")
                 }
 
                 // Device Identity
@@ -183,7 +183,16 @@ private struct DiagnosticUploadConfigView: View {
                     .autocorrectionDisabled()
                 }
             } footer: {
-                Text("仅在手动点击「上传脱敏错误日志」时才会向此地址发送脱敏诊断信息。")
+                Text("手动 URL 留空时，自动从当前订阅地址派生面板上传地址（…/sub/<token>/error-logs），无需配置；填写手动 URL 时以手动为准。")
+            }
+
+            Section {
+                Toggle("错误时自动上传日志", isOn: Binding(
+                    get: { vpn.config.errorUploadAutoEnabled },
+                    set: { vpn.config.errorUploadAutoEnabled = $0; vpn.saveConfigPublic() }
+                ))
+            } footer: {
+                Text("开启后，记录到错误时会自动向当前面板服务器发送脱敏诊断信息：15 秒防抖合并、30 分钟内最多一次、相同报告 6 小时内不重复发送。手动上传不受节流限制。")
             }
         }
         .yamabikoCompactList()
