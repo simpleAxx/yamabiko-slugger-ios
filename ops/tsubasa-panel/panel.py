@@ -3913,6 +3913,34 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if self.command == "GET":
                         return self.send_json(200, mesh_get_status(conn))
 
+                if route == "/machines" and self.command == "GET":
+                    # MachinesView (upstream iOS) adapted to panel: device list,
+                    # online state (last_seen within 10 min), per-user traffic.
+                    import datetime as _dt
+                    now = _dt.datetime.now(_dt.timezone.utc)
+                    devices = []
+                    for r in conn.execute(
+                        "SELECT d.device_id,d.host,d.tun_ip,d.last_seen,u.id AS uid,u.username,"
+                        "u.quota_used_bytes,u.quota_limit_gb,u.enabled FROM user_device_ips d "
+                        "JOIN users u ON u.id=d.user_id ORDER BY d.last_seen DESC").fetchall():
+                        ls = parse_iso_dt(r["last_seen"]) if r["last_seen"] else None
+                        online = bool(ls and (now - ls).total_seconds() < 600)
+                        devices.append({
+                            "device_id": r["device_id"], "host": r["host"] or "",
+                            "tun_ip": r["tun_ip"], "last_seen": r["last_seen"] or "",
+                            "online": online, "user_id": r["uid"],
+                            "username": r["username"], "user_enabled": bool(r["enabled"]),
+                            "quota_used_bytes": r["quota_used_bytes"] or 0,
+                            "quota_limit_gb": r["quota_limit_gb"] or 0,
+                        })
+                    mesh = mesh_get_status(conn)
+                    return self.send_json(200, {
+                        "devices": devices,
+                        "mesh_nodes": mesh.get("nodes", []),
+                        "mesh_initialized": mesh.get("initialized", False),
+                        "online_count": sum(1 for d in devices if d["online"]),
+                    })
+
                 if route == "/mesh/invite" and self.command == "POST":
                     b = self.read_json_body()
                     uid = int(b.get("user_id") or 0)
