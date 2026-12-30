@@ -44,6 +44,8 @@ public final class MitMEngine: @unchecked Sendable {
         flowID: UInt64,
         openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
+        openLane: LaneTCPDialer? = nil,
+        upstreamLaneSpec: String? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false
     ) -> any TCPStreamEndpoint {
@@ -55,6 +57,8 @@ public final class MitMEngine: @unchecked Sendable {
             flowID: flowID,
             openUpstream: openUpstream,
             openDirect: openDirect,
+            openLane: openLane,
+            upstreamLaneSpec: upstreamLaneSpec,
             enforceCustomRules: enforceCustomRules,
             defaultDirect: defaultDirect,
             logger: logger
@@ -88,6 +92,10 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let flowID: UInt64
     private let openUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
+    private let openLane: LaneTCPDialer?
+    /// Lane spec the pre-opened `upstream` already egresses via, when the bridge
+    /// routed by domain before SNI/Host sniffing. Nil = default exit.
+    private let upstreamLaneSpec: String?
     private let enforceCustomRules: Bool
     private let defaultDirect: Bool
     private let logger: (@Sendable (String) -> Void)?
@@ -124,6 +132,8 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         flowID: UInt64,
         openUpstream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
+        openLane: LaneTCPDialer? = nil,
+        upstreamLaneSpec: String? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false,
         logger: (@Sendable (String) -> Void)? = nil
@@ -134,6 +144,8 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.flowID = flowID
         self.openUpstream = openUpstream
         self.openDirect = openDirect
+        self.openLane = openLane
+        self.upstreamLaneSpec = upstreamLaneSpec
         self.enforceCustomRules = enforceCustomRules
         self.defaultDirect = defaultDirect
         self.logger = logger ?? engine?.logger
@@ -209,6 +221,33 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                                 lock.unlock()
                                 FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "block", ruleTag: hit.by)
                                 logger?("rule block \(sni) (\(hit.by))")
+                                finishOutError(.closed)
+                                upstream.reset(code: 0)
+                                return data.count
+                            }
+                            if let spec = CustomRuleEngine.laneSpec(of: hit.action), spec != upstreamLaneSpec, !wantsMitM {
+                                // Bridge saw only an IP; SNI reveals a lane rule. Swap the
+                                // pre-opened default-exit upstream for the lane exit, or
+                                // fail closed — never leak via the default exit.
+                                let port = Self.splitHostPort(dstAddr).port
+                                if let openLane, let lane = try? openLane(spec, "\(sni):\(port)") {
+                                    mode = .directPassthrough(lane)
+                                    directEndpoint = lane
+                                    sniffBuf.removeAll(keepingCapacity: false)
+                                    let obs = observer
+                                    lock.unlock()
+                                    FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "lane:\(spec)", ruleTag: hit.by)
+                                    logger?("rule lane:\(spec) \(sni) (\(hit.by))")
+                                    lane.setEventObserver(obs)
+                                    _ = lane.writeNonBlocking(snap)
+                                    upstream.close()
+                                    return data.count
+                                }
+                                mode = .closed
+                                sniffBuf.removeAll(keepingCapacity: false)
+                                lock.unlock()
+                                FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "lane:\(spec)", ruleTag: hit.by)
+                                logger?("rule lane:\(spec) \(sni) (\(hit.by)) dial failed — failing closed")
                                 finishOutError(.closed)
                                 upstream.reset(code: 0)
                                 return data.count
@@ -463,6 +502,33 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 lock.unlock()
                 FlowTracker.shared.updateMeta(id: flowID, host: httpHost, action: "block", ruleTag: hit.by)
                 logger?("rule block http \(httpHost) (\(hit.by))")
+                finishOutError(.closed)
+                upstream.reset(code: 0)
+                return
+            }
+            if let spec = CustomRuleEngine.laneSpec(of: hit.action), spec != upstreamLaneSpec {
+                let port = Self.splitHostPort(dstAddr).port
+                if let openLane, let lane = try? openLane(spec, "\(httpHost):\(port)") {
+                    lock.lock()
+                    mode = .directPassthrough(lane)
+                    directEndpoint = lane
+                    upstreamStarted = true
+                    httpReqBuf.removeAll(keepingCapacity: false)
+                    let obs = observer
+                    lock.unlock()
+                    FlowTracker.shared.updateMeta(id: flowID, host: httpHost, action: "lane:\(spec)", ruleTag: hit.by)
+                    logger?("rule lane:\(spec) http \(httpHost) (\(hit.by))")
+                    lane.setEventObserver(obs)
+                    _ = lane.writeNonBlocking(buf)
+                    upstream.close()
+                    return
+                }
+                lock.lock()
+                mode = .closed
+                httpReqBuf.removeAll(keepingCapacity: false)
+                lock.unlock()
+                FlowTracker.shared.updateMeta(id: flowID, host: httpHost, action: "lane:\(spec)", ruleTag: hit.by)
+                logger?("rule lane:\(spec) http \(httpHost) (\(hit.by)) dial failed — failing closed")
                 finishOutError(.closed)
                 upstream.reset(code: 0)
                 return
@@ -794,8 +860,24 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             logger?("mitm rewrite \(outcome?.matchedURL ?? sni) (\(rk))")
         }
 
+        // Lane rule discovered via SNI (bridge saw only an IP): the pre-opened
+        // upstream egresses via the default exit, so redial via the lane exit
+        // even for the same host — or fail closed instead of leaking.
+        let sniLaneSpec = enforceCustomRules
+            ? CustomRuleEngine.shared.matchDomain(sni).flatMap { CustomRuleEngine.laneSpec(of: $0.action) }
+            : nil
         let targetStream: any TCPStreamEndpoint
-        if targetHost != sni || targetPort != origPort {
+        if let sniLaneSpec, sniLaneSpec != upstreamLaneSpec {
+            guard let openLane, let lane = try? openLane(sniLaneSpec, targetAddr) else {
+                logger?("rule lane:\(sniLaneSpec) mitm \(sni) dial failed — failing closed")
+                FlowTracker.shared.updateMeta(id: flowID, host: sni, action: "lane:\(sniLaneSpec)")
+                upstream.reset(code: 0)
+                clientTLS.cancel()
+                return
+            }
+            targetStream = lane
+            upstream.close()
+        } else if targetHost != sni || targetPort != origPort {
             if let fresh = try? openUpstream(targetAddr) {
                 targetStream = fresh
                 upstream.close()

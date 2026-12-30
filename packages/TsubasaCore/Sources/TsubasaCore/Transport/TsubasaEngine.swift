@@ -250,6 +250,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         meshExitOpenerLock.withLock { $0 = opener }
     }
 
+    private let meshLaneOpenerLock = OSAllocatedUnfairLock<LaneTCPDialer?>(initialState: nil)
+
+    /// Registers the rule-lane dialer (`lane:<spec>` actions). Lane flows are
+    /// opened through it in parallel with the default exit; when unset, lane
+    /// flows fail closed instead of using the default exit.
+    public func setMeshLaneOpener(_ opener: LaneTCPDialer?) {
+        meshLaneOpenerLock.withLock { $0 = opener }
+    }
+
+    private func openLaneStream(spec: String, addr: String) throws -> any TCPStreamEndpoint {
+        guard let opener = meshLaneOpenerLock.withLock({ $0 }) else {
+            throw StreamError.unavailable
+        }
+        return try opener(spec, addr)
+    }
+
     private func openConfiguredProxyStream(addr: String) throws -> any TCPStreamEndpoint {
         let cfg = stateLock.withLock { $0.config }
         if let cfg, !cfg.meshExitSpec.isEmpty, let opener = meshExitOpenerLock.withLock({ $0 }) {
@@ -336,6 +352,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     return try self.openConfiguredProxyStream(addr: addr)
                 },
                 openDirect: directCfg.dialer,
+                openLane: { [weak self] spec, addr in
+                    guard let self else { throw StreamError.closed }
+                    return try self.openLaneStream(spec: spec, addr: addr)
+                },
                 resolveDomesticIPv4: dnsResolver,
                 enforceCustomRules: directCfg.enforceCustomRules,
                 defaultDirect: isDirect,
@@ -454,6 +474,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     throw StreamError.unavailable
                 },
                 openDirect: directCfg.dialer,
+                openLane: { [weak self] spec, addr in
+                    guard let self else { throw StreamError.closed }
+                    return try self.openLaneStream(spec: spec, addr: addr)
+                },
                 resolveDomesticIPv4: dnsResolver,
                 enforceCustomRules: directCfg.enforceCustomRules,
                 defaultDirect: true,
@@ -896,7 +920,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             let avail: Bool
             if st.transport.isDatagram, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
                 avail = true
-            } else if st.tcpBridge != nil && (st.config?.meshExitSpec.isEmpty == false || st.config?.chainedProxy != nil) {
+            } else if st.tcpBridge != nil && (st.config?.meshExitSpec.isEmpty == false || st.config?.chainedProxy != nil || CustomRuleEngine.shared.hasLaneRules) {
                 avail = true
             } else {
                 avail = false
@@ -1532,6 +1556,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openConfiguredProxyStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
+                        openLane: { [weak self] spec, addr in
+                            guard let self else { throw StreamError.closed }
+                            return try self.openLaneStream(spec: spec, addr: addr)
+                        },
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         defaultDirect: directCfg.defaultDirect,
@@ -1736,6 +1764,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                             return try self.openConfiguredProxyStream(addr: addr)
                         },
                         openDirect: directCfg.dialer,
+                        openLane: { [weak self] spec, addr in
+                            guard let self else { throw StreamError.closed }
+                            return try self.openLaneStream(spec: spec, addr: addr)
+                        },
                         resolveDomesticIPv4: dnsResolver,
                         enforceCustomRules: directCfg.enforceCustomRules,
                         defaultDirect: directCfg.defaultDirect,
@@ -1955,11 +1987,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.link = link
             st.calibrator = nil
             st.activeStream = nil
-            let needsBridge = (!cfg.meshExitSpec.isEmpty || cfg.chainedProxy != nil)
+            let needsBridge = (!cfg.meshExitSpec.isEmpty || cfg.chainedProxy != nil || CustomRuleEngine.shared.hasLaneRules)
             if needsBridge {
                 let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
                 let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
-                let vdnsIP = (isRule || !cfg.meshExitSpec.isEmpty) ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
+                let vdnsIP = (isRule || !cfg.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules) ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
                 let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
                 let directCfg = directDialerLock.withLock { $0 }
                 let dnsResolver = dnsResolverLock.withLock { $0.resolver }
@@ -1973,6 +2005,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                         return try self.openConfiguredProxyStream(addr: addr)
                     },
                     openDirect: directCfg.dialer,
+                    openLane: { [weak self] spec, addr in
+                        guard let self else { throw StreamError.closed }
+                        return try self.openLaneStream(spec: spec, addr: addr)
+                    },
                     resolveDomesticIPv4: dnsResolver,
                     enforceCustomRules: directCfg.enforceCustomRules,
                     defaultDirect: directCfg.defaultDirect,

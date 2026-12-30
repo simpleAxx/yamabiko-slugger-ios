@@ -65,6 +65,12 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     public let selectiveFakeIPForFastPath: Bool
     public let directModeOnly: Bool
     private let shouldFakeIPForMitM: (@Sendable (String) -> Bool)?
+    /// Domain-probe sorting for rule-uncovered hostnames (see `DomainProbe.swift`).
+    /// Effective only with FakeIP on, outside direct mode, and never under
+    /// strict-privacy DNS (probing is a plaintext domestic query by design).
+    public let domainProbeEnabled: Bool
+    private let probeQueryOverride: (@Sendable (String) -> DomainProbeAnswer?)?
+    private var probeToken: UInt64 = 0
     private let sendToTunnel: @Sendable (Data) -> Void
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let bindDomesticSocket: (@Sendable (Int32) -> Void)?
@@ -76,11 +82,13 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         virtualDNS: String,
         remoteDNS: String = "1.1.1.1",
         domesticDNS: [String] = SplitRules.domesticDNSServers,
+        domainProbeEnabled: Bool = true,
         strictPrivacyDNS: Bool = false,
         suppressHTTPSSVCB: Bool = true,
         fakeIPEnabled: Bool = false,
         selectiveFakeIPForFastPath: Bool = false,
         directModeOnly: Bool = false,
+        probeQueryOverride: (@Sendable (String) -> DomainProbeAnswer?)? = nil,
         shouldFakeIPForMitM: (@Sendable (String) -> Bool)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
@@ -95,18 +103,59 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.fakeIPEnabled = fakeIPEnabled
         self.selectiveFakeIPForFastPath = selectiveFakeIPForFastPath
         self.directModeOnly = directModeOnly
+        self.domainProbeEnabled = domainProbeEnabled && fakeIPEnabled && !directModeOnly && !strictPrivacyDNS
+        self.probeQueryOverride = probeQueryOverride
         self.shouldFakeIPForMitM = shouldFakeIPForMitM
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
+        if self.domainProbeEnabled {
+            // The prober queries through this interceptor so it inherits the
+            // configured `domesticDNS` servers and physical-interface binding.
+            probeToken = DomainProber.shared.register { [weak self] host in
+                guard let self else { return nil }
+                if let override = self.probeQueryOverride {
+                    return override(host)
+                }
+                return self.probeDomesticA(host: host)
+            }
+        }
     }
 
     public func stop() {
+        if probeToken != 0 {
+            DomainProber.shared.unregister(token: probeToken)
+            probeToken = 0
+        }
         stateLock.withLock { st in
             st.stopped = true
             st.pending.removeAll()
             st.cache.removeAll()
         }
+    }
+
+    /// Domestic-vantage A query for domain probing. `nil` = failure/timeout.
+    private func probeDomesticA(host: String) -> DomainProbeAnswer? {
+        guard !stateLock.withLock({ $0.stopped }),
+              let query = Self.buildAQuery(domain: host),
+              let resp = queryDomesticDNS(query: query, timeoutMs: 600) else {
+            return nil
+        }
+        let (rcode, ips) = Self.extractARecords(from: resp)
+        let truncated = resp.count >= 3 && (resp[resp.startIndex + 2] & 0x02) != 0
+        return DomainProbeAnswer(rcode: rcode, ipv4s: ips, truncated: truncated)
+    }
+
+    /// Registrable domain when `qname` is eligible for probe sorting, else nil.
+    private func probeRegistrableDomain(for qname: String) -> String? {
+        guard domainProbeEnabled,
+              shouldFakeIPForMitM?(qname) != true,
+              !FakeIPPool.shared.matchesFilter(qname),
+              let reg = RegistrableDomain.of(qname),
+              CustomRuleEngine.shared.isUncoveredForProbe(domain: qname) else {
+            return nil
+        }
+        return reg
     }
 
     /// Inspects outbound IPv4 packets read from TUN.
@@ -222,7 +271,10 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         // Cache hit?
         let cKey = CacheKey(qname: question.qname, qtype: question.qtype)
         let now: ContinuousClock.Instant = .now
-        if !selectiveFakeIPForFastPath || shouldFakeIPForMitM?(question.qname) != true {
+        // Probe-sorted domains always answer FakeIP immediately; a stale cached
+        // real-IP answer (e.g. from the pre-probe race) must not short-circuit.
+        let probeReg = question.qtype == 1 ? probeRegistrableDomain(for: question.qname) : nil
+        if probeReg == nil, !selectiveFakeIPForFastPath || shouldFakeIPForMitM?(question.qname) != true {
             if let cached = stateLock.withLock({ $0.cache[cKey] }), cached.expiresAt > now {
                 var resp = cached.dnsPayload
                 if resp.count >= 2 {
@@ -254,13 +306,41 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
+        // Domain-probe sorting: rule-uncovered A queries answer FakeIP
+        // immediately (never wait for the probe) and kick an async domestic
+        // probe; the cached whole-site verdict decides subsequent connections
+        // in `LocalTCPBridge`. No fresh verdict yet = proxy for now.
+        if let probeReg, question.qtype == 1 {
+            let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
+            if let resp = Self.buildAResponse(for: dns, ipv4HostOrder: fakeIP, ttl: 1) {
+                let verdict = DomainProbeStore.shared.freshEntry(forRegistrableDomain: probeReg)?.verdict
+                if verdict == nil {
+                    DomainProber.shared.kickIfNeeded(host: question.qname)
+                }
+                CustomRuleEngine.shared.recordDecision(
+                    domain: question.qname,
+                    verdict: verdict?.rawValue ?? "proxy",
+                    by: verdict == nil ? "probe-pending" : "probe-cache",
+                    ipv4s: [fakeIP]
+                )
+                let ipPkt = Self.buildIPv4UDP(
+                    srcIP: virtualDNSIP, srcPort: 53,
+                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                    payload: resp
+                )
+                deliverToTUN([ipPkt])
+                return
+            }
+        }
+
         // Tier 3 Hybrid Fast-Path selective FakeIP:
         // Only allocate FakeIP (198.18.0.0/16) for MitM/rewrite/module hostnames so they enter
         // Swift LocalTCPBridge -> MitMStreamEndpoint. Every other domain gets real IPs so:
         // - direct domains bypass utun via iOS excludedRoutes at line rate, and
         // - non-MitM proxy TCP + native UDP/QUIC ride the Go Raw-IP Fast Path directly!
         if selectiveFakeIPForFastPath && question.qtype == 1 {
-            if shouldFakeIPForMitM?(question.qname) == true {
+            let laneHit = customHit.flatMap { CustomRuleEngine.laneSpec(of: $0.action) } != nil
+            if laneHit || shouldFakeIPForMitM?(question.qname) == true {
                 let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
                 if let resp = Self.buildAResponse(for: dns, ipv4HostOrder: fakeIP, ttl: 1) {
                     let preview = CustomRuleEngine.shared.evaluate(domain: question.qname)
@@ -350,7 +430,15 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
         // Custom rule routing (proxy / direct) using real IP resolution.
         if let customHit {
-            if customHit.action == "proxy" {
+            if CustomRuleEngine.laneSpec(of: customHit.action) != nil {
+                CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: customHit.action, by: customHit.by)
+                forwardInBandToRemote(
+                    srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                    qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                    waitForDomestic: false
+                )
+                return
+            } else if customHit.action == "proxy" {
                 CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "proxy", by: customHit.by)
                 forwardInBandToRemote(
                     srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
@@ -677,7 +765,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         if qtype == 1 && !ips.isEmpty {
             let verdict = CustomRuleEngine.shared.evaluate(domain: qname)
             let isDom = ips.allSatisfy { CustomRuleEngine.shared.isKnownDirectIPv4($0) }
-            let effVerdict = (verdict.verdict == "block" || verdict.verdict == "direct")
+            let effVerdict = (verdict.verdict == "block" || verdict.verdict == "direct"
+                              || CustomRuleEngine.laneSpec(of: verdict.verdict) != nil)
                 ? verdict.verdict
                 : (isDom ? "direct" : "proxy")
             CustomRuleEngine.shared.recordDecision(domain: qname, verdict: effVerdict, by: verdict.matchedBy, ipv4s: ips)

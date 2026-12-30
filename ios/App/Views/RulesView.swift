@@ -21,7 +21,9 @@ struct RulesView: View {
         let proxyCount = rules.filter { $0.action.lowercased() == "proxy" }.count
         let directCount = rules.filter { $0.action.lowercased() == "direct" }.count
         let blockCount = rules.filter { $0.action.lowercased() == "block" }.count
-        return "代理 \(proxyCount) · 直连 \(directCount) · 拦截 \(blockCount)"
+        let laneCount = rules.filter { $0.action.lowercased().hasPrefix("lane:") }.count
+        let base = "代理 \(proxyCount) · 直连 \(directCount) · 拦截 \(blockCount)"
+        return laneCount > 0 ? base + " · 指定出口 \(laneCount)" : base
     }
 
     private var filteredNames: [NameDecision] {
@@ -150,7 +152,7 @@ struct RulesView: View {
                             icon: "checkmark.seal.fill",
                             iconColor: .green,
                             title: "生效规则 \(st.rulesCount) 条",
-                            subtitle: "直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)"
+                            subtitle: "直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)" + (st.laneCount > 0 ? " · 指定出口 \(st.laneCount)" : "")
                         )
                     }
 
@@ -238,6 +240,13 @@ struct RulesView: View {
                                         Button("直连 (direct)") { addQuickRule(domain: item.name, action: "direct") }
                                         Button("代理 (proxy)") { addQuickRule(domain: item.name, action: "proxy") }
                                         Button("拦截 (block)") { addQuickRule(domain: item.name, action: "block") }
+                                        if !laneExitCandidates(vpn: vpn).isEmpty {
+                                            Menu("指定出口 (lane)") {
+                                                ForEach(laneExitCandidates(vpn: vpn).prefix(12), id: \.self) { name in
+                                                    Button(name) { addQuickRule(domain: item.name, action: "lane:\(name)") }
+                                                }
+                                            }
+                                        }
                                     } label: {
                                         HIGPill(
                                             text: ruleActionLabel(item.verdict),
@@ -348,7 +357,7 @@ private struct RuleSubscriptionView: View {
                 }
 
                 HIGActionRow(
-                    title: "刷新远程列表",
+                    title: "刷新远程列表 / Geosite",
                     icon: "arrow.clockwise",
                     iconColor: .teal
                 ) {
@@ -364,7 +373,8 @@ private struct RuleSubscriptionView: View {
                     vpn.clearAllImportedRules()
                 }
             } footer: {
-                Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。")
+                Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
+                     + (vpn.geositeStatusSummary.isEmpty ? "" : "\n" + vpn.geositeStatusSummary))
             }
         }
         .yamabikoCompactList()
@@ -396,6 +406,7 @@ private struct CustomRulesListView: View {
             case "proxy": matchFilter = rule.action.lowercased() == "proxy"
             case "direct": matchFilter = rule.action.lowercased() == "direct"
             case "block": matchFilter = rule.action.lowercased() == "block"
+            case "lane": matchFilter = rule.action.lowercased().hasPrefix("lane:")
             case "list": matchFilter = rule.kind == .list
             default: matchFilter = true
             }
@@ -413,6 +424,7 @@ private struct CustomRulesListView: View {
                     Text("代理").tag("proxy")
                     Text("直连").tag("direct")
                     Text("拦截").tag("block")
+                    Text("出口").tag("lane")
                     Text("列表").tag("list")
                 }
                 .pickerStyle(.segmented)
@@ -666,7 +678,38 @@ private struct DirectCIDRsView: View {
     }
 }
 
+/// Mesh exit candidates for lane rules: live exit-capable peers first,
+/// configured node names as offline fallback (node names match Mesh names).
+private func laneExitCandidates(vpn: VPNManager) -> [String] {
+    var out: [String] = []
+    if let peers = vpn.telemetry?.meshPeers {
+        for entry in peers {
+            let parts = entry.split(separator: "|").map(String.init)
+            guard parts.count > 2, parts[2].lowercased() == "exit" else { continue }
+            let rawLabel = parts.first ?? ""
+            let name: String = {
+                if let r = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
+                    return String(rawLabel[..<r.lowerBound])
+                }
+                return rawLabel
+            }()
+            if !name.isEmpty && !out.contains(name) { out.append(name) }
+        }
+    }
+    if out.isEmpty {
+        for node in vpn.config.nodes where node.nodeType == .tsubasa {
+            let name = node.name.replacingOccurrences(of: "-v6", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && !out.contains(name) { out.append(name) }
+        }
+    }
+    return out
+}
+
 private func ruleActionLabel(_ action: String) -> String {
+    if action.lowercased().hasPrefix("lane:") {
+        return "出口:\(String(action.dropFirst(5)))"
+    }
     switch action.lowercased() {
     case "direct", "domestic": return "直连"
     case "proxy", "foreign": return "代理"
@@ -678,6 +721,7 @@ private func ruleActionLabel(_ action: String) -> String {
 }
 
 private func ruleActionColor(_ action: String, accent: Color) -> Color {
+    if action.lowercased().hasPrefix("lane:") { return .cyan }
     switch action.lowercased() {
     case "direct", "domestic": return .green
     case "proxy", "foreign": return accent
@@ -690,12 +734,26 @@ private struct RuleEditorSheet: View {
     let existing: RoutingRule?
     let onSave: (RoutingRule, Bool) -> Void
 
+    @Environment(VPNManager.self) private var vpn
     @Environment(\.dismiss) private var dismiss
     @State private var kind: RuleKind = .suffix
     @State private var value = ""
     @State private var action = "direct"
+    @State private var laneNode = ""
     @State private var noResolve = false
     @State private var insertAtTop = true
+
+    private var isLane: Bool { action == "lane" }
+    private var laneCandidates: [String] {
+        var names = laneExitCandidates(vpn: vpn)
+        if !laneNode.isEmpty && !names.contains(where: { $0.lowercased() == laneNode.lowercased() }) {
+            names.insert(laneNode, at: 0)
+        }
+        return names
+    }
+    private var effectiveAction: String {
+        isLane ? "lane:\(laneNode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())" : action
+    }
 
     var body: some View {
         NavigationStack {
@@ -712,9 +770,36 @@ private struct RuleEditorSheet: View {
                     Text("直连 (direct)").tag("direct")
                     Text("代理 (proxy)").tag("proxy")
                     Text("拦截 (block)").tag("block")
+                    Text("指定出口 (lane)").tag("lane")
+                }
+                if isLane {
+                    if laneCandidates.isEmpty {
+                        TextField("出口节点名，如 osaka", text: $laneNode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        Picker("出口节点", selection: $laneNode) {
+                            ForEach(laneCandidates, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        }
+                    }
+                    Text("命中流量经当前入口节点 relay 到所选 Mesh 出口，与默认出口并行；出口不可用时该流量直接失败，不会改走默认出口。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 if kind == .cidr || kind == .cidr6 || kind == .geoip {
                     Toggle("no-resolve（不主动解析域名）", isOn: $noResolve)
+                }
+                if kind == .geosite {
+                    Text("填社区分类名，如 netflix、cn、geolocation-!cn（非国内）。数据每日自动更新，规则顺序决定优先：国外分类放前面走代理，cn 放后面直连。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if kind == .list {
+                    Text("填规则列表 URL（Clash classical / 域名集 / IP 集均可），每日自动刷新并展开为后缀/CIDR 规则，动作以本条为准。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 if existing == nil {
                     Toggle("添加到列表最顶部（优先匹配）", isOn: $insertAtTop)
@@ -735,20 +820,29 @@ private struct RuleEditorSheet: View {
                             enabled: existing?.enabled ?? true,
                             kind: kind,
                             value: clean,
-                            action: action,
+                            action: effectiveAction,
                             noResolve: (kind == .cidr || kind == .cidr6 || kind == .geoip) ? noResolve : false
                         ), insertAtTop)
                         dismiss()
                     }
-                    .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || (isLane && CustomRuleEngine.canonicalLaneSpec(laneNode) == nil))
                 }
             }
             .onAppear {
                 if let existing {
                     kind = existing.kind
                     value = existing.value
-                    action = existing.action
+                    if let spec = CustomRuleEngine.laneSpec(of: existing.action) {
+                        action = "lane"
+                        laneNode = spec
+                    } else {
+                        action = existing.action
+                    }
                     noResolve = existing.noResolve
+                }
+                if laneNode.isEmpty {
+                    laneNode = laneExitCandidates(vpn: vpn).first ?? ""
                 }
             }
         }

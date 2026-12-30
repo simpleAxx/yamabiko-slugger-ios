@@ -171,6 +171,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let remoteDNSIP: UInt32
     private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
+    private let openLane: LaneTCPDialer?
     private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
     private let enforceCustomRules: Bool
     private let defaultDirect: Bool
@@ -212,6 +213,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         mitmEngine: MitMEngine? = nil,
         openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer? = nil,
+        openLane: LaneTCPDialer? = nil,
         resolveDomesticIPv4: (@Sendable (String) -> UInt32?)? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false,
@@ -229,6 +231,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         self.mitmEngine = mitmEngine
         self.openStream = openStream
         self.openDirect = openDirect
+        self.openLane = openLane
         self.resolveDomesticIPv4 = resolveDomesticIPv4
         self.enforceCustomRules = enforceCustomRules
         self.defaultDirect = defaultDirect
@@ -458,9 +461,40 @@ public final class LocalTCPBridge: @unchecked Sendable {
             return
         }
 
+        // First connection to an uncovered site rides the proxy while the
+        // async probe sorts it; the verdict decides subsequent connections.
+        // (DNS normally kicks this already; this covers system-cached answers.)
+        if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM && !defaultDirect
+            && DomainProber.shared.isRegistered {
+            DomainProber.shared.kickIfNeeded(host: resolvedHost)
+        }
+
         let flowID: UInt64
         let stream: any TCPStreamEndpoint
         if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM && !defaultDirect
+            && openDirect != nil
+            && DomainProber.shared.isRegistered
+            && DomainProbeStore.shared.freshVerdict(forHost: resolvedHost) == .direct
+            && CustomRuleEngine.shared.isUncoveredForProbe(domain: resolvedHost) {
+            // Domain-probe sorted this whole site direct (all-CN domestic
+            // answer, cached 6h). Resolve the exact hostname and dial its
+            // real IP directly; any doubt falls back to proxy inside.
+            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
+            FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: "probe")
+            logger?("probe direct tcp \(effectiveAddr)")
+            stream = GeoIPRoutingEndpoint(
+                domain: resolvedHost,
+                port: key.dstPort,
+                fallbackAddr: targetAddr,
+                flowID: flowID,
+                resolveIPv4: resolveDomesticIPv4,
+                probeDirect: true,
+                openStream: openStream,
+                openDirect: openDirect,
+                openLane: openLane,
+                logger: logger
+            )
+        } else if enforceCustomRules && isFake && !resolvedHost.isEmpty && !wantsMitM && !defaultDirect
             && CustomRuleEngine.shared.needsIPResolution(forDomain: resolvedHost) {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "resolving")
             stream = GeoIPRoutingEndpoint(
@@ -471,8 +505,46 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 resolveIPv4: resolveDomesticIPv4,
                 openStream: openStream,
                 openDirect: openDirect,
+                openLane: openLane,
                 logger: logger
             )
+        } else if let laneSpec = customHit.flatMap({ CustomRuleEngine.laneSpec(of: $0.action) }), !wantsMitM {
+            // Rule-selected Mesh exit. Fail closed (RST) when the lane cannot be
+            // opened: silently using the default exit would leak the flow out of
+            // exactly the egress the rule routed away from.
+            do {
+                guard let openLane else { throw StreamError.unavailable }
+                let laneStream = try openLane(laneSpec, effectiveAddr)
+                flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "lane:\(laneSpec)")
+                FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "lane:\(laneSpec)", ruleTag: customHit?.by)
+                logger?("rule lane:\(laneSpec) tcp \(effectiveAddr) (\(customHit?.by ?? ""))")
+                if enforceCustomRules && CustomRuleEngine.shared.rulesCount > 0 {
+                    stream = MitMStreamEndpoint(
+                        engine: nil,
+                        upstream: laneStream,
+                        dstAddr: effectiveAddr,
+                        flowID: flowID,
+                        openUpstream: { addr in try openLane(laneSpec, addr) },
+                        openDirect: openDirect,
+                        openLane: openLane,
+                        upstreamLaneSpec: laneSpec,
+                        enforceCustomRules: true,
+                        defaultDirect: false,
+                        logger: logger
+                    )
+                } else {
+                    stream = laneStream
+                }
+            } catch {
+                logger?("rule lane:\(laneSpec) tcp \(effectiveAddr) dial failed (\(customHit?.by ?? "")) — failing closed")
+                activeKeysLock.withLock { _ = $0.remove(key) }
+                out.append(buildRawRST(
+                    srcIP: key.dstIP, srcPort: key.dstPort,
+                    dstIP: key.srcIP, dstPort: key.srcPort,
+                    seq: 0, ack: seg.seq &+ 1, ackFlag: true
+                ))
+                return
+            }
         } else if (defaultDirect || customHit?.action == "direct" || (customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
                   !wantsMitM, let openDirect {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
@@ -480,8 +552,23 @@ public final class LocalTCPBridge: @unchecked Sendable {
             logger?("rule direct tcp \(effectiveAddr) (\(customHit?.by ?? (defaultDirect ? "direct-mode" : "direct-ip")))")
             stream = openDirect(effectiveAddr)
         } else {
+            let laneSpec = customHit.flatMap { CustomRuleEngine.laneSpec(of: $0.action) }
             let rawStream: any TCPStreamEndpoint
-            if defaultDirect, let openDirect {
+            if let laneSpec {
+                do {
+                    guard let openLane else { throw StreamError.unavailable }
+                    rawStream = try openLane(laneSpec, effectiveAddr)
+                } catch {
+                    logger?("rule lane:\(laneSpec) tcp \(effectiveAddr) dial failed (\(customHit?.by ?? "")) — failing closed")
+                    activeKeysLock.withLock { _ = $0.remove(key) }
+                    out.append(buildRawRST(
+                        srcIP: key.dstIP, srcPort: key.dstPort,
+                        dstIP: key.srcIP, dstPort: key.srcPort,
+                        seq: 0, ack: seg.seq &+ 1, ackFlag: true
+                    ))
+                    return
+                }
+            } else if defaultDirect, let openDirect {
                 rawStream = openDirect(effectiveAddr)
             } else {
                 do {
@@ -496,10 +583,19 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     return
                 }
             }
-            flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: defaultDirect ? "direct" : defaultAction)
-            let defaultDirectForMitM = wantsMitM && (defaultDirect || customHit?.action == "direct")
+            flowID = FlowTracker.shared.open(
+                addr: effectiveAddr, host: resolvedHost,
+                action: laneSpec.map { "lane:\($0)" } ?? (defaultDirect ? "direct" : defaultAction)
+            )
+            if let laneSpec {
+                FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "lane:\(laneSpec)", ruleTag: customHit?.by)
+                logger?("rule lane:\(laneSpec) tcp \(effectiveAddr) (\(customHit?.by ?? ""))")
+            }
+            let defaultDirectForMitM = wantsMitM && laneSpec == nil && (defaultDirect || customHit?.action == "direct")
             let effectiveOpenUpstream: @Sendable (String) throws -> any TCPStreamEndpoint
-            if defaultDirect, let openDirect {
+            if let laneSpec, let openLane {
+                effectiveOpenUpstream = { addr in try openLane(laneSpec, addr) }
+            } else if defaultDirect, let openDirect {
                 effectiveOpenUpstream = { addr in openDirect(addr) }
             } else {
                 effectiveOpenUpstream = openStream
@@ -511,6 +607,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     flowID: flowID,
                     openUpstream: effectiveOpenUpstream,
                     openDirect: openDirect,
+                    openLane: openLane,
+                    upstreamLaneSpec: laneSpec,
                     enforceCustomRules: enforceCustomRules,
                     defaultDirect: defaultDirectForMitM
                 )
@@ -522,6 +620,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     flowID: flowID,
                     openUpstream: effectiveOpenUpstream,
                     openDirect: openDirect,
+                    openLane: openLane,
+                    upstreamLaneSpec: laneSpec,
                     enforceCustomRules: true,
                     defaultDirect: defaultDirectForMitM,
                     logger: logger

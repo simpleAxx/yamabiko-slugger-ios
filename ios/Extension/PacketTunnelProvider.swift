@@ -42,6 +42,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         return extensionBundleID
     }()
 
+    /// Persistence file for domain-probe verdicts: App Group container when
+    /// entitled, otherwise the extension's private Application Support.
+    private static func domainProbeCacheFileURL() -> URL? {
+        let fm = FileManager.default
+        if let group = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.\(mainBundleID)") {
+            return group.appendingPathComponent("domain-probe-cache.json")
+        }
+        return fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("domain-probe-cache.json")
+    }
+
     private let engine = TsubasaEngine()
     private let goMeshBackend = GoMeshBackend()
     private let refuser6 = Refuser6()
@@ -109,12 +120,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             CustomRuleEngine.shared.reset()
         }
         configuredFakeIPEnabled = customPayload.fakeIPEnabled
+        // Domain-probe verdicts persist in the App Group container when the
+        // entitlement exists, else this extension's private container (the
+        // extension cannot write providerConfiguration back; an optional
+        // `domain_probe_cache` seed from the app is merged when present).
+        let probeSeed = (proto.providerConfiguration?["domain_probe_cache"] as? String)
+            .flatMap { $0.data(using: .utf8) }
+        DomainProbeStore.shared.configure(fileURL: Self.domainProbeCacheFileURL(), seedData: probeSeed)
         let isStandalone = (config.standaloneProxy != nil)
-        let needsMeshExit = !config.meshExitSpec.isEmpty
+        let needsMeshExit = !config.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules
         let useFakeIP = isStandalone || needsMeshExit || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
-        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
+        engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) geosite=\(CustomRuleEngine.shared.geositeCategoryCount)cat/\(CustomRuleEngine.shared.geositeEntryCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
         if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
@@ -231,6 +249,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
+                    domesticDNS: CustomRuleEngine.shared.domesticDNS,
+                    domainProbeEnabled: config.isRuleMode,
                     strictPrivacyDNS: (config.isDirectMode && !isStandalone && !needsMeshExit) ? false : config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
@@ -265,6 +285,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
             }
+            self.engine.setMeshLaneOpener { [weak self] spec, addr in
+                guard let self else { throw StreamError.closed }
+                return try self.goMeshBackend.openLaneStream(spec: spec, addr: addr)
+            }
             if needsMeshExit && !self.goMeshBackend.isStarted && !self.lastMeshInviteURL.isEmpty {
                 let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
                 self.goMeshBackend.start(
@@ -295,6 +319,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
             }
             self.goMeshBackend.setExit(engineConfig.meshExitSpec)
+            self.goMeshBackend.setLanes(
+                CustomRuleEngine.shared.laneExitSpecs,
+                entryName: engineConfig.meshEntryName
+            )
 
             do {
                 try self.engine.start(config: engineConfig) { [weak self] packets in
@@ -432,7 +460,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             let isStandalone = (newConfig.standaloneProxy != nil)
-            let needsMeshExit = !newConfig.meshExitSpec.isEmpty
+            let needsMeshExit = !newConfig.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules
             if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone || needsMeshExit {
                 let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                     DirectTCPEndpoint(addr: addr)
@@ -459,6 +487,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
+                    domesticDNS: CustomRuleEngine.shared.domesticDNS,
+                    domainProbeEnabled: newConfig.isRuleMode,
                     strictPrivacyDNS: (newConfig.isDirectMode && !isStandalone && !needsMeshExit) ? false : newConfig.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
                     fakeIPEnabled: useFakeIP,
@@ -493,6 +523,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
             }
+            self.engine.setMeshLaneOpener { [weak self] spec, addr in
+                guard let self else { throw StreamError.closed }
+                return try self.goMeshBackend.openLaneStream(spec: spec, addr: addr)
+            }
             if needsMeshExit && !self.goMeshBackend.isStarted && !self.lastMeshInviteURL.isEmpty {
                 let tunIP = newConfig.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
                 self.goMeshBackend.start(
@@ -523,6 +557,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
             }
             self.goMeshBackend.setExit(engineConfig.meshExitSpec)
+            self.goMeshBackend.setLanes(
+                CustomRuleEngine.shared.laneExitSpecs,
+                entryName: engineConfig.meshEntryName
+            )
 
             let startEngine: () -> Void = { [weak self] in
                 guard let self else { return }
@@ -684,6 +722,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return old
         }
         oldInt?.stop()
+        DomainProbeStore.shared.flush()
         goMeshBackend.stop()
         engine.setDomesticDNSResolver(nil)
         pathObservation?.invalidate()

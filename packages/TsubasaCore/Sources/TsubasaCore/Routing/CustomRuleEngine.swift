@@ -4,9 +4,10 @@ import os
 import Darwin
 
 public struct CustomRuleEntry: Codable, Equatable, Sendable {
-    public var kind: String      // "domain" | "suffix" | "keyword" | "cidr" | "geoip" | "match"
+    public var kind: String      // "domain" | "suffix" | "keyword" | "cidr" | "geoip" | "geosite" | "match"
+                                 // ("list" exists App-side only; it is expanded before reaching the engine)
     public var value: String
-    public var action: String    // "direct" | "proxy" | "block"
+    public var action: String    // "direct" | "proxy" | "block" | "lane:<exit-spec>" (NAME or ENTRY>NAME)
     public var noResolve: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -39,12 +40,18 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     public var fakeIPEnabled: Bool
     public var fakeIPFilter: [String]
     public var geoipCNPackedBase64: String
+    /// Packed geosite categories keyed by `GeositeRuleRef.baseKey`
+    /// (e.g. `netflix`, `geolocation-cn`, `google@ads`), `YGS1` format.
+    /// Only categories referenced by `geosite` rules are shipped; the App
+    /// downloads/refreshes them, the extension only matches against them.
+    public var geositePackedBase64: [String: String]
 
     enum CodingKeys: String, CodingKey {
         case rules, directCIDRs, domesticDNS, remoteDNS, suppressHTTPS
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
         case geoipCNPackedBase64 = "geoip_cn_b64"
+        case geositePackedBase64 = "geosite_b64"
     }
 
     public init(
@@ -55,7 +62,8 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         suppressHTTPS: Bool = true,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
-        geoipCNPackedBase64: String = ""
+        geoipCNPackedBase64: String = "",
+        geositePackedBase64: [String: String] = [:]
     ) {
         self.rules = rules
         self.directCIDRs = directCIDRs
@@ -65,6 +73,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
         self.geoipCNPackedBase64 = geoipCNPackedBase64
+        self.geositePackedBase64 = geositePackedBase64
     }
 
     public init(from decoder: Decoder) throws {
@@ -77,6 +86,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
         geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
+        geositePackedBase64 = try c.decodeIfPresent([String: String].self, forKey: .geositePackedBase64) ?? [:]
     }
 
     private struct CompactMeta: Codable {
@@ -87,6 +97,39 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         var fakeIPEnabled: Bool
         var fakeIPFilter: [String]
         var geoipCNPackedBase64: String
+        var geositePackedBase64: [String: String]
+
+        enum CodingKeys: String, CodingKey {
+            case directCIDRs, domesticDNS, remoteDNS, suppressHTTPS
+            case fakeIPEnabled, fakeIPFilter, geoipCNPackedBase64, geositePackedBase64
+        }
+
+        // Tolerant decode: payloads written by older App builds have no
+        // geosite field and must still load in a newer extension.
+        init(directCIDRs: [String], domesticDNS: [String], remoteDNS: [String],
+             suppressHTTPS: Bool, fakeIPEnabled: Bool, fakeIPFilter: [String],
+             geoipCNPackedBase64: String, geositePackedBase64: [String: String]) {
+            self.directCIDRs = directCIDRs
+            self.domesticDNS = domesticDNS
+            self.remoteDNS = remoteDNS
+            self.suppressHTTPS = suppressHTTPS
+            self.fakeIPEnabled = fakeIPEnabled
+            self.fakeIPFilter = fakeIPFilter
+            self.geoipCNPackedBase64 = geoipCNPackedBase64
+            self.geositePackedBase64 = geositePackedBase64
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            directCIDRs = try c.decodeIfPresent([String].self, forKey: .directCIDRs) ?? []
+            domesticDNS = try c.decodeIfPresent([String].self, forKey: .domesticDNS) ?? []
+            remoteDNS = try c.decodeIfPresent([String].self, forKey: .remoteDNS) ?? []
+            suppressHTTPS = try c.decodeIfPresent(Bool.self, forKey: .suppressHTTPS) ?? true
+            fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
+            fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
+            geoipCNPackedBase64 = try c.decodeIfPresent(String.self, forKey: .geoipCNPackedBase64) ?? ""
+            geositePackedBase64 = try c.decodeIfPresent([String: String].self, forKey: .geositePackedBase64) ?? [:]
+        }
     }
 
     private static func kindCode(for kind: String) -> String? {
@@ -97,6 +140,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "cidr", "ip-cidr": return "c"
         case "cidr6", "ip-cidr6", "ip6-cidr": return "6"
         case "geoip": return "g"
+        case "geosite": return "t"
         case "match", "final": return "m"
         default: return nil
         }
@@ -110,17 +154,23 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "c": return "cidr"
         case "6": return "cidr6"
         case "g": return "geoip"
+        case "t": return "geosite"
         case "m": return "match"
         default: return nil
         }
     }
 
     private static func actionCode(for action: String) -> String? {
-        switch CustomRuleEngine.normalizeAction(action) {
+        let normalized = CustomRuleEngine.normalizeAction(action)
+        switch normalized {
         case "direct": return "d"
         case "proxy": return "p"
         case "block": return "b"
-        default: return nil
+        default:
+            // Lane actions carry their exit spec inline: `l:osaka` / `l:entry>osaka`.
+            // Mesh names are `[a-z0-9-]` only, so the spec never contains the `|` framing.
+            if let spec = CustomRuleEngine.laneSpec(of: normalized) { return "l:\(spec)" }
+            return nil
         }
     }
 
@@ -129,7 +179,12 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
         case "d": return "direct"
         case "p": return "proxy"
         case "b": return "block"
-        default: return nil
+        default:
+            if code.hasPrefix("l:") {
+                let spec = String(code.dropFirst(2))
+                return CustomRuleEngine.normalizeAction("lane:\(spec)").isEmpty ? nil : "lane:\(spec)"
+            }
+            return nil
         }
     }
 
@@ -144,7 +199,8 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             suppressHTTPS: suppressHTTPS,
             fakeIPEnabled: fakeIPEnabled,
             fakeIPFilter: fakeIPFilter,
-            geoipCNPackedBase64: geoipCNPackedBase64
+            geoipCNPackedBase64: geoipCNPackedBase64,
+            geositePackedBase64: geositePackedBase64
         )
         guard let metaData = try? JSONEncoder().encode(meta),
               let metaJSON = String(data: metaData, encoding: .utf8) else {
@@ -216,7 +272,8 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             suppressHTTPS: meta.suppressHTTPS,
             fakeIPEnabled: meta.fakeIPEnabled,
             fakeIPFilter: meta.fakeIPFilter,
-            geoipCNPackedBase64: meta.geoipCNPackedBase64
+            geoipCNPackedBase64: meta.geoipCNPackedBase64,
+            geositePackedBase64: meta.geositePackedBase64
         )
     }
 }
@@ -276,7 +333,7 @@ public struct IPv6CIDR: Equatable, Hashable, Sendable {
 public struct NameDecision: Codable, Equatable, Identifiable, Sendable {
     public var id: String { "\(name)|\(timestamp)" }
     public let name: String
-    public let verdict: String  // "direct" | "proxy" | "block"
+    public let verdict: String  // "direct" | "proxy" | "block" | "lane:<exit-spec>"
     public let by: String
     public let addrs: [String]
     public let timestamp: Double
@@ -308,6 +365,7 @@ public struct NamesSnapshot: Codable, Equatable, Sendable {
     public let directCount: UInt64
     public let proxyCount: UInt64
     public let blockCount: UInt64
+    public let laneCount: UInt64
     public let recent: [NameDecision]
 
     public init(
@@ -316,6 +374,7 @@ public struct NamesSnapshot: Codable, Equatable, Sendable {
         directCount: UInt64,
         proxyCount: UInt64,
         blockCount: UInt64,
+        laneCount: UInt64 = 0,
         recent: [NameDecision]
     ) {
         self.rulesCount = rulesCount
@@ -323,13 +382,29 @@ public struct NamesSnapshot: Codable, Equatable, Sendable {
         self.directCount = directCount
         self.proxyCount = proxyCount
         self.blockCount = blockCount
+        self.laneCount = laneCount
         self.recent = recent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case rulesCount, questions, directCount, proxyCount, blockCount, laneCount, recent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rulesCount = try c.decode(Int.self, forKey: .rulesCount)
+        questions = try c.decode(UInt64.self, forKey: .questions)
+        directCount = try c.decode(UInt64.self, forKey: .directCount)
+        proxyCount = try c.decode(UInt64.self, forKey: .proxyCount)
+        blockCount = try c.decode(UInt64.self, forKey: .blockCount)
+        laneCount = try c.decodeIfPresent(UInt64.self, forKey: .laneCount) ?? 0
+        recent = try c.decode([NameDecision].self, forKey: .recent)
     }
 }
 
 /// Thread-safe strictly-ordered Clash rule matcher + DNS decision & IP->domain reverse cache.
-/// Evaluates `domain` / `suffix` / `keyword` / `cidr` (with `no-resolve`) / `geoip` / `match`
-/// strictly in rule-list order (lowest rule index wins).
+/// Evaluates `domain` / `suffix` / `keyword` / `cidr` (with `no-resolve`) / `geoip` /
+/// `geosite` / `match` strictly in rule-list order (lowest rule index wins).
 public final class CustomRuleEngine: @unchecked Sendable {
     public static let shared = CustomRuleEngine()
 
@@ -353,6 +428,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var exactMap: [String: DomainRuleHit] = [:]
         var suffixMap: [String: DomainRuleHit] = [:]
         var keywords: [(priority: Int, kw: String, action: String, by: String)] = []
+        var geositeRules: [(priority: Int, ref: GeositeRuleRef, action: String)] = []
+        var geositeMatchers: [String: GeositeMatcher] = [:]
         var ipRules: [IPRule] = []
         var matchRule: DomainRuleHit?
         var directCIDRs: [IPv4CIDR] = []
@@ -364,6 +441,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var remoteDNS: [String] = []
         var suppressHTTPS: Bool = true
         var totalRules: Int = 0
+        var laneSpecs: Set<String> = []
     }
 
     private struct TrackerState {
@@ -371,6 +449,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var directCount: UInt64 = 0
         var proxyCount: UInt64 = 0
         var blockCount: UInt64 = 0
+        var laneCount: UInt64 = 0
         var recent: [NameDecision] = []
         var ipToDomain: [UInt32: String] = [:]
         var domainToIPv4: [String: [UInt32]] = [:]
@@ -429,6 +508,12 @@ public final class CustomRuleEngine: @unchecked Sendable {
             snap.geoipCNEnds = cn.map(\.end)
         }
 
+        for (key, packed) in payload.geositePackedBase64 {
+            if let data = GeositeCategoryData.unpack(base64: packed), !data.isEmpty {
+                snap.geositeMatchers[key] = GeositeMatcher(data: data)
+            }
+        }
+
         var idx = 0
         for r in payload.rules {
             let priority = idx
@@ -439,6 +524,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let act = Self.normalizeAction(r.action)
             guard !act.isEmpty else { continue }
+            if let spec = Self.laneSpec(of: act) { snap.laneSpecs.insert(spec) }
 
             switch kind {
             case "domain", "exact", "full":
@@ -498,6 +584,14 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     noResolve: r.noResolve
                 ))
                 snap.totalRules += 1
+            case "geosite":
+                // Value is a category reference (`netflix`, `cn`,
+                // `geolocation-!cn`, `google@ads`). The packed category data
+                // ships in the payload; a rule whose data is missing simply
+                // never matches (fail-closed, including negated refs).
+                guard let ref = GeositeRuleRef.parse(r.value) else { continue }
+                snap.geositeRules.append((priority: priority, ref: ref, action: act))
+                snap.totalRules += 1
             case "match", "final":
                 if snap.matchRule == nil {
                     snap.matchRule = DomainRuleHit(priority: priority, action: act, by: "match")
@@ -524,6 +618,16 @@ public final class CustomRuleEngine: @unchecked Sendable {
         lock.withLock { $0.geoipCNCIDRs.count }
     }
 
+    /// Number of geosite categories with data loaded in the current snapshot.
+    public var geositeCategoryCount: Int {
+        lock.withLock { $0.geositeMatchers.count }
+    }
+
+    /// Total packed entries across loaded geosite categories.
+    public var geositeEntryCount: Int {
+        lock.withLock { snap in snap.geositeMatchers.values.reduce(0) { $0 + $1.data.entryCount } }
+    }
+
     /// Returns true iff `hostIP` matches an externally imported CN CIDR or public `directCIDRs` entry.
     /// Never consults built-in `SplitRules.shared` tables.
     public func isImportedDirectIPv4(_ hostIP: UInt32) -> Bool {
@@ -541,6 +645,41 @@ public final class CustomRuleEngine: @unchecked Sendable {
         }
     }
 
+    /// Returns true iff `hostIP` is inside the imported GEOIP-CN table only
+    /// (not `directCIDRs`, never local/private). Domain-probe sorting requires
+    /// every domestic answer to satisfy this before a site may go direct.
+    public func isGeoIPCNIPv4(_ hostIP: UInt32) -> Bool {
+        if SplitRules.isLocalOrPrivateIPv4(hostIP) { return false }
+        return lock.withLock { snap in
+            Self.binarySearchIPv4(hostIP, starts: snap.geoipCNStarts, ends: snap.geoipCNEnds)
+        }
+    }
+
+    /// True when no imported rule covers `domain`, so domain-probe sorting may
+    /// decide it: no domain/suffix/keyword hit, no resolvable IP rule
+    /// (`IP-CIDR`/`GEOIP` without `no-resolve`) that would decide by real IP,
+    /// and no final `MATCH` forcing direct/block. A `MATCH,proxy` fallback is
+    /// not coverage — probing exists to sort exactly those domains, and only
+    /// an all-CN domestic answer may override it to direct. Requires a
+    /// non-empty GEOIP-CN table; without one nothing can ever sort direct.
+    public func isUncoveredForProbe(domain rawDomain: String) -> Bool {
+        let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty else { return false }
+        return lock.withLock { snap in
+            guard !snap.geoipCNCIDRs.isEmpty else { return false }
+            if Self.bestDomainHit(host: host, snap: snap) != nil { return false }
+            for rule in snap.ipRules where !rule.noResolve {
+                return false
+            }
+            if let m = snap.matchRule, m.action != "proxy" {
+                return false
+            }
+            return true
+        }
+    }
+
     public var customCIDRRules: [(cidr: IPv4CIDR, action: String)] {
         lock.withLock { snap in
             snap.ipRules.compactMap { rule in
@@ -552,6 +691,17 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
     public var rulesCount: Int {
         lock.withLock { $0.totalRules }
+    }
+
+    /// Distinct lane exit specs (`NAME` or `ENTRY>NAME`, canonical lowercase, no
+    /// `.internal`) referenced by the currently applied rules, sorted for stable
+    /// registration with the Mesh layer. Empty when no lane rules are configured.
+    public var laneExitSpecs: [String] {
+        lock.withLock { $0.laneSpecs.sorted() }
+    }
+
+    public var hasLaneRules: Bool {
+        lock.withLock { !$0.laneSpecs.isEmpty }
     }
 
     public var domesticDNS: [String] {
@@ -768,7 +918,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
             switch verdict {
             case "direct": st.directCount &+= 1
             case "block": st.blockCount &+= 1
-            default: st.proxyCount &+= 1
+            default:
+                if Self.laneSpec(of: verdict) != nil { st.laneCount &+= 1 } else { st.proxyCount &+= 1 }
             }
             if !ipv4s.isEmpty {
                 if st.ipToDomain.count > 2048 {
@@ -785,7 +936,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     st.ipToDomain[ip] = host
                     if verdict == "direct" {
                         st.directIPs.insert(ip)
-                    } else if verdict == "proxy" || verdict == "block" {
+                    } else if verdict == "proxy" || verdict == "block" || Self.laneSpec(of: verdict) != nil {
                         st.directIPs.remove(ip)
                     }
                 }
@@ -816,7 +967,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
             return true
         }
         if let hit = matchIPv4(ip) {
-            return hit.action == "direct" || hit.action == "block"
+            return hit.action == "direct" || hit.action == "block" || Self.laneSpec(of: hit.action) != nil
         }
         return false
     }
@@ -830,6 +981,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 directCount: st.directCount,
                 proxyCount: st.proxyCount,
                 blockCount: st.blockCount,
+                laneCount: st.laneCount,
                 recent: st.recent.reversed()
             )
         }
@@ -854,6 +1006,26 @@ public final class CustomRuleEngine: @unchecked Sendable {
         for kw in snap.keywords where kw.priority < bestPrio {
             if host.contains(kw.kw) {
                 best = DomainRuleHit(priority: kw.priority, action: kw.action, by: kw.by)
+                break
+            }
+        }
+        // Geosite rules compete purely on list position: e.g.
+        // `geosite:netflix,proxy` above `geosite:cn,direct` above
+        // `geosite:geolocation-!cn,proxy` gives foreign-first proxying
+        // without any built-in precedence between categories.
+        let geoLimit = best?.priority ?? Int.max
+        for rule in snap.geositeRules where rule.priority < geoLimit {
+            guard let matcher = snap.geositeMatchers[rule.ref.baseKey] else { continue }
+            let matched = matcher.match(host: host)
+            if rule.ref.negated {
+                if matched == nil {
+                    best = DomainRuleHit(priority: rule.priority, action: rule.action,
+                                         by: "geosite:\(rule.ref.value)")
+                    break
+                }
+            } else if let matched {
+                best = DomainRuleHit(priority: rule.priority, action: rule.action,
+                                     by: "geosite:\(rule.ref.value) (\(matched))")
                 break
             }
         }
@@ -900,12 +1072,43 @@ public final class CustomRuleEngine: @unchecked Sendable {
     }
 
     public static func normalizeAction(_ raw: String) -> String {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
         case "direct", "allow", "pass", "bypass": return "direct"
         case "proxy", "tun", "tunnel", "global": return "proxy"
         case "block", "reject", "drop", "deny": return "block"
-        default: return ""
+        default:
+            if s.hasPrefix("lane:") {
+                let spec = String(s.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if let canonical = canonicalLaneSpec(spec) { return "lane:\(canonical)" }
+            }
+            return ""
         }
+    }
+
+    /// Canonical lane exit spec: `NAME` or `ENTRY>NAME`, lowercase, `.internal`
+    /// suffix stripped, both names valid Mesh labels. Nil when malformed — a bad
+    /// lane action is dropped like any unknown action instead of misrouting.
+    public static func canonicalLaneSpec(_ raw: String) -> String? {
+        var body = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if body.hasSuffix(".internal") { body = String(body.dropLast(".internal".count)) }
+        guard !body.isEmpty else { return nil }
+        if let gt = body.firstIndex(of: ">") {
+            let entry = String(body[..<gt]).trimmingCharacters(in: .whitespaces)
+            var target = String(body[body.index(after: gt)...]).trimmingCharacters(in: .whitespaces)
+            if target.hasSuffix(".internal") { target = String(target.dropLast(".internal".count)) }
+            guard MeshCert.isGoodName(entry), MeshCert.isGoodName(target) else { return nil }
+            return entry == target ? target : "\(entry)>\(target)"
+        }
+        guard MeshCert.isGoodName(body) else { return nil }
+        return body
+    }
+
+    /// Extracts the canonical exit spec from a normalized `lane:<spec>` action.
+    public static func laneSpec(of action: String) -> String? {
+        let s = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard s.hasPrefix("lane:") else { return nil }
+        return canonicalLaneSpec(String(s.dropFirst(5)))
     }
 
     public static func parseCIDR(_ raw: String) -> IPv4CIDR? {

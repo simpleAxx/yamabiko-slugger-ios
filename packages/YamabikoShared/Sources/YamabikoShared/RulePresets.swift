@@ -174,6 +174,8 @@ public enum RulePresetImporter {
                 out.append(RulePackRule(enabled: true, kind: "cidr6", value: val, action: action, noResolve: noRes ? true : nil))
             case "GEOIP":
                 out.append(RulePackRule(enabled: true, kind: "geoip", value: val.uppercased(), action: action, noResolve: noRes ? true : nil))
+            case "GEOSITE":
+                out.append(RulePackRule(enabled: true, kind: "geosite", value: val.lowercased(), action: action))
             default:
                 continue
             }
@@ -185,7 +187,7 @@ public enum RulePresetImporter {
     /// - `dns.enhanced-mode` & `dns.fake-ip-filter`
     /// - `proxy-groups` classification (`REJECT`, `DIRECT`)
     /// - `rule-providers` URLs
-    /// - Ordered `rules`: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `RULE-SET`, `IP-CIDR`/`IP-CIDR6` (with `no-resolve`), `GEOIP`, `MATCH`
+    /// - Ordered `rules`: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `RULE-SET`, `IP-CIDR`/`IP-CIDR6` (with `no-resolve`), `GEOIP`, `GEOSITE`, `MATCH`
     private static func parseClashYAML(_ text: String) -> RulePack? {
         var providers: [String: String] = [:]
         var rules: [RulePackRule] = []
@@ -307,6 +309,8 @@ public enum RulePresetImporter {
                     }
                 case "GEOIP":
                     rules.append(RulePackRule(enabled: true, kind: "geoip", value: val.uppercased(), action: action, noResolve: noRes ? true : nil))
+                case "GEOSITE":
+                    rules.append(RulePackRule(enabled: true, kind: "geosite", value: val.lowercased(), action: action))
                 default:
                     continue
                 }
@@ -328,6 +332,13 @@ public enum RulePresetImporter {
 
     private static func mapPolicy(_ raw: String, blockGroups: Set<String>) -> String {
         let p = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if p.hasPrefix("lane:") {
+            let spec = String(p.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            // Mesh names / entry>exit specs only; anything else degrades to proxy
+            // rather than importing a rule the engine would silently drop.
+            let valid = !spec.isEmpty && spec.allSatisfy { $0.isLowercase || $0.isNumber || $0 == "-" || $0 == ">" || $0 == "." }
+            return valid ? "lane:\(spec)" : "proxy"
+        }
         if p == "direct" { return "direct" }
         if p == "reject" || blockGroups.contains(p) || p.contains("广告") || p.contains("ad") { return "block" }
         return "proxy"

@@ -17,6 +17,8 @@ final class GoMeshBackend: @unchecked Sendable {
         var onCIDRsChanged: (@Sendable ([String]) -> Void)?
         var lastCIDRs: [String] = []
         var desiredExit: String = ""
+        var desiredLanes: [String] = [] // bare rule lane specs ("osaka" / "entry>osaka")
+        var entryName: String = ""      // tunnel entry node, spliced into bare lanes
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -56,12 +58,18 @@ final class GoMeshBackend: @unchecked Sendable {
 
     /// Publishes exact current `10.a.b.c/32` inside routes whenever Mesh membership changes.
     private func publishCIDRs() {
-        let snapInfo = lock.withLock { st -> (MeshManager?, (@Sendable ([String]) -> Void)?, String) in
-            (st.manager, st.onCIDRsChanged, st.desiredExit)
+        let snapInfo = lock.withLock { st -> (MeshManager?, (@Sendable ([String]) -> Void)?, String, [String], String) in
+            (st.manager, st.onCIDRsChanged, st.desiredExit, st.desiredLanes, st.entryName)
         }
         guard let mgr = snapInfo.0 else { return }
         if !snapInfo.2.isEmpty && mgr.statusSnapshot().activeExit != snapInfo.2 {
             try? mgr.selectExit(snapInfo.2)
+        }
+        // Re-apply lane exits once the map syncs (registration is idempotent;
+        // skip when the manager already holds exactly this set).
+        let spliced = Self.spliceLanes(snapInfo.3, entryName: snapInfo.4)
+        if mgr.desiredLaneExits != spliced {
+            _ = mgr.setLaneExits(spliced)
         }
         let cidrs = mgr.statusSnapshot().insideCIDRs.sorted()
         let changed = lock.withLock { st -> Bool in
@@ -97,6 +105,52 @@ final class GoMeshBackend: @unchecked Sendable {
         } catch {
             log?("mesh: defer exit '\(norm)' until map syncs (\(error.localizedDescription))")
         }
+    }
+
+    /// Splices the tunnel entry into bare lane specs (`osaka` -> `entry>osaka`),
+    /// mirroring the default exit's ENTRY>EXIT construction so lane traffic
+    /// also enters via the selected node instead of dialing the exit directly.
+    /// Explicit `entry>exit` specs and lanes targeting the entry itself pass
+    /// through unchanged.
+    static func spliceLanes(_ specs: [String], entryName: String) -> [String] {
+        let entry = entryName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var out: [String] = []
+        for raw in specs {
+            guard let canonical = CustomRuleEngine.canonicalLaneSpec(raw) else { continue }
+            if canonical.contains(">") || entry.isEmpty || canonical == entry {
+                out.append(canonical)
+            } else if MeshCert.isGoodName(entry) {
+                out.append("\(entry)>\(canonical)")
+            } else {
+                out.append(canonical)
+            }
+        }
+        return Array(Set(out)).sorted()
+    }
+
+    /// Sets the rule-selected lane exits (bare specs from `lane:` actions)
+    /// plus the tunnel entry name used to splice them. Safe to call before
+    /// the manager starts; applied on bootstrap and on every map publish.
+    func setLanes(_ specs: [String], entryName: String) {
+        let (mgr, log) = lock.withLock { st -> (MeshManager?, (@Sendable (String) -> Void)?) in
+            st.desiredLanes = specs
+            st.entryName = entryName
+            return (st.manager, st.logger)
+        }
+        guard let mgr else { return }
+        let spliced = Self.spliceLanes(specs, entryName: entryName)
+        let rejected = mgr.setLaneExits(spliced)
+        if !spliced.isEmpty {
+            log?("mesh: lane exits \(spliced.joined(separator: ","))" + (rejected.isEmpty ? "" : " rejected=\(rejected.joined(separator: ",")) (deferred until map syncs)"))
+        }
+    }
+
+    func openLaneStream(spec: String, addr: String) throws -> TsubasaStream {
+        let (mgr, entry) = lock.withLock { ($0.manager, $0.entryName) }
+        guard let mgr else { throw StreamError.unavailable }
+        let spliced = Self.spliceLanes([spec], entryName: entry)
+        guard let target = spliced.first else { throw StreamError.unavailable }
+        return try mgr.openLaneStream(spec: target, addr: addr)
     }
 
     func openExitStream(addr: String) throws -> TsubasaStream {

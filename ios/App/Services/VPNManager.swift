@@ -127,7 +127,14 @@ final class VPNManager {
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
     @ObservationIgnored private let listCacheURL: URL
-    @ObservationIgnored private var cachedListRules: [String: [RulePackRule]] = [:]
+    @ObservationIgnored private let listCacheV2URL: URL
+    @ObservationIgnored private let geositeCacheURL: URL
+    /// Expanded list entries per URL, with fetch timestamps for daily refresh.
+    @ObservationIgnored private var cachedListRules: [String: RuleListCacheEntry] = [:]
+    /// Packed geosite categories per `GeositeRuleRef.baseKey`.
+    @ObservationIgnored private var cachedGeosite: [String: GeositeData.CacheEntry] = [:]
+    @ObservationIgnored private var ruleDataRefreshing = false
+    @ObservationIgnored private var lastRuleDataAutoCheckAt: Date?
     @ObservationIgnored private let localCertServer = LocalCertServer()
     /// Last MitM CA key storage outcome (shared/private Keychain vs plaintext
     /// fallback), refreshed by `resolveMitMCAKey()`.
@@ -148,6 +155,8 @@ final class VPNManager {
         self.configURL = dir.appendingPathComponent("config.json")
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
         self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
+        self.listCacheV2URL = dir.appendingPathComponent("custom-list-cache-v2.json")
+        self.geositeCacheURL = dir.appendingPathComponent("geosite-cache.json")
         self.desiredConnected = UserDefaults.standard.bool(forKey: Self.desiredConnectedKey)
         let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let prevBuild = UserDefaults.standard.string(forKey: Self.lastLaunchedBuildKey) ?? ""
@@ -158,10 +167,12 @@ final class VPNManager {
         loadConfigWithMigration()
         syncImportedRuleStatus()
         loadCachedListRules()
+        loadCachedGeosite()
         appliedRulesFingerprint = currentRulesFingerprint
         Task {
             await loadOrRefreshManager()
             await autoRefreshSubscriptionIfNeeded()
+            await autoRefreshRuleDataIfNeeded()
         }
     }
 
@@ -203,6 +214,7 @@ final class VPNManager {
             syncStatusFromCachedManager()
             startTelemetryLoopIfNeeded()
             Task { await autoRefreshSubscriptionIfNeeded() }
+            Task { await autoRefreshRuleDataIfNeeded() }
             Task { await resumeDesiredConnectionIfNeeded() }
         } else {
             telemetryTask?.cancel()
@@ -304,6 +316,43 @@ final class VPNManager {
         return (nil, nil, "", nil)
     }
 
+    /// Mesh entry name for a node (node names match Mesh names), canonicalized
+    /// against live telemetry casing when available. Used to splice bare lane
+    /// specs (`lane:osaka`) into `entry>osaka` relay specs.
+    func meshEntryName(for node: NodeConfig) -> String {
+        let cleanNodeName = node.name.replacingOccurrences(of: "-v6", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let peers = telemetry?.meshPeers {
+            for entry in peers {
+                let rawLabel = entry.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
+                let peerName: String = {
+                    if let r = rawLabel.range(of: " ("), rawLabel.hasSuffix(")") {
+                        return String(rawLabel[..<r.lowerBound])
+                    }
+                    return rawLabel
+                }()
+                if peerName.lowercased() == cleanNodeName.lowercased() {
+                    return peerName
+                }
+            }
+        }
+        return cleanNodeName
+    }
+
+    /// Enabled rule lane specs (`lane:<spec>` actions in custom/module/list rules).
+    var configuredLaneSpecs: [String] {
+        var specs = Set<String>()
+        for r in config.customRules where r.enabled {
+            if let spec = CustomRuleEngine.laneSpec(of: r.action) { specs.insert(spec) }
+        }
+        for mod in config.modules where mod.enabled {
+            for r in mod.rules where r.enabled {
+                if let spec = CustomRuleEngine.laneSpec(of: r.action) { specs.insert(spec) }
+            }
+        }
+        return specs.sorted()
+    }
+
     private func isPrivateMeshIP(_ ip: String) -> Bool {
         let s = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.hasPrefix("10.") else { return false }
@@ -392,7 +441,13 @@ final class VPNManager {
         let cidrsPart = config.directCIDRs.joined(separator: ",")
         let modsPart = config.modules.map { "\($0.id)|\($0.enabled ? 1 : 0)|\($0.updatedAt)|\($0.rules.count)|\($0.rewrites.count)|\($0.scripts.count)" }.joined(separator: ";")
         let mitmPart = "\(config.mitm.enabled ? 1 : 0)|\(config.mitm.skipVerify ? 1 : 0)|\(config.mitm.caFingerprint)|\(config.mitm.hostnames.joined(separator: ","))|\(config.mitm.rewrites.map { "\($0.enabled ? 1 : 0):\($0.kind.rawValue):\($0.pattern):\($0.replacement)" }.joined(separator: ","))"
-        return "\(config.fakeIPEnabled ? 1 : 0)#\(config.fakeIPFilter.joined(separator: ","))#\(config.geoipCNCount)#\(config.geoipCNPackedBase64.count)#\(rulesPart)#\(cidrsPart)#\(modsPart)#\(mitmPart)"
+        let listPart = cachedListRules.keys.sorted().map { k in
+            "\(k):\(Int(cachedListRules[k]?.fetchedAt ?? 0)):\(cachedListRules[k]?.entries.count ?? 0)"
+        }.joined(separator: ";")
+        let geositePart = cachedGeosite.keys.sorted().map { k in
+            "\(k):\(Int(cachedGeosite[k]?.fetchedAt ?? 0)):\(cachedGeosite[k]?.entryCount ?? 0)"
+        }.joined(separator: ";")
+        return "\(config.fakeIPEnabled ? 1 : 0)#\(config.fakeIPFilter.joined(separator: ","))#\(config.geoipCNCount)#\(config.geoipCNPackedBase64.count)#\(rulesPart)#\(cidrsPart)#\(modsPart)#\(mitmPart)#\(listPart)#\(geositePart)"
     }
 
     var hasPendingRuleChanges: Bool {
@@ -424,8 +479,12 @@ final class VPNManager {
         }
         // Direct mode ignores meshExitSpec in the engine; an exit setting must not
         // silently degrade to local direct, so force rule mode for this tunnel.
+        // Lane rules likewise only take effect in rule mode (global/direct would
+        // bypass rule evaluation entirely), so they force it too.
         let hasExit = !resolved.meshExitSpec.isEmpty || resolved.chained != nil
-        let effectivePolicy: RoutingPolicy = (config.routingPolicy == .direct && hasExit) ? .rule : config.routingPolicy
+        let hasLanes = !configuredLaneSpecs.isEmpty && resolved.standalone == nil
+        let effectivePolicy: RoutingPolicy = ((config.routingPolicy == .direct && hasExit) || (config.routingPolicy != .rule && hasLanes))
+            ? .rule : config.routingPolicy
         let cfg = node.toTunnelConfig(
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
@@ -433,7 +492,8 @@ final class VPNManager {
             strictPrivacyDNS: config.strictPrivacyDNS,
             standaloneProxy: resolved.standalone,
             chainedProxy: resolved.chained,
-            meshExitSpec: resolved.meshExitSpec
+            meshExitSpec: resolved.meshExitSpec,
+            meshEntryName: configuredLaneSpecs.isEmpty ? "" : meshEntryName(for: node)
         )
         return (cfg, nil)
     }
@@ -584,7 +644,7 @@ final class VPNManager {
                 provCfg["custom_rules_z"] = compressed
             }
             appliedRulesFingerprint = currentRulesFingerprint
-            provCfg["mesh_enabled"] = config.meshEnabled || !tunnelCfg.meshExitSpec.isEmpty
+            provCfg["mesh_enabled"] = config.meshEnabled || !tunnelCfg.meshExitSpec.isEmpty || !configuredLaneSpecs.isEmpty
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
                 var comps = URLComponents(url: subURL, resolvingAgainstBaseURL: false)
@@ -683,7 +743,11 @@ final class VPNManager {
         guard config.routingPolicy != policy else { return }
         config.routingPolicy = policy
         saveConfig()
-        showToast("已切换为\(policy.title)")
+        if policy != .rule && !configuredLaneSpecs.isEmpty {
+            showToast("已切换为\(policy.title)（存在指定出口规则，隧道仍按规则模式运行）")
+        } else {
+            showToast("已切换为\(policy.title)")
+        }
 
         if vpnStatus == .connected, let node = activeNode {
             if await tryHotSwitch(to: node) { return }
@@ -754,7 +818,10 @@ final class VPNManager {
         config.geoipCNCount = 0
         config.rulePackName = ""
         cachedListRules = [:]
+        cachedGeosite = [:]
         try? FileManager.default.removeItem(at: listCacheURL)
+        try? FileManager.default.removeItem(at: listCacheV2URL)
+        try? FileManager.default.removeItem(at: geositeCacheURL)
         try? FileManager.default.removeItem(at: rulesCacheURL)
         syncImportedRuleStatus()
         saveConfig()
@@ -1286,42 +1353,210 @@ final class VPNManager {
     }
 
     private func loadCachedListRules() {
-        guard let data = try? Data(contentsOf: listCacheURL),
-              let map = try? JSONDecoder().decode([String: [RulePackRule]].self, from: data) else {
+        if let data = try? Data(contentsOf: listCacheV2URL),
+           let map = try? JSONDecoder().decode([String: RuleListCacheEntry].self, from: data) {
+            cachedListRules = map
             return
         }
-        cachedListRules = map
+        // Legacy cache (no timestamps): keep the entries usable offline but
+        // mark them fetched at epoch so the daily auto-refresh replaces them.
+        if let data = try? Data(contentsOf: listCacheURL),
+           let legacy = try? JSONDecoder().decode([String: [RulePackRule]].self, from: data) {
+            cachedListRules = legacy.mapValues { rules in
+                RuleListCacheEntry(fetchedAt: 0, entries: rules.map {
+                    RuleListEntry(kind: $0.kind, value: $0.value, noResolve: $0.noResolve ?? false)
+                })
+            }
+        }
     }
 
+    private func loadCachedGeosite() {
+        guard let data = try? Data(contentsOf: geositeCacheURL),
+              let map = try? JSONDecoder().decode([String: GeositeData.CacheEntry].self, from: data) else {
+            return
+        }
+        cachedGeosite = map
+    }
+
+    private func saveRuleDataCaches() {
+        if let raw = try? JSONEncoder().encode(cachedListRules) {
+            try? raw.write(to: listCacheV2URL, options: [.atomic])
+        }
+        if let raw = try? JSONEncoder().encode(cachedGeosite) {
+            try? raw.write(to: geositeCacheURL, options: [.atomic])
+        }
+    }
+
+    /// Geosite categories referenced by enabled rules (custom + modules) and
+    /// by geosite entries inside cached lists, deduped by data key.
+    private func referencedGeositeRefs() -> [GeositeRuleRef] {
+        var byKey: [String: GeositeRuleRef] = [:]
+        func collect(_ value: String) {
+            if let ref = GeositeRuleRef.parse(value) { byKey[ref.baseKey] = ref }
+        }
+        for r in config.customRules where r.enabled && r.kind == .geosite { collect(r.value) }
+        for mod in config.modules where mod.enabled {
+            for r in mod.rules where r.enabled && r.kind == .geosite { collect(r.value) }
+        }
+        for entry in cachedListRules.values {
+            for e in entry.entries where e.kind == "geosite" { collect(e.value) }
+        }
+        return byKey.values.sorted { $0.baseKey < $1.baseKey }
+    }
+
+    /// Human-readable geosite cache state for the rules UI footer.
+    var geositeStatusSummary: String {
+        let refs = referencedGeositeRefs()
+        guard !refs.isEmpty else { return "" }
+        let loaded = refs.filter { cachedGeosite[$0.baseKey] != nil }
+        let entries = loaded.reduce(0) { $0 + (cachedGeosite[$1.baseKey]?.entryCount ?? 0) }
+        return "Geosite \(loaded.count)/\(refs.count) 个分类（\(entries) 条域名数据，每日自动更新）"
+    }
+
+    /// Manual/import refresh: force-refetch every list URL and geosite
+    /// category now. Kept under the old name for the existing UI call site.
     func refreshCustomRuleLists(silent: Bool = false) async {
-        let listRules = config.customRules.filter { $0.enabled && $0.kind == .list }
-        guard !listRules.isEmpty else { return }
-        var nextCache = cachedListRules
-        var loaded = 0
-        for r in listRules {
-            guard let url = URL(string: r.value.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
-            if let (data, resp) = try? await URLSession.shared.data(from: url),
-               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                let text = String(decoding: data, as: UTF8.self)
-                let parsed = RulePresetImporter.parseRemoteRuleList(text, action: r.action)
-                if !parsed.isEmpty {
-                    nextCache[r.value] = Array(parsed.prefix(4000))
-                    loaded += 1
-                }
-            }
-        }
-        cachedListRules = nextCache
-        if let raw = try? JSONEncoder().encode(nextCache) {
-            try? raw.write(to: listCacheURL, options: [.atomic])
-        }
+        let result = await refreshRuleData(force: true)
         if !silent {
-            if loaded > 0 && isConnectedOrConnecting {
-                showToast("已刷新 \(loaded)/\(listRules.count) 个远程规则列表，正在重连应用…")
+            let total = result.totalLists + result.totalGeosite
+            let loaded = result.loadedLists + result.loadedGeosite
+            if total == 0 {
+                showToast("没有需要刷新的远程列表或 Geosite 分类")
+            } else if result.changed && isConnectedOrConnecting {
+                showToast("已刷新 \(loaded)/\(total) 个远程列表/Geosite 分类，正在重连应用…")
                 await reconnect()
             } else {
-                showToast("已刷新 \(loaded)/\(listRules.count) 个远程规则列表")
+                showToast("已刷新 \(loaded)/\(total) 个远程列表/Geosite 分类")
             }
         }
+    }
+
+    /// Daily auto-refresh: only stale (>24 h) or missing list/geosite data,
+    /// checked on launch and when the scene becomes active (throttled to
+    /// hourly checks). Silent; reconnects only if data actually changed
+    /// while connected, since the extension reads rules at tunnel start.
+    private func autoRefreshRuleDataIfNeeded() async {
+        if let last = lastRuleDataAutoCheckAt, Date().timeIntervalSince(last) < 3600 {
+            return
+        }
+        lastRuleDataAutoCheckAt = Date()
+        let result = await refreshRuleData(force: false)
+        if result.changed && isConnectedOrConnecting {
+            await reconnect()
+        }
+    }
+
+    private func refreshRuleData(force: Bool) async
+        -> (changed: Bool, loadedLists: Int, totalLists: Int, loadedGeosite: Int, totalGeosite: Int) {
+        let listValues = config.customRules.filter { $0.enabled && $0.kind == .list }.map(\.value)
+            + config.modules.filter(\.enabled).flatMap { $0.rules.filter { $0.enabled && $0.kind == .list }.map(\.value) }
+        let refs = referencedGeositeRefs()
+        let totalLists = Set(listValues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .filter { !$0.isEmpty }.count
+        guard !ruleDataRefreshing else {
+            return (false, 0, totalLists, 0, refs.count)
+        }
+        let listTargets = force
+            ? Array(Set(listValues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+            : RuleListData.staleURLs(listRuleValues: listValues, cache: cachedListRules)
+        let initialGeositeTargets = refs.filter { ref in
+            force || cachedGeosite[ref.baseKey]?.isStale() != false
+        }
+        guard !listTargets.isEmpty || !initialGeositeTargets.isEmpty else {
+            return (false, 0, totalLists, 0, refs.count)
+        }
+        ruleDataRefreshing = true
+        defer { ruleDataRefreshing = false }
+        var changed = false
+        var loadedLists = 0
+        var loadedGeosite = 0
+
+        for urlString in listTargets {
+            guard let url = URL(string: urlString),
+                  url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else { continue }
+            let old = cachedListRules[urlString]
+            let fetched = await Self.fetchText(url: url, etag: old?.etag, maxBytes: 8 * 1024 * 1024)
+            switch fetched {
+            case .notModified:
+                if var entry = old {
+                    entry.fetchedAt = Date().timeIntervalSince1970
+                    cachedListRules[urlString] = entry
+                    loadedLists += 1
+                }
+            case .ok(let text, let etag):
+                let entries = RuleListData.parse(text)
+                // An empty parse (HTML error page, moved file) must not wipe
+                // a working cache; keep the old entries and retry tomorrow.
+                guard !entries.isEmpty else { continue }
+                if entries != old?.entries { changed = true }
+                cachedListRules[urlString] = RuleListCacheEntry(
+                    fetchedAt: Date().timeIntervalSince1970, etag: etag, entries: entries)
+                loadedLists += 1
+            case .failed:
+                continue
+            }
+        }
+
+        // Recompute after the list pass: a list fetched just now may carry
+        // GEOSITE entries whose category data should arrive in the same run.
+        let refsAfterLists = referencedGeositeRefs()
+        let geositeTargets = refsAfterLists.filter { ref in
+            force || cachedGeosite[ref.baseKey]?.isStale() != false
+        }
+        for ref in geositeTargets {
+            var data = await GeositeData.resolve(ref: ref) { name in
+                await Self.fetchGeositeFile(name)
+            }
+            var source = "v2fly"
+            if data == nil,
+               let fallback = GeositeData.sourceURLs(category: ref.category).last,
+               fallback.source == "loyalsoldier",
+               case .ok(let text, _) = await Self.fetchText(url: fallback.url, etag: nil, maxBytes: 8 * 1024 * 1024) {
+                data = GeositeData.categoryFromPlainList(ref: ref, text: text)
+                source = "loyalsoldier"
+            }
+            guard let data, let packed = data.packedBase64() else { continue }
+            if cachedGeosite[ref.baseKey]?.packedBase64 != packed { changed = true }
+            cachedGeosite[ref.baseKey] = GeositeData.CacheEntry(
+                packedBase64: packed,
+                fetchedAt: Date().timeIntervalSince1970,
+                source: source,
+                entryCount: data.entryCount)
+            loadedGeosite += 1
+        }
+
+        saveRuleDataCaches()
+        return (changed, loadedLists, totalLists, loadedGeosite, refsAfterLists.count)
+    }
+
+    private enum FetchTextResult {
+        case ok(String, etag: String?)
+        case notModified
+        case failed
+    }
+
+    private nonisolated static func fetchText(url: URL, etag: String?, maxBytes: Int) async -> FetchTextResult {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
+        if let etag, !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return .failed
+        }
+        if http.statusCode == 304 { return .notModified }
+        guard (200...299).contains(http.statusCode), data.count <= maxBytes else { return .failed }
+        return .ok(String(decoding: data, as: UTF8.self),
+                   etag: http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private nonisolated static func fetchGeositeFile(_ name: String) async -> String? {
+        guard let url = GeositeData.includeURL(category: name) else { return nil }
+        if case .ok(let text, _) = await fetchText(url: url, etag: nil, maxBytes: 4 * 1024 * 1024) {
+            return text
+        }
+        return nil
     }
 
     private func buildCustomRulesPayload(maxListEntries: Int? = nil) -> CustomRulePayload {
@@ -1336,24 +1571,40 @@ final class VPNManager {
                 extraFakeIPFilter.append(uploadHost)
             }
         }
-        for mod in config.modules where mod.enabled {
-            for r in mod.rules where r.enabled {
-                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
-            }
-        }
+        // `list` rules expand in place from cache (order vs. surrounding
+        // rules preserved); every other kind passes through as-is, including
+        // `geosite`, whose category data is attached below.
         var listExpandedCount = 0
-        for r in config.customRules where r.enabled {
+        func appendRule(_ r: RoutingRule) {
             if r.kind == .list {
-                if let maxListEntries, maxListEntries <= 0 { continue }
-                if let cached = cachedListRules[r.value] {
-                    for c in cached {
-                        if let maxListEntries, listExpandedCount >= maxListEntries { break }
-                        entries.append(CustomRuleEntry(kind: c.kind, value: c.value, action: r.action, noResolve: c.noResolve ?? false))
-                        listExpandedCount += 1
-                    }
+                if let maxListEntries, maxListEntries <= 0 { return }
+                let key = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let cached = cachedListRules[key] ?? cachedListRules[r.value] else { return }
+                for entry in RuleListData.expand(cached.entries, action: r.action) {
+                    if let maxListEntries, listExpandedCount >= maxListEntries { break }
+                    entries.append(entry)
+                    listExpandedCount += 1
                 }
             } else {
-                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value, action: r.action, noResolve: r.noResolve))
+                entries.append(CustomRuleEntry(kind: r.kind.rawValue, value: r.value,
+                                               action: r.action, noResolve: r.noResolve))
+            }
+        }
+        for mod in config.modules where mod.enabled {
+            for r in mod.rules where r.enabled {
+                appendRule(r)
+            }
+        }
+        for r in config.customRules where r.enabled {
+            appendRule(r)
+        }
+        // Ship only the geosite categories the final rule list references
+        // (including geosite entries expanded out of lists).
+        var geositePacked: [String: String] = [:]
+        for entry in entries where entry.kind == "geosite" {
+            if let ref = GeositeRuleRef.parse(entry.value),
+               let cached = cachedGeosite[ref.baseKey] {
+                geositePacked[ref.baseKey] = cached.packedBase64
             }
         }
         return CustomRulePayload(
@@ -1364,27 +1615,49 @@ final class VPNManager {
             suppressHTTPS: true,
             fakeIPEnabled: config.fakeIPEnabled,
             fakeIPFilter: extraFakeIPFilter,
-            geoipCNPackedBase64: config.geoipCNPackedBase64
+            geoipCNPackedBase64: config.geoipCNPackedBase64,
+            geositePackedBase64: geositePacked
         )
     }
 
     /// Encodes `custom_rules_z` with `zlib` compression and guarantees `providerConfiguration` stays
     /// below Apple's 512 KiB (524,288 byte) hard limit even for very large remote rule lists.
+    /// Trimming order: expanded list entries first, then whole geosite
+    /// categories largest-first (a dropped category's rules fail closed).
     private func encodeCustomRulesFittingBudget(baseConfig: [String: Any]) -> String? {
         let budget = 460_000
+        func fits(_ encoded: String) -> Bool {
+            var trial = baseConfig
+            trial["custom_rules_z"] = encoded
+            guard let plist = try? PropertyListSerialization.data(fromPropertyList: trial, format: .binary, options: 0) else {
+                return false
+            }
+            return plist.count <= budget
+        }
         let caps: [Int?] = [nil, 8000, 4000, 2000, 500, 0]
         var lastEncoded: String?
         for cap in caps {
             let payload = buildCustomRulesPayload(maxListEntries: cap)
             guard let encoded = payload.encodeCompressed() else { continue }
             lastEncoded = encoded
-            var trial = baseConfig
-            trial["custom_rules_z"] = encoded
-            if let plist = try? PropertyListSerialization.data(fromPropertyList: trial, format: .binary, options: 0),
-               plist.count <= budget {
+            if fits(encoded) {
                 if let cap {
                     showToast("规则量较大，已自动裁剪远程列表至 \(cap) 条以满足系统限制")
                 }
+                return encoded
+            }
+        }
+        var payload = buildCustomRulesPayload(maxListEntries: 0)
+        var droppedGeosite: [String] = []
+        while !payload.geositePackedBase64.isEmpty {
+            let largest = payload.geositePackedBase64.max { $0.value.count < $1.value.count }
+            guard let largest else { break }
+            payload.geositePackedBase64.removeValue(forKey: largest.key)
+            droppedGeosite.append(largest.key)
+            guard let encoded = payload.encodeCompressed() else { break }
+            lastEncoded = encoded
+            if fits(encoded) {
+                showToast("规则数据过大，已暂不下发 Geosite 分类：\(droppedGeosite.joined(separator: ", "))")
                 return encoded
             }
         }
@@ -1618,12 +1891,11 @@ final class VPNManager {
                 return decoded
             }
         }
-        // Offline local rule evaluation fallback
+        // Offline local rule evaluation fallback: the exact payload that
+        // would ship to the extension, so expanded lists and geosite
+        // categories diagnose the same way they route.
         let engine = CustomRuleEngine()
-        let entries = config.customRules.filter { $0.enabled && $0.kind != .list }.map {
-            CustomRuleEntry(kind: $0.kind.rawValue, value: $0.value, action: $0.action)
-        }
-        engine.apply(payload: CustomRulePayload(rules: entries, directCIDRs: config.directCIDRs))
+        engine.apply(payload: buildCustomRulesPayload())
         return engine.evaluate(domain: clean)
     }
 
