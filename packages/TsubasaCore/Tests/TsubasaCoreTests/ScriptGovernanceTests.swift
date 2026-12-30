@@ -3,8 +3,9 @@ import Foundation
 import XCTest
 @testable import TsubasaCore
 
-/// Governance for module JS scripts: `$persistentStore` namespace isolation +
-/// quotas, and execution-timeout termination/quarantine.
+/// Governance for module JS scripts: `$persistentStore` grouped sharing
+/// (same module shares, cross-module/ungrouped isolated) + quotas, and
+/// execution-timeout termination/quarantine.
 final class ScriptGovernanceTests: XCTestCase {
 
     private func responseScript(name: String, pattern: String, source: String) -> MitMScriptRule {
@@ -48,6 +49,46 @@ final class ScriptGovernanceTests: XCTestCase {
         ])
         XCTAssertEqual(run(counter, url: "https://n.test/"), "1")
         XCTAssertEqual(run(counter, url: "https://n.test/"), "2")
+    }
+
+    func testPersistentStoreSharedWithinGroupIsolatedAcrossGroups() {
+        func grouped(_ name: String, _ pattern: String, _ group: String, _ source: String) -> MitMScriptRule {
+            MitMScriptRule(name: name, type: "http-response", pattern: pattern,
+                           scriptContent: source, storeGroup: group)
+        }
+        let engine = ResponseModifierEngine(bodyRewrites: [], scripts: [
+            // Module A: capture entry writes, sibling entry reads (token flow).
+            grouped("capture", "^https://a\\.test/capture", "mod-a",
+                    "$persistentStore.write('secret-token', 'token'); $done({body: 'wrote'});"),
+            grouped("use", "^https://a\\.test/use", "mod-a",
+                    "$done({body: String($persistentStore.read('token'))});"),
+            // Module B and an ungrouped script must not see module A's value.
+            grouped("other-module", "^https://b\\.test/", "mod-b",
+                    "$done({body: String($persistentStore.read('token'))});"),
+            responseScript(name: "ungrouped", pattern: "^https://c\\.test/",
+                           source: "$done({body: String($persistentStore.read('token'))});"),
+            // $prefs aliases the same grouped store.
+            grouped("prefs-use", "^https://a\\.test/prefs", "mod-a",
+                    "$done({body: String($prefs.valueForKey('token'))});"),
+        ])
+        XCTAssertEqual(run(engine, url: "https://a.test/capture"), "wrote")
+        XCTAssertEqual(run(engine, url: "https://a.test/use"), "secret-token")
+        XCTAssertEqual(run(engine, url: "https://a.test/prefs"), "secret-token")
+        XCTAssertEqual(run(engine, url: "https://b.test/"), "null")
+        XCTAssertEqual(run(engine, url: "https://c.test/"), "null")
+
+        // Request script of a module captures, response script reads.
+        let crossType = ResponseModifierEngine(bodyRewrites: [], scripts: [
+            MitMScriptRule(name: "req-capture", type: "http-request",
+                           pattern: "^https://d\\.test/",
+                           scriptContent: "$persistentStore.write('req-token', 'token'); $done({});",
+                           storeGroup: "mod-d"),
+            grouped("resp-use", "^https://d\\.test/", "mod-d",
+                    "$done({body: String($persistentStore.read('token'))});"),
+        ])
+        _ = crossType.evaluateRequestScripts(method: "GET", url: "https://d.test/",
+                                             headers: [], body: Data())
+        XCTAssertEqual(run(crossType, url: "https://d.test/"), "req-token")
     }
 
     func testPersistentStoreQuotasAndDelete() {

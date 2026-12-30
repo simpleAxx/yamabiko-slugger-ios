@@ -54,6 +54,14 @@ public struct MitMScriptRule: Codable, Equatable, Sendable {
     public var maxSize: Int
     public var scriptContent: String
     public var argument: String
+    /// Permission group for `$persistentStore`/`$prefs` sharing. Scripts with
+    /// the same non-empty group (entries of one imported module) share one
+    /// store namespace — e.g. a request script captures a token that a
+    /// response/cron script of the same module reads. Different groups are
+    /// isolated, and an empty group keeps the script fully isolated
+    /// (default-deny sharing). Set by the app from the module identity;
+    /// never taken from script/module content itself.
+    public var storeGroup: String
 
     enum CodingKeys: String, CodingKey {
         case enabled, name, type, pattern
@@ -61,6 +69,7 @@ public struct MitMScriptRule: Codable, Equatable, Sendable {
         case maxSize = "max_size"
         case scriptContent = "script_content"
         case argument
+        case storeGroup = "store_group"
     }
 
     public init(
@@ -71,7 +80,8 @@ public struct MitMScriptRule: Codable, Equatable, Sendable {
         requiresBody: Bool = true,
         maxSize: Int = 524_288,
         scriptContent: String,
-        argument: String = ""
+        argument: String = "",
+        storeGroup: String = ""
     ) {
         self.enabled = enabled
         self.name = name
@@ -81,6 +91,22 @@ public struct MitMScriptRule: Codable, Equatable, Sendable {
         self.maxSize = maxSize > 0 ? maxSize : 524_288
         self.scriptContent = scriptContent
         self.argument = argument
+        self.storeGroup = storeGroup
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? "http-response"
+        pattern = try c.decodeIfPresent(String.self, forKey: .pattern) ?? ""
+        requiresBody = try c.decodeIfPresent(Bool.self, forKey: .requiresBody) ?? true
+        let decodedMaxSize = try c.decodeIfPresent(Int.self, forKey: .maxSize) ?? 524_288
+        maxSize = decodedMaxSize > 0 ? decodedMaxSize : 524_288
+        scriptContent = try c.decodeIfPresent(String.self, forKey: .scriptContent) ?? ""
+        argument = try c.decodeIfPresent(String.self, forKey: .argument) ?? ""
+        // Absent in configs written before grouped sharing: isolated.
+        storeGroup = try c.decodeIfPresent(String.self, forKey: .storeGroup) ?? ""
     }
 }
 

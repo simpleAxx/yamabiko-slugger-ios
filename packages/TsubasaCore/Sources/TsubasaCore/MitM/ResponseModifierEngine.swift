@@ -248,14 +248,21 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         let maxSize: Int
         let source: String
         let argument: String
-        /// Unique per script entry within this engine; the `$persistentStore`/`$prefs`
-        /// namespace. Two entries never share a namespace, even with identical names
-        /// (module parsers default unnamed scripts to "script"), so one module's
-        /// script cannot read or overwrite another's stored values.
-        let namespace: String
+        /// Unique per script entry within this engine; identity for timeout
+        /// quarantine. Never shared, even between same-group entries, so one
+        /// looping script does not quarantine its module siblings.
+        let scriptID: String
+        /// `$persistentStore`/`$prefs` namespace. Entries of the same module
+        /// (same non-empty `storeGroup`, assigned by the app from the module
+        /// identity) share one namespace, restoring cross-entry token
+        /// capture within a module. Different groups are isolated, and
+        /// ungrouped scripts get a private namespace (default-deny sharing),
+        /// so one module's script cannot read another's stored values.
+        let storeNamespace: String
     }
 
-    // `$persistentStore` quotas (per script unless noted). The store lives only in
+    // `$persistentStore` quotas (per store namespace: per module group, or
+    // per ungrouped script, unless noted). The store lives only in
     // this engine instance (extension process memory), so caps are sized for the
     // NetworkExtension memory budget, not for disk persistence.
     static let maxStoreKeysPerScript = 128
@@ -318,6 +325,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             let src = s.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !src.isEmpty, let urlRx = try? NSRegularExpression(pattern: s.pattern) else { continue }
             let t = s.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let group = s.storeGroup.trimmingCharacters(in: .whitespacesAndNewlines)
             let compiled = CompiledScript(
                 name: s.name,
                 type: t,
@@ -326,7 +334,10 @@ public final class ResponseModifierEngine: @unchecked Sendable {
                 maxSize: min(2 * 1024 * 1024, max(64 * 1024, s.maxSize)),
                 source: src,
                 argument: s.argument,
-                namespace: "\(scriptOrdinal):\(t):\(s.name)"
+                scriptID: "\(scriptOrdinal):\(t):\(s.name)",
+                storeNamespace: group.isEmpty
+                    ? "script:\(scriptOrdinal):\(t):\(s.name)"
+                    : "group:\(group)"
             )
             scriptOrdinal += 1
             if t == "http-request" || t == "request" {
@@ -538,7 +549,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
 
     private func quarantine(script: CompiledScript, reason: String) {
         quarantineLock.lock()
-        let inserted = quarantinedNamespaces.insert(script.namespace).inserted
+        let inserted = quarantinedNamespaces.insert(script.scriptID).inserted
         quarantineLock.unlock()
         if inserted {
             logger?("script quarantined [\(script.name)]: \(reason); skipped until config reload")
@@ -584,7 +595,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         request: [String: Any],
         response: [String: Any]?
     ) -> [String: Any]? {
-        if isQuarantined(script.namespace) { return nil }
+        if isQuarantined(script.scriptID) { return nil }
         // Bound concurrent JS contexts; if every slot is held (e.g. by hung
         // scripts), skip this script instead of queueing another thread or
         // stalling traffic behind the full timeout.
@@ -632,7 +643,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             }
             ctx.setObject(doneBlock, forKeyedSubscript: "$done" as NSString)
 
-            let namespace = script.namespace
+            let namespace = script.storeNamespace
             // Missing key reads as JS `null` (Surge `$persistentStore.read` /
             // Quantumult X `$prefs.valueForKey` semantics), not `undefined`:
             // a nil String? would bridge to `undefined`, so return NSNull,

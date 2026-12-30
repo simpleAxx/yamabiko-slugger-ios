@@ -1420,7 +1420,10 @@ final class VPNManager {
                     requiresBody: sc.requiresBody,
                     maxSize: sc.maxSize,
                     scriptContent: sc.scriptContent,
-                    argument: sc.argument
+                    argument: sc.argument,
+                    // Same-module entries share $persistentStore (token capture
+                    // across request/response scripts); other modules isolated.
+                    storeGroup: mod.id
                 ))
             }
         }
