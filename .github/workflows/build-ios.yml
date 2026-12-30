@@ -429,7 +429,7 @@ jobs:
           rm -rf "$TMP"
 
       - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Yamabiko-iOS-${{ steps.cfg.outputs.dist }}
           path: dist/ios-arm64/*.ipa
