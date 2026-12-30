@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Tsubasa 节点一键接入面板脚本（支持新机安装 & 现有节点无损迁移）
+# ==============================================================================
+set -euo pipefail
+
+PANEL_URL="${PANEL_URL:-}"
+AGENT_TOKEN="${AGENT_TOKEN:-}"
+PORT="${PORT:-15300}"
+HOP="${HOP:-15000-15999}"
+OBFS_PREFIX="${OBFS_PREFIX:-tls}"
+TUN_ADDR="${TUN_ADDR:-10.9.0.1/24}"
+IFACE="${IFACE:-}"
+INSTALL_BIN="/usr/local/bin/tsubasa-tun"
+ETC_DIR="/etc/tsubasa"
+TUN_ENV="/etc/tsubasa/tun.env"
+PEERS_PATH="/etc/tsubasa/peers.toml"
+PORTHOP_NFT="/etc/tsubasa/porthop.nft"
+QUOTA_STATE_DIR="/var/lib/tsubasa-quota"
+QUOTA_LOCK="/var/lib/tsubasa-quota/LOCKED"
+AGENT_PY="/usr/local/sbin/tsubasa-agent.py"
+AGENT_CONF="/etc/tsubasa/agent.json"
+AGENT_SVC="/etc/systemd/system/tsubasa-agent.service"
+TUN_SVC="/etc/systemd/system/tsubasa-tun.service"
+HOP_SVC="/etc/systemd/system/tsubasa-porthop.service"
+CTL_SOCK="/run/tsubasa/control.sock"
+REPO="AFK-in-RL/tsubasa"
+
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    echo "[ERR] 请用 root 运行" >&2
+    exit 1
+fi
+if [[ -z "$PANEL_URL" || -z "$AGENT_TOKEN" ]]; then
+    echo "[ERR] 缺少 PANEL_URL 或 AGENT_TOKEN 环境变量" >&2
+    exit 1
+fi
+
+PANEL_URL="${PANEL_URL%/}"
+
+echo "[INFO] 1/5 安装基础依赖..."
+if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar ca-certificates python3 nftables vnstat >/dev/null
+elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q curl tar ca-certificates python3 nftables vnstat >/dev/null
+elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q curl tar ca-certificates python3 nftables vnstat >/dev/null
+fi
+
+if [[ -z "$IFACE" ]]; then
+    IFACE="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+    [[ -n "$IFACE" ]] || IFACE="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+    [[ -n "$IFACE" ]] || IFACE="eth0"
+fi
+
+echo "[INFO] 2/5 检查/安装 tsubasa-tun..."
+install -d -m 0755 "$ETC_DIR" "$QUOTA_STATE_DIR"
+if [[ ! -x "$INSTALL_BIN" ]]; then
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+        x86_64|amd64) ARCH="amd64" ;;
+        aarch64|arm64) ARCH="arm64" ;;
+        *) echo "[ERR] 不支持的架构: $ARCH" >&2; exit 1 ;;
+    esac
+    TAG="$(curl -fsSL --max-time 15 "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+    VER="${TAG#v}"
+    TMPD="$(mktemp -d)"
+    ASSET="tsubasa-${VER}-linux-${ARCH}.tar.gz"
+    curl -fsSL --max-time 120 "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}" -o "${TMPD}/${ASSET}"
+    tar -xzf "${TMPD}/${ASSET}" -C "$TMPD"
+    FOUND="$(find "$TMPD" -type f -name 'tsubasa-tun' | head -n1)"
+    install -m 0755 "$FOUND" "$INSTALL_BIN"
+    rm -rf "$TMPD"
+    echo "[OK] 已安装 tsubasa-tun ${VER}"
+else
+    echo "[OK] 保留现有 tsubasa-tun: $("$INSTALL_BIN" -version 2>&1 | head -n1)"
+fi
+
+echo "[INFO] 3/5 拉取面板 Agent 与初始配置..."
+curl -fsSL --max-time 20 "${PANEL_URL}/agent/agent.py" -o "${AGENT_PY}.tmp"
+python3 -m py_compile "${AGENT_PY}.tmp"
+install -m 0755 "${AGENT_PY}.tmp" "$AGENT_PY"
+rm -f "${AGENT_PY}.tmp"
+
+cat > "$AGENT_CONF" <<EOF
+{
+  "panel_url": "${PANEL_URL}",
+  "agent_token": "${AGENT_TOKEN}",
+  "interval": 30
+}
+EOF
+chmod 600 "$AGENT_CONF"
+
+# 如果已有 tun.env，保留现有参数并仅注入 -multi -peers -control
+# 如果不存在 tun.env，生成全新配置
+if [[ ! -f "$PEERS_PATH" ]]; then
+    # 立即从面板拉一次初始 peers.toml（若现有 tun.env 有密码则先作为过渡）
+    INIT_PW="$(python3 -c 'import os,secrets; p="/etc/tsubasa/tun.env"; pw=""
+if os.path.exists(p):
+    for l in open(p):
+        if l.startswith("TSUBASA_PASSWORD="): pw=l.split("=",1)[1].strip().strip("\"\x27")
+print(pw or secrets.token_urlsafe(24))')"
+    cat > "$PEERS_PATH" <<EOF
+[_bootstrap]
+password = "${INIT_PW}"
+ips = "10.9.0.2/32"
+EOF
+    chmod 600 "$PEERS_PATH"
+fi
+
+cat > /etc/sysctl.d/99-tsubasa.conf <<'EOF'
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+EOF
+sysctl --system >/dev/null 2>&1 || true
+
+echo "[INFO] 4/5 配置 tsubasa-tun.service（启用 -peers 热重载）..."
+if [[ -f "$TUN_ENV" ]]; then
+    python3 - "$TUN_ENV" "$PEERS_PATH" "$CTL_SOCK" <<'PY'
+import shlex, sys
+p, peers, sock = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(p, "r", encoding="utf-8").read().splitlines()
+out = []
+for l in lines:
+    if l.startswith("TSUBASA_PASSWORD="):
+        continue
+    if l.startswith("TSUBASA_FLAGS="):
+        toks = shlex.split(l.split("=", 1)[1])
+        nt = []; i = 0; hp = hc = hm = False
+        while i < len(toks):
+            t = toks[i]
+            if t in ("-tcp-listen", "-tcp-cert", "-tcp-key", "-tcp-masquerade"):
+                i += 2; continue
+            if t == "-obfs-prefix" and i + 1 < len(toks) and toks[i + 1] not in ("tls", "none"):
+                nt.extend(["-obfs-prefix", "tls"]); i += 2; continue
+            if t == "-peers" and i + 1 < len(toks):
+                nt.extend(["-peers", peers]); hp = True; i += 2; continue
+            if t == "-control" and i + 1 < len(toks):
+                nt.extend(["-control", f"unix:{sock}"]); hc = True; i += 2; continue
+            if t == "-multi":
+                hm = True
+            nt.append(t); i += 1
+        if not hm: nt.append("-multi")
+        if not hp: nt.extend(["-peers", peers])
+        if not hc: nt.extend(["-control", f"unix:{sock}"])
+        out.append("TSUBASA_FLAGS=" + " ".join(nt))
+    else:
+        out.append(l)
+open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+    chmod 600 "$TUN_ENV"
+else
+    case "$OBFS_PREFIX" in tls|none|off) ;; *) OBFS_PREFIX="tls" ;; esac
+    LOOK_MODE="${LOOK_MODE:-}"
+    LOOK_NAME="${LOOK_NAME:-www.cloudflare.com}"
+    FLAGS="-mode server -listen :${PORT} -tun-addr ${TUN_ADDR} -gateway -multi -peers ${PEERS_PATH} -streams -fec"
+    if [[ "$LOOK_MODE" == "quic" ]]; then
+        SITE="$LOOK_NAME"; [[ "$SITE" == *:* ]] || SITE="${SITE}:443"
+        FLAGS="${FLAGS} -look quic -look-site ${SITE}"
+    elif [[ "$OBFS_PREFIX" != "off" ]]; then
+        FLAGS="${FLAGS} -obfs -obfs-prefix ${OBFS_PREFIX}"
+    fi
+    MEM_KB=$(awk '/MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
+    MEM_MB=$((MEM_KB / 1024))
+    if [[ "$MEM_MB" -le 768 ]]; then
+        GL="120MiB"; GC="50"; CW="16M"
+    elif [[ "$MEM_MB" -le 2048 ]]; then
+        GL="400MiB"; GC="80"; CW="32M"
+    else
+        GL="600MiB"; GC="100"; CW=""
+    fi
+    if [[ -n "$CW" ]] && "$INSTALL_BIN" -h 2>&1 | grep -q -- "-conn-window"; then
+        FLAGS="${FLAGS} -conn-window ${CW}"
+    fi
+    FLAGS="${FLAGS} -control unix:${CTL_SOCK}"
+    cat > "$TUN_ENV" <<EOF
+GOMEMLIMIT=${GL}
+GOGC=${GC}
+TSUBASA_FLAGS=${FLAGS}
+YAMABIKO_PORT=${PORT}
+YAMABIKO_HOP=${HOP}
+YAMABIKO_TUN_ADDR=${TUN_ADDR}
+YAMABIKO_OBFS_PREFIX=${OBFS_PREFIX}
+YAMABIKO_LOOK_MODE=${LOOK_MODE}
+YAMABIKO_LOOK_NAME=${LOOK_NAME}
+EOF
+    chmod 600 "$TUN_ENV"
+fi
+
+cat > "$TUN_SVC" <<EOF
+[Unit]
+Description=Tsubasa TUN VPN Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=tsubasa
+RuntimeDirectoryMode=0750
+EnvironmentFile=${TUN_ENV}
+ExecStart=/bin/sh -c 'exec ${INSTALL_BIN} \$TSUBASA_FLAGS'
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+install -d -m 0755 "${TUN_SVC}.d" "${HOP_SVC}.d"
+cat > "${TUN_SVC}.d/quota.conf" <<EOF
+[Unit]
+ConditionPathExists=!${QUOTA_LOCK}
+EOF
+cat > "${HOP_SVC}.d/quota.conf" <<EOF
+[Unit]
+ConditionPathExists=!${QUOTA_LOCK}
+EOF
+
+# 仅在没有 porthop 配置且设置了 HOP 时创建
+if [[ ! -f "$HOP_SVC" && -n "$HOP" && "$HOP" != "none" ]]; then
+    cat > "$PORTHOP_NFT" <<EOF
+table inet tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "${IFACE}" udp dport ${HOP} counter redirect to :${PORT}
+    }
+}
+EOF
+    cat > "$HOP_SVC" <<EOF
+[Unit]
+Description=Tsubasa UDP Port Hopping (${HOP} -> ${PORT})
+After=network-online.target tsubasa-tun.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true; nft -f ${PORTHOP_NFT}'
+ExecStop=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+
+echo "[INFO] 5/5 启用 vnstat 与 tsubasa-agent.service..."
+systemctl enable --now vnstat.service >/dev/null 2>&1 || true
+
+# 停用旧的独立 quota timer（由 tsubasa-agent 统一接管，防止双倍采样或冲突）
+if systemctl list-unit-files tsubasa-quota-guard.timer >/dev/null 2>&1; then
+    systemctl disable --now tsubasa-quota-guard.timer >/dev/null 2>&1 || true
+fi
+
+cat > "$AGENT_SVC" <<EOF
+[Unit]
+Description=Tsubasa Panel Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${AGENT_PY}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+if [[ ! -f "$QUOTA_LOCK" ]]; then
+    systemctl enable --now tsubasa-tun.service
+    systemctl restart tsubasa-tun.service
+    if [[ -f "$HOP_SVC" ]]; then
+        systemctl enable --now tsubasa-porthop.service
+    fi
+fi
+systemctl enable --now tsubasa-agent.service
+systemctl restart tsubasa-agent.service
+echo "[OK] 节点已成功接入统一面板: ${PANEL_URL}"

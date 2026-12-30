@@ -119,7 +119,6 @@ ENCRYPTED_FIELDS = [
     ("users", "password", "users.password"),
     ("users", "prev_password", "users.password"),
     ("users", "sub_token", "users.sub_token"),
-    ("tailscale_nodes", "auth_key", "tailscale_nodes.auth_key"),
     ("custom_proxies", "password", "custom_proxies.password"),
 ]
 _master_key_cache = None
@@ -408,6 +407,7 @@ def init_db():
                     added_at TEXT NOT NULL
                 );
 
+                -- Legacy table retained for compatibility; feature removed, data not deleted.
                 CREATE TABLE IF NOT EXISTS tailscale_nodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
@@ -520,8 +520,6 @@ def init_db():
             _ensure_col("user_server_traffic", "last_prev_raw_down", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_up", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_down", "INTEGER DEFAULT 0")
-            conn.execute("UPDATE users SET allow_tailscale=1 WHERE lower(username)='admin' AND allow_tailscale IS NULL")
-            conn.execute("UPDATE users SET allow_tailscale=0 WHERE lower(username)!='admin' AND allow_tailscale IS NULL")
             conn.execute("UPDATE users SET allow_mesh=1 WHERE lower(username)='admin' AND allow_mesh IS NULL")
             conn.execute("UPDATE users SET allow_mesh=0 WHERE lower(username)!='admin' AND allow_mesh IS NULL")
 
