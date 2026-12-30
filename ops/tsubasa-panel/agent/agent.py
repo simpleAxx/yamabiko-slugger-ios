@@ -4,6 +4,8 @@ import base64
 import datetime as dt
 import fcntl
 import hashlib
+import hmac
+import urllib.parse
 import http.client
 import json
 import os
@@ -687,24 +689,24 @@ def download_tsubasa_release(version_tag, dest_path):
     try:
         arc = os.path.join(tmpdir, asset)
         subprocess.run(["curl", "-fsSL", "--max-time", "120", url, "-o", arc], check=True)
-        try:
-            sums_p = os.path.join(tmpdir, "SHA256SUMS")
-            subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
-            expected = ""
-            with open(sums_p, "r", encoding="utf-8") as sf:
-                for line in sf:
-                    if line.strip().endswith(f" {asset}"):
-                        expected = line.strip().split()[0]
-                        break
-            if expected:
-                h = hashlib.sha256()
-                with open(arc, "rb") as af:
-                    for chunk in iter(lambda: af.read(65536), b""):
-                        h.update(chunk)
-                if h.hexdigest() != expected:
-                    raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
-        except subprocess.CalledProcessError:
-            pass
+        # Integrity check is mandatory (fail closed): previously a failed
+        # SHA256SUMS download silently skipped verification entirely.
+        sums_p = os.path.join(tmpdir, "SHA256SUMS")
+        subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
+        expected = ""
+        with open(sums_p, "r", encoding="utf-8") as sf:
+            for line in sf:
+                if line.strip().endswith(f" {asset}"):
+                    expected = line.strip().split()[0]
+                    break
+        if not expected:
+            raise RuntimeError(f"SHA256SUMS has no entry for {asset}; refusing unverified binary")
+        h = hashlib.sha256()
+        with open(arc, "rb") as af:
+            for chunk in iter(lambda: af.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected:
+            raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
         subprocess.run(["tar", "-xzf", arc, "-C", tmpdir], check=True)
         found = ""
         for root, _, files in os.walk(tmpdir):
@@ -1995,14 +1997,43 @@ def execute_task(task):
     if ttype == "self_update_agent":
         conf = load_json(CONF_PATH) or {}
         panel_url = (conf.get("panel_url") or "").rstrip("/")
-        if not panel_url:
-            return False, "缺少 panel_url"
+        token = conf.get("agent_token") or ""
+        if not panel_url or not token:
+            return False, "缺少 panel_url/agent_token"
+        # Trust root is the authenticated task channel: panel signs the exact
+        # SHA256 with this node's agent token. Unsigned/legacy payloads and
+        # any mismatch are refused, keeping the running agent untouched.
+        expected_sha = str(payload.get("sha256") or "").strip().lower()
+        sig = str(payload.get("hmac") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not sig:
+            return False, "自更新任务缺少签名（sha256/hmac），已拒绝"
+        want_sig = hmac.new(token.encode(), f"self_update_agent:{expected_sha}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, want_sig):
+            return False, "自更新签名校验失败，已拒绝"
+        parsed = urllib.parse.urlparse(panel_url)
+        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False, "panel_url 非 HTTPS，已拒绝自更新"
         tmp = AGENT_PY + ".tmp"
-        subprocess.run(["curl", "-fsSL", "--max-time", "20", f"{panel_url}/agent/agent.py", "-o", tmp], check=True)
-        subprocess.run([sys.executable, "-m", "py_compile", tmp], check=True)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, AGENT_PY)
-        return True, "Agent 脚本已更新，即将重启", {"restart_agent": True}
+        try:
+            req = urllib.request.Request(
+                f"{panel_url}/agent/agent.py",
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "tsubasa-agent/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                return False, "下载的 agent.py 过大，已拒绝"
+            if hashlib.sha256(data).hexdigest() != expected_sha:
+                return False, "下载的 agent.py SHA256 与签名不一致，已拒绝（保留旧版）"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            subprocess.run([sys.executable, "-m", "py_compile", tmp], check=True)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, AGENT_PY)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return True, "Agent 脚本已更新（签名校验通过），即将重启", {"restart_agent": True}
 
     return False, f"未知任务类型: {ttype}"
 

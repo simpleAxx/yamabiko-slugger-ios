@@ -24,6 +24,23 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import db
+from contextlib import contextmanager
+
+
+@contextmanager
+def _db_lock_released():
+    """Temporarily release the global DB lock around network/subprocess calls
+    so a slow external call cannot stall agent heartbeats. No-op if the
+    current thread does not hold the lock. Callers must not use their DB
+    connection inside the block; re-read state after reacquiring if needed."""
+    owned = getattr(db._db_lock, "_is_owned", lambda: False)()
+    if owned:
+        db._db_lock.release()
+    try:
+        yield
+    finally:
+        if owned:
+            db._db_lock.acquire()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AGENT_DIR = os.path.join(BASE_DIR, "agent")
@@ -702,7 +719,7 @@ def lookup_ipv4_region(conn, ip_str):
             f"https://whois.pconline.com.cn/ipJson.jsp?ip={urllib.parse.quote(ip)}&json=true",
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with _db_lock_released(), urllib.request.urlopen(req, timeout=2.5) as resp:
             raw_b = resp.read()
         txt = raw_b.decode("gb18030", errors="ignore").strip()
         j = json.loads(txt)
@@ -728,7 +745,7 @@ def lookup_ipv4_region(conn, ip_str):
                 f"http://ip-api.com/json/{urllib.parse.quote(ip)}?lang=zh-CN&fields=status,country,regionName,city,isp",
                 headers={"User-Agent": "Mozilla/5.0"},
             )
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            with _db_lock_released(), urllib.request.urlopen(req, timeout=2.5) as resp:
                 j = json.loads(resp.read().decode("utf-8", errors="ignore"))
             if j.get("status") == "success":
                 country = (j.get("country") or "").strip()
@@ -854,6 +871,33 @@ def infer_user_server_family(u_row, s_row, bound_devices=None):
 
 
 def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr=""):
+    # Serialize bind decisions: re-read the user row inside BEGIN IMMEDIATE so
+    # concurrent subscription fetches cannot both pass the max_devices check
+    # on a stale bound_devices snapshot (previously no lock/txn at all here).
+    # IP-region lookup (network) happens before taking the write lock.
+    eff_ip = resolve_real_ipv4(conn, ip, real_ipv4)
+    eff_region = lookup_ipv4_region(conn, eff_ip) if eff_ip else ""
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        fresh = conn.execute("SELECT * FROM users WHERE id=?", (u_row["id"],)).fetchone()
+        result = _check_and_bind_device_locked(
+            conn, fresh or u_row, device_id, host, ip, real_ipv4=real_ipv4,
+            manager_ver=manager_ver, client_ver=client_ver, active_node=active_node,
+            active_family=active_family, active_addr=active_addr,
+            _eff_ip=eff_ip, _eff_region=eff_region,
+        )
+        if own_txn:
+            conn.execute("COMMIT")
+        return result
+    except Exception:
+        if own_txn and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4="", manager_ver="", client_ver="", active_node="", active_family="", active_addr="", _eff_ip=None, _eff_region=None):
     keys = u_row.keys() if hasattr(u_row, "keys") else ()
     max_dev = int((u_row["max_devices"] if "max_devices" in keys else 0) or 0)
     dev_id = (device_id or "").strip()[:80]
@@ -865,8 +909,8 @@ def check_and_bind_device(conn, u_row, device_id, host, ip, real_ipv4="", manage
     act_addr_s = (active_addr or "").strip()[:120]
     now_s = db.now_iso()
     devices = get_bound_devices(u_row)
-    eff_ip = resolve_real_ipv4(conn, ip, real_ipv4)
-    eff_region = lookup_ipv4_region(conn, eff_ip) if eff_ip else ""
+    eff_ip = resolve_real_ipv4(conn, ip, real_ipv4) if _eff_ip is None else _eff_ip
+    eff_region = (lookup_ipv4_region(conn, eff_ip) if eff_ip else "") if _eff_region is None else _eff_region
 
     if dev_id:
         for d in devices:
@@ -992,6 +1036,21 @@ def get_or_alloc_device_tun_ip(conn, u_row, device_id, host=""):
     fallback = (u_row["tun_ip"] or "").strip()
     if not dev:
         return fallback
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        result = _get_or_alloc_device_tun_ip_locked(conn, u_row, dev, host, fallback)
+    except Exception:
+        if own_txn and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    if own_txn and conn.in_transaction:
+        conn.execute("COMMIT")
+    return result
+
+
+def _get_or_alloc_device_tun_ip_locked(conn, u_row, dev, host, fallback):
     row = conn.execute(
         "SELECT id, tun_ip FROM user_device_ips WHERE user_id=? AND device_id=?",
         (u_row["id"], dev),
@@ -1019,7 +1078,7 @@ def get_or_alloc_device_tun_ip(conn, u_row, device_id, host=""):
     if not chosen:
         return fallback
     conn.execute(
-        "INSERT OR REPLACE INTO user_device_ips (user_id, device_id, host, tun_ip, last_seen) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO user_device_ips (user_id, device_id, host, tun_ip, last_seen) VALUES (?, ?, ?, ?, ?)",
         (u_row["id"], dev, (host or "")[:80], chosen, now_ts),
     )
     return chosen
@@ -1335,12 +1394,13 @@ def _read_mesh_owner_key():
 def _run_mesh_cmd(args, timeout=15):
     import subprocess
     try:
-        r = subprocess.run(
-            ["/usr/local/bin/tsubasa-tun", "mesh"] + args,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        with _db_lock_released():
+            r = subprocess.run(
+                ["/usr/local/bin/tsubasa-tun", "mesh"] + args,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         out = (r.stdout or "").strip()
         err = (r.stderr or "").strip()
         if r.returncode != 0:
@@ -1711,7 +1771,7 @@ def build_manifest_for_user(conn, u_row, sub_prefix):
 def fetch_github_latest(repo):
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "tsubasa-panel/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with _db_lock_released(), urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     tag = data.get("tag_name", "")
     ver = tag.lstrip("v")
@@ -2592,6 +2652,12 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                 body = self.read_json_body(max_bytes=4 * 1024 * 1024)
 
+                # All heartbeat/task_result writes commit atomically: a crash
+                # or error mid-heartbeat must not leave traffic counters,
+                # presence and task states half-applied (autocommit would).
+                conn.execute("BEGIN IMMEDIATE")
+                srv = conn.execute("SELECT * FROM servers WHERE id=?", (srv["id"],)).fetchone()
+
                 if path == "/api/agent/heartbeat" and self.command == "POST":
                     q = body.get("quota") or {}
                     upg = server_upgrade_info(srv)
@@ -2839,6 +2905,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         conn.execute("UPDATE server_tasks SET status='running', started_at=? WHERE id=?", (db.now_iso(), t["id"]))
                         task_list.append(dict(t))
 
+                    conn.execute("COMMIT")
                     return self.send_json(200, {
                         "ok": True,
                         "peers_toml": peers_toml,
@@ -2957,10 +3024,17 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 "UPDATE user_server_traffic SET last_stage_raw_up=0, last_stage_raw_down=0, stage_sessions=0, stage_flows=0 WHERE server_id=?",
                                 (srv["id"],),
                             )
+                    conn.execute("COMMIT")
                     return self.send_json(200, {"ok": True})
 
+                conn.execute("ROLLBACK")
                 return self.send_json(404, {"error": "not found"})
             except Exception as e:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except Exception:
+                    pass
                 return self.send_json(500, {"error": str(e)})
             finally:
                 conn.close()
@@ -3295,6 +3369,19 @@ class PanelHandler(BaseHTTPRequestHandler):
                         payload.setdefault("look_mode", (srv["look_mode"] if "look_mode" in srv.keys() else "") or "")
                         payload.setdefault("look_name", (srv["look_name"] if "look_name" in srv.keys() else "") or "")
                         payload.setdefault("outbound_policy", normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto"))
+                    if ttype == "self_update_agent":
+                        # Sign the exact agent.py bytes the agent must fetch.
+                        # The heartbeat/task channel (agent-token authenticated)
+                        # is the trust root: agent verifies HMAC with its token
+                        # plus SHA256 of the download before replacing itself.
+                        with open(os.path.join(AGENT_DIR, "agent.py"), "rb") as _af:
+                            _agent_sha = hashlib.sha256(_af.read()).hexdigest()
+                        _tok = db.decrypt_field("servers.agent_token", srv["agent_token"])
+                        payload = {
+                            "sha256": _agent_sha,
+                            "hmac": hmac.new(_tok.encode(), f"self_update_agent:{_agent_sha}".encode(), hashlib.sha256).hexdigest(),
+                            "issued_at": db.now_iso(),
+                        }
                     if ttype == "close_old_port":
                         upg = server_upgrade_info(srv)
                         payload.setdefault("stage_port", int(upg.get("stage_port") or 0))
@@ -3309,7 +3396,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
                         (sid, ttype, json.dumps(payload, ensure_ascii=False), db.now_iso()),
                     )
-                    db.log_audit(conn, actor, f"task:{ttype}", srv["name"], json.dumps(payload, ensure_ascii=False), ip)
+                    _audit_payload = {k: v for k, v in payload.items() if k != "hmac"}
+                    db.log_audit(conn, actor, f"task:{ttype}", srv["name"], json.dumps(_audit_payload, ensure_ascii=False), ip)
                     return self.send_json(200, {"ok": True, "task_id": cur.lastrowid})
 
                 m = re.match(r"^/servers/(\d+)/upgrade_config$", route)
@@ -4079,7 +4167,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(404, {"error": "未找到 windows-amd64 发布包"})
                     import io
                     req = urllib.request.Request(asset["url"], headers={"User-Agent": "tsubasa-panel/1.0"})
-                    with urllib.request.urlopen(req, timeout=120) as resp:
+                    with _db_lock_released(), urllib.request.urlopen(req, timeout=120) as resp:
                         zdata = resp.read()
                     with zipfile.ZipFile(io.BytesIO(zdata)) as zf:
                         exe_name = next((n for n in zf.namelist() if n.endswith("/yamabiko.exe") or n == "yamabiko.exe"), None)
