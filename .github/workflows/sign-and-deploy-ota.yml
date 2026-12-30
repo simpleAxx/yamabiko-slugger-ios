@@ -51,12 +51,13 @@ jobs:
           IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           OTA_SLUG: ${{ secrets.OTA_SLUG }}
+          OTA_UPLOAD_TOKEN: ${{ secrets.OTA_UPLOAD_TOKEN }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/ota-sign"
           OUT="$RUNNER_TEMP/ota-out"
           echo "Snapshotting current OTA release..."
-          curl -fsSL -X POST -A "Yamabiko-CI-OTA/1.0" -H "Authorization: Bearer ${OTA_UPLOAD_TOKEN}" "https://serve-sub.999330.xyz/ota/snapshot" || echo "snapshot skipped (endpoint may not be deployed yet)"
+          curl -fsSL -X POST -A "Yamabiko-CI-OTA/1.0" -H "Authorization: Bearer ${OTA_UPLOAD_TOKEN:-}" "https://serve-sub.999330.xyz/ota/snapshot" || echo "snapshot skipped (endpoint may not be deployed yet)"
           rm -rf "$WORK" "$OUT" && mkdir -p "$WORK" "$OUT"
 
           # Unzip unsigned IPA
