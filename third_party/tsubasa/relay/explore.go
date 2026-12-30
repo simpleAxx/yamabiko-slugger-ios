@@ -422,6 +422,23 @@ func (c Config) also(server *net.UDPAddr) []netip.AddrPort {
 	})
 }
 
+// ports is Ports, for a server that is reached by its own.
+func (c Config) ports() []uint16 {
+	if c.further != nil {
+		return nil
+	}
+	return c.Ports
+}
+
+// holds is the ways to a server that have a flow each from the start: those, and each of the ports that alone the client goes to.
+func (c Config) holds(server *net.UDPAddr) []netip.AddrPort {
+	at := c.also(server)
+	for _, port := range c.ports() {
+		at = append(at, netip.AddrPortFrom(placeAt(server).Addr(), port))
+	}
+	return at
+}
+
 // holdEach opens a flow to each further way to the server that has none, unless
 // one to it has died; and lets go those by nodes that are a way no longer.
 func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) {
@@ -429,13 +446,17 @@ func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) 
 	c.mu.Lock()
 	began := c.began
 	c.mu.Unlock()
-	also := slices.DeleteFunc(c.cfg().also(c.currentServer()), func(a netip.AddrPort) bool { return a == began })
+	server := c.currentServer()
+	own := placeAt(server).Addr()
+	also := slices.DeleteFunc(c.cfg().holds(server), func(a netip.AddrPort) bool { return a == began })
 	maps.DeleteFunc(e.kept, func(p uint8, one bool) bool { return one && !slices.Contains(also, e.places[p]) })
 	for _, a := range also {
 		at := slices.DeleteFunc(slices.Clone(places), func(p netip.AddrPort) bool {
 			return p.Addr() != a.Addr() || a.Port() != 0 && p != a || e.dead[p]
 		})
-		if len(at) == 0 || slices.ContainsFunc(slices.Collect(maps.Keys(e.kept)), func(p uint8) bool { return e.places[p].Addr() == a.Addr() }) {
+		if len(at) == 0 || slices.ContainsFunc(slices.Collect(maps.Keys(e.kept)), func(p uint8) bool {
+			return e.places[p].Addr() == a.Addr() && (a.Port() == 0 || a.Addr() != own || e.places[p] == a)
+		}) {
 			continue
 		}
 		path, ok := l.SparePath()
@@ -465,6 +486,9 @@ func (e *explorer) lost(l *link.Link) (path uint8, ok bool) {
 // places is where a flow to server may go: any of its ports, at any of its
 // addresses, and what forwards to it.
 func (c Config) places(server *net.UDPAddr, ports []uint16) []netip.AddrPort {
+	if own := c.ports(); own != nil {
+		ports = own
+	}
 	var out []netip.AddrPort
 	at := c.also(server)
 	if c.further == nil {

@@ -110,7 +110,11 @@ type Config struct {
 	// IPv6 one beside its IPv4 one say, where it listens on the same ports
 	// (port 0), or a port of a host that forwards to it. Flows are tried on
 	// them as on its ports (explore.go).
-	Also      []netip.AddrPort
+	Also []netip.AddrPort
+	// Ports (client) is the UDP ports of the server that flows go to: these, all of them, and no others, whichever it was given by
+	// and whatever it has besides. A network may let a site's name through at some alone. None: any that it has. What goes under
+	// TCP headers goes to the port that the server was given by.
+	Ports     []uint16
 	Transport string // datagram wire: "" / "udp" (default), "faketcp", or "auto" (UDP, and a path under TCP headers where that delivers more: undertcp.go)
 	// Control, if set, is run on every socket a client opens to its server,
 	// before it is connected (as net.Dialer.Control). A client that routes the
@@ -1243,7 +1247,7 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 		case underTCP:
 			s.lookSegment(ctx, pkt, addr, fake)
 		case len(pkt) > 0 && pkt[0]&0x80 != 0:
-			s.lookLong(ctx, pkt, addr) // a long header: a handshake flight, or a stranger's
+			s.lookLong(ctx, pkt, addr, conn) // a long header: a handshake flight, or a stranger's
 		default:
 			s.lookStray(pkt, addr)
 		}
@@ -2305,6 +2309,7 @@ type Client struct {
 	traffic                      // the application's bytes in and out
 	talk    atomic.Pointer[talk] // a node's: what goes on its session (talk.go)
 
+	seeking  atomic.Bool  // a path is being opened that finds out about sites (prefetch)
 	nexts    atomic.Int32 // how many paths whose flow fell silent have another opened,
 	wentOnAt atomic.Int64 // and when one last went on by that, unix nanoseconds
 }
@@ -3168,6 +3173,9 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 	if cfg.lookQUIC() {
 		l.AsOne()
 	}
+	if (cfg.lookQUIC() || cfg.lookSegments()) && !cfg.NoRenew {
+		l.Young(flowGoesOn)
+	}
 	// Before anything else crosses: the keys that do not rest on X25519 alone, if they did
 	// not come with the handshake.
 	answered, whole := time.Now(), sess.Upgraded()
@@ -3300,6 +3308,13 @@ func (c Config) dialWire(addr *net.UDPAddr) (wireConn, error) {
 		return dialFakeTCPWire(addr, 5*time.Second, c.synISN(time.Now()))
 	}
 	udp, err := c.dialUDP(addr)
+	for range portTries {
+		if err != nil || c.Look == "" || c.Sites.freshPort(udp.LocalAddr(), addr) {
+			break
+		}
+		_ = udp.Close()
+		udp, err = c.dialUDP(addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3478,7 +3493,30 @@ func (c *Client) dialServer(s *settings, idx int, ask *ask) dialed {
 	at := c.dialAddr(server)
 	other := c.beside(server, placeAt(at))
 	if !other.IsValid() {
-		return c.dialPlace(s, idx, ask, at, nth)
+		ats := c.goesTo(server, at)
+		if l := c.currentLink(); !s.lookQUIC() || c.overTCP.Load() || l != nil && !l.Gone() && !c.silent(l) {
+			ats = ats[:1]
+		}
+		if len(ats) == 1 {
+			return c.dialPlace(s, idx, ask, at, nth)
+		}
+		got := make(chan dialed, len(ats)) // at each of the ports that alone it goes to, for one of them may be closed
+		for i, at := range ats {
+			go func() { got <- c.dialPlace(s, idx, ask, at, nth+i) }()
+		}
+		d := <-got
+		for range len(ats) - 1 {
+			if d.err != nil {
+				d = <-got
+				continue
+			}
+			go func() { // the others have their answers, as a browser's would, and nothing goes there
+				if o := <-got; o.err == nil {
+					_ = o.tun.Close()
+				}
+			}()
+		}
+		return d
 	}
 	got := make(chan dialed, 2)
 	go func() { got <- c.dialPlace(s, idx, ask, at, nth) }()
@@ -3528,7 +3566,8 @@ func (c *Client) dialPlace(s *settings, idx int, ask *ask, to *net.UDPAddr, nth 
 		d.mtu, cfg.thirds = cfg.mtu, cfg.Sites.thirds(cfg.server.Addr(), d.from)
 	}
 	if cfg.from = d.from; cfg.Look != "" {
-		cfg.kind = cfg.kindTo(placeAt(d.addr).Addr(), d.from)
+		cfg.to = placeAt(d.addr)
+		cfg.kind = cfg.kindTo(cfg.to.Addr(), d.from)
 		cfg.choice = cfg.choose(carries, 0, nth)
 	}
 	all := []*net.UDPAddr{d.addr}

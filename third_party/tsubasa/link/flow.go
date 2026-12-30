@@ -32,17 +32,32 @@ type flow struct {
 	mark    int    // at how many datagrams it is looked at (FlowDue): of those that have gone one way, or,
 	through bool   // of those that got through, both ways together
 
-	// Of the flow before it: how many of the peer's came, and of this end's the peer had when it began.
+	// Of the flow before it: how many of the peer's came, and of this end's the peer had when it began, if that was settled.
 	came, prior uint64
+	sure        bool
 }
 
 const (
+	answersIn  = 25 * time.Millisecond // an acknowledgement waits for 5 ms at the most, and a timer may be late by 15
 	creditMost = 1<<16 - 1
 	creditKept = 4 // at the least, and a fifth: for reports and questions, a virtual channel that asks nobody whether it may go
 )
 
 // OnTrial is the credit of a flow that nothing is known of where others are cut: nothing goes on it but what measures it.
 const OnTrial = 1
+
+// saves says that no more than has gone (out) goes on the flow only to measure it. It is cut soon; or, on trial, it may be, and
+// the first word of what came by it is still on its way: a hundred datagrams a second would leave no room for that where the way
+// is long.
+func (f *flow) saves(out uint64) bool {
+	credit := f.credit.Load()
+	if credit != OnTrial {
+		return credit > 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.settled && out-f.out >= creditKept
+}
 
 // Spends is how many datagrams an end sends on a flow with so much credit, of what it has a choice to send.
 func Spends(credit int) int { return max((credit-max(credit/5, creditKept))/2, 1) }
@@ -52,10 +67,14 @@ func (l *Link) flowTold(path uint8, ctr, packets uint64) {
 	f := &l.paths[path].flow
 	f.mu.Lock()
 	f.has = max(f.has, packets)
-	if !f.settled && ctr >= f.out {
+	settles := !f.settled && ctr >= f.out
+	if settles {
 		f.had, f.settled = max(f.had, packets-min(packets, ctr-f.out+1)), true // some had not been told of
 	}
 	f.mu.Unlock()
+	if settles && f.credit.Load() == OnTrial {
+		l.By(time.Now()) // what measures it may go on (saves)
+	}
 	if f.marked.Load() {
 		l.watermark(path)
 	}
@@ -72,14 +91,17 @@ func (l *Link) cameOn(path uint8) (in, of uint64) {
 	return p.pkts, of
 }
 
-// flowBegins opens an epoch: the path has another flow from now on.
+// flowBegins opens an epoch: the path has another flow from now on. What was asked about the one before the last (AskCut) nobody
+// needs to know any more.
 func (l *Link) flowBegins(path uint8) {
 	f, out := &l.paths[path].flow, l.sess.Sealed(path)
 	in, of := l.cameOn(path)
+	l.after[path].Store(nil)
 	f.mu.Lock()
-	f.prior, f.came = f.had, in-f.in
-	f.out, f.in, f.of, f.had, f.settled = out, in, of, f.has, false
+	f.prior, f.came, f.sure = f.had, in-f.in, f.settled
+	f.out, f.in, f.of, f.had, f.settled = out, in, of, f.has, out == 0 // before the first of all the peer had none
 	f.mu.Unlock()
+	l.ps.send[path].young.Store(l.young > 0)
 	l.rmu.Lock()
 	ended := l.paths[path].in.Skip()
 	l.rmu.Unlock()
@@ -214,11 +236,55 @@ func (l *Link) CarriedBeside(path uint8) (most int) {
 // FlowSilent reports whether nothing that goes on the path arrives any more, by whatever way others do: chance
 // alone would have it so one time in a hundred, which is enough to open another flow.
 func (l *Link) FlowSilent(path uint8) bool {
-	ps := &l.ps
+	ps, now := &l.ps, time.Now()
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	_, ok := ps.send[path].silentLocked(time.Now(), doubted)
-	return ok
+	_, ok := ps.send[path].silentLocked(now, doubted)
+	ps.mu.Unlock()
+	if ok {
+		return true
+	}
+	at, enough := l.squelch(path)
+	return enough && !now.Before(at)
+}
+
+// Young has a flow that has carried fewer than n datagrams found silent by what the peer should have answered on it, and not only by
+// questions that are put one after another: it may be cut any moment, and where the way is long those took four seconds. Set before use.
+func (l *Link) Young(n int) {
+	l.young = n
+	for i := range l.ps.send {
+		l.ps.send[i].young.Store(true)
+	}
+}
+
+// squelch looks at what went on the path's flow, if that is young, since the last report there, and is answered at once by a peer that
+// hears it: whether there are as many moments of it as questions would have to be, and until when the last answer may come. Zero: there
+// is nothing.
+func (l *Link) squelch(path uint8) (at time.Time, enough bool) {
+	s := &l.ps.send[path]
+	if !s.young.Load() {
+		return at, false
+	}
+	if l.Carried(path) >= l.young {
+		s.young.Store(false)
+		return at, false
+	}
+	f := &l.paths[path].flow
+	f.mu.Lock()
+	from := f.out
+	f.mu.Unlock()
+	need := max(questions(l.waysOf(path)), doubtLeast)
+	n, first, last := l.paths[path].est.Outstanding(from, need)
+	if n == 0 {
+		return at, false
+	}
+	if heard := time.Unix(0, s.reportedAt.Load()); heard.After(last) {
+		last = heard // what waits in a queue is answered late, and one after the other
+	}
+	_, wait := l.questionTerms(int(path))
+	if at = last.Add(wait + answersIn); at.Before(first.Add(doubtAfter)) {
+		at = first.Add(doubtAfter)
+	}
+	return at, n == need
 }
 
 // FlowOver says that what goes on path from the next datagram on goes by another flow, the one it had having fallen
@@ -237,30 +303,21 @@ func (l *Link) FlowOver(path uint8) {
 	l.paths[path].est.SkipOutage()
 }
 
-// AskCut returns a datagram that goes first on a path's new flow, and finds out whether the one before was cut
-// (LastFlow), from a peer that has crypto.CapProbed: it was, if of asked, which went there at the same moment, none has
-// come. An outage takes from both.
-func (l *Link) AskCut(path uint8, asked [][]byte) []byte {
+// AskCut returns a datagram that goes first on a path's new flow, and finds out whether the one before was cut, from a peer
+// that has crypto.CapProbed: it was, if of asked, which went there at the same moment, none has come. An outage takes from
+// both. told is called once that is known, with how many datagrams that one had carried, 0 if the peer never said what came by
+// it; and not at all if the path has gone on by yet another.
+func (l *Link) AskCut(path uint8, asked [][]byte, told func(carried int, cut bool)) []byte {
 	return l.AskAfter(asked, func(came bool) {
-		if !came {
-			l.flowsCut.Or(1 << path)
+		f, n := &l.paths[path].flow, 0
+		f.mu.Lock()
+		if f.sure {
+			n = int(f.came + f.had - min(f.prior, f.had))
 		}
-		l.flowsTold.Or(1 << path)
+		f.mu.Unlock()
+		told(n, !came)
 		l.ps.news.Tell()
 	})
-}
-
-// LastFlow says, once it is known, whether the flow that the path had before this one was cut, and how many datagrams it
-// had carried.
-func (l *Link) LastFlow(path uint8) (carried int, cut, known bool) {
-	bit := uint32(1) << path
-	if l.flowsTold.Load()&bit == 0 || l.flowsTold.And(^bit)&bit == 0 {
-		return 0, false, false
-	}
-	f := &l.paths[path].flow
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return int(f.came + f.had - min(f.prior, f.had)), l.flowsCut.And(^bit)&bit != 0, true
 }
 
 // doorbell tells those who wait on an account (OnReport) that more may go.

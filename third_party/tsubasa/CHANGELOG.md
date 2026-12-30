@@ -13,6 +13,21 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 313.91 — 2026-12-30
+
+- **Russia's firewall lets a name through at UDP 443 and 8443, and at no other port**, as derpcrawler, on X, measured there. With
+  `server-ports = [443, 8443]` yamabiko goes to those two ports of its servers, to both, and to no other; when one is closed all goes
+  on by the other. The panel has it in Settings, Wire. The server stays as it is: on Linux it answers at every UDP port that no
+  program has, if the provider lets them in. In a node's link it is `ports=443,8443`, for `tsubasa-tun` `-server-ports`, and a server's
+  `-listen` takes several ports by commas.
+  ([What to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+- **A name that you give later is tried at once.** When it was known that connections are cut there, a new one had no turn for a day.
+  (Found by derpcrawler.)
+- **That they are cut is found out sooner, and from far away too.** Such a firewall stands at your door, and what the server says has
+  come all the way before it is counted. Measured so, by one route, the slowest request of the first seconds takes 0.5 s over 40 ms
+  there and back, for 2.1, 0.6 over 60 ms, for 2.4, and 1.9 over 200 ms, for 6.7; after that each takes what it does without a
+  firewall. With several routes to a server that far it holds now as well. A server of 313.90 does for all of it.
+
 ## 313.90 — 2026-12-30
 
 - **Made for Russia's firewall: where each connection has a few packets and then none, a session goes on by one after
@@ -25,7 +40,8 @@ the release and that version both.
   Without one a download has about 1 Mbit/s. Both ends are to be new: a server of up to 313.71 answers nearly all, too, but
   most after one to three seconds.
   `-renew-flows=false` turns it off. ([How it goes](docs/how-it-works.md#the-quic-look),
-  [what to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+  [what to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets)) (Measured there by derpcrawler, on X, who also
+  found that names which are cut were never given up.)
 - **An update that has stopped coming says so after 20 s.** It could be minutes, and what it said then was a page of
   address.
 
@@ -53,7 +69,7 @@ the release and that version both.
 - **A stranger's page comes whole from a site with short connection IDs** (a server whose clients have a look, up to 313.71).
   Who is no client is carried to a real site, and has at most three times what it sent until its address is known to be its
   own. That was told by the site's IDs, if they have 8 bytes; quic-go's servers have 4, and 30 of 30 pages of 200 kB stood
-  still, which told the server from the site. The site's word for the handshake is enough now.
+  still, which told the server from the site. The site's word for the handshake is enough now. (Found by derpcrawler.)
 - **An answer that stops with its first packets is asked about after a round trip or so.** A client that only listens had
   nothing to notice by that its connection was gone, and the page stood still until the next keepalive, for 28 s in one test.
 - **A server keeps CVE-2026-157840 ("ConfusedTCP") from its host**, on Linux with nftables. A kernel before 7.4 (7.3.11,
@@ -79,6 +95,7 @@ the release and that version both.
   garbage and the kernel's buffers went past the limit together. The 8 MB are for all of a client's streams now, what the
   kernel holds has a bound, and the program keeps a third free for it. Held to 300 MB, as a container may be, 32
   downloads of one client killed it; it takes 265 MB now for 96, of six. With memory enough 16 downloads take 110 to 140 MB, for 370 to 410, and are as fast.
+  (Found by derpcrawler.)
 - **By a link that takes shorter datagrams, what goes packet by packet is not repaired many times over** (`-fec`;
   313.05 to 313.71): a call or QUIC by a phone's network, say, or by a tunnel in another. What was lost for its
   length counted as lost by the line, and so did the repairs of it that were asked for again and again.

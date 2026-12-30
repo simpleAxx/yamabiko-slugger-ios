@@ -431,6 +431,32 @@ func (e *Estimator) sentAt(ctr uint64) *sendInfo {
 	return nil
 }
 
+// Outstanding is at how many moments something went that the far end answers at once, and no report has passed, from the packet with
+// counter from on, most at the most, and when the first of those was and the last. What goes in one moment is lost in one.
+func (e *Estimator) Outstanding(from uint64, most int) (n int, first, last time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.haveLast {
+		from = max(from, e.last.Ctr+1)
+	}
+	if ring := uint64(len(e.sent)); e.newest >= ring {
+		from = max(from, e.newest-ring+1)
+	}
+	for ctr := from; ctr <= e.newest && n < most; ctr++ {
+		if si := e.sentAt(ctr); si != nil && si.kind == asked {
+			if at := e.epoch.Add(si.at); n == 0 || at.Sub(last) >= moment {
+				if n++; n == 1 {
+					first = at
+				}
+				last = at
+			}
+		}
+	}
+	return n, first, last
+}
+
+const moment = 5 * time.Millisecond
+
 // maxHold is the longest a report can say that it was held, 71 minutes. One held for longer, in
 // a session at rest, had what was over taken for the path's round trip.
 const maxHold = math.MaxUint32 * time.Microsecond

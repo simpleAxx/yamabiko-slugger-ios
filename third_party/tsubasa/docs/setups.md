@@ -122,10 +122,15 @@ up, the first page begins, and then all stands still. yamabiko's log says `flows
 and from then on it goes by one connection after another. That is enough for messages and small pages
 ([how](how-it-works.md#the-quic-look)). For more, in this order:
 
-1. **A name that gets through.** Take `look = "quic"` (with fake-TCP `"tls"`), and give `look-name` a site that you know to load at
-   full speed there, or several with commas between them: `look-name = "a.example.org, b.example.org"`. yamabiko finds one that
-   works and keeps to it. Tell nobody which: a name that stands in public lists does not work for long. yamabiko's log does not
-   name those that you gave. The server's does (`the look's site`): take them out before you show it to anybody.
+1. **A name that gets through, at a port where it does.** Take `look = "quic"` (with fake-TCP `"tls"`), and give `look-name` a site that
+   you know to load at full speed there, or several with commas between them: `look-name = "a.example.org, b.example.org"`. Have
+   yamabiko go to the ports that browsers do: `server-ports = [443, 8443]`, or `&ports=443,8443` in the node's link. In one such
+   network, measured in December 2026, a name helped at those two UDP ports and at no other. yamabiko finds a name that
+   works, keeps to it, and uses both ports. Tell nobody which name: one that stands in public lists does not work for long. yamabiko's
+   log does not name those that you gave. The server's does (`the look's site`): take them out before you show it to anybody.
+
+   The server stays as it is. On Linux it answers at every UDP port that no program has, so these two need only be let in by the
+   provider's filter, where there is one. With `-firewall=false`, or on another system, it has to listen there: `-listen :443,8443`.
 2. **The other transport.** `transport = "faketcp-auto"`, and `-transport auto` at the server: a name that does nothing over UDP
    may over TCP.
 3. **An address that is not cut.** A machine in another network that forwards a port to the server is enough (`also=` in the

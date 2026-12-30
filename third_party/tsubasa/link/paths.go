@@ -236,6 +236,7 @@ type pathSend struct {
 	// it arrives, for the interval having passed. 0: none such yet.
 	reportedAt atomic.Int64
 	dueFrom    atomic.Int64
+	young      atomic.Bool // its flow is (Young)
 }
 
 // pathSet is a link's choice among its paths.
@@ -1089,6 +1090,11 @@ func questions(out, back way, chance float64) int {
 
 func questionsToDeath(out, back way) int { return questions(out, back, deadChance) }
 
+func (l *Link) waysOf(path uint8) (out, back way, chance float64) {
+	out, back = l.ways(int(path))
+	return out, back, doubtChance
+}
+
 // Silent reports whether every path of the session is dead: the peer has
 // answered nothing put to it, by any way this end has to it. A path opened since,
 // and never yet heard on, says nothing against that, nor does another flow that a
@@ -1299,7 +1305,9 @@ func (ps *pathSet) noteSend(path uint8, size int, now time.Time) {
 	last := s.lastSend.Swap(n)
 	switch since := s.unackedSince.Load(); {
 	case since == 0:
-		s.unackedSince.CompareAndSwap(0, n)
+		if s.unackedSince.CompareAndSwap(0, n) && s.young.Load() {
+			ps.alarm.by(now.Add(doubtAfter))
+		}
 	case n-last > int64(busyFor):
 		// The first datagram after a pause. The one before it -- a keepalive
 		// of an idle link, whose report was lost -- left the path unanswered
@@ -1372,6 +1380,9 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		}
 		ps.mu.Unlock()
 		owed := s.dueFrom.Load()
+		if h, _ := l.squelch(uint8(i)); open && h.After(now) {
+			d.by(h) // whoever looks after the flow looks then (FlowSilent)
+		}
 		switch {
 		case !open, dead && (!timed || rest), ps.over != nil && ps.over(uint8(i)):
 			continue
@@ -1422,7 +1433,7 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		if at := ps.lastEval.Add(evalEvery); busy && isActive(active, uint8(i)) && ps.deadLocked(i, now) && at.After(now) {
 			d.by(at) // found dead too soon after the last choice for another
 		}
-		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) || l.paths[i].flow.credit.Load() > OnTrial {
+		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) || l.paths[i].flow.saves(l.sess.Sealed(uint8(i))) {
 			continue // a dead path is asked, above, and one asked needs no probe; nor has a flow that is cut soon any for one
 		}
 		// Traffic that calls for a report is as good as a probe.

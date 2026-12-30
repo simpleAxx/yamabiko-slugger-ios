@@ -249,23 +249,23 @@ func (f *faketcpServerConn) came() mimic.SegFrom {
 }
 
 // ListenFakeTCP opens a fake-TCP server wire on addr (host:port, or
-// host:first-last for a range of ports, as ListenPorts takes), ready to pass
+// several ports as ListenPorts takes them), ready to pass
 // to NewTunServer / NewMultiTunServer in place of a UDP socket. It is over IPv4 and
 // IPv6 where the host leaves that open, as a UDP socket is.
 func ListenFakeTCP(addr string) (packetWire, error) {
-	host, first, last, ranged, err := listenRange(addr)
+	host, ranges, err := listenRanges(addr)
 	if err != nil {
 		return nil, fmt.Errorf("faketcp: %w", err)
 	}
-	if ranged {
-		addr = net.JoinHostPort(host, strconv.Itoa(first))
+	if ranges != nil {
+		addr = net.JoinHostPort(host, strconv.Itoa(ranges[0][0]))
 	}
 	ap, err := parseFakeTCPListenAddr(addr)
 	if err != nil {
 		return nil, err
 	}
-	if !ranged {
-		first, last = int(ap.Port()), int(ap.Port())
+	if ranges == nil {
+		ranges = [][2]int{{int(ap.Port()), int(ap.Port())}}
 	}
 	set := &PortSet{via: make(map[netip.AddrPort]portVia)}
 	for _, six := range []bool{false, true} {
@@ -279,19 +279,21 @@ func ListenFakeTCP(addr string) (packetWire, error) {
 		} else if open {
 			at = netip.IPv4Unspecified()
 		}
-		l, err := faketcp.ListenPorts(at, uint16(first), uint16(last))
-		if err != nil && open && six && !errors.Is(err, faketcp.ErrPortUsed) {
-			break // a host without IPv6
-		}
-		if err != nil {
-			for _, f := range set.fakes {
-				_ = f.Close()
+		for i, r := range ranges {
+			l, err := faketcp.ListenPorts(at, uint16(r[0]), uint16(r[1]))
+			if err != nil && open && six && i == 0 && !errors.Is(err, faketcp.ErrPortUsed) {
+				break // a host without IPv6
 			}
-			return nil, err
+			if err != nil {
+				for _, f := range set.fakes {
+					_ = f.Close()
+				}
+				return nil, err
+			}
+			f := &faketcpServerConn{l: l, first: r[0], last: r[1], six: six}
+			f.tap, _ = l.(tapped)
+			set.fakes = append(set.fakes, f)
 		}
-		f := &faketcpServerConn{l: l, first: first, last: last, six: six}
-		f.tap, _ = l.(tapped)
-		set.fakes = append(set.fakes, f)
 	}
 	if len(set.fakes) == 1 {
 		return set.fakes[0], nil

@@ -109,6 +109,16 @@ func (m *multiWire) stateOf(path uint8) *flowState {
 	return nil
 }
 
+// flowsTo is how many paths have a flow to one place whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsTo(to *net.UDPAddr, underTCP bool) (n int) {
+	for path := range m.paths {
+		if f := m.stateOf(uint8(path)); f != nil && placeAt(f.to) == placeAt(to) && (f.config().Transport == "faketcp") == underTCP {
+			n++
+		}
+	}
+	return n
+}
+
 // flowsOf is how many paths have a flow whose state is kept, under TCP headers or not.
 func (m *multiWire) flowsOf(underTCP bool) (n int) {
 	for path := range m.paths {

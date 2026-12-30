@@ -431,9 +431,9 @@ resequencing on at the receiver (see above). It goes over UDP, and under TCP
 headers with a server newer than 310.34; with `-v` each end logs how its paths
 stand.
 
-*Option: `-listen HOST:FIRST-LAST` on the server.*
+*Option: `-listen HOST:FIRST-LAST` on the server, or `HOST:443,8443`.*
 
-A server on a range of ports (64 at most) tells its clients so, and each
+A server on several ports (64 at most) tells its clients so, and each
 client keeps, beside the flows that carry its traffic, one more on trial, to a
 port drawn from the range; each end moves its traffic to a flow that proves
 clearly better for its own direction. The ports matter a second way. A censor
@@ -1355,8 +1355,16 @@ ended after about as many, the client goes by that:
 
 **A name that gets through there has to be yours.** Do not count on those that the client knows, and more of them here would
 not help for long: the list is public. Give one that you know to get through, or several with commas
-(`look-name = "a.example.org, b.example.org"`): one that goes on is found, for UDP and for TCP by itself. From then on it is as
-if that network were not there.
+(`look-name = "a.example.org, b.example.org"`): one that goes on is found, for UDP and for TCP by itself, also where an earlier run
+found all others cut. From then on it is as if that network were not there.
+
+**And it may get through at some ports alone.** *Options: `server-ports` in yamabiko, `ports=` in a node's link, `-server-ports` on
+`tsubasa-tun`.* One such network lets a name through at UDP 443 and 8443, and cuts it elsewhere like any other. With
+`server-ports = [443, 8443]` yamabiko goes to those ports of its servers and to no others, whichever a link names and whatever the
+server tells it of. It asks for a session at each at one moment, has a route by each from the start, and goes by the one when the
+other is closed. What is known of a name is kept for each port by itself. The server answers there without being told
+([A server and its host's firewall](#a-server-and-its-hosts-firewall)), or listens there: `-listen :443,8443`. Under TCP headers the
+port stays the link's.
 
 Without one, what is asked for in small pieces goes on as ever, and a download has about 1 Mbit/s. Measured between network
 namespaces, with a network between that lets a connection have 25 packets, both ways together, 60 ms there and back and a
@@ -1372,9 +1380,27 @@ request ten times a second for 40 s, of which 399 are answered with nothing betw
 Both ends are to be new for that. A server of up to 313.71 does not know when to stop: with a new client it answers nearly all
 of them as well, but over UDP most after one to three seconds.
 
-The first two to four seconds go to finding that out, once a day. With four names given, of which only the last gets through,
-the first answer came 3.6 s after the start; with two, nothing was answered for 1.4 s, and 200 MB asked for meanwhile were
-there after 4 s, where it is 2.6 with nothing between.
+That is found out once a day, and takes the longer the farther the server is. Such a network stands at your own door: what the
+server sends has come all the way before it is counted. Measured with it there, a request ten times a second for 30 s, one route,
+the slowest of the first seconds, in the median of three runs:
+
+| there and back | 313.90 | now |
+|---|---|---|
+| 40 ms | 2.1 s | 0.5 s |
+| 60 ms | 2.4 s | 0.6 s |
+| 100 ms | 3.9 s | 1.1 s |
+| 150 ms | 4.8 s | 1.6 s |
+| 200 ms | 6.7 s | 1.9 s |
+
+After that each takes what it does with nothing between. The client does this: with a server of 313.90 it is as soon. (Over 200 ms a
+client of 313.90 took connections that had been cut one after the other for one long one, and went by that: with four routes some of
+what was asked waited for seconds, for as long as it ran.)
+
+How it is that soon: a connection that has carried little is known to be cut when a few packets that the server answers at once have no
+answer, in place of questions put one after another. When the first is cut after a few tens of packets the next go by that at once,
+while another route finds out whether it was an accident. On a new one nothing is measured before there is word that it is heard, for
+else the measuring spends what the answer needs. The farther the server, the more of them stand by. And no port of yours is used
+twice in eight minutes, for such a network goes on counting where it was.
 
 Nothing of this is done before a connection is cut, and nothing of it goes on the wire. With `renew-flows = false` none of it is done at
 all: a session whose connection is cut is made anew.

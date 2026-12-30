@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,7 @@ type Sites struct {
 	tries  map[string]time.Time // and those that a flow is finding out about (try)
 	drawn  map[string][]string  // the order of siteNames for a password and a server
 	hellos []siteHello
+	pairs  map[string]time.Time // from where to where flows went, and when each began (freshPort)
 	save   sync.Mutex
 }
 
@@ -82,9 +84,12 @@ type SitesKnown struct {
 type Far struct {
 	Cuts []int                `json:"cuts,omitempty"` // how many datagrams the last ones that were cut had carried, both ways together,
 	At   time.Time            `json:"at"`             // and when the last fell silent
-	On   map[string]time.Time `json:"on,omitempty"`   // the names whose flows went on past there, and when,
+	On   map[string]time.Time `json:"on,omitempty"`   // the names whose flows went on past there, each with the port (atPort), and when,
 	Off  map[string]time.Time `json:"off,omitempty"`  // and those whose did not
 }
+
+// atPort is a name as flows to a port ask for it. A network that knows it at 443 and 8443 may cut those that ask for it elsewhere.
+func atPort(name string, port uint16) string { return name + ":" + strconv.Itoa(int(port)) }
 
 func (k SitesKnown) clone() SitesKnown {
 	far := make(map[string]Far, len(k.Far))
@@ -157,41 +162,45 @@ func (s *Sites) keepFar(kind string, f Far) {
 }
 
 // cut notes that a flow was, after n datagrams, that was begun at one time and fell silent at another. Of those that were there
-// already when the last one did nothing is noted: what ended that may have ended them.
-func (s *Sites) cut(kind, name string, n int, begun, fell time.Time) {
+// already when the last one did nothing is noted: what ended that may have ended them. No name: one that was held to so few says
+// nothing of the one that it asked for.
+func (s *Sites) cut(kind, name string, port uint16, n int, begun, fell time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.farLocked(kind)
 	if f.At.After(begun) {
 		return
 	}
-	f.Cuts, f.At = append(f.Cuts, n), fell
-	f.Cuts = f.Cuts[max(len(f.Cuts)-cutsKept, 0):]
-	if delete(s.tries, name); n < flowGoesOn {
-		delete(f.On, name)
+	if f.At = fell; n > 0 {
+		f.Cuts = append(f.Cuts, n)
+		f.Cuts = f.Cuts[max(len(f.Cuts)-cutsKept, 0):]
+	}
+	if delete(s.tries, name); n < flowGoesOn && name != "" {
+		delete(f.On, atPort(name, port))
 		if f.Off == nil {
 			f.Off = make(map[string]time.Time)
 		}
-		f.Off[name] = fell
+		f.Off[atPort(name, port)] = fell
 	}
 	s.keepFar(kind, f)
 }
 
-// goesOn notes that one went on past where another was cut, which was an accident then, unless that is a rule.
-func (s *Sites) goesOn(kind, name string) {
+// goesOn notes that one went on past where another was cut, which was an accident then, unless that is a rule: it says which.
+func (s *Sites) goesOn(kind, name string, port uint16) (rule bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.farLocked(kind)
-	if _, rule := f.count(); !rule {
+	if _, rule = f.count(); !rule {
 		f.Cuts = nil
 	}
 	if f.On == nil {
 		f.On = make(map[string]time.Time)
 	}
-	f.On[name] = time.Now()
-	delete(f.Off, name)
+	f.On[atPort(name, port)] = time.Now()
+	delete(f.Off, atPort(name, port))
 	delete(s.tries, name)
 	s.keepFar(kind, f)
+	return rule
 }
 
 // try is the first of names that no other flow finds out about.

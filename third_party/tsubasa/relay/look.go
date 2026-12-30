@@ -350,7 +350,7 @@ func (s *Server) mayLook(addr *net.UDPAddr, now time.Time) (only int, ok bool) {
 
 // lookLong takes a datagram that begins with a long header: part of a
 // handshake flight, or something from a stranger.
-func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
+func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr, conn packetWire) {
 	from := unmapped(addr.AddrPort())
 	start := time.Now()
 	only, ok := s.mayLook(addr, start)
@@ -366,6 +366,9 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
 	case mimic.FlightRefused:
 		s.keys.noteRefused(s.cfg, s.keys.list()[o.Key], addr) // a tripwire: logged, not answered
 	case mimic.FlightAnswered:
+		if port, ok := conn.(*portSock); ok {
+			port.confirm(addr) // a flow from there to another port of this host is over
+		}
 		w := worn{key: s.keys.list()[o.Key], as: looking}
 		if o.Path != nil {
 			// The handshake a further path of a session opens with. Nothing comes
