@@ -27,10 +27,12 @@ final class ErrorLogUploadTests: XCTestCase {
     }
 
     func testDeriveLegacyTokenPath() {
+        // Legacy subscription form derives the /sub/ upload form, never the
+        // legacy /<token>/error-logs form (its route allowlist once 404'd).
         let url = ErrorLogUploadResolver.derivedURL(
             subscriptionURL: "https://panel.example/legacyTOKEN123/nodes.txt")
         XCTAssertEqual(url?.absoluteString,
-                       "https://panel.example/legacyTOKEN123/error-logs")
+                       "https://panel.example/sub/legacyTOKEN123/error-logs")
     }
 
     func testDeriveRejectsNonPanelURLs() {
@@ -74,6 +76,16 @@ final class ErrorLogUploadTests: XCTestCase {
             manualURL: "https://panel.example/sub/oldTOKEN1234/error-logs",
             subscriptionURL: "https://panel.example/sub/tok_12345678/nodes.txt")
         XCTAssertEqual(url?.absoluteString, "https://panel.example/sub/tok_12345678/error-logs")
+    }
+
+    func testLegacyFormManualURLLosesToDerived() {
+        // A manual URL saved in the legacy /<token>/error-logs form (same
+        // token) is superseded by the derived /sub/ form.
+        let url = ErrorLogUploadResolver.resolve(
+            manualURL: "https://panel.example/legacyTOKEN123/error-logs",
+            subscriptionURL: "https://panel.example/legacyTOKEN123/nodes.txt")
+        XCTAssertEqual(url?.absoluteString,
+                       "https://panel.example/sub/legacyTOKEN123/error-logs")
     }
 
     func testResolveNilWhenNothingConfigured() {

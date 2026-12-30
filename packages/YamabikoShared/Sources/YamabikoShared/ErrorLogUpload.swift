@@ -2,17 +2,22 @@ import Foundation
 
 /// Resolves where diagnostic error logs are uploaded.
 ///
-/// The panel endpoint is `POST /sub/<subscription-token>/error-logs`
-/// (legacy form: `POST /<legacy-token>/error-logs`); authentication is the
-/// token in the URL, no request header is required. Because the subscription
+/// The panel endpoint is `POST /sub/<subscription-token>/error-logs`;
+/// authentication is the token in the URL, no request header is required.
+/// The panel also accepts the legacy `POST /<legacy-token>/error-logs`
+/// form, but the client always derives the `/sub/...` form: it rides the
+/// `/sub/*` wildcard route, whereas the legacy route depends on an explicit
+/// path allowlist that once omitted `error-logs` and 404'd uploads.
+/// Because the subscription
 /// URL the user already configured embeds that same token, the upload URL
 /// can be derived from it with zero extra configuration. A manually entered
 /// upload URL always wins (compatibility with existing setups).
 public enum ErrorLogUploadResolver {
 
-    /// Derives `.../sub/<token>/error-logs` (or legacy `.../<token>/error-logs`)
-    /// from a subscription URL such as
-    /// `https://panel.example/sub/<token>/nodes.txt`.
+    /// Derives `.../sub/<token>/error-logs` from a subscription URL such as
+    /// `https://panel.example/sub/<token>/nodes.txt`. A legacy subscription
+    /// URL (`https://panel.example/<token>/nodes.txt`) derives the same
+    /// `/sub/<token>/error-logs` form, never the legacy `/<token>/...` form.
     ///
     /// Returns nil when the subscription URL does not look like a panel
     /// subscription URL (non-HTTPS, no host, no token segment), so callers
@@ -34,10 +39,11 @@ public enum ErrorLogUploadResolver {
             guard isPlausibleToken(token) else { return nil }
             baseSegments = Array(segments[...(subIdx + 1)])
         } else if segments.last == "nodes.txt", segments.count >= 2 {
-            // Legacy /<token>/nodes.txt
+            // Legacy /<token>/nodes.txt — still derive the /sub/ form (see
+            // type doc): the panel accepts both, /sub/* routing is sturdier.
             let token = segments[segments.count - 2]
             guard isPlausibleToken(token) else { return nil }
-            baseSegments = Array(segments.dropLast())
+            baseSegments = ["sub", token]
         } else {
             return nil
         }
