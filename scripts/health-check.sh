@@ -11,7 +11,7 @@ PANEL_HOST="${PANEL_HOST:-130.61.21.67}"
 NODES="${NODES:-130.61.21.67 45.196.237.235 8.209.253.31 23.238.10.199 178.253.245.108}"
 DISK_WARN="${DISK_WARN:-85}"
 alerts=()
-ssh_ro() { ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile="$KH" "root@$1" "$2"; }
+ssh_ro() { ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KH" "root@$1" "$2"; }
 # Panel local availability (via panel host loopback, bypasses Cloudflare Access)
 code="$(ssh_ro "$PANEL_HOST" 'curl -s -o /dev/null -w %{http_code} --max-time 5 http://127.0.0.1:8780/233/' 2>/dev/null)"
 if [[ "$code" == "200" ]]; then echo "OK    panel local /233 = 200"
