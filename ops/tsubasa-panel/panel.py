@@ -2350,6 +2350,25 @@ class PanelHandler(BaseHTTPRequestHandler):
         ota_dir = os.path.join(data_root, "ota", slug)
         os.makedirs(ota_dir, exist_ok=True)
 
+        # Authenticated snapshot endpoint: POST /ota/snapshot (keep current as .prev)
+        if rest == "snapshot" and self.command == "POST":
+            auth = (self.headers.get("Authorization") or "").strip()
+            if not hmac.compare_digest(auth, f"Bearer {token}"):
+                return self.send_json(401, {"error": "Unauthorized"})
+            if not os.path.isfile(os.path.join(ota_dir, "Yamabiko.ipa")):
+                return self.send_json(200, {"ok": True, "snapshot": False, "reason": "no current IPA"})
+            prev_dir = ota_dir + ".prev"
+            tmp_dir = prev_dir + ".tmp"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            os.makedirs(tmp_dir, exist_ok=True)
+            for fn in ("Yamabiko.ipa", "manifest.plist", "index.html", "icon.png"):
+                src = os.path.join(ota_dir, fn)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(tmp_dir, fn))
+            shutil.rmtree(prev_dir, ignore_errors=True)
+            os.replace(tmp_dir, prev_dir)
+            return self.send_json(200, {"ok": True, "snapshot": True})
+
         # Authenticated upload endpoint: POST /ota/upload?name=<filename>
         if rest == "upload" and self.command == "POST":
             auth = (self.headers.get("Authorization") or "").strip()
