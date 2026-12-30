@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-panel-agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check panel/agent/db
+        run: |
+          python3 -m py_compile \
+            ops/tsubasa-panel/panel.py \
+            ops/tsubasa-panel/db.py \
+            ops/tsubasa-panel/agent/agent.py \
+            scripts/update-rules.py
+      - name: Shell syntax check
+        run: bash -n scripts/install-node.sh
+      - name: Panel smoke test (boot + auth gates)
+        run: |
+          export TSUBASA_PANEL_HOST=127.0.0.1
+          export TSUBASA_PANEL_PORT=18780
+          export TSUBASA_PANEL_DATA="$(mktemp -d)"
+          python3 ops/tsubasa-panel/panel.py &
+          PANEL_PID=$!
+          trap 'kill $PANEL_PID' EXIT
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:18780/233/ && break
+            sleep 1
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:18780/233/
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18780/233/api/dashboard)
+          test "$code" = "401"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18780/api/agent/heartbeat)
+          test "$code" = "401"
+
+  swift-core:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: TsubasaCore tests
+        run: swift test --package-path packages/TsubasaCore
+
