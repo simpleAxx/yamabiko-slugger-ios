@@ -34,7 +34,7 @@ use tsubasa_core::{
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.2.0-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.8.9-rust");
     assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
@@ -852,7 +852,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.2.0-rust");
+        assert_eq!(snap.version, "3.8.9-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
         assert!(pq_ok && snap.pq_secured, "CapPQ (1<<7) ML-KEM-768 upgrade must complete on UDP");

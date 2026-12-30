@@ -257,7 +257,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.2.0-rust";
+    pub const ENGINE_VERSION: &'static str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
     #[inline]
     fn note_tx_locked(st: &mut CoreState, now: Instant) {

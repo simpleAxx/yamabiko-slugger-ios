@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tsubasa_core::{ServerEndpoint, SplitRules, TelemetrySnapshot, TsubasaEngine, TunnelConfig};
 
-pub const DAEMON_VERSION: &str = "3.2.0-rust";
+pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 

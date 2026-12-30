@@ -3,6 +3,9 @@ name: Windows
 on:
   push:
     branches: [main]
+    # Tag pushes ignore the paths filter, so v3.8.9-windows always builds
+    # and publishes a Release (see the release step below).
+    tags: ["v*-windows"]
     paths:
       - "windows/**"
       - ".github/workflows/windows.yml"
@@ -11,18 +14,39 @@ on:
       - "windows/**"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (must match windows/Cargo.toml; blank = Cargo.toml version)"
+        required: false
+        type: string
+        default: ""
+      create_release:
+        description: "Publish a GitHub Release with installer + portable zip + SHA256SUMS.txt"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (blank = v<version>-windows; created at this commit if missing)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a tag/release build halfway.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   windows-rust:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      # write is only exercised by the release step (tag push or
+      # workflow_dispatch with create_release); PR tokens stay read-only.
+      contents: write
     defaults:
       run:
         working-directory: windows
@@ -31,18 +55,114 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Resolve version and release mode
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse workspace version from windows/Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+
+          $isTag = $env:GITHUB_REF_TYPE -eq 'tag'
+          if ($isTag) {
+            # v3.8.9-windows -> 3.8.9
+            $version = $env:GITHUB_REF_NAME -replace '^v', '' -replace '-windows$', ''
+            $releaseTag = $env:GITHUB_REF_NAME
+            $isRelease = $true
+          } else {
+            $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { $cargoVersion }
+            $releaseTag = if ($env:INPUT_RELEASE_TAG) { $env:INPUT_RELEASE_TAG } else { "v$version-windows" }
+            $isRelease = $env:INPUT_CREATE_RELEASE -eq 'true'
+          }
+
+          if ($version -ne $cargoVersion) {
+            throw "Version '$version' does not match windows/Cargo.toml version '$cargoVersion'; bump Cargo.toml (and Cargo.lock) first."
+          }
+          if ($releaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+-windows$') {
+            throw "Release tag '$releaseTag' must look like v<major>.<minor>.<patch>-windows"
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          "is_release=$($isRelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "version=$version release_tag=$releaseTag is_release=$isRelease"
+
       - name: Cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Clippy
         # Not -D warnings yet: existing code has not been clippy-cleaned.
-        run: cargo clippy --workspace --all-targets
-      - name: Release build
-        run: cargo build --workspace --release
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build installer, portable zip and SHA256SUMS
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: yamabiko-windows-release
+          name: yamabiko-windows-v${{ steps.meta.outputs.version }}
           path: |
-            windows/target/release/Yamabiko.exe
-            windows/target/release/yamabiko-daemon.exe
+            windows/dist/Yamabiko-Windows-v${{ steps.meta.outputs.version }}-x64-Setup.exe
+            windows/dist/Yamabiko-Windows-v${{ steps.meta.outputs.version }}-x64-Portable.zip
+            windows/dist/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          $assets = @(
+            "dist/Yamabiko-Windows-v$env:VERSION-x64-Setup.exe",
+            "dist/Yamabiko-Windows-v$env:VERSION-x64-Portable.zip",
+            "dist/SHA256SUMS.txt"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path $asset)) { throw "Missing release asset: $asset" }
+          }
+
+          $sums = Get-Content -Raw dist/SHA256SUMS.txt
+          $notes = @"
+          Yamabiko Windows v$env:VERSION (x64)
+
+          - ``Yamabiko-Windows-v$env:VERSION-x64-Setup.exe`` - Inno Setup installer (admin, installs the daemon service on first launch)
+          - ``Yamabiko-Windows-v$env:VERSION-x64-Portable.zip`` - portable build, same binaries plus pinned official Wintun 0.14.1 ``wintun.dll``
+          - ``SHA256SUMS.txt`` - SHA-256 checksums
+
+          The installer is not code-signed yet, so Windows SmartScreen may warn on first run; verify the checksum before installing.
+
+          ``````
+          $sums
+          ``````
+          "@
+          Set-Content -Path dist/release-notes.md -Value $notes -Encoding utf8
+
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:RELEASE_TAG exists; uploading assets (clobber)."
+            gh release upload $env:RELEASE_TAG @assets --clobber
+          } else {
+            $ghArgs = @(
+              'release', 'create', $env:RELEASE_TAG
+            ) + $assets + @(
+              '--title', "Yamabiko Windows v$env:VERSION",
+              '--notes-file', 'dist/release-notes.md'
+            )
+            # On a tag push the tag already exists; on workflow_dispatch
+            # create it at the exact commit that was built.
+            if ($env:GITHUB_REF_TYPE -ne 'tag') {
+              $ghArgs += @('--target', $env:GITHUB_SHA)
+            }
+            gh @ghArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
