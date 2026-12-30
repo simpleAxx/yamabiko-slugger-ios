@@ -3,6 +3,30 @@ import Darwin
 import Foundation
 import os
 
+/// Sliding-window failure counter for circuit breakers: only failures inside the
+/// trailing `windowSeconds` count toward the threshold, so sporadic failures over
+/// a long-lived connection decay instead of accumulating into a false trip.
+struct CircuitBreakerWindow {
+    let windowSeconds: Double
+    private var events: [ContinuousClock.Instant] = []
+
+    init(windowSeconds: Double) {
+        self.windowSeconds = windowSeconds
+    }
+
+    /// Records a failure at `now`; returns the in-window failure count.
+    mutating func record(now: ContinuousClock.Instant) -> Int {
+        let cutoff = now - .seconds(windowSeconds)
+        events.removeAll { $0 < cutoff }
+        events.append(now)
+        return events.count
+    }
+
+    mutating func reset() {
+        events.removeAll(keepingCapacity: true)
+    }
+}
+
 // MARK: - Public Errors, Config & Stats
 
 public enum StreamError: Error, LocalizedError, Equatable, Sendable {
@@ -271,6 +295,12 @@ public final class TsubasaStream: @unchecked Sendable {
     private let initialMSS: Int
     private let maxDatagramsInBytes: Int
     private let maxDatagramsYetBytes: Int
+    /// Caps on buffered out-of-order segments. The receive window bounds the
+    /// byte span, but not segment count (many 1-byte segments) nor stored
+    /// bytes when segments overlap with shifted offsets; without these caps
+    /// a peer can amplify extension memory far beyond the window.
+    private let maxOutOfOrderSegments: Int
+    private let maxOutOfOrderBytes: Int
 
     var remoteAddr: String
     var accepted: Bool = false
@@ -346,6 +376,8 @@ public final class TsubasaStream: @unchecked Sendable {
         self.initialMSS = conn.cfg.initialMSS
         self.maxDatagramsInBytes = conn.cfg.maxDatagramsInBytes
         self.maxDatagramsYetBytes = conn.cfg.maxDatagramsYetBytes
+        self.maxOutOfOrderSegments = max(1024, conn.cfg.maxRecvSets * 4)
+        self.maxOutOfOrderBytes = Int(min(max(conn.cfg.streamWindow, StreamConfig.protocolInitialStreamWindow), UInt64(Int.max)))
         self.peerMax = initialPeerWindow
         self.recvMax = conn.cfg.streamWindow
         self.step = max(conn.cfg.connWindow / StreamConn.creditStep, 1)
@@ -560,6 +592,13 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         return readQ.count
+    }
+
+    /// Buffered out-of-order segment count/bytes (for testing/telemetry).
+    public var bufferedOutOfOrder: (segments: Int, bytes: Int) {
+        cond.lock()
+        defer { cond.unlock() }
+        return (segs.count, segBytes)
     }
 
     public func writeNonBlocking(_ data: Data) -> Int {
@@ -957,7 +996,11 @@ public final class TsubasaStream: @unchecked Sendable {
         var delivered = false
         if end > recvNext && !data.isEmpty {
             if off > recvNext {
-                keepSegmentLocked(off: off, data: data)
+                if !keepSegmentLocked(off: off, data: data) {
+                    writeOffLocked()
+                    cond.unlock()
+                    return (deltaHigh, StreamResetCode.flowControl, nil, false, false)
+                }
             } else {
                 let skip = Int(recvNext - off)
                 let slice: Data = skip == 0 ? data : data[data.startIndex.advanced(by: skip)...]
@@ -998,7 +1041,8 @@ public final class TsubasaStream: @unchecked Sendable {
         recvNext &+= UInt64(chunk.count)
     }
 
-    private func keepSegmentLocked(off: UInt64, data: Data) {
+    /// Returns false when buffering would exceed the out-of-order caps.
+    private func keepSegmentLocked(off: UInt64, data: Data) -> Bool {
         let newEnd = off &+ UInt64(data.count)
         var lo = 0
         var hi = segs.count
@@ -1013,12 +1057,12 @@ public final class TsubasaStream: @unchecked Sendable {
         if lo > 0 {
             let prev = segs[lo - 1]
             if prev.off &+ UInt64(prev.data.count) >= newEnd {
-                return
+                return true
             }
         }
         if lo < segs.count && segs[lo].off == off {
             if data.count <= segs[lo].data.count {
-                return
+                return true
             }
             let delta = data.count - segs[lo].data.count
             var swallowEnd = lo + 1
@@ -1027,12 +1071,15 @@ public final class TsubasaStream: @unchecked Sendable {
                 swallowedBytes += segs[swallowEnd].data.count
                 swallowEnd += 1
             }
+            if segBytes + delta - swallowedBytes > maxOutOfOrderBytes {
+                return false
+            }
             segs[lo] = OutOfOrderSegment(off: off, data: data)
             if swallowEnd > lo + 1 {
                 segs.removeSubrange((lo + 1)..<swallowEnd)
             }
             segBytes += delta - swallowedBytes
-            return
+            return true
         }
         var swallowEnd = lo
         var swallowedBytes = 0
@@ -1040,11 +1087,16 @@ public final class TsubasaStream: @unchecked Sendable {
             swallowedBytes += segs[swallowEnd].data.count
             swallowEnd += 1
         }
+        if segs.count - (swallowEnd - lo) + 1 > maxOutOfOrderSegments
+            || segBytes + data.count - swallowedBytes > maxOutOfOrderBytes {
+            return false
+        }
         if swallowEnd > lo {
             segs.removeSubrange(lo..<swallowEnd)
         }
         segs.insert(OutOfOrderSegment(off: off, data: data), at: lo)
         segBytes += data.count - swallowedBytes
+        return true
     }
 }
 
@@ -1330,8 +1382,10 @@ public final class StreamConn: @unchecked Sendable {
     private var recvCapDrops: Int = 0
     private var recvCapDropSince: ContinuousClock.Instant? = nil
     private var recvCapDropBase: UInt64 = 0
+    private var recvCapDropLastAt: ContinuousClock.Instant? = nil
     private var idleRepairBytes: UInt64 = 0
-    private var unsolvableStripes: Int = 0
+    /// Unsolvable-stripe breaker: 16 within 60s trips; older failures decay.
+    private var unsolvableStripes = CircuitBreakerWindow(windowSeconds: 60)
     private var lateResetSentAt: [UInt64: ContinuousClock.Instant] = [:]
 
     private struct GoneStream {
@@ -2097,6 +2151,7 @@ public final class StreamConn: @unchecked Sendable {
         if store.base != prevBase {
             recvCapDrops = 0
             recvCapDropSince = nil
+            recvCapDropLastAt = nil
             recvCapDropBase = store.base
         }
 
@@ -2132,6 +2187,12 @@ public final class StreamConn: @unchecked Sendable {
             if (isMember && (store.held > recvCap() || !setFits(first: of, last: rxPN)))
                 || (repairFrame != nil && !isMember && !setFits(first: repairFrame!.off, last: repairFrame!.off &+ repairFrame!.max))
             {
+                // Decay: isolated cap drops far apart must not accumulate into a trip.
+                if let last = recvCapDropLastAt, durationSeconds(now - last) > 30.0 {
+                    recvCapDrops = 0
+                    recvCapDropSince = nil
+                }
+                recvCapDropLastAt = now
                 recvCapDrops += 1
                 if recvCapDropSince == nil || recvCapDropBase != store.base {
                     recvCapDropSince = now
@@ -2484,8 +2545,7 @@ public final class StreamConn: @unchecked Sendable {
         let maxReps = 2 * k + 8
         if set.span != span || set.k != k || set.uncut != f.uncut || f.data.count != set.e || set.repairs.count >= maxReps {
             if set.repairs.count >= maxReps && !set.whole {
-                unsolvableStripes += 1
-                if unsolvableStripes >= 16 {
+                if unsolvableStripes.record(now: now) >= 16 {
                     cfg.log?("stream: unsolvable repair stripe at first=\(set.first) (repairs=\(set.repairs.count)) -> sending GONE and closing")
                     gone()
                 }
