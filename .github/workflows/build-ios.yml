@@ -49,7 +49,7 @@ jobs:
           swift --version
 
       - name: Cache TsubasaCore SwiftPM build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: packages/TsubasaCore/.build
           key: swift-test-debug-${{ runner.os }}-${{ hashFiles('packages/TsubasaCore/**') }}
