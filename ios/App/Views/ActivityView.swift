@@ -170,6 +170,7 @@ struct ActivityView: View {
     }
 
     private func badgeText(for flow: FlowRecord) -> String {
+        if flow.action.hasPrefix("lane:") { return "出口:\(String(flow.action.dropFirst(5)))" }
         switch flow.action {
         case "mesh": return "组网"
         case "mitm": return "MitM"
@@ -181,6 +182,7 @@ struct ActivityView: View {
     }
 
     private func badgeIcon(for flow: FlowRecord) -> String {
+        if flow.action.hasPrefix("lane:") { return "arrow.triangle.branch" }
         switch flow.action {
         case "mesh": return "network"
         case "mitm": return "lock.open"
@@ -192,6 +194,7 @@ struct ActivityView: View {
     }
 
     private func badgeColor(for flow: FlowRecord) -> Color {
+        if flow.action.hasPrefix("lane:") { return .cyan }
         switch flow.action {
         case "mesh": return .cyan
         case "mitm": return .purple

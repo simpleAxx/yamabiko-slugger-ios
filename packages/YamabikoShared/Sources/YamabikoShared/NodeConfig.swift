@@ -244,6 +244,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case cidr
     case cidr6
     case geoip
+    case geosite
     case match
     case list
 
@@ -257,6 +258,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .cidr: return "IP 网段 (cidr)"
         case .cidr6: return "IPv6 网段 (cidr6)"
         case .geoip: return "GeoIP 国家/组 (geoip)"
+        case .geosite: return "Geosite 分类 (geosite)"
         case .match: return "兜底规则 (match)"
         case .list: return "规则列表 (list)"
         }
@@ -270,6 +272,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .cidr: return "CIDR"
         case .cidr6: return "IPv6 CIDR"
         case .geoip: return "GeoIP"
+        case .geosite: return "Geosite"
         case .match: return "兜底"
         case .list: return "列表"
         }
@@ -283,6 +286,7 @@ public enum RuleKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .cidr: return "203.0.113.0/24"
         case .cidr6: return "2001:db8::/32"
         case .geoip: return "CN / GOOGLE / PRIVATE"
+        case .geosite: return "netflix / cn / geolocation-!cn"
         case .match: return "MATCH"
         case .list: return "https://.../rules.txt"
         }
@@ -294,7 +298,7 @@ public struct RoutingRule: Identifiable, Codable, Equatable, Sendable {
     public var enabled: Bool
     public var kind: RuleKind
     public var value: String
-    public var action: String  // "direct" | "proxy" | "block"
+    public var action: String  // "direct" | "proxy" | "block" | "lane:<mesh-exit-name>"
     public var noResolve: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -837,7 +841,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         strictPrivacyDNS: Bool = false,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
-        meshExitSpec: String = ""
+        meshExitSpec: String = "",
+        meshEntryName: String = ""
     ) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
@@ -877,7 +882,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             strictPrivacyDNS: strictPrivacyDNS,
             standaloneProxy: standaloneProxy,
             chainedProxy: chainedProxy,
-            meshExitSpec: meshExitSpec
+            meshExitSpec: meshExitSpec,
+            meshEntryName: meshEntryName
         )
     }
 }

@@ -6,6 +6,36 @@ import XCTest
 @testable import TsubasaCore
 
 final class CustomFeaturesTests: XCTestCase {
+    /// `SecPKCS12Import` materialises the leaf `SecIdentity` through the
+    /// default keychain, which headless CI runners do not have: the import
+    /// fails with `errSecNoDefaultKeychain` (-25307) even though the CA,
+    /// leaf certificate and PKCS#12 blob are all fine. Probe the import up
+    /// front and skip only for those keychain-environment statuses; any
+    /// other failure (bad PKCS#12, broken leaf minting, ...) still fails
+    /// the test. `MitMCertAuthority.identity` wraps both the legacy and
+    /// PBES2 statuses into one error, so check the description as well as
+    /// the error code.
+    private func mitmIdentityOrSkip(ca: MitMCertAuthority, host: String) throws -> SecIdentity {
+        let keychainUnavailable: [OSStatus] = [
+            errSecNoDefaultKeychain,      // -25307: no default (GUI-session) keychain, e.g. CI
+            errSecInteractionNotAllowed,  // -25308: keychain needs user interaction
+            errSecNotAvailable,           // -25291: keychain service unavailable
+        ]
+        do {
+            return try ca.identity(forHost: host)
+        } catch let error as NSError where error.domain == "MitMCertAuthority" {
+            let description = error.localizedDescription
+            let environmentFailure = keychainUnavailable.contains { status in
+                error.code == Int(status) || description.contains("=\(status)")
+            }
+            guard environmentFailure else { throw error }
+            throw XCTSkip(
+                "SecPKCS12Import unavailable in this environment (\(description)); " +
+                "no usable keychain, skipping MitM TLS test"
+            )
+        }
+    }
+
     func testCustomRuleEnginePriorityAndLookup() {
         let engine = CustomRuleEngine()
         engine.apply(payload: CustomRulePayload(
@@ -129,7 +159,9 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertTrue(mobileConfig.contains("Yamabiko Test CA"))
 
         let ca = try MitMCertAuthority(certPEM: generated.certPEM, keyPEM: generated.keyPEM)
-        let identity = try ca.identity(forHost: "mitm.example.test")
+        // Skips (instead of failing) when SecPKCS12Import has no keychain
+        // to import into, e.g. headless CI; CA assertions above still run.
+        let identity = try mitmIdentityOrSkip(ca: ca, host: "mitm.example.test")
 
         // Verify cached identity returns cleanly and can terminate a real loopback TLS handshake
         let cached = try ca.identity(forHost: "mitm.example.test")
@@ -451,6 +483,16 @@ final class CustomFeaturesTests: XCTestCase {
             ]
         )
         let mitmEngine = try MitMEngine(config: mitmCfg)
+
+        // The endpoint swallows leaf-identity failures and falls back to
+        // passthrough, so without a keychain for SecPKCS12Import (headless
+        // CI) this test would only fail as a 302-expectation timeout.
+        // Probe the same import up front: skip on keychain-environment
+        // statuses, fail on anything else. Also warms the leaf cache.
+        guard let engineCA = mitmEngine.ca else {
+            return XCTFail("MitMEngine did not build a CA from the test config")
+        }
+        _ = try mitmIdentityOrSkip(ca: engineCA, host: "www.example.cn")
 
         // Relay loopback listener that splits the very first TLS ClientHello into two segments
         // and feeds them straight into MitMStreamEndpoint with 0ms gap.

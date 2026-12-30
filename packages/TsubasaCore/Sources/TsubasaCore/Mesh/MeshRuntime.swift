@@ -150,6 +150,7 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
     public var networkLine: String
     public var findEnabled: Bool
     public var activeExit: String // "" | "NAME.internal" | "BY>NAME.internal"
+    public var laneExits: [String] // rule-selected lane exits, same spec format, sorted
     public var handedOnBytes: UInt64
     public var mapSent: UInt64
     public var nodes: [MeshPeerSnapshot]
@@ -166,6 +167,7 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
         networkLine: String = "",
         findEnabled: Bool = true,
         activeExit: String = "",
+        laneExits: [String] = [],
         handedOnBytes: UInt64 = 0,
         mapSent: UInt64 = 0,
         nodes: [MeshPeerSnapshot] = [],
@@ -181,12 +183,36 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
         self.networkLine = networkLine
         self.findEnabled = findEnabled
         self.activeExit = activeExit
+        self.laneExits = laneExits
         self.handedOnBytes = handedOnBytes
         self.mapSent = mapSent
         self.nodes = nodes
         self.invitations = invitations
         self.shared = shared
         self.insideCIDRs = insideCIDRs
+    }
+    enum CodingKeys: String, CodingKey {
+        case state, selfID, selfName, selfInside, digest, networkLine, findEnabled
+        case activeExit, laneExits, handedOnBytes, mapSent, nodes, invitations, shared, insideCIDRs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(String.self, forKey: .state)
+        selfID = try c.decode(String.self, forKey: .selfID)
+        selfName = try c.decode(String.self, forKey: .selfName)
+        selfInside = try c.decode(String.self, forKey: .selfInside)
+        digest = try c.decode(String.self, forKey: .digest)
+        networkLine = try c.decode(String.self, forKey: .networkLine)
+        findEnabled = try c.decode(Bool.self, forKey: .findEnabled)
+        activeExit = try c.decode(String.self, forKey: .activeExit)
+        laneExits = try c.decodeIfPresent([String].self, forKey: .laneExits) ?? []
+        handedOnBytes = try c.decode(UInt64.self, forKey: .handedOnBytes)
+        mapSent = try c.decode(UInt64.self, forKey: .mapSent)
+        nodes = try c.decode([MeshPeerSnapshot].self, forKey: .nodes)
+        invitations = try c.decode([MeshInvitationSnapshot].self, forKey: .invitations)
+        shared = try c.decode([MeshSharedGroupSnapshot].self, forKey: .shared)
+        insideCIDRs = try c.decode([String].self, forKey: .insideCIDRs)
     }
 }
 
@@ -805,6 +831,32 @@ public final class MeshRuntime: @unchecked Sendable {
         var findEnabled: Bool = true
         var activeExitPeerID: MeshID?
         var activeExitRelayID: MeshID?
+        /// Rule-selected lane exits (Lanes): additional exit peers kept warm in
+        /// parallel with the single default `activeExit`. `laneExitRelays` maps
+        /// a lane peer to its forced relay (entry) when the lane spec is
+        /// `ENTRY>NAME`; a bare `NAME` lane has no entry here and dials direct.
+        var laneExitPeers: Set<MeshID> = []
+        var laneExitRelays: [MeshID: MeshID] = [:]
+
+        /// Default exit or any lane exit: full talk budget, no idle talk reap.
+        func isExitPeer(_ pid: MeshID) -> Bool {
+            pid == activeExitPeerID || laneExitPeers.contains(pid)
+        }
+
+        /// Forced relay (entry) IDs whose relayed session to `pid` must be kept
+        /// alongside any direct session: the default exit's relay plus the
+        /// lane relay when both target the same peer via different entries.
+        func forcedRelayIDs(for pid: MeshID) -> Set<MeshID> {
+            var out: Set<MeshID> = []
+            if pid == activeExitPeerID, let r = activeExitRelayID { out.insert(r) }
+            if let r = laneExitRelays[pid] { out.insert(r) }
+            return out
+        }
+
+        func isForcedRelaySession(_ pid: MeshID, relayBy: MeshID?) -> Bool {
+            guard let relayBy else { return false }
+            return forcedRelayIDs(for: pid).contains(relayBy)
+        }
         var handedOnBytes: UInt64 = 0
         var mapSent: UInt64 = 0
         var adapterIP: MeshIP = MeshIP(v4: 10, 9, 0, 2)
@@ -1329,6 +1381,76 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
+    /// Validates one exit selection against the current map (shared by the
+    /// default exit and lane exits). Returns resolved IDs or throws.
+    private func resolveExitLocked(_ st: State, targetName: String, relayName: String?) throws -> (target: MeshID, relay: MeshID?) {
+        guard let target = st.map.findNode(namedOrID: targetName) else {
+            throw MeshError.noMachine(targetName)
+        }
+        guard target.cert.can.contains(.exit) && !target.cert.can.contains(.revoked) else {
+            throw MeshError.notExit(target.cert.name)
+        }
+        guard st.map.has(of: target.id, kind: .outOfIt, what: "") else {
+            throw MeshError.notPermitted("this node may not use \(target.cert.name) as an exit")
+        }
+        var relayID: MeshID? = nil
+        if let relayName, !relayName.isEmpty {
+            guard let rel = st.map.findNode(namedOrID: relayName) else {
+                throw MeshError.noMachine(relayName)
+            }
+            guard rel.cert.can.contains(.relay) && !rel.cert.can.contains(.revoked) else {
+                throw MeshError.notPermitted("\(rel.cert.name) is not a relay")
+            }
+            relayID = rel.id
+        }
+        return (target.id, relayID)
+    }
+
+    /// Replaces the set of rule-selected lane exits kept warm in parallel with
+    /// the default exit. Each lane gets the same session maintenance, forced
+    /// relay (entry) session and talk budget as the default exit, so flows
+    /// routed to different lanes egress concurrently via independent
+    /// Mesh sessions (`ENTRY>EXIT` beside talks or direct main talks).
+    /// Invalid lanes are skipped and returned as `(spec, error)` pairs rather
+    /// than failing the whole set — one stale rule must not kill other lanes.
+    @discardableResult
+    public func setLaneExits(_ lanes: [(target: String, relay: String?)]) -> [(target: String, relay: String?, error: Error)] {
+        var failures: [(target: String, relay: String?, error: Error)] = []
+        stateLock.withLock { st in
+            var peers: Set<MeshID> = []
+            var relays: [MeshID: MeshID] = [:]
+            for lane in lanes {
+                do {
+                    let resolved = try resolveExitLocked(st, targetName: lane.target, relayName: lane.relay)
+                    peers.insert(resolved.target)
+                    if let relay = resolved.relay { relays[resolved.target] = relay }
+                } catch {
+                    failures.append((lane.target, lane.relay, error))
+                }
+            }
+            st.laneExitPeers = peers
+            st.laneExitRelays = relays
+        }
+        ioQueue.async { [weak self] in
+            self?.maintenanceTick()
+        }
+        return failures
+    }
+
+    /// Currently registered lane exits as canonical specs (`NAME` / `ENTRY>NAME`).
+    public var laneExitSpecs: [String] {
+        stateLock.withLock { st in
+            let namesByID = Dictionary(uniqueKeysWithValues: st.map.allNodes().map { ($0.id, $0.cert.name) })
+            return st.laneExitPeers.map { pid in
+                let to = namesByID[pid] ?? pid.hexString
+                if let relay = st.laneExitRelays[pid] {
+                    return "\(namesByID[relay] ?? relay.hexString)>\(to)"
+                }
+                return to
+            }.sorted()
+        }
+    }
+
     private func nudgePeerDial(_ peerID: MeshID) {
         stateLock.withLock { st in
             st.pendingDials = st.pendingDials.filter { $0.key.peerID != peerID }
@@ -1610,6 +1732,13 @@ public final class MeshRuntime: @unchecked Sendable {
                 )
             }
 
+            let laneLabels: [String] = st.laneExitPeers.map { pid in
+                let toName = namesByID[pid] ?? pid.hexString
+                if let byID = st.laneExitRelays[pid] {
+                    return "\(namesByID[byID] ?? byID.hexString)>\(toName).internal"
+                }
+                return "\(toName).internal"
+            }.sorted()
             var exitLabel = ""
             if let exitID = st.activeExitPeerID {
                 let toName = namesByID[exitID] ?? exitID.hexString
@@ -1630,6 +1759,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 networkLine: m.network.lineString,
                 findEnabled: st.findEnabled,
                 activeExit: exitLabel,
+                laneExits: laneLabels,
                 handedOnBytes: st.handedOnBytes,
                 mapSent: st.mapSent,
                 nodes: peerSnaps,
@@ -1944,7 +2074,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     let unanswered = s.unansweredDuration(now: now) ?? 0
                     let fastDead = s.link.isSilent || unanswered >= 4.0
                     let silent = fastDead || rxAge > 25.0
-                    let isForcedExitRelay = (pid == st.activeExitPeerID && s.relayBy != nil && s.relayBy == st.activeExitRelayID)
+                    let isForcedExitRelay = st.isForcedRelaySession(pid, relayBy: s.relayBy)
                     let supersededRelay = !s.isDirect && hasFreshDirect && !isForcedExitRelay
                     let staleDirect = s.isDirect && hasFreshRelay && rxAge > 15.0
                     let staleDuplicateRelay = !s.isDirect && !isForcedExitRelay && list.count > 1 && hasFreshRelay && rxAge > 12.0
@@ -2040,10 +2170,11 @@ public final class MeshRuntime: @unchecked Sendable {
                 if let best = bestSessionLocked(&st, for: pid) {
                     targets.append(best)
                 }
-                if pid == st.activeExitPeerID, let forcedRelay = st.activeExitRelayID,
-                   let relSess = list.first(where: { !$0.link.isSilent && $0.relayBy == forcedRelay }),
-                   !targets.contains(where: { $0 === relSess }) {
-                    targets.append(relSess)
+                for forcedRelay in st.forcedRelayIDs(for: pid) {
+                    if let relSess = list.first(where: { !$0.link.isSilent && $0.relayBy == forcedRelay }),
+                       !targets.contains(where: { $0 === relSess }) {
+                        targets.append(relSess)
+                    }
                 }
                 guard let best = targets.first else { continue }
                 let digest = m.digestFor(pid)
@@ -2098,7 +2229,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 let hasFreshAny = existingSessions.contains { !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 22.0 }
                 let recentlyDead = st.peerLastDeadAt[n.id].map { now.timeIntervalSince($0) < 6.0 } ?? false
                 let dialThrottle: TimeInterval = (existingSessions.isEmpty && !recentlyDead) ? 3.0 : (existingSessions.isEmpty ? 1.5 : 3.0)
-                if st.activeExitPeerID == n.id, let forcedRelay = st.activeExitRelayID {
+                for forcedRelay in st.forcedRelayIDs(for: n.id) {
                     let hasFreshForced = existingSessions.contains { $0.relayBy == forcedRelay && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 22.0 }
                     if !hasFreshForced {
                         let rk = DialKey(peerID: n.id, isRelay: true, target: nil, relayBy: forcedRelay)
@@ -2110,7 +2241,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
                 if hasFreshDirect {
                     st.pendingDials = st.pendingDials.filter {
-                        $0.key.peerID != n.id || (n.id == st.activeExitPeerID && $0.key.relayBy != nil && $0.key.relayBy == st.activeExitRelayID)
+                        $0.key.peerID != n.id || st.isForcedRelaySession(n.id, relayBy: $0.key.relayBy)
                     }
                     continue
                 }
@@ -2148,7 +2279,7 @@ public final class MeshRuntime: @unchecked Sendable {
             // 4. iOS Jetsam closed talk cleanup + idle rest() (preserve healthy talkToken)
             let fwPkt = StreamConn.farewell()
             for (pid, tb) in st.talks {
-                let isExit = (pid == st.activeExitPeerID)
+                let isExit = st.isExitPeer(pid)
                 if tb.conn.isClosed {
                     st.talks.removeValue(forKey: pid)
                     w.expiredTalks.append(tb)
@@ -2485,12 +2616,12 @@ public final class MeshRuntime: @unchecked Sendable {
                     return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
                 }
                 st.pendingDials = st.pendingDials.filter {
-                    $0.key.peerID != pending.peerID || (pending.peerID == st.activeExitPeerID && $0.key.relayBy != nil && $0.key.relayBy == st.activeExitRelayID)
+                    $0.key.peerID != pending.peerID || st.isForcedRelaySession(pending.peerID, relayBy: $0.key.relayBy)
                 }
                 // Single canonical direct session per peer: retire ALL previous non-forced-exit sessions.
                 var kept: [PeerSession] = [ps]
                 for old in prev {
-                    let keepForced = (pending.peerID == st.activeExitPeerID && old.relayBy != nil && old.relayBy == st.activeExitRelayID)
+                    let keepForced = st.isForcedRelaySession(pending.peerID, relayBy: old.relayBy)
                     if keepForced {
                         kept.append(old)
                     } else {
@@ -2501,14 +2632,14 @@ public final class MeshRuntime: @unchecked Sendable {
                 st.peerSessions[pending.peerID] = kept
             } else {
                 st.pendingDials.removeValue(forKey: DialKey(peerID: pending.peerID, isRelay: true, target: nil, relayBy: pending.relayBy))
-                let isForcedExitRelay = (pending.peerID == st.activeExitPeerID && relayBy == st.activeExitRelayID)
+                let isForcedExitRelay = st.isForcedRelaySession(pending.peerID, relayBy: relayBy)
                 let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
                 if hasFreshDirect && !isForcedExitRelay {
                     return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
                 }
                 var kept: [PeerSession] = []
                 for old in prev {
-                    if old.isDirect || (isForcedExitRelay && old.relayBy != nil && old.relayBy != relayBy) {
+                    if old.isDirect || (old.relayBy != relayBy && st.isForcedRelaySession(pending.peerID, relayBy: old.relayBy)) {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
@@ -2562,12 +2693,12 @@ public final class MeshRuntime: @unchecked Sendable {
                     return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
                 }
                 st.pendingDials = st.pendingDials.filter {
-                    $0.key.peerID != peerID || (peerID == st.activeExitPeerID && $0.key.relayBy != nil && $0.key.relayBy == st.activeExitRelayID)
+                    $0.key.peerID != peerID || st.isForcedRelaySession(peerID, relayBy: $0.key.relayBy)
                 }
                 // Single canonical direct session per peer: retire ALL previous non-forced-exit sessions.
                 var kept: [PeerSession] = [ps]
                 for old in prev {
-                    let keepForced = (peerID == st.activeExitPeerID && old.relayBy != nil && old.relayBy == st.activeExitRelayID)
+                    let keepForced = st.isForcedRelaySession(peerID, relayBy: old.relayBy)
                     if keepForced {
                         kept.append(old)
                     } else {
@@ -2577,14 +2708,14 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
                 st.peerSessions[peerID] = kept
             } else {
-                let isForcedExitRelay = (peerID == st.activeExitPeerID && relayBy == st.activeExitRelayID)
+                let isForcedExitRelay = st.isForcedRelaySession(peerID, relayBy: relayBy)
                 let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
                 if hasFreshDirect && !isForcedExitRelay {
                     return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
                 }
                 var kept: [PeerSession] = []
                 for old in prev {
-                    if old.isDirect || (isForcedExitRelay && old.relayBy != nil && old.relayBy != relayBy) {
+                    if old.isDirect || (old.relayBy != relayBy && st.isForcedRelaySession(peerID, relayBy: old.relayBy)) {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
@@ -2858,7 +2989,7 @@ public final class MeshRuntime: @unchecked Sendable {
             let selfHalf = halfLocked(&st, for: peerID)
             let tok = MeshWireHelpers.talkToken(selfID: st.map.selfID, peerID: peerID, selfHalf: selfHalf, peerHalf: sess.peerHalf)
             let isClient = st.map.selfID < peerID
-            let isExit = (peerID == st.activeExitPeerID)
+            let isExit = st.isExitPeer(peerID)
             return .create(TalkSpec(peerID: peerID, token: tok, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: sess.peerHalf, overhead: sess.link.streamOverhead()), flushWires: flushWires, needRelayNudge: false)
         }
 
@@ -2949,7 +3080,7 @@ public final class MeshRuntime: @unchecked Sendable {
             )
             guard token == expected else { return .unavailable }
             let isClient = st.map.selfID < peerID
-            let isExit = (peerID == st.activeExitPeerID)
+            let isExit = st.isExitPeer(peerID)
             return .create(TalkSpec(peerID: peerID, token: token, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: session.peerHalf, overhead: session.link.streamOverhead()))
         }
 
@@ -3512,6 +3643,7 @@ public final class MeshManager: @unchecked Sendable {
         var primary: MeshRuntime?
         var shared: [String: MeshRuntime] = [:]
         var activeExit: String = "" // "" | "NAME.internal" | "BY>NAME.internal"
+        var laneExits: [String] = [] // canonical lane specs, entry spliced ("BY>NAME" / "NAME")
         var findEnabled: Bool = true
         var adapterIP: MeshIP = MeshIP(v4: 10, 9, 0, 2)
         var tcpBridge: LocalTCPBridge?
@@ -3561,6 +3693,8 @@ public final class MeshManager: @unchecked Sendable {
             }
         }
         refreshTakenCallbacks()
+        let lanes = lock.withLock { $0.laneExits }
+        if !lanes.isEmpty { setLaneExits(lanes) }
     }
 
     public func stop() {
@@ -3740,12 +3874,14 @@ public final class MeshManager: @unchecked Sendable {
         }
         var snap = primary?.snapshot() ?? MeshStatusSnapshot(state: "off", findEnabled: findEnabled)
         snap.activeExit = activeExit
+        var laneSet = Set(snap.laneExits)
         snap.findEnabled = findEnabled
         var allCIDRs = Set(snap.insideCIDRs)
         var groups: [MeshSharedGroupSnapshot] = []
         for (sid, rt) in sharedMap.sorted(by: { $0.key < $1.key }) {
             let sSnap = rt.snapshot(sharedID: sid)
             for c in sSnap.insideCIDRs { allCIDRs.insert(c) }
+            laneSet.formUnion(sSnap.laneExits)
             groups.append(MeshSharedGroupSnapshot(
                 id: sid,
                 state: sSnap.state,
@@ -3754,6 +3890,7 @@ public final class MeshManager: @unchecked Sendable {
             ))
         }
         snap.shared = groups
+        snap.laneExits = laneSet.sorted()
         snap.insideCIDRs = allCIDRs.sorted()
         return snap
     }
@@ -3900,6 +4037,92 @@ public final class MeshManager: @unchecked Sendable {
             }
         }
         throw StreamError.unavailable
+    }
+
+    /// Registers rule-selected lane exits on whichever runtime (primary or
+    /// guest share) knows each target, replacing the previous lane set.
+    /// Specs are canonical `NAME` / `ENTRY>NAME` (entry already spliced by the
+    /// caller, mirroring the default exit's `ENTRY>EXIT` relay construction).
+    /// Returns specs that no runtime accepted (unknown node, no exit grant…)
+    /// so the caller can log them; accepted lanes are kept warm in parallel.
+    @discardableResult
+    public func setLaneExits(_ specs: [String]) -> [String] {
+        let canonical = Array(Set(specs.compactMap { CustomRuleEngine.canonicalLaneSpec($0) })).sorted()
+        let runtimes = lock.withLock { st -> [MeshRuntime] in
+            st.laneExits = canonical
+            var arr: [MeshRuntime] = []
+            if let p = st.primary { arr.append(p) }
+            arr.append(contentsOf: st.shared.values)
+            return arr
+        }
+        // Distribute: a lane belongs to the first runtime that validates it.
+        var remaining = canonical
+        var perRuntime: [ObjectIdentifier: [(target: String, relay: String?)]] = [:]
+        for spec in canonical {
+            guard let parsed = MeshWireHelpers.parseExitSpec(spec) else { continue }
+            for rt in runtimes {
+                let failures = rt.setLaneExits(
+                    (perRuntime[ObjectIdentifier(rt)] ?? []) + [(parsed.target, parsed.relay)]
+                )
+                if failures.isEmpty {
+                    perRuntime[ObjectIdentifier(rt), default: []].append((parsed.target, parsed.relay))
+                    remaining.removeAll { $0 == spec }
+                    break
+                }
+            }
+        }
+        // Runtimes that ended with no lanes must drop any previous registration.
+        for rt in runtimes where perRuntime[ObjectIdentifier(rt)] == nil {
+            rt.setLaneExits([])
+        }
+        if !canonical.isEmpty || !remaining.isEmpty { onChanged?() }
+        return remaining
+    }
+
+    /// Desired lane specs as last set via `setLaneExits` (canonical form).
+    public var desiredLaneExits: [String] {
+        lock.withLock { $0.laneExits }
+    }
+
+    /// Opens an internet egress stream via a rule-selected lane exit,
+    /// independent of (and parallel to) the default `activeExit` session.
+    /// The lane is (re)registered first so its session stays warm; validation
+    /// failures throw instead of falling back to another exit.
+    public func openLaneStream(spec: String, addr: String) throws -> TsubasaStream {
+        guard let canonical = CustomRuleEngine.canonicalLaneSpec(spec),
+              let parsed = MeshWireHelpers.parseExitSpec(canonical) else {
+            throw StreamError.unavailable
+        }
+        let runtimes = lock.withLock { st -> [MeshRuntime] in
+            var arr: [MeshRuntime] = []
+            if let p = st.primary { arr.append(p) }
+            arr.append(contentsOf: st.shared.values)
+            return arr
+        }
+        var lastErr: Error = StreamError.unavailable
+        for rt in runtimes {
+            guard let target = rt.withMap({ $0.findNode(namedOrID: parsed.target) }) else { continue }
+            // Ensure this lane is registered (idempotent) without dropping others.
+            let current = rt.laneExitSpecs
+            if !current.contains(canonical) {
+                let merged = current + [canonical]
+                let lanes: [(target: String, relay: String?)] = merged.compactMap { sp in
+                    MeshWireHelpers.parseExitSpec(sp).map { ($0.target, $0.relay) }
+                }
+                let failures = rt.setLaneExits(lanes)
+                if let failure = failures.first(where: { $0.target == parsed.target }) {
+                    lastErr = failure.error
+                    continue
+                }
+            }
+            let relayID = parsed.relay.flatMap { r in rt.withMap { $0.findNode(namedOrID: r)?.id } }
+            if parsed.relay != nil && relayID == nil {
+                lastErr = MeshError.noMachine(parsed.relay!)
+                continue
+            }
+            return try rt.openStream(to: target.id, what: addr, viaRelay: relayID, timeoutSeconds: 4.0)
+        }
+        throw lastErr
     }
 
     public func inspectRemoteNode(nameOrID: String) -> RemoteNodeInspectSnapshot {

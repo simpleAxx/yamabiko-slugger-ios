@@ -47,6 +47,11 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var standaloneProxy: UpstreamProxyConfig?
     public var chainedProxy: UpstreamProxyConfig?
     public var meshExitSpec: String
+    /// Mesh name of the entry node for this tunnel. Bare lane specs
+    /// (`lane:osaka`) are spliced to `entry>osaka` at dial time, mirroring
+    /// the default exit's ENTRY>EXIT relay construction; empty = dial the
+    /// lane exit directly.
+    public var meshEntryName: String
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() == "rule"
@@ -94,6 +99,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case standaloneProxy = "standalone_proxy"
         case chainedProxy = "chained_proxy"
         case meshExitSpec = "mesh_exit_spec"
+        case meshEntryName = "mesh_entry_name"
     }
 
     public init(
@@ -128,7 +134,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         strictPrivacyDNS: Bool = false,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
-        meshExitSpec: String = ""
+        meshExitSpec: String = "",
+        meshEntryName: String = ""
     ) {
         self.name = name
         self.server = server
@@ -162,6 +169,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.standaloneProxy = standaloneProxy
         self.chainedProxy = chainedProxy
         self.meshExitSpec = meshExitSpec
+        self.meshEntryName = meshEntryName
     }
 
     public init(from decoder: Decoder) throws {
@@ -198,6 +206,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
         meshExitSpec = try c.decodeIfPresent(String.self, forKey: .meshExitSpec) ?? ""
+        meshEntryName = try c.decodeIfPresent(String.self, forKey: .meshEntryName) ?? ""
     }
 }
 

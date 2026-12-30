@@ -90,6 +90,8 @@ public enum ModuleParser {
                 } else if kindRaw == "IP-CIDR6" || kindRaw == "IP6-CIDR" {
                     let noRes = parts.dropFirst(3).contains { $0.lowercased() == "no-resolve" }
                     rules.append(RoutingRule(kind: .cidr6, value: val, action: action, noResolve: noRes))
+                } else if kindRaw == "GEOSITE" {
+                    rules.append(RoutingRule(kind: .geosite, value: val.lowercased(), action: action))
                 }
 
             case "url rewrite", "rewrite", "rewrite_local":
@@ -181,6 +183,11 @@ public enum ModuleParser {
 
     private static func mapAction(_ policy: String) -> String {
         let p = policy.lowercased()
+        if p.hasPrefix("lane:") {
+            let spec = String(p.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            let valid = !spec.isEmpty && spec.allSatisfy { $0.isLowercase || $0.isNumber || $0 == "-" || $0 == ">" || $0 == "." }
+            return valid ? "lane:\(spec)" : "proxy"
+        }
         if p.hasPrefix("reject") { return "block" }
         if p == "direct" { return "direct" }
         return "proxy"

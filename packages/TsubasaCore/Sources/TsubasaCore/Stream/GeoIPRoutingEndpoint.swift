@@ -11,8 +11,14 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let fallbackAddr: String
     private let flowID: UInt64
     private let resolveIPv4: (@Sendable (String) -> UInt32?)?
+    /// Domain-probe mode: cached whole-site verdict already sorted this domain
+    /// direct; resolve the exact hostname domestically, re-verify the real IP
+    /// (GEOIP-CN, plus any `no-resolve` IP rule), dial it directly, and fall
+    /// back to proxy-by-hostname on any doubt.
+    private let probeDirect: Bool
     private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
     private let openDirect: DirectTCPDialer?
+    private let openLane: LaneTCPDialer?
     private let logger: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
@@ -30,8 +36,10 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         fallbackAddr: String,
         flowID: UInt64,
         resolveIPv4: (@Sendable (String) -> UInt32?)?,
+        probeDirect: Bool = false,
         openStream: @escaping @Sendable (String) throws -> any TCPStreamEndpoint,
         openDirect: DirectTCPDialer?,
+        openLane: LaneTCPDialer? = nil,
         logger: (@Sendable (String) -> Void)?
     ) {
         self.domain = domain
@@ -39,8 +47,10 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.fallbackAddr = fallbackAddr
         self.flowID = flowID
         self.resolveIPv4 = resolveIPv4
+        self.probeDirect = probeDirect
         self.openStream = openStream
         self.openDirect = openDirect
+        self.openLane = openLane
         self.logger = logger
         startResolution()
     }
@@ -52,10 +62,21 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             let directAddr = realIP.map { "\(SplitRules.formatIPv4($0)):\(self.port)" } ?? "\(self.domain):\(self.port)"
             let proxyAddr = "\(self.domain):\(self.port)"
 
-            let decision = CustomRuleEngine.shared.matchOrdered(domain: self.domain, realIP: realIP)
             let action: String
             let tag: String
-            if let decision {
+            if self.probeDirect {
+                // `no-resolve` IP rules still win over the probe verdict.
+                if let realIP, let ipHit = CustomRuleEngine.shared.matchIPv4(realIP) {
+                    action = ipHit.action
+                    tag = "probe/\(ipHit.by)"
+                } else if let realIP, CustomRuleEngine.shared.isGeoIPCNIPv4(realIP) {
+                    action = "direct"
+                    tag = "probe"
+                } else {
+                    action = "proxy"
+                    tag = "probe-unverified"
+                }
+            } else if let decision = CustomRuleEngine.shared.matchOrdered(domain: self.domain, realIP: realIP) {
                 action = decision.action
                 tag = decision.by
             } else {
@@ -83,6 +104,18 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     endpoint = openDirect(directAddr)
                 } else {
                     endpoint = try? self.openStream(proxyAddr)
+                }
+            case let laneAction where CustomRuleEngine.laneSpec(of: laneAction) != nil:
+                let spec = CustomRuleEngine.laneSpec(of: laneAction)!
+                FlowTracker.shared.updateMeta(id: self.flowID, host: self.domain, action: laneAction, ruleTag: tag)
+                if let openLane = self.openLane {
+                    endpoint = try? openLane(spec, proxyAddr)
+                    if endpoint == nil {
+                        self.logger?("rule lane:\(spec) dial failed \(self.domain) (\(tag)) — failing closed")
+                    }
+                } else {
+                    self.logger?("rule lane:\(spec) \(self.domain) (\(tag)) but no lane opener — failing closed")
+                    endpoint = nil
                 }
             default:
                 // Always dial proxy by hostname so remote DNS resolves cleanly without domestic DNS poisoning.
