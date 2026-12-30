@@ -187,8 +187,14 @@ final class LaneRoutingTests: XCTestCase {
         XCTAssertTrue(bridge.interceptOutbound([syn(dstIP: netflixFake, srcPort: 50001)], allowNewStreams: true).isEmpty)
         XCTAssertTrue(bridge.interceptOutbound([syn(dstIP: youtubeFake, srcPort: 50002)], allowNewStreams: true).isEmpty)
         XCTAssertTrue(bridge.interceptOutbound([syn(dstIP: otherFake, srcPort: 50003)], allowNewStreams: true).isEmpty)
-        for _ in 0..<3 {
-            XCTAssertEqual(deliverSem.wait(timeout: .now() + 5), .success)
+        // Poll the dial/flag state rather than counting deliver batches:
+        // maintenance retransmits may add extra batches on a slow runner.
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline,
+              laneDials.withLock({ $0.count }) + proxyDials.withLock({ $0.count }) < 3
+                || deliveredFlags.withLock({ $0.filter { $0 == 0x12 }.count }) < 3 {
+            _ = deliverSem.wait(timeout: .now() + 0.1)
+            Thread.sleep(forTimeInterval: 0.01)
         }
         XCTAssertEqual(
             laneDials.withLock { $0 }.map { "\($0.0)|\($0.1)" }.sorted(),
@@ -196,7 +202,8 @@ final class LaneRoutingTests: XCTestCase {
         )
         XCTAssertEqual(proxyDials.withLock { $0 }, ["www.example.org:443"])
         // All three got SYN-ACK (0x12), none RST.
-        XCTAssertEqual(deliveredFlags.withLock { $0 }.filter { $0 == 0x12 }.count, 3)
+        XCTAssertGreaterThanOrEqual(deliveredFlags.withLock { $0 }.filter { $0 == 0x12 }.count, 3)
+        XCTAssertFalse(deliveredFlags.withLock { $0 }.contains { $0 & 0x04 != 0 })
     }
 
     func testBridgeLaneDialFailureRSTsWithoutDefaultFallback() {
@@ -236,7 +243,11 @@ final class LaneRoutingTests: XCTestCase {
 
         let syn = Self.buildTCP(srcIP: 0x0A09_002A, srcPort: 50011, dstIP: fake, dstPort: 443, seq: 2000, flags: 0x02)
         XCTAssertTrue(bridge.interceptOutbound([syn], allowNewStreams: true).isEmpty)
-        XCTAssertEqual(deliverSem.wait(timeout: .now() + 5), .success)
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, deliveredFlags.withLock({ $0.isEmpty }) {
+            _ = deliverSem.wait(timeout: .now() + 0.1)
+            Thread.sleep(forTimeInterval: 0.01)
+        }
         XCTAssertEqual(proxyDials.withLock { $0 }, [], "lane failure must not fall back to default exit")
         XCTAssertTrue(deliveredFlags.withLock { $0 }.contains { $0 & 0x04 != 0 }, "expected RST")
     }

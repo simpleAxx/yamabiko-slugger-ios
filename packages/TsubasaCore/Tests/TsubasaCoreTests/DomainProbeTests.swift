@@ -132,7 +132,7 @@ final class DomainProbeTests: XCTestCase {
         store.configure(fileURL: file)
 
         store.record(
-            registrableDomain: "flaky.example.com", probedHost: "www.flaky.example.com",
+            registrableDomain: "example.com", probedHost: "www.flaky.example.com",
             verdict: .proxy, ipv4s: [], definitive: false
         )
         XCTAssertEqual(store.freshVerdict(forHost: "www.flaky.example.com"), .proxy)
@@ -300,6 +300,7 @@ final class DomainProbeTests: XCTestCase {
             CustomRuleEngine.shared.reset()
             DomainProbeStore.shared.reset()
             FakeIPPool.shared.reset()
+            FakeIPPool.shared.configure(enabled: false)
         }
 
         let delivered = OSAllocatedUnfairLock(initialState: [Data]())

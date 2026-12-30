@@ -420,18 +420,20 @@ public final class DomainProber: @unchecked Sendable {
             let (verdict, definitive) = DomainProbeClassifier.classify(answer: answer) {
                 CustomRuleEngine.shared.isGeoIPCNIPv4($0)
             }
+            // Record the decision before publishing the verdict, so any
+            // observer that sees the fresh verdict also sees its decision.
+            CustomRuleEngine.shared.recordDecision(
+                domain: host,
+                verdict: verdict.rawValue,
+                by: definitive ? "probe" : "probe-failed",
+                ipv4s: answer?.ipv4s ?? []
+            )
             self.store.record(
                 registrableDomain: reg,
                 probedHost: host,
                 verdict: verdict,
                 ipv4s: answer?.ipv4s ?? [],
                 definitive: definitive
-            )
-            CustomRuleEngine.shared.recordDecision(
-                domain: host,
-                verdict: verdict.rawValue,
-                by: definitive ? "probe" : "probe-failed",
-                ipv4s: answer?.ipv4s ?? []
             )
             self.lock.withLock { $0.inFlight.remove(reg) }
         }
