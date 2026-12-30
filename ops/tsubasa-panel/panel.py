@@ -4065,7 +4065,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if not safe_rel:
                             continue
                         base_low = os.path.basename(safe_rel).lower()
-                        if base_low in PROTECTED_RELS or base_low in ("readme.md", "switch-exit.bat") or base_low.endswith((".log", ".pid", ".bak")):
+                        if base_low in PROTECTED_RELS or base_low in ("readme.md",) or base_low.endswith((".log", ".pid", ".bak")):
                             continue
                         if not user_allows_mesh(u) and is_mesh_release_file(safe_rel):
                             continue
