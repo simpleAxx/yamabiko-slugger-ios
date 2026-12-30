@@ -28,7 +28,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.18"
+$ManagerVersion = "2.19"
 $script:CachedRealIpv4 = ""
 $script:CurlPath = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 
@@ -2847,115 +2847,97 @@ function Show-Status {
 
 function Switch-Exit {
     param([string]$ExitName)
-    $state = Get-State
-    $cfg = Read-TomlInfo
-    $st = $null
-    try {
-        $st = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 2
-    } catch { }
-
-    $cached = if ($state.cachedNodes) { @($state.cachedNodes) } else { @() }
-    $runtimeExits = if ($st -and $st.exits) { @($st.exits) } else { @() }
-    $activeName = if ($st -and $st.active) { [string]$st.active } else { [string]$cfg.Active }
-
-    $displayItems = @()
-    if ($cached.Count -gt 0) {
-        foreach ($n in $cached) {
-            $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { 'www.cloudflare.com' })]" } else { "" }
-            $displayItems += [PSCustomObject]@{ Name = [string]$n.Name; Tag = $tag; Node = $n }
-        }
-    } elseif ($runtimeExits.Count -gt 0) {
-        foreach ($ex in $runtimeExits) {
-            $displayItems += [PSCustomObject]@{ Name = [string]$ex; Tag = ""; Node = $null }
-        }
-    } else {
-        Write-Host "[ERROR] 当前没有可切换的节点，请先运行 启动.bat。" -ForegroundColor Red
-        exit 1
-    }
-
-    $targetName = $ExitName.Trim()
-    if ([string]::IsNullOrWhiteSpace($targetName)) {
-        Write-Host "当前活跃节点：$(if ($activeName) { $activeName } else { '未运行' })" -ForegroundColor Cyan
-        Write-Host "可用节点："
-        for ($i = 0; $i -lt $displayItems.Count; $i++) {
-            $item = $displayItems[$i]
-            $mark = if ($st -and $item.Name -eq $activeName) { "  [当前]" } else { "" }
-            $color = if ($st -and $item.Name -eq $activeName) { "Green" } else { "White" }
-            Write-Host ("  [{0}] {1}{2}{3}" -f ($i + 1), $item.Name, $item.Tag, $mark) -ForegroundColor $color
-        }
-        Write-Host ""
-        $pick = Read-Host "输入编号或节点名一键切换（直接回车取消）"
-        if ([string]::IsNullOrWhiteSpace($pick)) {
-            Write-Host "已取消切换。"
-            return
-        }
-        $targetName = $pick.Trim()
-    }
-
-    if ($targetName -match '^\d+$') {
-        $idx = [int]$targetName - 1
-        if ($idx -lt 0 -or $idx -ge $displayItems.Count) {
-            Write-Host "[ERROR] 无效编号: $targetName（请输入 1-$($displayItems.Count)）" -ForegroundColor Red
-            exit 1
-        }
-        $targetName = $displayItems[$idx].Name
-    }
-
-    $matchedEntry = $displayItems | Where-Object { $_.Name -ieq $targetName } | Select-Object -First 1
-    if ($matchedEntry) { $targetName = $matchedEntry.Name }
-
-    # Fast path: hot-switch inside the running yamabiko instance when target shares the same ProfileKey
-    if ($st -and ($runtimeExits -contains $targetName)) {
-        try {
-            $encTarget = [uri]::EscapeDataString($targetName)
-            Invoke-YamabikoControl -Method POST -Path "/switch?exit=$encTarget" -TimeoutSec 25 -Raw | Out-Null
-            Start-Sleep -Milliseconds 1200
-            $after = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 3
-            $rtt = if ($after.stats -and $after.stats.rtt_ms -gt 0) { " | RTT: $([math]::Round([double]$after.stats.rtt_ms, 1)) ms" } else { "" }
-            Write-Host "[OK] 已切换到: $($after.active)$rtt" -ForegroundColor Green
-            if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) {
-                Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag
+    $interactive = [string]::IsNullOrWhiteSpace($ExitName)
+    while ($true) {
+        $state = Get-State
+        $cfg = Read-TomlInfo
+        $st = $null
+        try { $st = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 2 } catch { }
+        $cached = if ($state.cachedNodes) { @($state.cachedNodes) } else { @() }
+        $runtimeExits = if ($st -and $st.exits) { @($st.exits) } else { @() }
+        $activeName = if ($st -and $st.active) { [string]$st.active } else { [string]$cfg.Active }
+        $displayItems = @()
+        if ($cached.Count -gt 0) {
+            foreach ($n in $cached) {
+                $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { 'www.cloudflare.com' })]" } else { "" }
+                $displayItems += [PSCustomObject]@{ Name = [string]$n.Name; Tag = $tag; Node = $n }
             }
-            return
-        } catch {
-            Write-Host "[ERROR] 热切换失败：$($_.Exception.Message)" -ForegroundColor Red
+        } elseif ($runtimeExits.Count -gt 0) {
+            foreach ($ex in $runtimeExits) { $displayItems += [PSCustomObject]@{ Name = [string]$ex; Tag = ""; Node = $null } }
+        } else {
+            Write-Host "[ERROR] 当前没有可切换的节点，请先运行 启动.bat。" -ForegroundColor Red
             exit 1
         }
-    }
-
-    # Cross-profile path: rewrite yamabiko-v2rayn.toml and restart yamabiko.exe cleanly
-    if ($matchedEntry -and $null -ne $matchedEntry.Node) {
-        $targetNode = $matchedEntry.Node
-        Write-Host "正在跨协议切换至：$($targetNode.Name)$($matchedEntry.Tag)..." -ForegroundColor Cyan
-        Write-TomlForNode -SelectedNode $targetNode -AllNodes $cached -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $state.tunAddr
-        Stop-YamabikoCore -KeepCheckTask
-        Start-Sleep -Milliseconds 350
-        $startRes = Start-YamabikoCore
-        if (-not $startRes.Started) {
-            Write-Host "[ERROR] 启动失败：$($startRes.Error)" -ForegroundColor Red
-            exit 1
+        $targetName = $ExitName.Trim()
+        if ($interactive) {
+            Write-Host "当前活跃节点：$(if ($activeName) { $activeName } else { '未运行' })" -ForegroundColor Cyan
+            Write-Host "可用节点："
+            for ($i = 0; $i -lt $displayItems.Count; $i++) {
+                $item = $displayItems[$i]
+                $mark = if ($st -and $item.Name -eq $activeName) { "  [当前]" } else { "" }
+                $color = if ($st -and $item.Name -eq $activeName) { "Green" } else { "White" }
+                Write-Host ("  [{0}] {1}{2}{3}" -f ($i + 1), $item.Name, $item.Tag, $mark) -ForegroundColor $color
+            }
+            Write-Host ""
+            $pick = Read-Host "输入编号切换节点（直接回车退出）"
+            if ([string]::IsNullOrWhiteSpace($pick)) { Write-Host "已退出。"; return }
+            $targetName = $pick.Trim()
         }
-        $conn = Wait-ConnectionReady -TimeoutSeconds $PerNodeTimeoutSeconds
-        if ($conn.Connected) {
-            $rtt = ""
+        if ($targetName -match '^\d+$') {
+            $idx = [int]$targetName - 1
+            if ($idx -lt 0 -or $idx -ge $displayItems.Count) {
+                Write-Host "[ERROR] 无效编号: $targetName（请输入 1-$($displayItems.Count)）" -ForegroundColor Red
+                if ($interactive) { continue } else { exit 1 }
+            }
+            $targetName = $displayItems[$idx].Name
+        }
+        $matchedEntry = $displayItems | Where-Object { $_.Name -ieq $targetName } | Select-Object -First 1
+        if ($matchedEntry) { $targetName = $matchedEntry.Name }
+        $switched = $false
+        if ($st -and ($runtimeExits -contains $targetName)) {
             try {
+                $encTarget = [uri]::EscapeDataString($targetName)
+                Invoke-YamabikoControl -Method POST -Path "/switch?exit=$encTarget" -TimeoutSec 25 -Raw | Out-Null
+                Start-Sleep -Milliseconds 1200
                 $after = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 3
-                if ($after.stats -and $after.stats.rtt_ms -gt 0) {
-                    $rtt = " | RTT: $([math]::Round([double]$after.stats.rtt_ms, 1)) ms"
-                }
-            } catch { }
-            Write-Host "[OK] 已切换到: $($conn.Active)$rtt" -ForegroundColor Green
-            if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) {
-                Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag
+                $rtt = if ($after.stats -and $after.stats.rtt_ms -gt 0) { " | RTT: $([math]::Round([double]$after.stats.rtt_ms, 1)) ms" } else { "" }
+                Write-Host "[OK] 已切换到: $($after.active)$rtt" -ForegroundColor Green
+                if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) { Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag }
+                $switched = $true
+            } catch {
+                Write-Host "[ERROR] 热切换失败：$($_.Exception.Message)" -ForegroundColor Red
+                if (-not $interactive) { exit 1 }
             }
-            return
+        } elseif ($matchedEntry -and $null -ne $matchedEntry.Node) {
+            $targetNode = $matchedEntry.Node
+            Write-Host "正在跨协议切换至：$($targetNode.Name)$($matchedEntry.Tag)..." -ForegroundColor Cyan
+            Write-TomlForNode -SelectedNode $targetNode -AllNodes $cached -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $state.tunAddr
+            Stop-YamabikoCore -KeepCheckTask
+            Start-Sleep -Milliseconds 350
+            $startRes = Start-YamabikoCore
+            if (-not $startRes.Started) {
+                Write-Host "[ERROR] 启动失败：$($startRes.Error)" -ForegroundColor Red
+                if (-not $interactive) { exit 1 }
+            } else {
+                $conn = Wait-ConnectionReady -TimeoutSeconds $PerNodeTimeoutSeconds
+                if ($conn.Connected) {
+                    $rtt = ""
+                    try { $after = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 3; if ($after.stats -and $after.stats.rtt_ms -gt 0) { $rtt = " | RTT: $([math]::Round([double]$after.stats.rtt_ms, 1)) ms" } } catch { }
+                    Write-Host "[OK] 已切换到: $($conn.Active)$rtt" -ForegroundColor Green
+                    if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) { Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag }
+                    $switched = $true
+                } else {
+                    Write-Host "[ERROR] 切换失败：$($conn.Reason)" -ForegroundColor Red
+                    if (-not $interactive) { exit 1 }
+                }
+            }
+        } else {
+            Write-Host "[ERROR] 未找到节点：$targetName" -ForegroundColor Red
+            if (-not $interactive) { exit 1 }
         }
-        Write-Host "[ERROR] 切换失败：$($conn.Reason)" -ForegroundColor Red
-        exit 1
+        if (-not $interactive) { return }
+        Write-Host ""
     }
-
-    Write-Host "[ERROR] 未找到节点：$targetName" -ForegroundColor Red
-    exit 1
 }
 
 # endregion
