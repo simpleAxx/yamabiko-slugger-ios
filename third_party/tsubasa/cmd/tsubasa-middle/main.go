@@ -64,6 +64,7 @@ func main() {
 	lookSite := flag.String("look-site", "", "the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients' looks ask for, once one has, at port 443")
 	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either")
 	paths := flag.Int("paths", 1, "towards the next hop: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path")
+	renewFlows := flag.Bool("renew-flows", true, "towards the next hop: when the network ends a flow to the server -- forgets it, or lets it have a few datagrams and then none -- go on by another, in the same session, and keep how far flows get, so that the next asks for a site whose go on. Under a look only. Off, the session is made anew then")
 	reorder := flag.Bool("reorder", true, "resequence received DATA on both segments so path reordering does not false-trigger retransmits in an inner TCP tunnel")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
@@ -160,6 +161,7 @@ func main() {
 		Look: *look, LookName: *lookName,
 		Transport: up, Hop: every,
 		Reorder: *reorder, ReorderHold: *reorderHold, ReorderDepth: *reorderDepth, Paths: *paths,
+		NoRenew: !*renewFlows,
 	}
 	upCfg.Calib.DiscoverMTU = *pmtu
 	if *verbose {

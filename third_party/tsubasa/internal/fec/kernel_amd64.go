@@ -75,6 +75,12 @@ func sum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]
 func sum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
 
 //go:noescape
+func sum2GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
+
+//go:noescape
+func sum4GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
+
+//go:noescape
 func coeffs512(dst *byte, n int, x uint64)
 
 //go:noescape
@@ -209,6 +215,12 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
 			} else {
 				sum2AVX2(&to, n, s, k, c, nibbles)
 			}
+		case "gfni128":
+			if four {
+				sum4GFNI128(&to, n, s, k, c, affine)
+			} else {
+				sum2GFNI128(&to, n, s, k, c, affine)
+			}
 		case "ssse3":
 			if four {
 				sum4SSSE3(&to, n, s, k, c, nibbles)
@@ -237,6 +249,10 @@ var kernels = func() []kernel {
 	// 512-bit instructions as light as these, as the first AVX-512
 	// processors did -- which have no GFNI, and use the avx2 kernel.
 	wide := cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512DQ && cpu.X86.HasAVX512GFNI && cpu.X86.HasBMI2
+	many := 0
+	if cpu.X86.HasBMI2 { // which every processor with AVX2 has, though not every virtual one
+		many = 16
+	}
 	ks := []kernel{
 		{name: "gfni512", block: 1, usable: wide, why: "no GFNI with AVX-512",
 			mulAdd: func(dst, src []byte, c byte) {
@@ -260,6 +276,14 @@ var kernels = func() []kernel {
 			},
 			mul: func(dst, src []byte, c byte) {
 				mulAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
+			group: 4, many: many},
+		{name: "gfni128", block: 16, tail: true, usable: cpu.X86.HasSSSE3 && gfni, why: "no GFNI",
+			mulAdd: func(dst, src []byte, c byte) {
+				mulAddSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
+			mul: func(dst, src []byte, c byte) {
+				mulSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
 			group: 4},
 		{name: "ssse3", block: 16, tail: true, usable: cpu.X86.HasSSSE3, why: "no SSSE3",

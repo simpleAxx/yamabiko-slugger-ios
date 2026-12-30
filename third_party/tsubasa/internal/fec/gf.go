@@ -112,6 +112,10 @@ func addSum(dsts, srcs, coeffs [][]byte) {
 // as the symbol layOut would make of it, and the rest passed over (n is then
 // wide(l+symLenHdr), and the coefficients are of every source).
 func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
+	if best.many > 0 && len(dsts) >= best.many {
+		sumMany(dsts, srcs, coeffs, n, l)
+		return
+	}
 	var group [4][]byte
 	for len(dsts) > 0 {
 		r := 1
@@ -149,6 +153,7 @@ const (
 	forRest
 	forPad
 	forEach
+	forRepairs
 	rooms
 )
 

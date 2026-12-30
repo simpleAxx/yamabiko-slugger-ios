@@ -6,6 +6,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"slices"
 	"time"
@@ -79,10 +80,28 @@ func (s *Server) streamsOf(ss *serverSession) *serverStreams {
 	return nil
 }
 
+// cam is the last flows of a path that came back, to be found by their address: the one in use, and those that stand by for it (flows.go).
+type cam [5]netip.AddrPort
+
+func (b *cam) has(from netip.AddrPort) bool { return b != nil && slices.Contains(b[:], from) }
+
 // cameBack notes that the flow from addr is one come back, of the path.
 func (ss *serverSession) cameBack(path uint8, addr *net.UDPAddr) {
-	if from := addr.AddrPort(); int(path) < len(ss.back) {
-		ss.back[path].Store(&from)
+	if int(path) >= len(ss.back) {
+		return
+	}
+	for from := addr.AddrPort(); ; {
+		was := ss.back[path].Load()
+		if was.has(from) {
+			return
+		}
+		now := cam{from}
+		if was != nil {
+			copy(now[1:], was[:])
+		}
+		if ss.back[path].CompareAndSwap(was, &now) {
+			return
+		}
 	}
 }
 

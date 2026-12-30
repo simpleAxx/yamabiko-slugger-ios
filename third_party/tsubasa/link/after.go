@@ -33,14 +33,14 @@ func (l *Link) AskAfter(ws [][]byte, told func(came bool)) []byte {
 			a.of[d/64] |= 1 << (d % 64)
 		}
 	}
-	l.after.Store(a)
+	l.after[a.path].Store(a)
 	return w
 }
 
 // toldAfter takes a report of the packets of a path up to number n, of which the last 128 came or not.
 func (l *Link) toldAfter(path uint8, n uint64, came [2]uint64) {
-	a := l.after.Load()
-	if a == nil || path != a.path || n-a.by > 63 || !l.after.CompareAndSwap(a, nil) { // before it, or long after
+	a := l.after[path].Load()
+	if a == nil || n-a.by > 63 || !l.after[path].CompareAndSwap(a, nil) { // before it, or long after
 		return
 	}
 	d := n - a.by + 1 // the lowest bit of the one is so far ahead of the other's

@@ -128,6 +128,8 @@ type autoIn struct {
 	lossy   bool          // the wire has lost something of late, either way
 	silent  bool          // nothing put to the server on it is answered
 	back    bool          // on fake-TCP: something is on UDP
+	limps   bool          // the wire's flows are cut after a few datagrams (flows.go),
+	farther bool          // and the other's are not
 	probeUp bool          // the fake-TCP connection asked for got through
 }
 
@@ -182,7 +184,12 @@ func (a *autoWire) step(in autoIn) autoAct {
 	switch a.phase {
 	case autoSteady:
 		switch {
+		case in.farther:
+			a.dead, a.past, a.rest = false, nil, autoMost*autoFirst
+			return a.move()
 		case in.silent:
+		case in.limps:
+			return actNone // what it delivers says nothing, and how far the other's get is being found out
 		case a.fake && a.dead:
 			// UDP was left for that it answered nothing, not for what it
 			// carries: it has the session back as soon as it does.

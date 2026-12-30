@@ -1,5 +1,6 @@
-tsubasa vendored source: AFK-in-RL/tsubasa v313.71 (tag v313.71, synced 2026-12-30)
-Production nodes run official v313.71 release binaries (SHA256 verified).
+tsubasa vendored source: AFK-in-RL/tsubasa v313.90 (tag v313.90, synced 2026-12-30)
+Production nodes run official v313.90 release binaries (SHA256 verified).
 Fork Go modifications (faketcp-listen, tcp-masquerade, pq, stealth tests) are
 preserved as patches/fork-go-mods-vs-v310.34.patch and are NOT applied to this
-tree nor used by production node flags. Rebase the patch before reapplying.
+tree nor used by production node flags. The patch does not apply cleanly to
+v313.90 (checked 2026-12-30); rebase the patch before reapplying.

@@ -160,14 +160,21 @@ func (l *Link) repairAlong(last uint64, k int, share, reads float64, now time.Ti
 	if coded == nil {
 		return nil
 	}
-	l.nRepairsMade.Add(1)
-	a.repairs = append(a.repairs, alongRepair{now, a.sent.Next()})
-	for now.Sub(a.repairs[0].at) > alongSoon+alongQuiet {
-		a.repairs = a.repairs[1:]
-	}
 	l.pmu.RLock()
 	p := sizing.Params{Overhead: l.around(), DataHdr: frame.RepairHdr, FragHdr: frame.RepairHdr, MaxWire: l.baseMaxWire, Win: l.p.Win, Policy: sizing.PadUp}
+	arrives := l.arrives
 	l.pmu.RUnlock()
+	if arrives > 0 && p.Wire(p.DataHdr+len(coded)) > arrives { // one of them went before that was known
+		a.sent.Pass(last)
+		return nil
+	}
+	l.nRepairsMade.Add(1)
+	if next := a.sent.Next(); last == next-1 { // one that was asked for does nothing for the end
+		a.repairs = append(a.repairs, alongRepair{now, next})
+		for now.Sub(a.repairs[0].at) > alongSoon+alongQuiet {
+			a.repairs = a.repairs[1:]
+		}
+	}
 	padTo := 0
 	var one [1]sizing.Chunk
 	if plan, err := p.Plan(one[:], len(coded)); err == nil && len(plan) == 1 {

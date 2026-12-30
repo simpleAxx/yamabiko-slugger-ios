@@ -248,8 +248,6 @@ func (t *talk) config(first bool) rstream.Config {
 		TailRepair:   !x.cfg.NoTailRepair,
 		StreamWindow: x.cfg.StreamWindow,
 		ConnWindow:   x.cfg.ConnWindow,
-		SendBuffer:   x.cfg.StreamSendBuffer,
-		SendTotal:    x.cfg.StreamSendTotal,
 		Room:         x.cfg.StreamRoom,
 		IdleTimeout:  idle,
 		Heard: func() (at time.Time) {

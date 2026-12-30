@@ -13,6 +13,90 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 313.90 — 2026-12-30
+
+- **Made for Russia's firewall: where each connection has a few packets and then none, a session goes on by one after
+  another** (a client with a look). That is how it treats connections to many data centres abroad. Handshakes are answered, so
+  no name looked cut off: the client went from one to the next for good, with a new session every second or two. Simulated by
+  what was measured there, 25 packets to a connection, both ways together, 0 to 24 of 399 requests were answered in 40 s; now
+  all are, as soon as with nothing between, and what is open stays open. The client
+  finds out how far connections get, by the server's address, the name and the transport, says so to the server, and looks for a
+  name whose go on; from then on nothing is held back. Such a name has to be yours: `-look-name` takes several now, with commas.
+  Without one a download has about 1 Mbit/s. Both ends are to be new: a server of up to 313.71 answers nearly all, too, but
+  most after one to three seconds.
+  `-renew-flows=false` turns it off. ([How it goes](docs/how-it-works.md#the-quic-look),
+  [what to do there](docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+- **An update that has stopped coming says so after 20 s.** It could be minutes, and what it said then was a page of
+  address.
+
+### Faster
+
+- **Where much is lost, a processor with AVX2 and no GFNI has less to do** (AMD's before Zen 4, Intel's before Ice Lake).
+  Many repairs are made at once there, out of sums that are looked up, in 29 % less time on an EPYC of the second generation
+  and 41 % less on one of the third. With 20 % lost a download goes 9 % faster on the former and an upload 6 %, and the
+  download takes the server 9 % less of the processor and the client 7 %.
+- **Encryption takes a quarter less time without the wide AES instructions too** (AMD's before Zen 3, Intel's before Ice
+  Lake, and the small ones that have no AVX), and half the time for a small packet: on an EPYC of the second generation 426 ns
+  for 1400 bytes, where it took 566, and 73 for 64, where it took 141. With 256-bit ones it takes 4 to 8 % less.
+- **Error correction has a kernel for a Celeron N5105 and its like**, which have GFNI and no AVX. It has not run on one yet; on
+  another processor it takes a third less time than what they had.
+- **With many connections open and at rest an end takes less of the processor.** Each turn went over all of them four
+  times, to find that none has anything to send; that is remembered now until one has. With a download, pages and
+  datagrams on one connection the two ends take 19 % less beside 128 at rest, and 32 % less beside 512. And the
+  list of them is no longer made anew each turn. (By PatchouliTC, pull requests 83 and 89.)
+- **A connection that was cut costs less** (a client with a look). The route goes on by another in the same session, and no
+  longer by a new one: the longest that a request took was 1.02 s, where it was 1.14 (60 ms there and back, simulated, six
+  runs each).
+
+### Fixed
+
+- **A stranger's page comes whole from a site with short connection IDs** (a server whose clients have a look, up to 313.71).
+  Who is no client is carried to a real site, and has at most three times what it sent until its address is known to be its
+  own. That was told by the site's IDs, if they have 8 bytes; quic-go's servers have 4, and 30 of 30 pages of 200 kB stood
+  still, which told the server from the site. The site's word for the handshake is enough now.
+- **An answer that stops with its first packets is asked about after a round trip or so.** A client that only listens had
+  nothing to notice by that its connection was gone, and the page stood still until the next keepalive, for 28 s in one test.
+- **A server keeps CVE-2026-157840 ("ConfusedTCP") from its host**, on Linux with nftables. A kernel before 7.4 (7.3.11,
+  6.18.71) that has IPv4, IPv6 and a port open by TCP can be crashed from afar by forged ICMP errors about packets from
+  127.0.0.6. None ever leaves a host from there, so they are thrown away: for all of the host's ports, while the server runs.
+  Update the kernel all the same once your system has it.
+- **What strangers can take of a server is bounded where it was not.** Only the server is to be new. (312.25 to
+  313.71. Most of it found by THENOUNS, thcnom on X.)
+  - Halves of QUIC hellos were kept by number and not by length, 500 MB of them at the most, without a password. It is
+    13 MB now.
+  - Halves of TLS hellos (fake-TCP) could take every place, and a new client who came in the TLS look was not read then.
+    The eldest makes room for it now, as over QUIC.
+  - The tenth of a core that may go into looking whether something is a client's holds for the TLS look too, and for hellos
+    that are recorded or not whole; and the kernel's limit on what strangers send holds for TCP.
+  - What comes with nothing on, with obfuscation and in a look are counted apart in it: a flood in one kept out the new
+    clients in all three.
+- **An end that is busy for a few seconds is not taken for a line that lets only short datagrams through** (313.05 to
+  313.71). A full queue has room for a short one where it has none for a long one, which looks the same. Taken for that as
+  a session began, datagrams were of 500 bytes for the next 30 s, and a stream whose packets had been cut longer stood
+  still for as long. Now it is asked again within a second, and what was cut longer goes as it is. Each end sees to what it
+  sends itself.
+- **A server held to little memory is not killed by many downloads.** Each stream kept 8 MB of what waits to be sent, and the
+  garbage and the kernel's buffers went past the limit together. The 8 MB are for all of a client's streams now, what the
+  kernel holds has a bound, and the program keeps a third free for it. Held to 300 MB, as a container may be, 32
+  downloads of one client killed it; it takes 265 MB now for 96, of six. With memory enough 16 downloads take 110 to 140 MB, for 370 to 410, and are as fast.
+- **By a link that takes shorter datagrams, what goes packet by packet is not repaired many times over** (`-fec`;
+  313.05 to 313.71): a call or QUIC by a phone's network, say, or by a tunnel in another. What was lost for its
+  length counted as lost by the line, and so did the repairs of it that were asked for again and again.
+  Simulated, by a link that takes 1392 bytes: 5 Mbit/s had 2 to 4 repairs to a packet for its first six
+  seconds, where it has one to every two or three now, and 1 Mbit/s had 7 to 22, where it has one or two.
+  Only the end that sends is to be new. (Found by aborkun, pull requests 80 and 81.)
+- **On a fast line that loses a lot it is found sooner how long datagrams may be there.** Simulated, 450 Mbit/s that lose
+  a quarter: half of the sessions went down to 508 bytes, now and then for half a minute; it is one in five
+  now, and nine in ten are right within 0.4 s. (Found by aborkun, pull request 78.)
+- Of several datagrams that go at once on a stream, one of which fits no packet, the others come once and not twice. A
+  repair that was asked for does not stand in for those that make sure of the end of a burst. And a session at
+  rest keeps none of the packets of its last repairs. (Found by aborkun, pull requests 76, 79 and 77.)
+- **`-link` gives the server's IPv6 network too**, where the tunnel has one and all clients share a password. (One of up to
+  313.71 cannot begin with a link that has both: the yamabiko is to be newer.) And a `-look-site` that is an address of the
+  server's own is not in the link as the name to ask for. (Found by Hy1an, issues 84 and 85.)
+- The metric `tsubasa_loss_ratio` said of itself that it is what repair leaves. It is what the line loses, before that.
+  (Found by Hy1an, issue 87.)
+
 ## 313.71 — 2026-12-29
 
 It works with any 310, 312 or 313 at the other end. **A server of up to 313.43 should be updated**: whoever has a

@@ -149,6 +149,7 @@ Version 2 defines these capabilities:
 | 25 | short reports | the end reads the field `short report`; between two that do there is no other (5.3) |
 | 26 | runs | an initiator with bit 5 takes what is carried for it many at a time. To one that does not announce this a responder sends such datagrams one by one: with a single processor it loses some of so many |
 | 27 | clients by way of others | the end, if it is a node, takes the datagrams of its own clients that another node hands on (10) |
+| 28 | flows that carry few | the end puts no more on a flow than its share of what the field `flows carry` says that one has (5.9), and under TCP headers a responder takes a flow come back (8.7) |
 
 ### 3.4 No common version
 
@@ -390,6 +391,7 @@ what error correction repairs (5.5): a frame that is rebuilt has none.
 | 0x17 | reports wanted | `version u16 \| interval u32`, microseconds (5.3) |
 | 0x18 | held | `version u16 \| digest[8] \| half u32`: the digest of the map of a network, and the sender's half of the name of what it and the peer have open to one another (10). A node's |
 | 0x19 | seen from | `version u16 \| address \| port u16`: where the sender sees the peer's packets of path 0 come from, the address as in 10. A node's, that answered the handshake |
+| 0x1a | flows carry | `version u16 \| n × (path u8 \| packets u16)`: the paths of which each flow carries so many packets, both ways together, and then none (5.9). A client's, to a server that announces bit 28 |
 
 The fields from 0x10 on are **declarations**: what an end says of itself or
 asks of its peer. Each has a version, which its sender counts up from 1
@@ -636,6 +638,16 @@ that forwards to it; a path is known by what its packets say, whatever address
 they come from. With the second bit of `paths` it says that it does, and a
 server of one port then keeps to the count as one of several does. The other
 six bits are the count.
+
+There are networks that let a flow to some addresses have so many packets and then
+none. A path goes on by another flow then (8.7), and how far a flow gets both ends
+know by the numbers of their packets. A client that has seen it says so with
+`flows carry`; a path that it does not name carries any number. Of `packets` a
+fifth, and 4 at the least, is for reports and questions, and either end has half of
+the rest: from the first packet that it sends on a flow on it sends no more there than
+that of what it has a choice to send, and goes on when the path has the next. With 1
+for `packets` a path has nothing but what measures it. The client gives the path another
+flow before the one it has is used up.
 
 ### 5.10 The addresses of a client
 
@@ -1031,10 +1043,12 @@ completes a handshake with the site and sees the site's certificate.
 The responder keeps a QUIC server's limit towards such a sender (RFC 9000
 section 8.1): until the sender's address is validated, it is sent no more
 than three times the bytes it has sent. The responder holds none of the
-site's keys, so it takes the address as validated when the sender sends a
-packet to a connection ID of at least 8 bytes that the site chose, and that
-the sender had not used before the site sent it. The site sent that ID to
-the sender's address and nowhere else.
+site's keys, and has two signs that the address is validated. One is a
+Handshake packet of the sender's, if the site has kept to the same limit until
+then: the site can tell whether it is real, and will not go past the limit if
+it is not. The other is a packet to a connection ID of at least 8 bytes that
+the site chose, and that the sender had not used before the site sent it. The
+site sent that ID to the sender's address and nowhere else.
 
 ### 8.6 A further path
 
@@ -1089,7 +1103,12 @@ A path that goes on so from another port of the same address keeps what was
 measured of it. From another address it begins at the rate it had, carefully. An
 initiator that leaves a flow for another with something open, or goes on from
 another network, does it in the same way, whether it announces bit 12 or not; the
-responder has to.
+responder has to. So does one that announces bit 28 under TCP headers (9), where a flow
+come back is a connection with the sixth byte in the `path` of its hello, and nothing goes
+behind that before the answer.
+
+Several flows may have come back for one path, of which one carries it: a client may have
+the next stand by. The path is where the newest of its packets came from.
 
 The first handshake of an initiator that has been to the server before may offer
 such a ticket too, with a random packet of the above form behind it.
@@ -1396,7 +1415,7 @@ have bit 2 the answers to what it sent itself.
 - That the handshake's construction has been reviewed by cryptographers
   outside the project. It has not. It is built only from the primitives named
   above, as implemented in the Go standard library and `golang.org/x/crypto`,
-  and, for AES-256-GCM on processors with wide AES instructions, in
+  and, for AES-256-GCM on x86 processors, in
   `internal/vaes`, which has had no outside review either.
 - Forward secrecy of the password itself: someone who records a handshake can
   test guesses of the password against it offline. Argon2id makes each guess

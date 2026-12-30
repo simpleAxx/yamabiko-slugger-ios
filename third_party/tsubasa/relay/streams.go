@@ -235,7 +235,7 @@ func (c Config) datagramOf(l *link.Link, token uint32, stream uint64, p []byte) 
 		return nil, true
 	}
 	wires, err := l.Encode(datagramPacket(token, stream, p))
-	return wires, err == nil
+	return wires, err != link.ErrNotReady // for whatever else it may be, the next one may go
 }
 
 func (s *Server) sendDatagrams(ss *serverSession, token uint32, stream uint64, ps [][]byte) bool {
@@ -365,8 +365,6 @@ func (s *Server) streamConfig(st *serverStreams, token uint32) rstream.Config {
 		TailRepair:   !s.cfg.NoTailRepair,
 		StreamWindow: s.cfg.StreamWindow,
 		ConnWindow:   s.cfg.ConnWindow,
-		SendBuffer:   s.cfg.StreamSendBuffer,
-		SendTotal:    s.cfg.StreamSendTotal,
 		Room:         s.cfg.StreamRoom,
 		Logf:         s.cfg.logf,
 	}
@@ -745,7 +743,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 // splice joins a flow's stream to its connection until they are over, or the server stands
 // still.
 func (s *Server) splice(f *flow) {
-	if !ferry.JoinUntil(counted{f.str, f}, f.conn, stands) {
+	if !ferry.JoinUntil(counted{f.str, f, s}, f.conn, stands) {
 		s.closeFlow(f)
 	}
 }
@@ -979,8 +977,6 @@ func (c *Client) streamConn() *clientStreams {
 		TailRepair:   !c.cfg().NoTailRepair,
 		StreamWindow: c.cfg().StreamWindow,
 		ConnWindow:   c.cfg().ConnWindow,
-		SendBuffer:   c.cfg().StreamSendBuffer,
-		SendTotal:    c.cfg().StreamSendTotal,
 		Room:         c.cfg().StreamRoom,
 		Learned:      c.learned[server],
 		Carried:      &c.onStreams,

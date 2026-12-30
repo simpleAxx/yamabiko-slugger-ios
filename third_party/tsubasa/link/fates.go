@@ -94,6 +94,13 @@ func (f *fates) went(n uint64, now time.Time) {
 	f.mu.Unlock()
 }
 
+// pass has nothing be judged by what becomes of those that have gone so far.
+func (f *fates) pass() {
+	f.mu.Lock()
+	f.judged = f.sent
+	f.mu.Unlock()
+}
+
 // told takes a report: of the 128 packets up to number n, those have come, and the last waited so
 // long on its way.
 func (f *fates) told(n uint64, came [2]uint64, queue time.Duration, now time.Time) {

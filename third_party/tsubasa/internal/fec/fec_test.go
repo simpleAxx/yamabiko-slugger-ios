@@ -416,8 +416,8 @@ func with(t *testing.T, f func(name string)) {
 		}
 		best = &k
 		f(k.name)
-		if k.few > 1 || k.from > 1 { // adding at once as well where it does not pay
-			k.few, k.from = 1, min(k.from, 1)
+		if k.few > 1 || k.from > 1 || k.many > 0 { // adding at once as well where it does not pay
+			k.few, k.from, k.many = 1, min(k.from, 1), min(k.many, k.group+1)
 			f(k.name + " for any number")
 		}
 	}

@@ -110,6 +110,7 @@ func (c *Client) tend(ctx context.Context) {
 				}
 			}
 			long = long || c.thirdsPass(l)
+			c.goOn(l, tun)
 			if c.silent(l) {
 				c.tell()
 				select {

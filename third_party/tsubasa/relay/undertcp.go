@@ -70,9 +70,9 @@ func (c *Client) underTCPLoop(ctx context.Context) {
 				aw.pause(now.Sub(last))
 				last = now
 			}
-			in := c.autoLook(l, aw)
+			in := c.autoLook(l, mw, aw)
 			in.took = now.Sub(last)
-			if in.took >= autoEvery || aw.phase == autoSteady && (in.silent || aw.dead && in.back) {
+			if in.took >= autoEvery || aw.phase == autoSteady && (in.silent || in.farther || aw.dead && in.back) {
 				last = now
 				c.underTCPStep(l, mw, aw, in)
 			}
@@ -91,7 +91,7 @@ func (c *Client) underTCPLoop(ctx context.Context) {
 }
 
 // autoLook is what the judge is told of the session.
-func (c *Client) autoLook(l *link.Link, aw *autoWire) autoIn {
+func (c *Client) autoLook(l *link.Link, mw *multiWire, aw *autoWire) autoIn {
 	// What the application was brought and what it gave: what a wire
 	// is for, whatever it lost and repaired on the way. (What it gave
 	// is not what arrived; an application gives what it sees arrive.)
@@ -102,7 +102,18 @@ func (c *Client) autoLook(l *link.Link, aw *autoWire) autoIn {
 	in.bytes = c.inPackets.Load() + in.streams
 	udp, tcp := false, false // some path of each answers
 	udpGone, tcpGone := false, false
+	limps := true      // all of the one's flows are cut soon,
+	past, most := 0, 0 // and how many a flow has carried that goes on there; the most that one of the other's has
 	for _, p := range l.Paths() {
+		of := 0
+		if f := mw.stateOf(p.ID); f != nil {
+			of = f.past()
+		}
+		if l.IsApart(p.ID) == aw.fake {
+			limps, past = limps && of > 0, max(past, of)
+		} else if of == 0 && !p.Dead {
+			most = max(most, l.Carried(p.ID))
+		}
 		if l.IsApart(p.ID) {
 			tcp, tcpGone = !p.Dead && p.Recv > 0, p.Dead
 		} else {
@@ -114,6 +125,8 @@ func (c *Client) autoLook(l *link.Link, aw *autoWire) autoIn {
 			in.lossy = in.lossy || p.InKnown && link.LessLoss(0, p.InOn, p.LossIn, p.InOn) || p.Known && link.LessLoss(0, p.On, p.Loss, p.On)
 		}
 	}
+	in.limps = limps && past > 0
+	in.farther = in.limps && most >= past
 	if in.silent, in.probeUp = udpGone && !udp, tcp; aw.fake {
 		in.silent, in.back = tcpGone, udp
 	}
@@ -149,12 +162,21 @@ func (c *Client) underTCPStep(l *link.Link, mw *multiWire, aw *autoWire, in auto
 			c.cfg().notef("transport auto: %s delivers more than %s: the traffic goes on it", name[!was], name[was])
 		case aw.phase == autoTrial:
 			c.cfg().logf("transport auto: on %s for a while, to see what it delivers", name[!was])
+		case in.farther:
+			c.cfg().notef("transport auto: flows over %s are cut after a few datagrams, and over %s they are not: the traffic goes on that", name[was], name[!was])
 		case in.back && !in.silent:
 			c.cfg().notef("transport auto: UDP answers again: the traffic goes on it")
 		default:
 			c.cfg().notef("transport auto: %s answers nothing: the traffic goes on %s", name[was], name[!was])
 		}
 		l.Alone(act == actToFakeTCP)
+		if path, ok := l.ApartPath(); ok {
+			if f := mw.stateOf(path); f != nil {
+				f.mu.Lock()
+				f.lends()
+				f.mu.Unlock()
+			}
+		}
 		c.tellCarry(l, mw, link.CarryAlone, act == actToFakeTCP)
 	case actNone:
 		if phase == autoConfirm && aw.phase == autoSteady {
@@ -178,8 +200,13 @@ func (c *Client) openUnderTCP(l *link.Link, mw *multiWire, say func(string, ...a
 	}
 	l.Apart(path, false)
 	c.size(l, mw, true)
+	why := ""
 	if err := c.drawFlow(l, mw, path, placeAt(to), true); err != nil {
 		l.NoneApart() // the next to have its number may be a flow over UDP
-		say("transport auto: %v", err)
+		why = err.Error()
+	}
+	// It is tried again and again, for a driver may have been put there meanwhile, and said once.
+	if c.noTCP.Swap(why) != why && why != "" {
+		say("transport auto: %s", why)
 	}
 }

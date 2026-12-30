@@ -13,7 +13,6 @@ import (
 
 const (
 	early = 4 << 20 // the collector begins so much before the limit: while much comes at once it goes past its own
-	wall  = 7 << 20 // with less than this left nothing new is taken
 )
 
 var within atomic.Int64 // Keep's
@@ -22,6 +21,14 @@ var within atomic.Int64 // Keep's
 func Keep(n int64) {
 	within.Store(n)
 	debug.SetMemoryLimit(n - early)
+}
+
+// Follow has this program keep within what left says that the system leaves to it, but for spare, its guard band, and within least in
+// any case, until stop. It is asked again after each collection: what goes beside, the kernel's for sockets above all, comes and goes.
+func Follow(left func() int64, spare, least int64) (stop func()) {
+	look := func() { Keep(max(int64(Held())+left()-spare, least)) }
+	look()
+	return EachCollection(look)
 }
 
 // Limit is how many bytes this program is told to keep within; math.MaxInt64: it is not told.
@@ -51,7 +58,7 @@ func Held() uint64 {
 // sixteenth for garbage: with nothing to go round in the collector runs all the time. It is full
 // if it would be past the limit without any, or the system says that hardly any is left (From).
 func Room() (left uint64, full bool) {
-	if of := system.Load(); of != nil && credit.Load() < 0 && (*of)() < wall {
+	if of := system.Load(); of != nil && credit.Load() < 0 && (*of)() < wall.Load() {
 		return 0, true
 	}
 	of := read("/memory/classes/total:bytes", "/memory/classes/heap/released:bytes", "/memory/classes/heap/objects:bytes",
@@ -65,13 +72,16 @@ func Room() (left uint64, full bool) {
 // The system's count of what is left to this process (From), and what may come in until it is asked again.
 var (
 	system     atomic.Pointer[func() int64]
+	wall       atomic.Int64 // with less than this left nothing new is taken
 	credit     atomic.Int64
 	collecting atomic.Bool
 )
 
-// From has Take ask of, which is how many more bytes the system lets this process have; nil: nobody.
-func From(of func() int64) {
+// From has Take ask of, which is how many more bytes the system lets this process have, and take nothing new with
+// less than least left; nil: nobody.
+func From(of func() int64, least int64) {
 	credit.Store(0)
+	wall.Store(least)
 	if of == nil {
 		system.Store(nil)
 		return
@@ -83,11 +93,11 @@ func From(of func() int64) {
 // collector knows is as old as its last round: in that time all that the phone has open begins anew, when the VPN has
 // started or the network is another, and that is ten megabytes. So the system is asked, and again once a quarter of
 // what was left before the wall, its almost_full, has come in. What is refused is as lost: whoever sent it sends it again.
-func Take(n int) bool { return take(n, wall) }
+func Take(n int) bool { return take(n, wall.Load()) }
 
 // Skid is Take for what is on its way already and may close a gap that much waits behind: a quarter of what is left at
 // the wall is for that alone.
-func Skid(n int) bool { return take(n, wall/4*3) }
+func Skid(n int) bool { return take(n, wall.Load()/4*3) }
 
 func take(n int, least int64) bool {
 	of := system.Load()
@@ -95,8 +105,8 @@ func take(n int, least int64) bool {
 		return true
 	}
 	left := (*of)()
-	if left > wall {
-		credit.Store((left - wall) / 4)
+	if room := left - wall.Load(); room > 0 {
+		credit.Store(max(room/4, wall.Load()/64)) // a server's system is asked by reading files
 	}
 	if left > least {
 		return true

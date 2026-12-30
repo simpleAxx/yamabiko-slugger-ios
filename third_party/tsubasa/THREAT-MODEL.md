@@ -71,11 +71,12 @@ that they matter.
   `-hop` after as long as that says; else it is when an end begins again or the network between
   them has another made. Who gets into a machine can read what they have recorded of a session
   that is up there, from its start.
-- **AES-256-GCM of the project's own, on some processors.** With wide AES
-  and carry-less multiply instructions (VAES and VPCLMULQDQ: Intel from Ice
-  Lake, 2019, and AMD from Zen 3, 2020), packets are sealed and opened by
-  assembly written here (`internal/vaes`), not by the Go standard library,
-  which has no code for them. It is tested against the standard library's, byte for byte, and has
+- **AES-256-GCM of the project's own, on x86.** Wherever the processor has AES
+  instructions, the wide ones (VAES and VPCLMULQDQ: Intel from Ice Lake, 2019, and
+  AMD from Zen 3, 2020) or, after 313.71, those of one block (nearly all from 2011
+  on), packets are sealed and opened by assembly written here (`internal/vaes`), not by
+  the Go standard library, which has no code for the first and is slower with the
+  second. It is tested against the standard library's, byte for byte, and has
   had no outside review. Build with `-tags purego` to have the standard
   library's everywhere; the two speak to each other.
 - **DNS leaks (mode-dependent).** yamabiko's TUN mode hands the TUN adapter

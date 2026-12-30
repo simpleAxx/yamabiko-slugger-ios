@@ -152,6 +152,7 @@ type PathStat struct {
 	MinRTT     time.Duration // shortest round trip seen; 0 before the first report
 	Sent       uint64        // datagrams this end sent on it, not counting its reports
 	Recv       uint64        // and received
+	Credit     int           // how many its flow carries each way, for all that is known; 0: any number
 
 	// The way back, as this end sees it arrive: what the peer chooses by.
 	LossIn   float64 // of what the peer sent on it; meaningful when InKnown
@@ -362,7 +363,7 @@ func (l *Link) StreamPaths(room []uint8) (paths []uint8, most int, doubt uint32)
 				paths = room // there is nothing yet to compare the others with
 				break
 			}
-			if on && s.open && !s.dead && (int32(i) == apart) == (int32(steady) == apart) {
+			if on && s.open && !s.dead && (int32(i) == apart) == (int32(steady) == apart) && l.paths[i].flow.credit.Load() != OnTrial {
 				paths = append(paths, uint8(i))
 			}
 		}
@@ -782,7 +783,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 	current := *ps.active.Load()
 	var cands []candidate
 	for i := range ps.send {
-		if !ps.send[i].open {
+		if !ps.send[i].open || l.paths[i].flow.credit.Load() == OnTrial {
 			continue
 		}
 		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), via: ps.via.Load()&(1<<i) != 0}
@@ -878,6 +879,9 @@ func (l *Link) ApartPath() (path uint8, ok bool) {
 }
 
 func (l *Link) IsApart(path uint8) bool { return l.ps.apart.Load() == int32(path)+1 }
+
+// OnApart says whether the traffic is put on that (Alone).
+func (l *Link) OnApart() bool { return l.ps.alone.Load() }
 
 // ByWay says whether a path goes by way of another node. Among the others it is
 // a path like them; what goes on by way of the peer does not go by it
@@ -1125,25 +1129,29 @@ func (l *Link) AsOne() { l.ps.asOne.Store(true) }
 func (l *Link) Unheard() (since time.Time, ok bool) {
 	l.ps.mu.Lock()
 	defer l.ps.mu.Unlock()
-	return l.ps.unheardLocked(time.Now(), func(s *pathSend) int { return min(s.doubt, s.need) })
+	return l.ps.unheardLocked(time.Now(), doubted)
 }
+
+func doubted(s *pathSend) int { return min(s.doubt, s.need) }
 
 func (ps *pathSet) unheardLocked(now time.Time, enough func(*pathSend) int) (since time.Time, ok bool) {
 	for i := range ps.send {
 		s := &ps.send[i]
-		at, asked := s.unackedSince.Load(), s.asked
-		if now.Sub(s.askedAt) < s.wait {
-			asked-- // the latest may still be answered
-		}
-		t := time.Unix(0, at)
-		if !s.open || at <= ps.arrived.Load() || asked < max(enough(s), doubtLeast) || now.Sub(t) < doubtAfter {
-			continue
-		}
-		if !ok || t.Before(since) {
+		if t, silent := s.silentLocked(now, enough); silent && s.unackedSince.Load() > ps.arrived.Load() && (!ok || t.Before(since)) {
 			since, ok = t, true
 		}
 	}
 	return since, ok
+}
+
+// silentLocked reports whether enough was asked on the path since a time, with no answer.
+func (s *pathSend) silentLocked(now time.Time, enough func(*pathSend) int) (since time.Time, ok bool) {
+	at, asked := s.unackedSince.Load(), s.asked
+	if now.Sub(s.askedAt) < s.wait {
+		asked-- // the latest may still be answered
+	}
+	since = time.Unix(0, at)
+	return since, s.open && at != 0 && asked >= max(enough(s), doubtLeast) && now.Sub(since) >= doubtAfter
 }
 
 // ArrivedAt is when the latest went of what the peer is known to have of this end; the zero time for nothing.
@@ -1414,8 +1422,8 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		if at := ps.lastEval.Add(evalEvery); busy && isActive(active, uint8(i)) && ps.deadLocked(i, now) && at.After(now) {
 			d.by(at) // found dead too soon after the last choice for another
 		}
-		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) {
-			continue // a dead path is asked, above, and one asked needs no probe
+		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) || l.paths[i].flow.credit.Load() > OnTrial {
+			continue // a dead path is asked, above, and one asked needs no probe; nor has a flow that is cut soon any for one
 		}
 		// Traffic that calls for a report is as good as a probe.
 		last, every, worth := onClock(now, s.lastSend.Load()), probeBusy, uint64(probeWorth)
@@ -1453,10 +1461,13 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		// A keepalive that does not ask: the peer reports what arrives on a
 		// path as often as this end said it wants (ReportEvery), these too,
 		// and not once for each. Nor are they all of one length.
-		out = append(out, l.sealOn(p, keepalive(rand.IntN(8))))
+		out = append(out, l.HereOn(p))
 	}
 	return out
 }
+
+// HereOn is a keepalive that asks nothing.
+func (l *Link) HereOn(path uint8) []byte { return l.sealOn(path, keepalive(rand.IntN(8))) }
 
 // Paths is what the link knows of each path it may send on.
 func (l *Link) Paths() []PathStat {
@@ -1472,7 +1483,7 @@ func (l *Link) Paths() []PathStat {
 		v := l.paths[i].est.View()
 		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), Asked: ps.send[i].asked, Questions: ps.send[i].asks, MinRTT: l.paths[i].est.MinRTT(), Sent: ps.send[i].sent.Load(),
 			SRTT: v.SRTT, RTTVar: v.RTTVar, Queue: v.Queue, Rate: v.Bandwidth, Pressed: v.Told && v.Filled && v.Sampled && v.LimitedUntil == 0, Went: v.Delivered,
-			Fated: v.Fated, Lost: v.Lost}
+			Fated: v.Fated, Lost: v.Lost, Credit: int(l.paths[i].flow.credit.Load())}
 		if v.Knee > 0 {
 			st.Rate, st.Pressed = v.Knee, true
 		}
@@ -1564,6 +1575,7 @@ func (l *Link) OpenPath(path uint8) {
 	if s.spare = false; s.open {
 		return
 	}
+	defer l.flowBegins(path)
 	l.resetPathLocked(path)
 	s.open = true
 	ps.severalLocked()
@@ -1658,7 +1670,11 @@ func (l *Link) PathBack(path uint8) {
 
 // Leave says that another session has this one's place: what is on its way on this still comes, and
 // no flow is opened for it any more.
-func (l *Link) Leave()     { l.left.Store(true) }
+func (l *Link) Leave() {
+	l.left.Store(true)
+	l.ps.news.Tell()
+}
+
 func (l *Link) Left() bool { return l.left.Load() }
 
 // resetPathLocked forgets what is known of a path's flow, each way. A path

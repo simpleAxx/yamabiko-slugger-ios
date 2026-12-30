@@ -108,6 +108,8 @@ type Estimator struct {
 	own               struct{ sent, recv float64 }
 	ownFated, ownLost float64 // of those packets, all that were judged, and lost
 	since             [Marks]struct{ sent, recv float64 }
+
+	lends credit // to the path's flow (Lend)
 }
 
 // Marks is how many moments an Estimator counts its loss from (Mark,
@@ -220,6 +222,11 @@ type sendInfo struct {
 	bytes uint16
 	kind  sendKind
 	told  bool // a report has named it: another measures no round trip by it
+}
+
+type credit struct {
+	from uint64 // the counter that it begins with
+	n    int
 }
 
 type sendKind uint8
@@ -837,6 +844,7 @@ type Tally struct {
 	at                 time.Time
 	lastSent, lastRecv uint64
 	have               bool
+	gap                float64 // how many were missing when the last came
 }
 
 // Add takes the totals as they are now. What was counted before is aged in
@@ -848,12 +856,24 @@ func (t *Tally) Add(sent, recv uint64, now time.Time) {
 		t.recv *= decay
 		t.at = now
 	}
-	if t.have && sent >= t.lastSent && recv >= t.lastRecv {
-		t.sent += float64(sent - t.lastSent)
-		t.recv += float64(recv - t.lastRecv)
-		t.counted += float64(sent - t.lastSent)
+	if t.gap = 0; t.have && sent >= t.lastSent && recv >= t.lastRecv {
+		of, came := float64(sent-t.lastSent), float64(recv-t.lastRecv)
+		t.sent += of
+		t.recv += came
+		t.counted += of
+		t.gap = max(of-came, 0)
 	}
 	t.lastSent, t.lastRecv, t.have = sent, recv, true
+}
+
+// Skip is for a path that has another flow: what went last on the one before may have met with its end, which is no loss of
+// the path's. It reports whether something was missing when the last packet came, which may have been the first of the next.
+func (t *Tally) Skip() (missing bool) {
+	missing = t.gap > 0
+	t.sent -= t.gap
+	t.counted -= t.gap
+	t.gap, t.have = 0, false
+	return missing
 }
 
 // Loss is the fraction that did not arrive, and how many packets that rests

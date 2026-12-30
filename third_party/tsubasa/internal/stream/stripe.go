@@ -561,6 +561,7 @@ func (c *Conn) halve(s *stripe) {
 			p.b, p.own = s.block.Source(i), 0
 		}
 	}
+	s.block.Release()
 	s.uncut, s.block, s.ready, s.repGot = false, nil, nil, 0
 	s.reps, s.repFly, s.rBytes = nil, 0, 0
 }
@@ -599,7 +600,7 @@ func (c *Conn) stripeClose(s *stripe, now time.Time, conf float64) {
 // it whole with chance conf when the packets of it still on their way are
 // lost as often as the path loses packets.
 func (c *Conn) stripeAhead(s *stripe, conf float64) {
-	if !c.cfg.TailRepair || s.done || s.got == s.k {
+	if !c.cfg.TailRepair || s.done || s.got == s.k || s.on.pv.Scarce { // a repair there is one packet of data less
 		return
 	}
 	c.stripeAim(s, conf, true)
@@ -707,11 +708,12 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 // stand, each counted on its way as it goes: at least one, and no more than
 // are best made at once (fec.Together).
 func (c *Conn) stripeDue(s *stripe) int {
-	n := 1
-	for n < fec.Together() && c.stripeGrants(s, s.poke-n, s.repFly+n) {
-		n++
+	due := func(n int) bool { return c.stripeGrants(s, s.poke-n+1, s.repFly+n-1) } // an nth
+	n, most := 1, fec.Together()
+	for n < most && due(min(2*n, most)) {
+		n = min(2*n, most)
 	}
-	return n
+	return n + sort.Search(max(min(2*n, most)-n-1, 0), func(more int) bool { return !due(n + 1 + more) })
 }
 
 func (c *Conn) touch(s *stripe) {
@@ -786,6 +788,7 @@ func (c *Conn) stripeDone(s *stripe) {
 	c.live--
 	s.aim, s.poke = 0, 0
 	c.stripeFree(s)
+	s.block.Release()
 	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/ferry"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 )
 
@@ -312,6 +313,8 @@ type flow struct {
 	str  *rstream.Stream // what the client opened, and
 	conn net.Conn        // what the server did
 	left []byte          // taken of the one, and not yet written to the other (hold.go)
+	lag  int64           // how much the kernel may hold of what conn sends (bound); 0: that is its own affair
+	gave atomic.Int64    // when it last had something for its stream; -1: the stream is to take it now
 }
 
 func (s *Server) openFlow(f *flow) *flow {
@@ -348,10 +351,49 @@ func (s *Server) flowsOf(add func(FlowStat)) {
 	}
 }
 
+// feeding is how many flows have something for their stream, or had within the last second. They are counted ten times a
+// second at the most, and whoever begins meanwhile counts itself.
+func (s *Server) feeding(now int64) int64 {
+	if at := s.fedAt.Load(); now-at >= int64(time.Second/10) && s.fedAt.CompareAndSwap(at, now) {
+		n := int64(0)
+		s.flowMu.Lock()
+		for f := range s.flows {
+			if at := f.gave.Load(); at < 0 || at > 0 && now-at < int64(time.Second) {
+				n++
+			}
+		}
+		s.flowMu.Unlock()
+		s.fed.Store(n)
+	}
+	return max(s.fed.Load(), 1)
+}
+
+// bound has the kernel hold no more of what sites send than all, which with its own beside comes to twice that: each flow that is
+// feeding has as much of it as the others. By itself the kernel holds up to 6 MB for each site that is faster than the
+// path, and that counts to this program: one held to 300 MB was killed by 96 downloads, with 212 of it there. (Shared by the
+// streams that had something waiting just then, which are few when the path has room, one was let hold 16 MB and all of them 500,
+// and now and then it was killed.)
+//
+// It begins with little, and has that grow as the flow is read. So it is left alone until it has come to more than the flow's part;
+// from then on that is set, where it is half of what was set before, or twice: a Schmitt trigger.
+func (f *flow) bound(all, feeding int64) {
+	const system, most = 8 << 20, 4 << 20 // it comes to no more than that by itself, and is let hold no more than this
+	n := max(min(all/feeding, most), 64<<10)
+	if f.lag == 0 && (2*n >= system || ferry.Holds(f.conn) <= 2*n) || n > f.lag/2 && n < 2*f.lag {
+		return
+	}
+	f.lag = n
+	ferry.Hold(f.conn, int(n))
+}
+
+// begun is what the server's clock for its flows counts from.
+var begun = time.Now()
+
 // counted is a client's stream with what crosses it counted.
 type counted struct {
 	*rstream.Stream
 	f *flow
+	s *Server
 }
 
 func (c counted) Read(b []byte) (n int, err error) {
@@ -374,7 +416,15 @@ func (c counted) Unread(b []byte) {
 }
 
 func (c counted) Write(b []byte) (int, error) {
+	now := int64(time.Since(begun))
+	if was := c.f.gave.Swap(-1); was >= 0 && now-was >= int64(time.Second) {
+		c.s.fed.Add(1) // it is not among those that were counted
+	}
+	if all := c.s.cfg.KernelHolds; all > 0 {
+		c.f.bound(all, c.s.feeding(now))
+	}
 	n, err := c.Stream.Write(b)
+	c.f.gave.Store(now)
 	c.f.down.Add(uint64(n))
 	return n, err
 }

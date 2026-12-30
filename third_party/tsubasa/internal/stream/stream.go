@@ -43,6 +43,7 @@ type Stream struct {
 	finAcked    bool
 	fed         bool // the turn under way took bytes from it (Conn.fed)
 	waits       bool // its writer waits for room
+	asked       bool // something was said on it since the far end last did (Conn.asks)
 	peerMax     uint64
 	peerTold    bool   // the peer has said how far this stream may go (fMaxData), not only where streams begin
 	heardAt     uint64 // sendNext when the peer last said it (sendLimit)
@@ -322,6 +323,11 @@ func (s *Stream) RemoteAddr() net.Addr { return streamAddr(s.Addr()) }
 func (s *Stream) finQueued() bool { return s.writeClosed && !s.cut }
 
 func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
+
+// owes says whether it has bytes, its opening or its end to send, whether or not they may go now.
+func (s *Stream) owes() bool {
+	return !s.resetSent && !s.resetRecv && (s.sendQ.len() > 0 || s.local && !s.openSent || s.finQueued() && !s.finSent)
+}
 
 // hasSendable: left is what the connection's credit has unspent.
 func (s *Stream) hasSendable(left uint64) bool {

@@ -18,17 +18,14 @@ import (
 // A lookFlow is the flow of one path of a client's session under the QUIC look (rest.go). Once
 // nothing has crossed it for flowOver it is over, and what is to go out next opens another.
 type lookFlow struct {
-	cfg  Config
-	to   *net.UDPAddr
-	link *link.Link
-	path uint8
+	flowState
 
-	cur     atomic.Pointer[lookConn]
-	last    atomic.Int64 // when something last crossed it, unix nanoseconds; 0: it is over
-	born    atomic.Int64 // when it was opened
-	waiting atomic.Bool  // it has said its hello, and has no answer yet
+	cur  atomic.Pointer[lookConn]
+	last atomic.Int64  // when something last crossed it, unix nanoseconds; 0: it is over
+	born atomic.Int64  // when it was opened
+	got  chan struct{} // closed by the first answer to a hello
+	once sync.Once
 
-	mu       sync.Mutex
 	deadline time.Time // for reads
 	closed   bool
 }
@@ -62,13 +59,14 @@ func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandsha
 // (crypto.CapBack): wc, on which the session was made, or with wc nil one that opens now.
 func (c Config) lookFlow(wc wireConn, to *net.UDPAddr, l *link.Link, path uint8) (*lookFlow, error) {
 	c.oneKey = !l.PeerAnnounced(crypto.CapTwoKeys)
-	f := &lookFlow{cfg: c, to: to, link: l, path: path}
+	f := &lookFlow{flowState: flowState{cfg: c, to: to, link: l, path: path}, got: make(chan struct{})}
 	if wc == nil {
 		return f, f.begin()
 	}
 	f.cur.Store(&lookConn{shapedWire: shapedWire{whole(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
 	f.last.Store(time.Now().UnixNano())
 	f.born.Store(f.last.Load())
+	f.lends()
 	return f, nil
 }
 
@@ -132,7 +130,12 @@ func (f *lookFlow) begin() error {
 		return err
 	}
 	c := &lookConn{shapedWire: shapedWire{c: grouped(wc)}}
-	f.cfg.to, f.cfg.site = placeAt(f.to), f.cfg.siteOf(f.link, f.path)
+	from := f.cfg.from
+	if udp, ok := wc.(sock); ok {
+		from = udp.LocalAddr().(*net.UDPAddr).IP
+	}
+	f.cfg.to, f.cfg.kind = placeAt(f.to), f.cfg.kindTo(placeAt(f.to).Addr(), from)
+	f.cfg.choice = f.cfg.chooseOn(f.link, f.path)
 	hello, flight, err := f.cfg.hello(&crypto.PathJoin{SID: f.link.ID(), Path: f.path, Back: true}, true)
 	if err == nil {
 		c.hello, c.s = hello, hello.Shaper()
@@ -202,6 +205,7 @@ func (f *lookFlow) hear(c *lookConn, d []byte) {
 	}
 	if sess != nil {
 		f.cfg.Sites.answered(f.cfg.to, f.cfg.site)
+		defer f.once.Do(func() { close(f.got) })
 	}
 	if second, err := c.hello.SecondFlight(); err == nil {
 		_ = writeAll(c.c, second)
@@ -220,6 +224,7 @@ func (f *lookFlow) comeBack() error {
 		return err
 	}
 	f.link.PathBack(f.path)
+	f.lends()
 	return f.put(f.link.KeepaliveOn(f.path))
 }
 

@@ -20,6 +20,7 @@ last column is where the speed on a bad path comes from
 - [The server for it](#the-server-for-it)
 - [Hosts that are not an ordinary server](#hosts-that-are-not-an-ordinary-server)
 - [More than one way to the server](#more-than-one-way-to-the-server)
+- [Where each connection is cut after a few packets](#where-each-connection-is-cut-after-a-few-packets)
 - [By way of another server](#by-way-of-another-server)
 - [Machines that reach each other](#machines-that-reach-each-other)
 - [When it is slow](#when-it-is-slow)
@@ -113,6 +114,26 @@ that is to be reached by the other has a route there for its address, made befor
 `ip route add 203.0.113.9 via 192.0.2.1 dev wan2`. yamabiko leaves it as it is, and one for a
 network in `route.direct` too. 313.33 takes them out; with that one a table of its own does it:
 `ip route add default via 192.0.2.1 dev wan2 table 100` and `ip rule add to 203.0.113.9 lookup 100`.
+
+## Where each connection is cut after a few packets
+
+Russia's firewall does that to connections to the addresses of many data centres abroad, and others may. The tunnel comes
+up, the first page begins, and then all stands still. yamabiko's log says `flows to ADDRESS are cut after 20 datagrams or so`,
+and from then on it goes by one connection after another. That is enough for messages and small pages
+([how](how-it-works.md#the-quic-look)). For more, in this order:
+
+1. **A name that gets through.** Take `look = "quic"` (with fake-TCP `"tls"`), and give `look-name` a site that you know to load at
+   full speed there, or several with commas between them: `look-name = "a.example.org, b.example.org"`. yamabiko finds one that
+   works and keeps to it. Tell nobody which: a name that stands in public lists does not work for long. yamabiko's log does not
+   name those that you gave. The server's does (`the look's site`): take them out before you show it to anybody.
+2. **The other transport.** `transport = "faketcp-auto"`, and `-transport auto` at the server: a name that does nothing over UDP
+   may over TCP.
+3. **An address that is not cut.** A machine in another network that forwards a port to the server is enough (`also=` in the
+   node's link), or a second server, the two made one network ([below](#by-way-of-another-server)).
+
+At the server, `-look-site HOST:443` fixes the site that strangers find there. Without it the server carries them to the sites
+that your clients name, and connects to those itself. If it is to stay away from some network altogether, its firewall can see
+to that: `iptables -A OUTPUT -d 203.0.113.0/24 -j REJECT`.
 
 ## By way of another server
 

@@ -3,12 +3,12 @@
 package fec
 
 // A kernel multiplies a run of bytes by one coefficient with the processor's
-// vector instructions. There are six: on amd64 GFNI at 512 bits and at 256,
-// AVX2, and SSSE3 for every processor without it; on arm64 NEON, with and
-// without the three-way exclusive-or of the SHA-3 instructions. A processor
+// vector instructions. There are seven: on amd64 GFNI at 512 bits and at 256,
+// AVX2, and for every processor without it GFNI at 128 and SSSE3; on arm64 NEON,
+// with and without the three-way exclusive-or of the SHA-3 instructions. A processor
 // of another kind uses the table of products in Go, which is what the kernels
-// are checked against, coefficient by coefficient. Apple's processors add a
-// seventh, with their matrix unit for many sources (amx_arm64.go).
+// are checked against, coefficient by coefficient. Apple's processors add an
+// eighth, with their matrix unit for many sources (amx_arm64.go).
 //
 // Both functions take slices of equal length, a multiple of block and not
 // empty (a kernel whose block is 1 takes any length). mulAdd does
@@ -24,6 +24,8 @@ type kernel struct {
 	// group, where not 0, says the kernel adds every source into one, two or
 	// group destinations at once, over whole runs of 64 bytes (sumRuns).
 	group int
+	// many, where not 0, is from how many destinations on sumMany does better: more than group.
+	many int
 	// one says that pays for a single destination as well, and lone for a single source.
 	one, lone bool
 	// coeffs says coeffsWide makes coefficients (fillCoeffsMixed).

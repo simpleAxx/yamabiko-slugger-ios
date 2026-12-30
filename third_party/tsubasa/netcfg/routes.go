@@ -241,16 +241,17 @@ func (r *Routes) again(v6 int, beside []string) (err error) {
 		r.split[v6], err = r.put(v6, nil, nil, &r.beside[v6])
 		return err
 	}
-	if err = r.goesOut(v6, len(beside)); err == nil {
+	if err = r.goesOut(v6, v6*len(beside)); err == nil {
 		_, err = s.lay(r.out[v6])
 	}
 	r.past.again()
 	return err
 }
 
-// goesOut says why nothing can go outside, if n networks are to.
-func (r *Routes) goesOut(v6, n int) error {
-	if n == 0 || r.out[v6].iface != "" {
+// goesOut says why nothing can go outside, if servers are to: of IPv6 there is nothing else beside. What goes
+// direct of IPv4 does so once there is a way out (look), and into the tunnel until then.
+func (r *Routes) goesOut(v6, servers int) error {
+	if servers == 0 || r.out[v6].iface != "" {
 		return nil
 	}
 	_, _, err := r.t.out(v6 == 1)
@@ -270,10 +271,13 @@ func (r *Routes) put(v6 int, inside, outside []string, beside *[]string) (*route
 	if len(inside)+len(outside)+len(*beside) == 0 {
 		return nil, nil
 	}
-	if err := r.goesOut(v6, len(outside)+len(*beside)); err != nil {
+	if err := r.goesOut(v6, len(outside)+v6*len(*beside)); err != nil {
 		return nil, err
 	}
 	s := newRouteSet(r.t, [2]string{"routes", "routes6"}[v6], func(out routeSpec) []routeSpec {
+		if out.iface == "" {
+			return tunnelRouteSpecs(inside, nil, r.t.tun, "", "")
+		}
 		return tunnelRouteSpecs(inside, slices.Concat(outside, *beside), r.t.tun, out.iface, out.gateway)
 	})
 	s.beside = r.t.several

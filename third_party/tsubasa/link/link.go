@@ -169,6 +169,8 @@ type pathState struct {
 	late   lateness
 	gone   uint64
 	goneAt time.Time
+
+	flow flow // that it goes by
 }
 
 // Link is one keyed, size-shaping, optionally FEC-protected channel. Encode and
@@ -188,6 +190,7 @@ type Link struct {
 	known        int // and how long a datagram may be by what the system knows of the way; 0: any
 	grows        int // GrowsFrom, or, never, Short; 0: they are as long as they may be
 	never        bool
+	arrives      int      // and how long one may be to arrive, by mostLocked; 0: any
 	sizedFor     *[]uint8 // the paths that baseMaxWire is by
 	fecOn        bool
 	obfsOverhead int // extra wire bytes the outer obfuscation adds (0 if off)
@@ -277,7 +280,6 @@ type Link struct {
 	greet      atomic.Uint32 // the paths nothing has gone on by itself yet (greeting), a bit each
 	vanished   atomic.Int32  // Vanished
 	reachNews  atomic.Int32  // Reached
-	after      atomic.Pointer[after]
 	longs      atomic.Uint32 // BothWays
 	probed     atomic.Bool   // a PROBE has come: the next report says which packets have
 	asking     atomic.Bool   // some path is asked how long a datagram may be, or has said (reach)
@@ -293,6 +295,11 @@ type Link struct {
 	pq *pqState // the post-quantum exchange; nil on a session whose ends did not both announce it
 
 	alarm alarm // when the session has something to do next (round.go)
+
+	after     [crypto.MaxPaths]atomic.Pointer[after]
+	flowsDue  atomic.Uint32 // the paths whose flow has come to its mark (FlowDue), a bit each,
+	flowsTold atomic.Uint32 // those of whose last one it is known whether it was cut (LastFlow),
+	flowsCut  atomic.Uint32 // and those where it was
 }
 
 // New builds a Link over an established session.
@@ -317,6 +324,7 @@ func New(sess *crypto.Session, win sizing.Window, maxWire int, policy sizing.Pol
 		// One clock zero for every path: their one-way delays are compared (choose).
 		l.paths[i] = &pathState{est: cc.NewAt(l.epoch)}
 		l.paths[i].est.Sizes(maxWire)
+		l.flowBegins(uint8(i))
 	}
 	l.Watch(time.Time{})
 	l.alarm.init(l.epoch)
@@ -630,6 +638,9 @@ func (l *Link) sealAs(dst []byte, path uint8, pl []byte, flags byte, traffic, fi
 	}
 	p := l.paths[path]
 	p.est.OnSend(ctr, len(wire), now, kind, asks)
+	if p.flow.marked.Load() {
+		l.watermark(path)
+	}
 	if len(wire) >= growsLong && p.young.Load() > 0 && p.young.Add(-1) == 0 {
 		l.resize()
 	}
@@ -1079,6 +1090,13 @@ func (l *Link) AppendStream(dst []byte, path uint8, token uint32, pkt []byte, fi
 	}
 	var one [1]sizing.Chunk
 	chunks, short, err := planned(one[:], l.wholeParams(frame.StreamHdr), l.streamHdr(token), len(pkt))
+	if err == nil && (len(chunks) != 1 || chunks[0].Frag) {
+		// It is of what was cut before datagrams were to be so short (reach), and can be no
+		// shorter: it goes as it is, for the answer may have been wrong.
+		p := l.wholeParams(frame.StreamHdr)
+		p.MaxWire = l.longest()
+		chunks, short, err = planned(one[:], p, l.streamHdr(token), len(pkt))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1911,6 +1929,9 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 			}
 		}
 		l.rmu.Unlock()
+		if p.flow.marked.Load() {
+			l.watermark(pk.Path)
+		}
 		l.pathHeard(pk.Path)
 		if traffic && multi {
 			// The peer's traffic makes this a link in use as much as this end's

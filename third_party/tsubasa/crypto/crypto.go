@@ -217,12 +217,15 @@ const CapRuns Caps = 1 << 26
 // those that come to that one and are this one's clients (frame.ViaOutsider).
 const CapOutsiders Caps = 1 << 27
 
+// CapCredit: the end puts no more on a path's flow than the other says that one carries (frame.FieldCredit).
+const CapCredit Caps = 1 << 28
+
 // Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
 // streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
 // with those, one by one.
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed | CapThirds | CapBrief | CapRuns | CapOutsiders
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed | CapThirds | CapBrief | CapRuns | CapOutsiders | CapCredit
 
 // Optional handshake fields.
 const (
@@ -579,6 +582,17 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire
 	// AAD = the cleartext header, so id+counter are authenticated: what a short one
 	// leaves out, by the nonce.
 	return k.send.Seal(out, nonceFor(ctr), frame, out[n:]), ctr
+}
+
+// Sealed is the counter that the next packet for a path has.
+func (s *Session) Sealed(path uint8) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ph := 0
+	if s.upgraded {
+		ph = 1
+	}
+	return uint64(ph)<<63 | uint64(path)<<pathShift | s.sendNum[ph][path]
 }
 
 // Sent is the counter of the last packet sealed for a path whose number ends in the three bytes of low; false if

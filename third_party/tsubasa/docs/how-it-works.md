@@ -246,10 +246,13 @@ There the repairs are of groups, and the receiver asks for as many as it sees fi
 
 The arithmetic, a symbol times a coefficient added to another, goes by the
 processor's vector instructions where it has them (AVX-512 or AVX2 with GFNI,
-AVX2, SSSE3, NEON; a table elsewhere and in builds tagged `purego`); every
-kernel gives the same bytes, and `-version` names the one in use. But for the
-table, the sources are read where they lie, once for up to four symbols; a Mac
-has its processor's matrix unit (AMX) do that where they are many. From how many
+AVX2, SSSE3 with GFNI or without, NEON; a table elsewhere and in builds tagged `purego`);
+every kernel gives the same bytes, and `-version` names the one in use. But for the
+table, the sources are read where they lie, once for up to four symbols. With AVX2 and
+no GFNI sixteen symbols and more are made another way, up to 64 of them at once: the
+sums of each five sources are kept, 32 of them, and a symbol is the sources' sums for each
+bit of its coefficients, read from there, with nothing multiplied but by two. A Mac has its
+processor's matrix unit (AMX) do the work where the sources are many. From how many
 on that is the faster way, there and on an Arm processor without the SHA-3
 instructions, is timed when the program starts. What is lost is rebuilt by
 solving for it alone, the packets that arrived taken out of the repairs first.
@@ -469,7 +472,9 @@ first of two addresses, small requests over streams took 61 ms before it, during
 it and after it; when streams kept to one path they took 211 for three seconds.
 
 The two ends are in one session throughout, and nothing the traffic belongs to
-is interrupted. A way that answers nothing costs a few small packets.
+is interrupted. A way that answers nothing costs a few small packets. One whose connections
+the network cuts after a few packets is left as well, while those to another address go on
+([When every connection is cut after a few packets](#the-quic-look)).
 
 ## A session left for a new one
 
@@ -1287,7 +1292,7 @@ company that publishes the few ranges that all of its own are in. The password a
 address draw which: whoever comes to one server asks for the same few each time, and nobody else
 can tell which those are.
 
-One of your own has to do as much, with connection IDs of 8 bytes or more, and its datagrams
+One of your own has to do as much. Its connection IDs are best of 8 bytes, as this server's are, and its datagrams
 should come to be as long. (Those of many sites do not: 1200 bytes at Cloudflare, 1232 at Meta, 1250 at
 Google, 1280 at Fastly. A server of LiteSpeed's goes to 1472.) Best is a name that leads to this
 very server, with a site of yours behind it (`-look-site`): then all fits, the address too.
@@ -1328,6 +1333,51 @@ comes 0.6 s after the start of yamabiko:
 | from the start: the first answer | 180.7 s | 1.9 s; 2.5 s with one route, 3.1 s over 200 ms |
 | behind a rest: the longest that a request took, 0.16 s else | 181 s | 0.6 to 1.0 s; 2.2 s over 200 ms |
 | and yamabiko is started again: the first answer | what is left of the three minutes | 0.6 s |
+
+**When every connection is cut after a few packets.** *Options: `renew-flows` in yamabiko, `-renew-flows` on the commands: on unless
+set to `false`.* Other networks let a connection to some addresses have a few tens of packets and then none
+([what is known of it](https://github.com/net4people/bbs/issues/490)), until it has been silent for minutes. One from another
+port has as many of its own, and one that asks for a site which that network knows may have any number. A hello and its answer
+fit into that. So every handshake was answered there, no name looked cut off, and yamabiko went from one name to the next for
+good, with a new session every second or two.
+
+So the way that a route has through the network is no longer the route. When nothing arrives by it, the route goes on by another,
+from another port, in the same session, and what is open notices nothing. How many packets the one had carried both ends know
+by their numbers. One that ended early may have been an accident, and is taken for one when the next goes on past there. If the last few
+ended after about as many, the client goes by that:
+
+- It asks for a site whose connections went on, once there is one, and remembers it for the next run.
+- Until then the first route goes by one connection after another. The server is told how many packets each has, so that neither
+  end sends into one that is used up, and the next stands by, opened and answered, before that.
+- A further route finds out about the names there are, one after another, and carries nothing else meanwhile.
+- Where connections to another address of the server (`also=`) go on, or those under TCP headers (`transport = "faketcp-auto"`), all goes there; and
+  of several exits of a lane one where they go on is taken before one where they do not.
+
+**A name that gets through there has to be yours.** Do not count on those that the client knows, and more of them here would
+not help for long: the list is public. Give one that you know to get through, or several with commas
+(`look-name = "a.example.org, b.example.org"`): one that goes on is found, for UDP and for TCP by itself. From then on it is as
+if that network were not there.
+
+Without one, what is asked for in small pieces goes on as ever, and a download has about 1 Mbit/s. Measured between network
+namespaces, with a network between that lets a connection have 25 packets, both ways together, 60 ms there and back and a
+request ten times a second for 40 s, of which 399 are answered with nothing between, in 155 ms each in the median:
+
+| no name gets through | 313.71 answers | now |
+|---|---|---|
+| over UDP, one route | 0 | 399, in 155 ms |
+| over UDP, four routes | 24 | 399, in 155 ms |
+| under TCP headers | 4 | 399, in 155 ms |
+| `faketcp-auto`, both cut | 0 | 399, in 155 ms |
+
+Both ends are to be new for that. A server of up to 313.71 does not know when to stop: with a new client it answers nearly all
+of them as well, but over UDP most after one to three seconds.
+
+The first two to four seconds go to finding that out, once a day. With four names given, of which only the last gets through,
+the first answer came 3.6 s after the start; with two, nothing was answered for 1.4 s, and 200 MB asked for meanwhile were
+there after 4 s, where it is 2.6 with nothing between.
+
+Nothing of this is done before a connection is cut, and nothing of it goes on the wire. With `renew-flows = false` none of it is done at
+all: a session whose connection is cut is made anew.
 
 What the look does not do is listed under [Limitations](#limitations).
 
@@ -1423,12 +1473,16 @@ first client was undisturbed, and the server logged who had tried which
 address. Up to 64 clients. A datagram from an address the server has no
 session with has to be tried under every key -- about 0.7 us a key on a
 desktop core, 46 us for 64 keys; with `-obfs`, about 0.1 us a key -- and anyone
-can send those, so the time such trials may take is capped at a tenth of each
-second: past that, datagrams that would need one are dropped untried until the
+can send those, so the time that goes into what turns out to be no client's is
+capped at a tenth of each second, at most 25 ms of it at once. Past that,
+datagrams that would need such a trial are dropped untried until the
 budget refills, and a client that returns from an address the server knows it
 by -- from any port of it, as each new session comes from a socket of its own --
-is tried under its own key first and served regardless. Under such a flood a client connecting from a new address may
-need several tries; sessions that are up are not touched.
+is tried under its own key first and served regardless. What comes with nothing
+on, with `-obfs` and in a look are counted apart. One of them alone may have the
+whole tenth, and where strangers send in several each has an equal part, so a
+flood in one keeps nobody out who comes in another. In that one a client connecting
+from a new address may need several tries; sessions that are up are not touched.
 
 A client that only opens connections through the server, and sends nothing
 as packets of the tunnel -- yamabiko's proxy, an application of its own -- has
@@ -1690,6 +1744,12 @@ makes the bytes arrive whole, and it is the one that measures the path:
   ten seconds, a download of 90 Mbit/s whose round trip went from 60 to
   210 ms was at one some seconds later: the window, half of what the path
   then held, let less through, and was set by what came through.)
+- **What stops in the middle is asked about.** More is to come when the last packet of an answer was a full one, or when
+  something was asked for and nothing has come of it. A round trip or so into such a silence yamabiko sends a small packet
+  that has to be answered, and up to four more, each after twice as long; behind an answer that has ended, none. Only it can open
+  another flow where its own was cut, and one that listens has nothing else to notice that by: a page of which the first
+  packets had come stood still until the next keepalive then, 28 s in one test, where it is a second or two now. (Chrome
+  does the same, 200 ms into a silence.)
 - **Senders that share a line each come down by what they are all over it.**
   A queue that grows by a tenth over the packets of one round, and all
   through it, says that a tenth more comes in than the line passes: each
@@ -1718,6 +1778,15 @@ makes the bytes arrive whole, and it is the one that measures the path:
   what is left each, and however many there are the rest are still sent to;
   four used to take all of it. An end set to other windows tells its peer,
   which sends by them.
+- **A server keeps within the memory that it may have**, its control group's or the machine's. Two thirds of that are for the
+  program at the most, and less where the system says, after a collection of garbage, that somebody else has it: what the kernel
+  holds for its sockets counts to it as well. A thirty-second of its part is for what waits here to be sent, 8 MB for one
+  client at the most, each stream of theirs with as much as the others; and
+  the kernel holds a twelfth of all of it, as much again with what it counts beside, of what comes from sites that are faster
+  than the line, shared by those that send just then. That is never more than TCP may hold on the whole machine before the kernel
+  thinks itself short of memory (`tcp_mem`), for then it has every connection take four packets at a time. With a sixteenth
+  left what comes in is as lost, and comes again, but for the reports, which let go of what was sent. Held to 300 MB, a
+  server was killed by 32 downloads of one client; it takes 265 for 96, of six clients.
 - Given the speed a host's port is sold at (`-max-rate 100M` on the server,
   shared by its clients; yamabiko's `max-rate` for uploads), it never
   sends above it, counted on the wire with IP and UDP headers. Below it the
@@ -1750,6 +1819,12 @@ downloads was 31.8 Mbit/s as streams and 16.5 Mbit/s as packets, measured a
 minute apart (1.0.0-rc.2 again). On two real paths with 1.0.0-rc.3, one flow
 each: 85 to 88 Mbit/s over a path of some 95 that lost nothing of its own,
 and 8.6 to 9.2 Mbit/s into hosts whose limiters pass some 9.
+
+**Names that only your own network can know.** One under a suffix that the internet is not to
+have, `.lan`, `.home.arpa`, `.local`, `.internal` and a few more, is asked of the resolver of the network that
+the machine is in, if no rule names it and that resolver has an address of a private network: one on the
+internet knows no more than another. What it says goes direct. Where `dns` is itself an address of a private network,
+such as one that a company has behind the exit, they are asked there.
 
 **A name that is new costs no round trip of its own.** Before a program connects
 it asks a resolver for the name, and through a tunnel that is a round trip in which
@@ -2038,7 +2113,10 @@ tried at once, and only those four are held against it.
 UDP that answers nothing at all is another matter. The path under TCP headers
 has the traffic as soon as it answers, and UDP has it back as soon as UDP
 does, which the client goes on asking. Where UDP answers nothing from the
-start, the session is made under TCP headers, after five seconds.
+start, the session is made under TCP headers, after five seconds. And where a
+network cuts every flow of the one after a few packets and those of the other
+go on, the traffic goes there within a second or two of that being known
+([The QUIC look](#the-quic-look)).
 
 The session is one throughout: no handshake, no other keys, and streams and
 datagrams go on where they were. (Until this a client made its session again
@@ -2125,9 +2203,20 @@ from one address (or one IPv6 network of 64 bits), may bring 1000 packets a
 second and 2000 at once, and all new ones together 10 000. A client's first
 packets are some forty, and it is answered at once. (Under a look a stranger is
 answered too, by the site it is carried to. The server marks those answers, and
-their flows stay strangers'.) A download beside such a flood, by a server on one
+their flows stay strangers'.) Where the server listens for fake-TCP this holds by TCP too,
+but for how many connections all addresses together ask for: a flood of those the system's
+SYN cookies let clients through, and a limit would not. A download beside such a flood, by a server on one
 core, had 2 Mbit/s and has 980 to 1040, four times each; with no flood it has
 2610 to 2880, as it had.
+
+**An error about a packet that never left the host is thrown away.** A router that cannot pass a packet on says so
+by ICMP, and quotes it. Linux has 127.0.0.6 in the place of the IPv4 address of whoever is connected by IPv6, and before
+7.4 (7.3.11, 6.18.71) it takes a made-up error about a packet from there for one about theirs, and writes where it should
+not: a host with IPv4, IPv6 and a port open by TCP can be crashed from afar, after some 40 GB of guesses
+([CVE-2026-157840](https://www.openwall.com/lists/oss-security/2026/12/29/9)). Nothing leaves a host from 127.0.0.0/8, so
+what comes from outside about such a packet is made up. The rule holds for all of the host's ports while the server runs,
+though not for a container that has a network of its own, and other packets take no longer for it that could be measured.
+It is no update of the kernel: a host with L2TP tunnels over IPv6 can be hit by another way.
 
 **Every free port of the host leads to the server** that listens on one, at all of
 the host's addresses. A client whose flows to one port
@@ -2209,11 +2298,12 @@ question, and uploads by streams were some 3 % slower.
 
 Built **only from audited primitives** — X25519 (`crypto/ecdh`), HKDF-SHA256
 (`crypto/hkdf`) and AES-256-GCM (`crypto/cipher`) from the Go standard library,
-and Argon2id from `golang.org/x/crypto`. One is implemented here as well:
-on processors with wide AES and carry-less multiply instructions (VAES and
-VPCLMULQDQ, in 512-bit registers with AVX-512 and in 256-bit ones without),
-which the standard library does not use, a session's packets are sealed and
-opened by `internal/vaes`; the handshake stays with the standard library. It takes no branch and looks nothing up by a secret, and
+and Argon2id from `golang.org/x/crypto`. One is implemented here as well: on x86
+a session's packets are sealed and opened by `internal/vaes`; the handshake stays with the
+standard library. That is for the wide AES and carry-less multiply instructions (VAES and
+VPCLMULQDQ, in 512-bit registers with AVX-512 and in 256-bit ones without), which the
+standard library does not use, and for those of one block, with which it does the cipher
+and the hash one after the other and this both at once. It takes no branch and looks nothing up by a secret, and
 its tests hold it to the standard library's output at every length. A build
 tagged `purego` has none of it.
 The shape is deliberately WireGuard-like: an ephemeral X25519 exchange gives
@@ -2346,10 +2436,11 @@ the client, with `-look-name`; `-look-site` on a server fixes the site strangers
 (multi-route), `-report <dur>` (scorecard), `-autotune <dur>`
 (tries the obfuscation's prefixes and keeps the one that loses less; needs `-obfs`), `-keepalive`, `-paths N`
 (several flows of one session), `-hop <dur>` (a new session from fresh ports
-every so often; 15m under a look unless given). Client and server: `-transport udp|faketcp|auto`; a server
+every so often; 15m under a look unless given), `-renew-flows` (default on: under a look a flow
+that the network has cut is followed by another in the same session). Client and server: `-transport udp|faketcp|auto`; a server
 may listen on a range of ports (`-listen :15300-15307`). Middle: `-next a,b,...`,
 `-up-password`, `-transport` for its listening and `-up-transport`,
-`-paths`, `-keepalive`, `-hop` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
+`-paths`, `-keepalive`, `-hop`, `-renew-flows` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
 receive via SO_REUSEPORT). `tsubasa-tun` (VPN mode): `-mode
 client|server`, `-tun`/`-tun-addr`, `-gateway`, `-multi`, `-peers FILE`,
 `-client-to-client` (server), `-routes` (client); `-streams`, `-tail-repair`,
@@ -2401,7 +2492,7 @@ UDP. Internally:
 | `sizing`| given the window + MTU, decide pad-up vs split and the exact size     |
 | `internal/frame` | inner format (`DATA`/`FRAG`/`FEC`/control) with padding hidden in AEAD|
 | `crypto`| the handshake (X25519 with the password through Argon2id, HKDF-SHA256, then ML-KEM-768), AES-256-GCM data plane, replay window |
-| `internal/vaes`  | AES-256-GCM and counter mode with a processor's wide AES instructions, where it has them |
+| `internal/vaes`  | AES-256-GCM and counter mode with an x86 processor's AES instructions, the wide ones where it has them |
 | `internal/fec`   | GF(256) random linear code, of the packets that went last or of generations: encode + recover, with a kernel for each processor's vector instructions |
 | `internal/near`  | has the processor fetch memory that is about to be used |
 | `internal/cc`    | each path's account (round trip, queue on the way out, delivered rate, loss) and the one rate control on it; the pacer `-cc` uses |

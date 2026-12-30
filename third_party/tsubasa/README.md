@@ -178,7 +178,7 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
 - **Encrypts everything.** X25519 with the password mixed in through Argon2id,
   AES-256-GCM, and then ML-KEM-768, a key exchange designed to resist quantum
   computers. All of it from the Go standard library and golang.org/x/crypto,
-  but for AES-256-GCM on processors with wide AES instructions, where it is
+  but for AES-256-GCM on x86 processors, where it is
   this project's own, checked byte for byte against the standard library's.
 - **Can leave no fixed bytes** in any packet (`-obfs`), or **open as Chrome
   does** (`-look quic`): over UDP as an HTTP/3 connection to a site, its choice or yours,

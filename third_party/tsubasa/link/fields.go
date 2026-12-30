@@ -558,6 +558,8 @@ func (l *Link) declared(tag byte, v []byte) []Event {
 		if len(v) >= 4 {
 			l.ctl.every.Store(int64(binary.BigEndian.Uint32(v)) * int64(time.Microsecond))
 		}
+	case frame.FieldCredit:
+		l.credited(v)
 	case frame.FieldHave:
 		if len(v) == len(l.had.v)+4 {
 			l.had.Lock()
@@ -588,6 +590,7 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 	if a.Path >= crypto.MaxPaths {
 		return
 	}
+	l.flowTold(a.Path, a.Ctr, a.Packets)
 	if !l.timed.Load() {
 		// One this end did not ask to measure by -- a keepalive's answer --
 		// says the path is there: what was asked on it is answered.
