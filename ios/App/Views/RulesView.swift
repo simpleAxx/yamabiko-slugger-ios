@@ -680,6 +680,7 @@ private struct DirectCIDRsView: View {
 
 /// Mesh exit candidates for lane rules: live exit-capable peers first,
 /// configured node names as offline fallback (node names match Mesh names).
+@MainActor
 private func laneExitCandidates(vpn: VPNManager) -> [String] {
     var out: [String] = []
     if let peers = vpn.telemetry?.meshPeers {
