@@ -26,6 +26,7 @@ single-instance = "0.3"
 tray-icon = "0.28"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
     "Win32_Networking_WinInet",
     "Win32_System_Registry",
     "Win32_UI_Shell",

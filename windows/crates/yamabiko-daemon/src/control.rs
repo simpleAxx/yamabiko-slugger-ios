@@ -141,6 +141,107 @@ fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp_path);
         format!("原子更新控制令牌失败 ({}): {e}", path.display())
     })?;
+    #[cfg(windows)]
+    {
+        if let Err(e) = restrict_token_file_acl(path) {
+            eprintln!("警告: 控制令牌文件 ACL 收紧失败 ({}): {e}", path.display());
+        }
+    }
+    Ok(())
+}
+
+
+/// Restricts the control token file DACL on Windows: SYSTEM and
+/// Administrators full access, the current user full access (user-mode
+/// daemon), and Builtin Users read-only (the GUI app running as the
+/// interactive user must read the service-mode token). Protected DACL:
+/// no inherited ACEs, so Everyone/Guests/anonymous get nothing.
+/// Best-effort: failure is reported but does not block daemon startup.
+#[cfg(windows)]
+fn restrict_token_file_acl(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // Current user SID string (SYSTEM in service mode, the user otherwise).
+    let user_sid = unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return Err("OpenProcessToken failed".into());
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        if ok.is_err() || len == 0 {
+            return Err("GetTokenInformation(TokenUser) failed".into());
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str = windows::core::PWSTR::null();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str).is_err() {
+            return Err("ConvertSidToStringSidW failed".into());
+        }
+        let sid = sid_str.to_string().map_err(|e| e.to_string())?;
+        let _ = LocalFree(Some(HLOCAL(sid_str.0 as *mut core::ffi::c_void)));
+        sid
+    };
+
+    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})(A;;FR;;;BU)");
+    let w_sddl = wide(&sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(w_sddl.as_ptr()),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("SDDL parse failed: {e}"))?;
+        // Extract the DACL from the security descriptor.
+        let mut dacl_present = windows::core::BOOL(0);
+        let mut dacl_defaulted = windows::core::BOOL(0);
+        let mut dacl: *mut windows::Win32::Security::ACL = std::ptr::null_mut();
+        windows::Win32::Security::GetSecurityDescriptorDacl(
+            sd,
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        )
+        .map_err(|e| format!("GetSecurityDescriptorDacl failed: {e}"))?;
+        let w_path = wide(&path.to_string_lossy());
+        let rc = SetNamedSecurityInfoW(
+            PCWSTR(w_path.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        if rc.is_err() {
+            return Err(format!("SetNamedSecurityInfoW failed: {rc:?}"));
+        }
+    }
     Ok(())
 }
 

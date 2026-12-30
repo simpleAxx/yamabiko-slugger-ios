@@ -22,5 +22,10 @@ let package = Package(
             dependencies: ["TsubasaCore"],
             path: "Sources/YamabikoShared"
         ),
+        .testTarget(
+            name: "YamabikoSharedTests",
+            dependencies: ["YamabikoShared"],
+            path: "Tests/YamabikoSharedTests"
+        ),
     ]
 )

@@ -1345,39 +1345,6 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
 
 
 
-def format_tailscale_link(row):
-    from urllib.parse import quote, urlparse
-    auth_key = (db.decrypt_field("tailscale_nodes.auth_key", row["auth_key"]) or "").strip()
-    if not auth_key:
-        return ""
-    control_url = (row["control_url"] or "").strip()
-    tailnet_domain = (row["tailnet_domain"] or "").strip()
-    host = tailnet_domain
-    if not host and control_url:
-        try:
-            host = urlparse(control_url).hostname or ""
-        except Exception:
-            host = ""
-    if not host:
-        host = "tailscale"
-    params = []
-    if control_url:
-        params.append(f"control={quote(control_url, safe='')}")
-    hostname = (row["hostname"] or "").strip()
-    if hostname:
-        params.append(f"hostname={quote(hostname, safe='')}")
-    routes = (row["routes"] or "100.64.0.0/10").strip()
-    if routes:
-        params.append(f"routes={quote(routes, safe='')}")
-    params.append(f"ephemeral={1 if row['ephemeral'] else 0}")
-    params.append(f"accept_routes={1 if row['accept_routes'] else 0}")
-    exit_node = (row["exit_node"] or "").strip()
-    if exit_node:
-        params.append(f"exit_node={quote(exit_node, safe='')}")
-    name = (row["name"] or "tailscale").strip()
-    return f"tailscale://{quote(auth_key, safe='')}@{host}?{'&'.join(params)}#{quote(name, safe='')}"
-
-
 MESH_DIR = "/etc/tsubasa/mesh"
 MESH_OWNER_KEY_FILE = "/etc/tsubasa/mesh-owner.key"
 
@@ -1509,19 +1476,6 @@ def mesh_revoke_machine(machine):
     return _run_mesh_cmd(["out", MESH_DIR, machine, "-key", key])
 
 
-def serialize_tailscale_node(row):
-    d = dict(row)
-    d["ephemeral"] = int(d.get("ephemeral") or 0)
-    d["accept_routes"] = int(d.get("accept_routes") or 0)
-    d["enabled"] = int(d.get("enabled") or 0)
-    d["sort_order"] = int(d.get("sort_order") or 100)
-    d["link"] = format_tailscale_link(row)
-    d["auth_key"] = db.decrypt_field("tailscale_nodes.auth_key", d.get("auth_key")) or ""
-    ak = d.get("auth_key") or ""
-    d["auth_key_masked"] = (ak[:14] + "..." + ak[-4:]) if len(ak) > 20 else ("***" if ak else "")
-    return d
-
-
 def load_emergency_switches(conn):
     raw = db._get_setting(conn, "emergency_switches", "[]")
     try:
@@ -1603,15 +1557,6 @@ def build_nodes_txt(conn, u_row, sub_prefix, client_gen=0, client_ver="", status
     links = build_user_links(conn, u_row, client_gen=client_gen, client_ver=client_ver, tun_ip_override=tun_ip_override)
     for lk in links:
         lines.append(lk["link"])
-    is_admin_user = ((u_row["username"] or "").strip().lower() == "admin")
-    raw_allow_ts = u_row["allow_tailscale"] if "allow_tailscale" in keys else None
-    allow_ts = (1 if is_admin_user else 0) if raw_allow_ts is None else (1 if int(raw_allow_ts or 0) != 0 else 0)
-    if allow_ts:
-        ts_rows = conn.execute("SELECT * FROM tailscale_nodes WHERE enabled=1 ORDER BY sort_order ASC, id ASC").fetchall()
-        for tsr in ts_rows:
-            ts_link = format_tailscale_link(tsr)
-            if ts_link:
-                lines.append(ts_link)
     return "\n".join(lines) + "\n"
 
 
@@ -2153,12 +2098,8 @@ def serialize_user(u, conn=None):
             if isinstance(bd, dict):
                 bd["display_ip"] = is_public_ipv4(bd.get("ip") or "")
     d["bound_devices"] = bdevs
+    d.pop("allow_tailscale", None)
     d["max_devices"] = int(d.get("max_devices") or 0)
-    raw_allow_ts = d.get("allow_tailscale")
-    if raw_allow_ts is None:
-        d["allow_tailscale"] = 1 if (d.get("username") or "").strip().lower() == "admin" else 0
-    else:
-        d["allow_tailscale"] = 1 if int(raw_allow_ts or 0) != 0 else 0
     raw_allow_mesh = d.get("allow_mesh")
     if raw_allow_mesh is None:
         d["allow_mesh"] = 1 if (d.get("username") or "").strip().lower() == "admin" else 0
@@ -3759,9 +3700,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     cur = conn.execute(
                         """INSERT INTO users(username, password, sub_token, tun_ip, enabled, expires_at, quota_limit_gb,
                            quota_reset_day, quota_cycle_key, channel, autostart, allowed_server_ids, preferred_node, ip_mode,
-                           disabled_endpoints, max_devices, pw_rotate_hours, pw_rotated_at, allow_tailscale, allow_mesh,
+                           disabled_endpoints, max_devices, pw_rotate_hours, pw_rotated_at, allow_mesh,
                            exit_mode, exit_mesh_node, exit_proxy_id, node_exits_json, notes, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             username, db.encrypt_field("users.password", pw), db.encrypt_field("users.sub_token", sub_tok), tip,
                             1 if b.get("enabled", True) else 0,
@@ -3772,7 +3713,6 @@ class PanelHandler(BaseHTTPRequestHandler):
                             1 if b.get("autostart", True) else 0,
                             allowed, pref_node, ip_mode, dis_eps,
                             max_dev, rot_hours, now_s,
-                            1 if b.get("allow_tailscale", username.lower() == "admin") else 0,
                             1 if b.get("allow_mesh", username.lower() == "admin") else 0,
                             u_emode, u_emesh, u_epid, u_node_exits,
                             (b.get("notes") or "").strip(),
@@ -3833,7 +3773,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         conn.execute(
                             """UPDATE users SET password=?, tun_ip=?, enabled=?, expires_at=?, quota_limit_gb=?,
                                quota_reset_day=?, quota_exceeded=?, channel=?, autostart=?, allowed_server_ids=?,
-                               preferred_node=?, ip_mode=?, disabled_endpoints=?, max_devices=?, pw_rotate_hours=?, allow_tailscale=?, allow_mesh=?,
+                               preferred_node=?, ip_mode=?, disabled_endpoints=?, max_devices=?, pw_rotate_hours=?, allow_mesh=?,
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?, node_exits_json=?, notes=?
                                WHERE id=?""",
                             (
@@ -3848,7 +3788,6 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 1 if b.get("autostart", bool(u["autostart"])) else 0,
                                 allowed, pref_node, ip_mode, dis_eps,
                                 max_dev, rot_hours,
-                                1 if b.get("allow_tailscale", bool(u["allow_tailscale"] if "allow_tailscale" in uk and u["allow_tailscale"] is not None else ((u["username"] or "").strip().lower() == "admin"))) else 0,
                                 1 if b.get("allow_mesh", bool(u["allow_mesh"] if "allow_mesh" in uk and u["allow_mesh"] is not None else ((u["username"] or "").strip().lower() == "admin"))) else 0,
                                 u_emode, u_emesh, u_epid, u_node_exits,
                                 (b.get("notes", u["notes"]) or "").strip(),
@@ -4018,86 +3957,6 @@ class PanelHandler(BaseHTTPRequestHandler):
                     db._set_setting(conn, "mesh_hidden_tombstones", json.dumps(hidden, ensure_ascii=False))
                     db.log_audit(conn, actor, "mesh_delete_tombstone", machine, f"records={revoked_count}", ip)
                     return self.send_json(200, {"ok": True, "deleted": revoked_count, "tombstone_only": True})
-
-                if route == "/tailscale":
-                    if self.command == "GET":
-                        rows = conn.execute("SELECT * FROM tailscale_nodes ORDER BY sort_order ASC, id ASC").fetchall()
-                        return self.send_json(200, {"nodes": [serialize_tailscale_node(r) for r in rows]})
-                    if self.command == "POST":
-                        b = self.read_json_body()
-                        name = (b.get("name") or "").strip()
-                        auth_key = (b.get("auth_key") or "").strip()
-                        if not name or not auth_key:
-                            return self.send_json(400, {"error": "节点名称和 Auth Key 不能为空"})
-                        routes_val = (b.get("routes") or "").strip() or "100.64.0.0/10"
-                        now_s = db.now_iso()
-                        try:
-                            cur = conn.execute(
-                                """INSERT INTO tailscale_nodes(name, auth_key, control_url, hostname, tailnet_domain, routes,
-                                   exit_node, ephemeral, accept_routes, enabled, sort_order, created_at, updated_at)
-                                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                (
-                                    name,
-                                    db.encrypt_field("tailscale_nodes.auth_key", auth_key),
-                                    (b.get("control_url") or "").strip(),
-                                    (b.get("hostname") or "").strip(),
-                                    (b.get("tailnet_domain") or "").strip().lstrip("."),
-                                    routes_val,
-                                    (b.get("exit_node") or "").strip(),
-                                    1 if b.get("ephemeral", True) else 0,
-                                    1 if b.get("accept_routes", True) else 0,
-                                    1 if b.get("enabled", True) else 0,
-                                    int(b.get("sort_order", 100) or 100),
-                                    now_s,
-                                    now_s,
-                                ),
-                            )
-                        except sqlite3.IntegrityError:
-                            return self.send_json(400, {"error": "Tailscale 节点名称已存在"})
-                        db.log_audit(conn, actor, "create_tailscale", name, "", ip)
-                        row = conn.execute("SELECT * FROM tailscale_nodes WHERE id=?", (cur.lastrowid,)).fetchone()
-                        return self.send_json(200, {"node": serialize_tailscale_node(row)})
-
-                m = re.match(r"^/tailscale/(\d+)$", route)
-                if m:
-                    tid = int(m.group(1))
-                    row = conn.execute("SELECT * FROM tailscale_nodes WHERE id=?", (tid,)).fetchone()
-                    if not row:
-                        return self.send_json(404, {"error": "Tailscale 节点不存在"})
-                    if self.command == "PUT":
-                        b = self.read_json_body()
-                        new_ak = (b.get("auth_key") or "").strip() or row["auth_key"]
-                        routes_val = (b.get("routes", row["routes"]) or "").strip() or "100.64.0.0/10"
-                        try:
-                            conn.execute(
-                                """UPDATE tailscale_nodes SET name=?, auth_key=?, control_url=?, hostname=?, tailnet_domain=?,
-                                   routes=?, exit_node=?, ephemeral=?, accept_routes=?, enabled=?, sort_order=?, updated_at=?
-                                   WHERE id=?""",
-                                (
-                                    (b.get("name") or row["name"]).strip(),
-                                    db.encrypt_field("tailscale_nodes.auth_key", new_ak),
-                                    (b.get("control_url", row["control_url"]) or "").strip(),
-                                    (b.get("hostname", row["hostname"]) or "").strip(),
-                                    (b.get("tailnet_domain", row["tailnet_domain"]) or "").strip().lstrip("."),
-                                    routes_val,
-                                    (b.get("exit_node", row["exit_node"]) or "").strip(),
-                                    1 if b.get("ephemeral", bool(row["ephemeral"])) else 0,
-                                    1 if b.get("accept_routes", bool(row["accept_routes"])) else 0,
-                                    1 if b.get("enabled", bool(row["enabled"])) else 0,
-                                    int(b.get("sort_order", row["sort_order"]) or 100),
-                                    db.now_iso(),
-                                    tid,
-                                ),
-                            )
-                        except sqlite3.IntegrityError:
-                            return self.send_json(400, {"error": "Tailscale 节点名称已存在"})
-                        db.log_audit(conn, actor, "update_tailscale", row["name"], "", ip)
-                        row = conn.execute("SELECT * FROM tailscale_nodes WHERE id=?", (tid,)).fetchone()
-                        return self.send_json(200, {"node": serialize_tailscale_node(row)})
-                    if self.command == "DELETE":
-                        conn.execute("DELETE FROM tailscale_nodes WHERE id=?", (tid,))
-                        db.log_audit(conn, actor, "delete_tailscale", row["name"], "", ip)
-                        return self.send_json(200, {"ok": True})
 
                 m = re.match(r"^/users/(\d+)/export_zip$", route)
                 if m and self.command == "GET":

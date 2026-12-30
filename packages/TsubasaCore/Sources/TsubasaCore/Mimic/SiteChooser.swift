@@ -163,6 +163,16 @@ public final class SiteChooser: @unchecked Sendable {
         }
     }
 
+    /// Keeps ports told later behind `FieldPorts` (`CapElsewhere`, Go
+    /// `portsOf` + `Client.learnPorts`): the list is the server's own ports,
+    /// a `0` separator, then spare ports. Both kinds are dialable places, so
+    /// store every non-zero port once, in told order, for handshake retries.
+    public func keepFieldPorts(server: String, ports: [UInt16]) {
+        var seen = Set<UInt16>()
+        let kept = ports.filter { $0 != 0 && seen.insert($0).inserted }
+        keepSparePorts(server: server, ports: kept)
+    }
+
     public func sparePorts(server: String) -> [UInt16] {
         lock.withLock { $0.ports[server] ?? [] }
     }

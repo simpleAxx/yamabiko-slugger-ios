@@ -6,5 +6,13 @@
     <array>
         <string>packet-tunnel-provider</string>
     </array>
+    <!-- Shared Keychain group for the MitM CA private key: the app writes it,
+         the packet tunnel extension reads it, so the key no longer travels
+         (or persists) in providerConfiguration. If a re-signer strips this,
+         the app falls back to its private group + embedded key. -->
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$(AppIdentifierPrefix)com.theslugger.yamabiko.shared</string>
+    </array>
 </dict>
 </plist>

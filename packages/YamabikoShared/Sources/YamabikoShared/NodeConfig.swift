@@ -105,6 +105,12 @@ public struct MitMSettings: Codable, Equatable, Sendable {
     public var enabled: Bool = false
     public var skipVerify: Bool = false
     public var caCertPEM: String = ""
+    /// CA private key, held in memory only. `VPNManager.saveConfig` strips it
+    /// from the persisted `config.json` once the key is verified in the
+    /// Keychain (shared app/extension group, private group as fallback); it is
+    /// only written back to disk if every Keychain write fails, so an existing
+    /// trusted CA is never lost. Legacy config files may still contain it and
+    /// are migrated on load.
     public var caKeyPEM: String = ""
     public var caFingerprint: String = ""
     public var hostnames: [String] = []
@@ -138,6 +144,7 @@ public struct MitMSettings: Codable, Equatable, Sendable {
             enabled: enabled && hasCA,
             caCertPEM: caCertPEM,
             caKeyPEM: caKeyPEM,
+            caKeyFingerprint: caFingerprint,
             hostnames: hostnames,
             skipVerify: skipVerify,
             rewrites: rewrites.map {
@@ -967,6 +974,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var modules: [YamabikoModule] = []
     public var errorUploadURL: String = ""
     public var errorUploadAuth: String = ""
+    /// Automatically upload (sanitized, throttled) error logs to the panel
+    /// derived from the current subscription URL. Manual URL still wins.
+    public var errorUploadAutoEnabled: Bool = true
     public var look: LookTheme = LookTheme()
 
     enum CodingKeys: String, CodingKey {
@@ -991,6 +1001,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case modules
         case errorUploadURL = "error_upload_url"
         case errorUploadAuth = "error_upload_auth"
+        case errorUploadAutoEnabled = "error_upload_auto"
         case look
     }
 
@@ -1016,6 +1027,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         modules: [YamabikoModule] = [],
         errorUploadURL: String = "",
         errorUploadAuth: String = "",
+        errorUploadAutoEnabled: Bool = true,
         look: LookTheme = LookTheme()
     ) {
         self.activeID = activeID
@@ -1039,6 +1051,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.modules = modules
         self.errorUploadURL = errorUploadURL
         self.errorUploadAuth = errorUploadAuth
+        self.errorUploadAutoEnabled = errorUploadAutoEnabled
         self.look = look
     }
 
@@ -1065,6 +1078,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         modules = try c.decodeIfPresent([YamabikoModule].self, forKey: .modules) ?? []
         errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
         errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""
+        errorUploadAutoEnabled = try c.decodeIfPresent(Bool.self, forKey: .errorUploadAutoEnabled) ?? true
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }
 

@@ -570,9 +570,12 @@ extension TsubasaLink {
             }
         }
         // CapProbed PMTU evaluation & blackhole signal handling (`link/reach.go`, v313.05).
+        // Datagram links only: a stream (TCP/TLS) link's `baseMaxWire` is the
+        // 65507B frame ceiling, where length signals must not halve the ceiling
+        // or queue giant padded probes that nobody drains.
         let (baseMW, obfsOv) = paramsLock.withLock { ($0.baseMaxWire, $0.obfsOverhead) }
         var ceilingChanged = false
-        if a.hasCame || sample.suspect > 0 || sample.vanished > 0 {
+        if baseMW <= 9000 && (a.hasCame || sample.suspect > 0 || sample.vanished > 0) {
             let probed = session.hasCapability(TsubasaCrypto.capProbed)
             ceilingChanged = reachLock.withLock { rs -> Bool in
                 var changed = false
@@ -587,6 +590,9 @@ extension TsubasaLink {
                     )
                     if upd != nil { changed = true }
                     if !nextProbes.isEmpty {
+                        // One queued burst per path: a newer burst supersedes an
+                        // undrained older one instead of accumulating behind it.
+                        rs.pendingProbes.removeAll { $0.path == a.path }
                         rs.pendingProbes.append((path: a.path, probes: nextProbes))
                     }
                 }
@@ -602,6 +608,7 @@ extension TsubasaLink {
                     )
                     if newC != nil { changed = true }
                     if !probes.isEmpty {
+                        rs.pendingProbes.removeAll { $0.path == a.path }
                         rs.pendingProbes.append((path: a.path, probes: probes))
                     }
                 }

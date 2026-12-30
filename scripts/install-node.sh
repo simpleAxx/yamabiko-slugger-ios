@@ -63,6 +63,8 @@ SYSCTL_FILE="/etc/sysctl.d/99-tsubasa.conf"
 CERTBOT_HOOK="/etc/letsencrypt/renewal-hooks/deploy/restart-tsubasa.sh"
 
 ACTION="install"
+PANEL_URL_ARG=""
+AGENT_TOKEN_ARG=""
 PORT="15300"
 TCP_PORT=""
 FAKETCP_PORT=""
@@ -194,6 +196,8 @@ parse_args() {
             --show-link)  ACTION="show-link"; shift ;;
             --status)     ACTION="status"; shift ;;
             --uninstall)  ACTION="uninstall"; shift ;;
+            --panel-url)  [[ $# -ge 2 ]] || die "--panel-url 需要参数"; PANEL_URL_ARG="$2"; ACTION="panel"; shift 2 ;;
+            --agent-token) [[ $# -ge 2 ]] || die "--agent-token 需要参数"; AGENT_TOKEN_ARG="$2"; shift 2 ;;
             -h|--help)    usage; exit 0 ;;
             *)            die "未知参数: $1 (使用 --help 查看帮助)" ;;
         esac
@@ -2364,6 +2368,27 @@ main() {
     parse_args "$@"
 
     case "${ACTION}" in
+        panel)
+            # Unified model (2026-12-30): panel-managed nodes are the standard.
+            # Delegate to agent_install.sh (vendored at ops/tsubasa-panel/agent/),
+            # which installs tun+agent with tun.env/peers.toml managed by panel.
+            # Standalone mode below remains for single-node use without panel.
+            require_root
+            [[ -n "${PANEL_URL_ARG}" ]] || die "--panel-url 必填"
+            local tok="${AGENT_TOKEN_ARG:-${AGENT_TOKEN:-}}"
+            [[ -n "${tok}" ]] || die "缺少 agent token（--agent-token 或 AGENT_TOKEN 环境变量）"
+            local here agent_sh=""
+            here="$(cd "$(dirname "$0")" && pwd)"
+            for c in "${here}/../ops/tsubasa-panel/agent/agent_install.sh" "${here}/agent_install.sh"; do
+                [[ -f "$c" ]] && agent_sh="$c" && break
+            done
+            if [[ -z "${agent_sh}" ]]; then
+                ensure_work_tmp_dir
+                agent_sh="${WORK_TMP_DIR}/agent_install.sh"
+                curl -fsSL "${PANEL_URL_ARG%/}/agent/install.sh" -o "${agent_sh}"
+            fi
+            PANEL_URL="${PANEL_URL_ARG}" AGENT_TOKEN="${tok}" PORT="${PORT}" HOP="${HOP_RANGE}" exec bash "${agent_sh}"
+            ;;
         status)
             do_status
             exit 0

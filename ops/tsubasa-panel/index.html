@@ -44,7 +44,7 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas
 
 .grid { display: grid; gap: 14px; }
 .grid-4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-.grid-2 { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
 .card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .kpi-val { font-size: 26px; font-weight: 700; margin: 4px 0; }
@@ -98,7 +98,9 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
 .esw-user-row:hover { background: rgba(59,130,246,.08); border-radius: 6px; }
 .esw-user-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .esw-check-inline { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--text); margin: 0; }
-@media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } .container { padding: 12px; } }
+@media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } .container { padding: 12px; } .topbar { padding: 0 12px; height: auto; min-height: 54px; flex-wrap: wrap; gap: 6px; padding-top: 8px; padding-bottom: 8px; } .tabs { padding: 8px 12px 0; } .toast { left: 12px; right: 12px; } .modal { padding: 16px; } }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
@@ -109,8 +111,8 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
     <p>请输入管理员密码以继续</p>
     <div id="loginErr" class="alert alert-warn hidden"></div>
     <div class="form-group">
-      <label>管理员密码</label>
-      <input id="loginPw" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
+      <label for="loginPw">管理员密码</label>
+      <input id="loginPw" type="password" autocomplete="current-password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
     <button class="btn" style="width:100%" onclick="doLogin()">登录</button>
   </div>
@@ -125,16 +127,15 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
       <button class="btn btn-ghost btn-sm" onclick="doLogout()">退出</button>
     </div>
   </div>
-  <div class="tabs">
-    <div class="tab active" data-tab="dash" onclick="switchTab('dash')">概览</div>
-    <div class="tab" data-tab="servers" onclick="switchTab('servers')">节点管理</div>
-    <div class="tab" data-tab="users" onclick="switchTab('users')">用户管理</div>
-    <div class="tab" data-tab="traffic" onclick="switchTab('traffic')">流量中心</div>
-    <div class="tab" data-tab="upgrade" onclick="switchTab('upgrade')">版本与跨代升级</div>
-    <div class="tab" data-tab="releases" onclick="switchTab('releases')">客户端推送</div>
-    <div class="tab" data-tab="tailscale" onclick="switchTab('tailscale')">Tailscale 组网</div>
-    <div class="tab" data-tab="mesh" onclick="switchTab('mesh')">Tsubasa Mesh 组网</div>
-    <div class="tab" data-tab="audit" onclick="switchTab('audit')">审计与设置</div>
+  <div class="tabs" role="tablist">
+    <div class="tab active" role="tab" tabindex="0" aria-selected="true" data-tab="dash" onclick="switchTab('dash')">概览</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="servers" onclick="switchTab('servers')">节点管理</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="users" onclick="switchTab('users')">用户管理</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="traffic" onclick="switchTab('traffic')">流量中心</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="upgrade" onclick="switchTab('upgrade')">版本与跨代升级</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="releases" onclick="switchTab('releases')">客户端推送</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="mesh" onclick="switchTab('mesh')">Tsubasa Mesh 组网</div>
+    <div class="tab" role="tab" tabindex="0" aria-selected="false" data-tab="audit" onclick="switchTab('audit')">审计与设置</div>
   </div>
 
   <div class="container">
@@ -155,16 +156,15 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
     <!-- Releases -->
     <div id="tab-releases" class="tab-pane hidden"></div>
     <!-- Audit -->
-    <div id="tab-tailscale" class="tab-pane hidden"></div>
     <div id="tab-mesh" class="tab-pane hidden"></div>
     <div id="tab-audit" class="tab-pane hidden"></div>
   </div>
 </div>
 
 <div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal()">
-  <div class="modal" id="modalBox"></div>
+  <div class="modal" id="modalBox" role="dialog" aria-modal="true"></div>
 </div>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <script>
 const API = "/233/api";
@@ -172,8 +172,11 @@ let currentTab = "dash";
 let cache = { servers: [], users: [], dash: null, traffic: null, releases: null, audit: null };
 
 function esc(s) {
-  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
 }
+// Safe JS string literal for inline handlers: JSON-encode then HTML-escape,
+// so quotes/backslashes in untrusted values cannot break out of onclick.
+function arg(v) { return esc(JSON.stringify(String(v ?? ""))); }
 function fmtGB(bytes) {
   const b = Number(bytes || 0);
   if (b >= 1e12) return (b / 1e12).toFixed(2) + " TB";
@@ -220,18 +223,34 @@ async function copyText(t, label = "已复制") {
     toast("复制失败，请手动选中复制");
   }
 }
+const _apiInflight = new Map();
 async function api(path, opts = {}) {
-  const r = await fetch(API + path, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
+  const method = (opts.method || "GET").toUpperCase();
+  const dedupeKey = method === "GET" ? path : null;
+  if (dedupeKey && _apiInflight.has(dedupeKey)) return _apiInflight.get(dedupeKey);
+  const run = (async () => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  let r;
+  try {
+    r = await fetch(API + path, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+      signal: opts.signal || ctrl.signal,
+    });
+  } catch (e) {
+    throw new Error(e && e.name === "AbortError" ? "请求超时，请检查网络后重试" : ("网络错误: " + (e.message || e)));
+  } finally { clearTimeout(timer); }
   if (r.status === 401 && path !== "/login") {
     showLogin(); throw new Error("未登录");
   }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
+  })();
+  if (dedupeKey) { _apiInflight.set(dedupeKey, run); run.finally(() => _apiInflight.delete(dedupeKey)); }
+  return run;
 }
 function showLogin() {
   disconnectPanelWs();
@@ -267,23 +286,28 @@ async function doLogout() {
 }
 function switchTab(t) {
   currentTab = t;
-  document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.tab === t));
+  document.querySelectorAll(".tab").forEach(el => { const on = el.dataset.tab === t; el.classList.toggle("active", on); el.setAttribute("aria-selected", on ? "true" : "false"); });
   document.querySelectorAll(".tab-pane").forEach(el => el.classList.toggle("hidden", el.id !== "tab-" + t));
   renderTab(t);
 }
+let _refreshInflight = null;
 async function refreshAll(forceGh = false) {
-  const [dash, servers, users, traffic, releases, audit, tsData, meshData, proxyData] = await Promise.all([
+  if (_refreshInflight && !forceGh) return _refreshInflight;
+  const run = _refreshAllInner(forceGh);
+  _refreshInflight = run;
+  try { return await run; } finally { if (_refreshInflight === run) _refreshInflight = null; }
+}
+async function _refreshAllInner(forceGh = false) {
+  const [dash, servers, users, traffic, releases, audit, meshData, proxyData] = await Promise.all([
     api("/dashboard" + (forceGh ? "?refresh=1" : "")),
     api("/servers"),
     api("/users"),
     api("/traffic"),
     api("/releases"),
     api("/audit"),
-    api("/tailscale").catch(() => ({ nodes: [] })),
     api("/mesh").catch(() => ({ initialized: false, nodes: [] })),
     api("/proxies").catch(() => ({ proxies: [] })),
   ]);
-  cache.tailscale = (tsData && tsData.nodes) || [];
   cache.mesh = meshData || { initialized: false, nodes: [] };
   cache.proxies = (proxyData && proxyData.proxies) || [];
   cache.dash = dash;
@@ -310,7 +334,6 @@ function renderTab(t, preserveScroll = false) {
   else if (t === "traffic") renderTraffic();
   else if (t === "upgrade") renderUpgrade();
   else if (t === "releases") renderReleases();
-  else if (t === "tailscale") renderTailscale();
   else if (t === "mesh") renderMesh();
   else if (t === "audit") renderAudit();
   if (preserveScroll && pane) {
@@ -440,7 +463,7 @@ function renderServers() {
                   ? `<button class="btn btn-sm btn-warn" onclick="sendTask(${s.id},'stop')">停止</button>`
                   : `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'start')">启动</button>`}
                 ${s.quota_locked ? `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'quota_unlock')">解锁</button>` : ""}
-                <button class="btn btn-sm btn-err" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删</button>
+                <button class="btn btn-sm btn-err" onclick="deleteServer(${s.id}, ${arg(s.name)})">删</button>
               </div>
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无节点，点击右上角新增节点</td></tr>'}
@@ -466,7 +489,7 @@ function renderServers() {
             <td>
               <div class="actions">
                 <button class="btn btn-sm btn-ghost" onclick="openProxyModal(${p.id})">编辑</button>
-                <button class="btn btn-sm btn-err" onclick="deleteProxy(${p.id}, '${esc(p.name)}')">删</button>
+                <button class="btn btn-sm btn-err" onclick="deleteProxy(${p.id}, ${arg(p.name)})">删</button>
               </div>
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无自定义出口代理。添加后可在任意节点的「编辑 → 出口转发」中选用。</td></tr>'}
@@ -783,12 +806,12 @@ function renderUsers() {
             <td>
               <div class="actions">
                 <button class="btn btn-sm" onclick="showUserLinks(${u.id})">链接与订阅</button>
-                <button class="btn btn-sm btn-ok" onclick="downloadUserZip(${u.id},'${esc(u.username)}')">导出安装包</button>
+                <button class="btn btn-sm btn-ok" onclick="downloadUserZip(${u.id},${arg(u.username)})">导出安装包</button>
                 <button class="btn btn-sm btn-ghost" onclick="openUserDevicesModal(${u.id})">设备与轮换</button>
                 <button class="btn btn-sm btn-ghost" onclick="openUserModal(${u.id})">编辑</button>
-                <button class="btn btn-sm btn-ghost" onclick="resetUserTraffic(${u.id},'${esc(u.username)}')">清零</button>
+                <button class="btn btn-sm btn-ghost" onclick="resetUserTraffic(${u.id},${arg(u.username)})">清零</button>
                 <button class="btn btn-sm btn-warn" onclick="toggleUser(${u.id}, ${u.enabled ? 'false' : 'true'})">${u.enabled ? '禁用' : '启用'}</button>
-                ${u.username !== 'admin' ? `<button class="btn btn-sm btn-err" onclick="deleteUser(${u.id},'${esc(u.username)}')">删</button>` : ""}
+                ${u.username !== 'admin' ? `<button class="btn btn-sm btn-err" onclick="deleteUser(${u.id},${arg(u.username)})">删</button>` : ""}
               </div>
             </td>
           </tr>`;
@@ -809,7 +832,7 @@ function openUserModal(id = null) {
   const u = id ? cache.users.find(x => x.id === id) : {
     username:"", password:"", tun_ip:"", enabled:1, expires_at:"", quota_limit_gb:0, quota_reset_day:1,
     channel:"stable", autostart:1, allowed_server_ids:[], preferred_node:"", ip_mode:"both", disabled_endpoints:[],
-    max_devices:1, pw_rotate_hours:0, allow_tailscale:0, allow_mesh:0, exit_mode:"inherit", exit_mesh_node:"", exit_proxy_id:0, node_exits:{}, notes:""
+    max_devices:1, pw_rotate_hours:0, allow_mesh:0, exit_mode:"inherit", exit_mesh_node:"", exit_proxy_id:0, node_exits:{}, notes:""
   };
   const exitCapableMesh = ((cache.mesh && cache.mesh.nodes) || []).filter(n => n.name && n.rights !== 'out' && String(n.rights || '').split(',').map(x => x.trim()).includes('exit'));
   const proxyList = (cache.proxies || []).filter(p => Number(p.enabled) !== 0);
@@ -901,7 +924,6 @@ function openUserModal(id = null) {
     </div>
     <div class="form-row">
       <div class="form-group"><label>允许绑定设备数（0=不限，推荐 1 防转发）</label><input id="u_maxdev" type="number" min="0" max="50" value="${Number(u.max_devices || 0)}"></div>
-      <div class="form-group"><label>允许下发 Tailscale 组网节点</label><select id="u_allow_ts"><option value="0" ${Number(u.allow_tailscale)!==1?'selected':''}>否（默认不下发）</option><option value="1" ${Number(u.allow_tailscale)===1?'selected':''}>是（下发组网节点）</option></select></div>
       <div class="form-group"><label>允许 Tsubasa Mesh 组网</label><select id="u_allow_mesh"><option value="0" ${Number(u.allow_mesh)!==1?'selected':''}>否（默认关闭）</option><option value="1" ${Number(u.allow_mesh)===1?'selected':''}>是（允许加入 Mesh 内网）</option></select></div>
       <div class="form-group"><label>密码自动轮换周期（含 6h 宽限期平滑续连）</label>
         <select id="u_rot">${rotOpts.map(([v, lbl]) => `<option value="${v}" ${rotCur===v?'selected':''}>${esc(lbl)}</option>`).join("")}</select>
@@ -971,7 +993,6 @@ async function saveUser(id) {
     quota_reset_day: Number(document.getElementById("u_rday").value),
     expires_at: document.getElementById("u_exp").value,
     autostart: document.getElementById("u_as").value === "1",
-    allow_tailscale: document.getElementById("u_allow_ts") ? (document.getElementById("u_allow_ts").value === "1") : false,
     allow_mesh: document.getElementById("u_allow_mesh") ? (document.getElementById("u_allow_mesh").value === "1") : false,
     enabled: document.getElementById("u_en").value === "1",
     max_devices: Math.max(0, Number(document.getElementById("u_maxdev").value || 0)),
@@ -1019,7 +1040,7 @@ function openUserDevicesModal(id) {
       <td>${d.display_ip ? `<div class="mono">${esc(d.display_ip)}</div>${d.ip_region ? `<div class="muted" style="font-size:11px">${esc(d.ip_region)}</div>` : ""}` : '<span class="muted">待上报真实 IPv4</span>'}</td>
       <td class="mono muted">${esc((d.bound_at || "").slice(5, 16).replace("T", " "))}</td>
       <td class="mono muted">${esc((d.last_seen || "").slice(5, 16).replace("T", " "))}</td>
-      <td><button class="btn btn-sm btn-err" onclick="unbindDevice(${id},'${esc(d.id || "")}')">解绑</button></td>
+      <td><button class="btn btn-sm btn-err" onclick="unbindDevice(${id},${arg(d.id || "")})">解绑</button></td>
     </tr>`;
   }).join("") || '<tr><td colspan="8" class="muted">暂无已绑定设备（客户首次启动新版客户端后自动绑定）</td></tr>';
 
@@ -1081,7 +1102,7 @@ async function showUserLinks(id) {
   }).join("") || '<div class="muted">当前无可用节点</div>';
 
   openModal(`
-    <h3>${esc(data.username)} · 节点链接与订阅 <span style="display:flex;gap:6px"><button class="btn btn-sm btn-ok" onclick="downloadUserZip(${id},'${esc(data.username)}')">导出客户一键包 (.zip)</button><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></span></h3>
+    <h3>${esc(data.username)} · 节点链接与订阅 <span style="display:flex;gap:6px"><button class="btn btn-sm btn-ok" onclick="downloadUserZip(${id},${arg(data.username)})">导出客户一键包 (.zip)</button><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></span></h3>
     ${data.user_active ? "" : '<div class="alert alert-warn">该用户当前已禁用、过期或超额，订阅暂不下发节点。</div>'}
     <div class="form-group">
       <label>专属订阅地址 (nodes.txt)</label>
@@ -1226,8 +1247,8 @@ function renderUpgrade() {
             <td>${isStaging ? `<span class="badge b-warn">并行中 :${upg.stage_port} (${esc(upg.stage_version)})</span><div class="muted mono" style="margin-top:3px">新端口 ${fmtGB(stageTotal)} · 会话 ${upg.stage_sessions || 0}</div>` : '<span class="muted">无</span>'}</td>
             <td>
               <div class="actions">
-                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="sendTask(${s.id},'upgrade_same_gen',{version:'${esc(latestVer)}'})">同代升级到 ${esc(latestVer)}</button>` : ""}
-                <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, '${esc(latestVer)}', '${esc(s.hop_range || "")}')">启动双端口灰度</button>
+                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="sendTask(${s.id},'upgrade_same_gen',{version:${arg(latestVer)}})">同代升级到 ${esc(latestVer)}</button>` : ""}
+                <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, ${arg(latestVer)}, ${arg(s.hop_range || "")})">启动双端口灰度</button>
                 ${isStaging ? `<button class="btn btn-sm btn-ok" onclick="if(confirm('立即关闭旧端口 :${s.port} 并保留新端口 :${upg.stage_port}？已切换用户不受影响。'))sendTask(${s.id},'close_old_port')">关旧端口(留新)</button><button class="btn btn-sm btn-ghost" onclick="if(confirm('确认将新版本切回原主端口 :${s.port} 并关闭临时端口 :${upg.stage_port}？'))sendTask(${s.id},'finalize_major_upgrade')">切回原端口</button><button class="btn btn-sm btn-err" onclick="sendTask(${s.id},'abort_major_upgrade')">中止清理</button>` : ""}
               </div>
             </td>
@@ -1316,7 +1337,7 @@ function renderReleases() {
             <td class="muted mono">${esc((f.updated_at||"").slice(5,19).replace("T"," "))}</td>
             <td>
               <div class="actions">
-                ${f.channel === 'canary' ? `<button class="btn btn-sm btn-ok" onclick="promoteFile('${esc(f.rel_path)}')">晋升 stable</button>` : ""}
+                ${f.channel === 'canary' ? `<button class="btn btn-sm btn-ok" onclick="promoteFile(${arg(f.rel_path)})">晋升 stable</button>` : ""}
                 <button class="btn btn-sm btn-err" onclick="deleteFile(${f.id})">删</button>
               </div>
             </td>
@@ -1329,7 +1350,7 @@ function renderReleases() {
         <div style="display:flex;gap:6px"><input id="del_rel" placeholder="如 Start-Yamabiko.bat" style="width:220px"><button class="btn btn-sm" onclick="addDeleteRule()">添加</button></div>
       </div>
       <div class="checkbox-list">
-        ${(rel.deletes || []).map(d => `<span class="badge b-warn" style="padding:5px 10px">${esc(d)} <a href="javascript:void(0)" style="color:#fff;margin-left:6px" onclick="removeDeleteRule('${esc(d)}')">×</a></span>`).join("") || '<span class="muted">无</span>'}
+        ${(rel.deletes || []).map(d => `<span class="badge b-warn" style="padding:5px 10px">${esc(d)} <a href="javascript:void(0)" style="color:#fff;margin-left:6px" onclick="removeDeleteRule(${arg(d)})">×</a></span>`).join("") || '<span class="muted">无</span>'}
       </div>
     </div>`;
 }
@@ -1431,111 +1452,6 @@ async function changeAdminPw() {
   catch { showLogin(); }
 })();
 
-function renderTailscale() {
-  const list = cache.tailscale || [];
-  const rows = list.map(n => `
-    <tr>
-      <td><b>${esc(n.name)}</b><div class="muted" style="font-size:12px">${esc(n.tailnet_domain || n.control_url || "官方 Tailscale")}</div></td>
-      <td><code>${esc(n.auth_key_masked || "-")}</code></td>
-      <td><code>${esc(n.routes || "100.64.0.0/10")}</code>${n.exit_node ? `<div class="muted" style="font-size:12px">exit: ${esc(n.exit_node)}</div>` : ""}</td>
-      <td>${n.enabled ? '<span class="badge b-ok">启用</span>' : '<span class="badge b-mute">禁用</span>'} ${n.ephemeral ? '<span class="badge b-info">临时</span>' : ''} ${n.accept_routes ? '<span class="badge b-purp">接收路由</span>' : ''}</td>
-      <td style="white-space:nowrap">
-        <button class="btn btn-sm" onclick='copyText(${JSON.stringify(n.link || "")}, "已复制 tailscale:// 链接")'>复制</button>
-        <button class="btn btn-sm" onclick="openTsModal(${n.id})">编辑</button>
-        <button class="btn btn-sm btn-err" onclick="deleteTsNode(${n.id}, ${JSON.stringify(n.name)})">删除</button>
-      </td>
-    </tr>
-  `).join("") || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">暂无 Tailscale 节点，点击右上角「新增节点」添加后会自动随订阅下发到 iOS 客户端。</td></tr>';
-
-  document.getElementById("tab-tailscale").innerHTML = `
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-        <div><h3 style="margin:0">Tailscale 组网节点</h3><div class="muted" style="font-size:12px;margin-top:4px">启用后的节点将以 <code>tailscale://</code> 下发到订阅中（默认仅管理员账号下发，其他用户可在「用户管理」中单独开启），iOS 客户端拉取后自动识别并内置入网，组网 IP 自动走该隧道分流。</div></div>
-        <button class="btn btn-pri" onclick="openTsModal()">+ 新增节点</button>
-      </div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>名称 / Tailnet 域名</th><th>Auth Key</th><th>路由网段</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table></div>
-    </div>
-  `;
-}
-
-function openTsModal(id = null) {
-  const n = id ? (cache.tailscale || []).find(x => x.id === id) : {
-    name: "backhome", auth_key: "", control_url: "", hostname: "", tailnet_domain: "",
-    routes: "100.64.0.0/10", exit_node: "", ephemeral: 1, accept_routes: 1, enabled: 1, sort_order: 100
-  };
-  if (!n) { toast("未找到该 Tailscale 节点", "err"); return; }
-  openModal(`
-    <h3>${id ? "编辑 Tailscale 节点" : "新增 Tailscale 节点"}</h3>
-    <div class="form-row">
-      <div class="form-group"><label>节点名称</label><input id="ts_name" value="${esc(n.name)}" placeholder="如 backhome"></div>
-      <div class="form-group"><label>Tailnet 域名（MagicDNS 后缀）</label><input id="ts_domain" value="${esc(n.tailnet_domain || "")}" placeholder="如 xxx.ts.net"></div>
-    </div>
-    <div class="form-group"><label>Auth Key（${id ? '留空保持不变' : '必填，如 tskey-auth-...'}）</label><input id="ts_ak" value="${id ? '' : esc(n.auth_key)}" placeholder="tskey-auth-..."></div>
-    <div class="form-row">
-      <div class="form-group"><label>路由网段（逗号分隔）</label><input id="ts_routes" value="${esc(n.routes || "100.64.0.0/10")}"></div>
-      <div class="form-group"><label>设备主机名（可选）</label><input id="ts_host" value="${esc(n.hostname || "")}" placeholder="yamabiko-ios"></div>
-    </div>
-    <div class="form-row">
-      <div class="form-group"><label>Control URL（Headscale 可选）</label><input id="ts_ctrl" value="${esc(n.control_url || "")}" placeholder="留空使用官方控制端"></div>
-      <div class="form-group"><label>Exit Node（可选）</label><input id="ts_exit" value="${esc(n.exit_node || "")}"></div>
-    </div>
-    <div class="form-row">
-      <div class="form-group"><label>Ephemeral（临时节点）</label><select id="ts_eph"><option value="1" ${n.ephemeral?'selected':''}>是</option><option value="0" ${!n.ephemeral?'selected':''}>否</option></select></div>
-      <div class="form-group"><label>Accept Routes（接收子网路由）</label><select id="ts_ar"><option value="1" ${n.accept_routes?'selected':''}>是</option><option value="0" ${!n.accept_routes?'selected':''}>否</option></select></div>
-      <div class="form-group"><label>状态</label><select id="ts_en"><option value="1" ${n.enabled?'selected':''}>启用</option><option value="0" ${!n.enabled?'selected':''}>禁用</option></select></div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
-      <button class="btn" id="ts_save_btn" onclick="saveTsNode(${id || 'null'})">保存</button>
-    </div>`);
-}
-
-async function saveTsNode(id) {
-  const btn = document.getElementById("ts_save_btn");
-  if (btn && btn.disabled) return;
-  const name = document.getElementById("ts_name").value.trim();
-  const auth_key = document.getElementById("ts_ak").value.trim();
-  if (!name) { toast("请填写节点名称", "err"); return; }
-  if (!id && !auth_key) { toast("请填写 Auth Key", "err"); return; }
-  if (btn) btn.disabled = true;
-  const body = {
-    name,
-    tailnet_domain: document.getElementById("ts_domain").value.trim(),
-    auth_key,
-    routes: document.getElementById("ts_routes").value.trim() || "100.64.0.0/10",
-    hostname: document.getElementById("ts_host").value.trim(),
-    control_url: document.getElementById("ts_ctrl").value.trim(),
-    exit_node: document.getElementById("ts_exit").value.trim(),
-    ephemeral: document.getElementById("ts_eph").value === "1",
-    accept_routes: document.getElementById("ts_ar").value === "1",
-    enabled: document.getElementById("ts_en").value === "1",
-  };
-  try {
-    await api(id ? `/tailscale/${id}` : "/tailscale", { method: id ? "PUT" : "POST", body: JSON.stringify(body) });
-    closeModal();
-    toast(id ? "已更新 Tailscale 节点" : "已添加 Tailscale 节点");
-    await refreshAll();
-  } catch (e) {
-    toast(e.message || "保存失败", "err");
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function deleteTsNode(id, name) {
-  if (!confirm(`确定删除 Tailscale 节点「${name}」吗？`)) return;
-  try {
-    await api(`/tailscale/${id}`, { method: "DELETE" });
-    toast("已删除");
-    await refreshAll();
-  } catch (e) {
-    toast(e.message || "删除失败", "err");
-  }
-}
-
 function renderMesh() {
   const m = cache.mesh || { initialized: false, nodes: [], raw: "" };
   const nodes = m.nodes || [];
@@ -1549,7 +1465,7 @@ function renderMesh() {
       <td>${isOut ? '<span class="badge b-err">已失效 / 已踢出</span>' : `<span class="badge b-info">${esc(n.rights || "-")}</span>`}</td>
       <td class="mono muted" style="font-size:12px">${esc(n.addrs || "-")}</td>
       <td class="mono muted" style="font-size:12px">${esc(n.runs || "-")}</td>
-      <td>${isOut ? `<button class="btn btn-sm btn-warn" onclick="deleteMeshRecord('${esc(n.name)}')">删除记录</button>` : (n.name !== "de-oracle" ? `<button class="btn btn-sm btn-err" onclick="revokeMeshNode('${esc(n.name)}')">踢出</button>` : '<span class="badge b-ok">主控</span>')}</td>
+      <td>${isOut ? `<button class="btn btn-sm btn-warn" onclick="deleteMeshRecord(${arg(n.name)})">删除记录</button>` : (n.name !== "de-oracle" ? `<button class="btn btn-sm btn-err" onclick="revokeMeshNode(${arg(n.name)})">踢出</button>` : '<span class="badge b-ok">主控</span>')}</td>
     </tr>
   `; }).join("") || '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">暂无 Mesh 节点</td></tr>';
 
@@ -1562,7 +1478,7 @@ function renderMesh() {
         <td>
           <div class="actions">
             <button class="btn btn-sm ${allowed ? 'btn-warn' : 'btn-ok'}" onclick="toggleUserMesh(${u.id}, ${allowed ? 'false' : 'true'})">${allowed ? '关闭组网权限' : '开启组网权限'}</button>
-            ${allowed ? `<button class="btn btn-sm" onclick="generateMeshInvite(${u.id}, '${esc(u.username)}')">生成 24h 邀请码</button>` : '<span class="muted" style="font-size:12px">开启后可生成邀请码</span>'}
+            ${allowed ? `<button class="btn btn-sm" onclick="generateMeshInvite(${u.id}, ${arg(u.username)})">生成 24h 邀请码</button>` : '<span class="muted" style="font-size:12px">开启后可生成邀请码</span>'}
           </div>
         </td>
       </tr>`;
@@ -1619,7 +1535,7 @@ async function generateMeshInvite(uid, username) {
       <div class="muted" style="font-size:12px;margin-bottom:8px">权限：<code>${esc(r.rights)}</code> · 有效期 24 小时 · 仅限一台设备使用。粘贴到桌面端 <b>yamabiko → Machines</b> 或命令行 <code>yamabiko mesh join</code> 即可入网。</div>
       <textarea readonly rows="4" style="width:100%;font-family:monospace;font-size:12px">${esc(r.invite)}</textarea>
       <div class="modal-foot">
-        <button class="btn btn-ok" onclick='copyText(${JSON.stringify(r.invite)}, "已复制 Mesh 邀请码")'>复制邀请码</button>
+        <button class="btn btn-ok" onclick="copyText(${arg(r.invite)}, '已复制 Mesh 邀请码')">复制邀请码</button>
         <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
       </div>`);
   } catch (e) {
@@ -1636,7 +1552,7 @@ async function generateMeshShare() {
       <h3>单服务临时分享码（${esc(r.thing)}）</h3>
       <textarea readonly rows="4" style="width:100%;font-family:monospace;font-size:12px">${esc(r.share)}</textarea>
       <div class="modal-foot">
-        <button class="btn btn-ok" onclick='copyText(${JSON.stringify(r.share)}, "已复制分享码")'>复制分享码</button>
+        <button class="btn btn-ok" onclick="copyText(${arg(r.share)}, '已复制分享码')">复制分享码</button>
         <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
       </div>`);
   } catch (e) {
@@ -1680,8 +1596,8 @@ function renderEmergencyBanner() {
           <span class="badge b-info" style="margin-left:4px">${esc(actLabel[sw.source_action] || sw.source_action || "")}</span>
         </div>
         <div class="actions">
-          <button class="btn btn-sm btn-ok" onclick="rollbackEmergencySwitch('${esc(sw.id)}')">↩ 一键恢复原配置</button>
-          <button class="btn btn-sm btn-ghost" onclick="dismissEmergencySwitch('${esc(sw.id)}')">✓ 完成维护（保留现状）</button>
+          <button class="btn btn-sm btn-ok" onclick="rollbackEmergencySwitch(${arg(sw.id)})">↩ 一键恢复原配置</button>
+          <button class="btn btn-sm btn-ghost" onclick="dismissEmergencySwitch(${arg(sw.id)})">✓ 完成维护（保留现状）</button>
         </div>
       </div>
       <div class="muted" style="font-size:12px">

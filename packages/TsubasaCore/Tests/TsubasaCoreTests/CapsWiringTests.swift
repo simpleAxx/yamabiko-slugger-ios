@@ -1,0 +1,146 @@
+import Foundation
+import XCTest
+@testable import TsubasaCore
+
+/// Capability-bit wiring checks (`Cap312`/`CapTwoKeys`/`CapWaits`/
+/// `CapDatagramPacket`/`CapAnyCut`/`CapProbed`/`CapElsewhere`) against
+/// Go 313.71 `crypto/crypto.go` semantics.
+final class CapsWiringTests: XCTestCase {
+
+    func testAdvertisedCapabilitiesMatchImplementedSubset() {
+        let all = TsubasaCrypto.allCapabilities
+        for cap in [
+            TsubasaCrypto.cap312, TsubasaCrypto.capTwoKeys, TsubasaCrypto.capWaits,
+            TsubasaCrypto.capDatagramPacket, TsubasaCrypto.capAnyCut,
+            TsubasaCrypto.capProbed, TsubasaCrypto.capElsewhere,
+        ] {
+            XCTAssertEqual(all & cap, cap)
+        }
+        // Go 313.71 bits 23...27 (Named/Thirds/Brief/Runs/Outsiders) are not
+        // implemented here and must stay unadvertised.
+        let newer: UInt64 = (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27)
+        XCTAssertEqual(all & newer, 0)
+        XCTAssertEqual(all, 0x007D_9199)
+        // Mesh advertises only what its talk path implements: no TwoKeys/Elsewhere.
+        XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capTwoKeys, 0)
+        XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capElsewhere, 0)
+        XCTAssertEqual(
+            MeshRuntime.meshCaps & TsubasaCrypto.capDatagramPacket,
+            TsubasaCrypto.capDatagramPacket
+        )
+    }
+
+    func testCap312ShortHeaderSealOpenRoundTrip() throws {
+        let psk = Data(repeating: 0x42, count: 32)
+        let caps = TsubasaCrypto.capStream | TsubasaCrypto.cap312
+        let initr = try TsubasaInitiator(psk: psk, caps: caps)
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let (reply, srvSess) = try resp.accept(hello: try initr.makeHello())
+        let cliSess = try initr.finish(response: reply)
+
+        XCTAssertTrue(cliSess.hasCapability(TsubasaCrypto.cap312))
+        XCTAssertEqual(cliSess.headerSize, TsubasaCrypto.shortHeader)
+        XCTAssertEqual(cliSess.overhead, 24)
+
+        let payload = Data("short-header".utf8)
+        let wire = cliSess.seal(path: 3, plaintext: payload)
+        XCTAssertEqual(wire.count, 24 + payload.count)
+        let (opened, header) = try srvSess.openPacket(wire)
+        XCTAssertEqual(opened, payload)
+        XCTAssertEqual(header.path, 3)
+    }
+
+    func testDatagramPacketRouteDeliverDropAndIPPassthrough() {
+        let token: UInt32 = 0x8123_4567
+        let pkt = DatagramPacketCodec.encode(
+            token: token, streamID: 7, payload: Data("dns".utf8)
+        )
+        XCTAssertEqual(
+            TsubasaEngine.routeDatagramPacket(pkt, activeToken: token),
+            .deliver(streamID: 7, payload: Data("dns".utf8))
+        )
+        // Another connection's datagram packet is dropped, never TUN-delivered.
+        XCTAssertEqual(
+            TsubasaEngine.routeDatagramPacket(pkt, activeToken: token &+ 1),
+            .drop
+        )
+        XCTAssertEqual(
+            TsubasaEngine.routeDatagramPacket(pkt, activeToken: nil),
+            .drop
+        )
+        // A regular IPv4 tunnel packet is not a datagram packet.
+        var ip = Data(count: 20)
+        ip[0] = 0x45
+        XCTAssertEqual(
+            TsubasaEngine.routeDatagramPacket(ip, activeToken: token),
+            .notDatagramPacket
+        )
+    }
+
+    func testDeliverDatagramReachesOpenStream() throws {
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            overhead: 64,
+            maxPacket: { 1100 }
+        ))
+        defer { conn.close() }
+        let stream = try conn.open(addr: "udp:1.1.1.1:53")
+        conn.deliverDatagram(streamID: stream.id, payload: Data("pong".utf8))
+        XCTAssertEqual(try stream.readDatagram(timeoutSeconds: 2.0), Data("pong".utf8))
+    }
+
+    func testHelloCapabilityCacheTwoKeysLearning() {
+        let cache = HelloCapabilityCache()
+        // Unknown server: legacy one-key hello first (Go `Hellos.Take`).
+        XCTAssertTrue(cache.useLegacyOneKey(server: "h:1"))
+        // `hello=browser` forces the two-key browser hello until 20 misses.
+        XCTAssertFalse(cache.useLegacyOneKey(server: "h:1", helloParam: "browser"))
+        cache.recordHandshakeSuccess(server: "h:1", peerAnnouncedTwoKeys: true)
+        XCTAssertFalse(cache.useLegacyOneKey(server: "h:1"))
+        for _ in 0..<HelloCapabilityCache.unansweredThreshold {
+            cache.recordUnanswered(server: "h:1")
+        }
+        XCTAssertTrue(cache.useLegacyOneKey(server: "h:1"))
+        XCTAssertTrue(cache.useLegacyOneKey(server: "h:1", helloParam: "browser"))
+        XCTAssertTrue(cache.useLegacyOneKey(server: "h:2", helloParam: "legacy"))
+    }
+
+    func testFieldPortsKeptForElsewhereRetry() {
+        let chooser = SiteChooser()
+        // Own ports, 0 separator, spare ports (Go `portsOf`); duplicates once.
+        chooser.keepFieldPorts(server: "h:443", ports: [443, 8443, 0, 9001, 443, 9002])
+        XCTAssertEqual(chooser.sparePorts(server: "h:443"), [443, 8443, 9001, 9002])
+        chooser.keepFieldPorts(server: "h:443", ports: [0])
+        XCTAssertEqual(chooser.sparePorts(server: "h:443"), [443, 8443, 9001, 9002])
+    }
+
+    func testProbedLengthSignalQueuesBurstAndReportRestoresCeiling() {
+        let reach = PathReach()
+        let base = 1360
+        let (ceiling, probes) = reach.onLengthSignal(
+            path: 0, suspect: 1300, drops: 0, probed: true,
+            baseMaxWire: base, obfsOverhead: 0
+        )
+        XCTAssertEqual(ceiling, base / 2 + PathReach.reachRoom)
+        XCTAssertEqual(probes.count, 10)
+        XCTAssertEqual(reach.ceiling(for: 0, baseMaxWire: base), base / 2 + PathReach.reachRoom)
+
+        // All ten probes arrived: the Came bitmap covers numbers 100...109.
+        reach.recordSentProbes(
+            path: 0,
+            sent: probes.enumerated().map { (number: UInt64(100 + $0.offset), size: $0.element.size) }
+        )
+        let (updated, next) = reach.onReport(
+            path: 0, highNumber: 109, came0: 0x3FF, came1: 0, baseMaxWire: base
+        )
+        XCTAssertEqual(updated, base)
+        XCTAssertTrue(next.isEmpty)
+        XCTAssertEqual(reach.ceiling(for: 0, baseMaxWire: base), base)
+    }
+
+    func testWaitsIdleBounds() {
+        XCTAssertEqual(StreamConfig.idleTimeoutWaitsSeconds, 24.0 * 3600.0)
+        XCTAssertEqual(StreamConfig.idleTimeoutDefaultSeconds, 120.0)
+    }
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Compression
+import Darwin
 import Foundation
 import JavaScriptCore
 
@@ -247,14 +248,41 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         let maxSize: Int
         let source: String
         let argument: String
+        /// Unique per script entry within this engine; the `$persistentStore`/`$prefs`
+        /// namespace. Two entries never share a namespace, even with identical names
+        /// (module parsers default unnamed scripts to "script"), so one module's
+        /// script cannot read or overwrite another's stored values.
+        let namespace: String
     }
+
+    // `$persistentStore` quotas (per script unless noted). The store lives only in
+    // this engine instance (extension process memory), so caps are sized for the
+    // NetworkExtension memory budget, not for disk persistence.
+    static let maxStoreKeysPerScript = 128
+    static let maxStoreKeyBytes = 256
+    static let maxStoreValueBytes = 64 * 1024
+    static let maxStoreBytesPerScript = 256 * 1024
+    static let maxStoreBytesTotal = 4 * 1024 * 1024
+    /// Hard cap on simultaneously executing JS contexts. A script that ignores
+    /// termination keeps its slot, bounding leaked spinning threads to this count.
+    static let maxConcurrentScripts = 4
 
     private let bodyRules: [CompiledBodyRule]
     private let requestScripts: [CompiledScript]
     private let responseScripts: [CompiledScript]
     private let logger: (@Sendable (String) -> Void)?
+    private let scriptTimeout: TimeInterval
     private let storeLock = NSLock()
-    private var persistentStore: [String: String] = [:]
+    /// namespace -> (key -> value); byte totals tracked alongside for quota checks.
+    private var persistentStore: [String: [String: String]] = [:]
+    private var storeBytesByNamespace: [String: Int] = [:]
+    private var storeBytesTotal = 0
+    private let quarantineLock = NSLock()
+    /// Namespaces of scripts that exceeded the execution timeout. Quarantined
+    /// scripts are skipped until the engine is rebuilt (config reload), so a
+    /// looping script costs at most one thread and one timeout, not one per request.
+    private var quarantinedNamespaces: Set<String> = []
+    private let executionSlots = DispatchSemaphore(value: ResponseModifierEngine.maxConcurrentScripts)
 
     public var hasResponseModifiers: Bool { !bodyRules.isEmpty || !responseScripts.isEmpty }
     public var hasRequestScripts: Bool { !requestScripts.isEmpty }
@@ -262,9 +290,11 @@ public final class ResponseModifierEngine: @unchecked Sendable {
     public init(
         bodyRewrites: [BodyRewriteRule],
         scripts: [MitMScriptRule],
-        logger: (@Sendable (String) -> Void)? = nil
+        logger: (@Sendable (String) -> Void)? = nil,
+        scriptTimeout: TimeInterval = 1.5
     ) {
         self.logger = logger
+        self.scriptTimeout = min(10, max(0.05, scriptTimeout))
         var br: [CompiledBodyRule] = []
         for r in bodyRewrites where r.enabled {
             guard let urlRx = try? NSRegularExpression(pattern: r.urlPattern) else { continue }
@@ -283,6 +313,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
 
         var reqS: [CompiledScript] = []
         var respS: [CompiledScript] = []
+        var scriptOrdinal = 0
         for s in scripts where s.enabled {
             let src = s.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !src.isEmpty, let urlRx = try? NSRegularExpression(pattern: s.pattern) else { continue }
@@ -294,8 +325,10 @@ public final class ResponseModifierEngine: @unchecked Sendable {
                 requiresBody: s.requiresBody,
                 maxSize: min(2 * 1024 * 1024, max(64 * 1024, s.maxSize)),
                 source: src,
-                argument: s.argument
+                argument: s.argument,
+                namespace: "\(scriptOrdinal):\(t):\(s.name)"
             )
+            scriptOrdinal += 1
             if t == "http-request" || t == "request" {
                 reqS.append(compiled)
             } else {
@@ -469,19 +502,112 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         return (curStatus, curHeaders, curBody, modified)
     }
 
+    /// Per-run state shared between the calling thread and the JS thread.
+    /// Once `expired` is set (caller timed out), late `$done` results and
+    /// `$persistentStore` writes from a still-running script are dropped.
+    private final class ScriptRunState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var expired = false
+        private var result: [String: Any]?
+
+        /// Returns true exactly once, for the first `$done` before expiry.
+        func complete(with value: [String: Any]?) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !finished, !expired else { return false }
+            finished = true
+            result = value
+            return true
+        }
+
+        var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
+        var isExpired: Bool { lock.lock(); defer { lock.unlock() }; return expired }
+
+        func expire() { lock.lock(); expired = true; lock.unlock() }
+
+        func takeResult() -> [String: Any]? {
+            lock.lock(); defer { lock.unlock() }
+            return expired && !finished ? nil : result
+        }
+    }
+
+    private func isQuarantined(_ namespace: String) -> Bool {
+        quarantineLock.lock(); defer { quarantineLock.unlock() }
+        return quarantinedNamespaces.contains(namespace)
+    }
+
+    private func quarantine(script: CompiledScript, reason: String) {
+        quarantineLock.lock()
+        let inserted = quarantinedNamespaces.insert(script.namespace).inserted
+        quarantineLock.unlock()
+        if inserted {
+            logger?("script quarantined [\(script.name)]: \(reason); skipped until config reload")
+        }
+    }
+
+    private func storeRead(namespace: String, key: String) -> String? {
+        guard !key.isEmpty, key.utf8.count <= Self.maxStoreKeyBytes else { return nil }
+        storeLock.lock(); defer { storeLock.unlock() }
+        return persistentStore[namespace]?[key]
+    }
+
+    /// `value == nil` deletes the key (Surge `$persistentStore.write(null, key)`).
+    /// Returns false when a quota would be exceeded; the store is left unchanged.
+    private func storeWrite(namespace: String, value: String?, key: String) -> Bool {
+        guard !key.isEmpty, key.utf8.count <= Self.maxStoreKeyBytes else { return false }
+        storeLock.lock(); defer { storeLock.unlock() }
+        var kv = persistentStore[namespace] ?? [:]
+        let oldBytes = kv[key].map { key.utf8.count + $0.utf8.count } ?? 0
+        guard let value else {
+            if kv.removeValue(forKey: key) != nil {
+                persistentStore[namespace] = kv
+                storeBytesByNamespace[namespace, default: 0] -= oldBytes
+                storeBytesTotal -= oldBytes
+            }
+            return true
+        }
+        guard value.utf8.count <= Self.maxStoreValueBytes else { return false }
+        if kv[key] == nil, kv.count >= Self.maxStoreKeysPerScript { return false }
+        let newBytes = key.utf8.count + value.utf8.count
+        let nsBytes = (storeBytesByNamespace[namespace] ?? 0) - oldBytes + newBytes
+        guard nsBytes <= Self.maxStoreBytesPerScript else { return false }
+        guard storeBytesTotal - oldBytes + newBytes <= Self.maxStoreBytesTotal else { return false }
+        kv[key] = value
+        persistentStore[namespace] = kv
+        storeBytesByNamespace[namespace] = nsBytes
+        storeBytesTotal += newBytes - oldBytes
+        return true
+    }
+
     private func runJS(
         script: CompiledScript,
         request: [String: Any],
         response: [String: Any]?
     ) -> [String: Any]? {
-        let doneLock = NSLock()
-        var doneResult: [String: Any]?
-        var finished = false
+        if isQuarantined(script.namespace) { return nil }
+        // Bound concurrent JS contexts; if every slot is held (e.g. by hung
+        // scripts), skip this script instead of queueing another thread or
+        // stalling traffic behind the full timeout.
+        guard executionSlots.wait(timeout: .now() + 0.1) == .success else {
+            logger?("script skipped [\(script.name)]: all \(Self.maxConcurrentScripts) JS slots busy")
+            return nil
+        }
+
+        let state = ScriptRunState()
         let sem = DispatchSemaphore(value: 0)
+        let timeout = scriptTimeout
 
         let q = DispatchQueue(label: "com.yamabiko.jsc.runner", qos: .userInitiated)
         q.async { [weak self] in
-            guard let self, let ctx = JSContext() else {
+            guard let self else {
+                sem.signal()
+                return
+            }
+            // Slot is released only when the JS thread actually exits; a script
+            // that cannot be terminated therefore permanently consumes one of
+            // the bounded slots instead of leaking a thread per request.
+            defer { self.executionSlots.signal() }
+            guard let ctx = JSContext() else {
                 sem.signal()
                 return
             }
@@ -500,28 +626,30 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             ctx.setObject(script.argument, forKeyedSubscript: "$argument" as NSString)
 
             let doneBlock: @convention(block) (JSValue?) -> Void = { val in
-                doneLock.lock()
-                if !finished {
-                    finished = true
-                    if let obj = val?.toDictionary() as? [String: Any] {
-                        doneResult = obj
-                    }
+                if state.complete(with: val?.toDictionary() as? [String: Any]) {
+                    sem.signal()
                 }
-                doneLock.unlock()
-                sem.signal()
             }
             ctx.setObject(doneBlock, forKeyedSubscript: "$done" as NSString)
 
-            let readStore: @convention(block) (String) -> String? = { [weak self] key in
-                self?.storeLock.lock()
-                defer { self?.storeLock.unlock() }
-                return self?.persistentStore[key]
+            let namespace = script.namespace
+            // Missing key reads as JS `null` (Surge `$persistentStore.read` /
+            // Quantumult X `$prefs.valueForKey` semantics), not `undefined`:
+            // a nil String? would bridge to `undefined`, so return NSNull,
+            // which JavaScriptCore bridges to `null`.
+            let readStore: @convention(block) (String) -> Any = { [weak self] key in
+                guard let self, !state.isExpired,
+                      let value = self.storeRead(namespace: namespace, key: key) else {
+                    return NSNull()
+                }
+                return value
             }
-            let writeStore: @convention(block) (String, String) -> Bool = { [weak self] val, key in
-                self?.storeLock.lock()
-                defer { self?.storeLock.unlock() }
-                self?.persistentStore[key] = val
-                return true
+            let writeStore: @convention(block) (JSValue?, String) -> Bool = { [weak self] val, key in
+                guard let self, !state.isExpired else { return false }
+                if let val, !val.isNull, !val.isUndefined {
+                    return self.storeWrite(namespace: namespace, value: val.toString() ?? "", key: key)
+                }
+                return self.storeWrite(namespace: namespace, value: nil, key: key)
             }
             let noopLog: @convention(block) (String) -> Void = { [weak self] msg in
                 self?.logger?("js[\(script.name)]: \(String(msg.prefix(160)))")
@@ -533,21 +661,32 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             ctx.setObject(["post": noopPost], forKeyedSubscript: "$notification" as NSString)
             ctx.setObject(["log": noopLog, "warn": noopLog, "error": noopLog], forKeyedSubscript: "console" as NSString)
 
+            // JSContext has no public interrupt API. Where the JavaScriptCore
+            // execution-time-limit entry point is present it forcibly terminates
+            // the script at the deadline (including a loop after `$done`);
+            // otherwise the caller-side timeout + quarantine + slot bound above
+            // are the containment.
+            let group = JSContextGetGroup(ctx.jsGlobalContextRef)
+            JSExecutionLimiter.setLimit?(group, timeout, JSExecutionLimiter.shouldTerminate, nil)
+            let started = DispatchTime.now()
             ctx.evaluateScript(script.source)
+            JSExecutionLimiter.clearLimit?(group)
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000_000
+            if elapsed > timeout {
+                self.quarantine(script: script, reason: "execution exceeded \(timeout)s")
+            }
 
-            doneLock.lock()
-            let alreadyDone = finished
-            doneLock.unlock()
-            if !alreadyDone {
+            if !state.isFinished {
                 sem.signal()
             }
         }
 
-        _ = sem.wait(timeout: .now() + 1.5)
-        doneLock.lock()
-        let out = doneResult
-        doneLock.unlock()
-        return out
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            state.expire()
+            quarantine(script: script, reason: "no $done within \(timeout)s")
+            return nil
+        }
+        return state.takeResult()
     }
 
     static func pruneJSONPaths(data: Data, dotPaths: [String]) -> Data? {
@@ -594,5 +733,29 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             return deletePath(&child, segments: segments, idx: idx + 1)
         }
         return false
+    }
+}
+
+/// JavaScriptCore execution-time limit (private C API, looked up dynamically so
+/// the app still runs where the symbol is absent). `JSContextGroupSetExecutionTimeLimit`
+/// arranges for the callback to be consulted once the group's scripts have run
+/// for `limit` seconds; returning true terminates execution with an exception.
+/// Each `JSContext()` owns its context group, so the limit is per-script-run.
+enum JSExecutionLimiter {
+    typealias ShouldTerminate = @convention(c) (JSContextRef?, UnsafeMutableRawPointer?) -> Bool
+    typealias SetLimit = @convention(c) (JSContextGroupRef?, Double, ShouldTerminate?, UnsafeMutableRawPointer?) -> Void
+    typealias ClearLimit = @convention(c) (JSContextGroupRef?) -> Void
+
+    static let shouldTerminate: ShouldTerminate = { _, _ in true }
+
+    static let setLimit: SetLimit? = lookup("JSContextGroupSetExecutionTimeLimit")
+    static let clearLimit: ClearLimit? = lookup("JSContextGroupClearExecutionTimeLimit")
+
+    static var isAvailable: Bool { setLimit != nil }
+
+    private static func lookup<T>(_ name: String) -> T? {
+        // RTLD_DEFAULT == (void *)-2 on Darwin.
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+        return unsafeBitCast(sym, to: T.self)
     }
 }

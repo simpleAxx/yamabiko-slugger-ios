@@ -17,10 +17,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install panel dependencies
+        run: pip install cryptography
       - name: Syntax check panel/agent/db
         run: |
           python3 -m py_compile \
@@ -35,6 +37,7 @@ jobs:
           export TSUBASA_PANEL_HOST=127.0.0.1
           export TSUBASA_PANEL_PORT=18780
           export TSUBASA_PANEL_DATA="$(mktemp -d)"
+          export TSUBASA_PANEL_MASTER_KEY_FILE="$TSUBASA_PANEL_DATA/master.key"
           python3 ops/tsubasa-panel/panel.py &
           PANEL_PID=$!
           trap 'kill $PANEL_PID' EXIT
@@ -52,7 +55,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - name: TsubasaCore tests
         run: swift test --package-path packages/TsubasaCore
 

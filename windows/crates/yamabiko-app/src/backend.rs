@@ -208,10 +208,19 @@ impl Backend {
         let prefs_path = dir.join("prefs.json");
         let rules_cache_path = dir.join("rules-cache.json");
 
-        let config: AppConfig = std::fs::read(&config_path)
+        let mut config: AppConfig = std::fs::read(&config_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // Node passwords are DPAPI-encrypted at rest on Windows; legacy
+        // plaintext values are read as-is and re-saved encrypted below.
+        let mut needs_migration = false;
+        for node in &mut config.nodes {
+            if !win_platform::is_protected_secret(&node.password) {
+                needs_migration = true;
+            }
+            node.password = win_platform::unprotect_secret(&node.password);
+        }
         let prefs: WinPrefs = std::fs::read(&prefs_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -273,6 +282,10 @@ impl Backend {
             prefs_path,
             rules_cache_path,
         });
+
+        if needs_migration {
+            backend.save_config();
+        }
 
         // Start 1 Hz telemetry poller + 7-day auto rule updater
         let b_poll = Arc::clone(&backend);
@@ -342,7 +355,10 @@ impl Backend {
     }
 
     fn save_config(&self) {
-        let cfg = self.state.lock().config.clone();
+        let mut cfg = self.state.lock().config.clone();
+        for node in &mut cfg.nodes {
+            node.password = win_platform::protect_secret(&node.password);
+        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
             let _ = std::fs::write(&self.config_path, bytes);
         }

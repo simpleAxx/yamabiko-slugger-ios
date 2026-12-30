@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Darwin
 import Foundation
+import os
 
 public enum NodeProbeStatus: String, Codable, Equatable, Sendable {
     case reachable
@@ -221,8 +222,7 @@ public enum TsubasaNodeProbe {
         guard !targets.isEmpty else { return [] }
         let sem = DispatchSemaphore(value: max(1, min(maxConcurrency, targets.count)))
         let group = DispatchGroup()
-        let lock = NSLock()
-        var out = [NodeProbeResult?](repeating: nil, count: targets.count)
+        let out = OSAllocatedUnfairLock<[NodeProbeResult?]>(initialState: [NodeProbeResult?](repeating: nil, count: targets.count))
         let queue = DispatchQueue.global(qos: .utility)
 
         for (idx, t) in targets.enumerated() {
@@ -234,13 +234,11 @@ public enum TsubasaNodeProbe {
                     group.leave()
                 }
                 let r = Self.probe(t, timeoutSeconds: timeoutSeconds)
-                lock.lock()
-                out[idx] = r
-                lock.unlock()
+                out.withLock { $0[idx] = r }
             }
         }
         group.wait()
-        return out.enumerated().map { idx, item in
+        return out.withLock { $0 }.enumerated().map { idx, item in
             item ?? NodeProbeResult(
                 id: targets[idx].id, name: targets[idx].name, server: targets[idx].server,
                 transport: targets[idx].transport, status: .unreachable

@@ -295,32 +295,51 @@ impl SplitRules {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(18))
-            .user_agent("Yamabiko/3.1")
+            .user_agent(concat!("Yamabiko/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
 
+        // Dual-source consistency: fetch every mirror; when more than one
+        // succeeds they must agree byte-for-byte on the packed CIDR set,
+        // otherwise a poisoned mirror could silently skew split routing.
+        // A single surviving source is accepted (availability), but the
+        // CIDR count may not drift >20% from the current table.
+        let mut candidates: Vec<String> = Vec::new();
         let mut last_err = String::from("规则拉取失败，请检查网络");
         for &url in Self::RULE_UPDATE_URLS {
             match client.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(text) = resp.text().await {
-                        if let Some((packed, _)) = Self::parse_and_pack_cidr_text(&text) {
-                            let ver = Self::today_iso();
-                            if let Some(applied) = self.apply_packed_base64(&packed, &ver) {
-                                return Ok((ver, applied, packed));
-                            }
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    last_err = format!("HTTP {}", resp.status());
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                }
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(text) => match Self::parse_and_pack_cidr_text(&text) {
+                        Some((packed, _)) => candidates.push(packed),
+                        None => last_err = "规则内容校验失败".into(),
+                    },
+                    Err(e) => last_err = e.to_string(),
+                },
+                Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+                Err(e) => last_err = e.to_string(),
             }
         }
-        Err(last_err)
+        let Some(packed) = candidates.first().cloned() else {
+            return Err(last_err);
+        };
+        if candidates.iter().any(|c| c != &packed) {
+            return Err("规则双源不一致，已拒绝更新（疑似镜像污染）".into());
+        }
+        let new_count = Self::decode_packed_base64(&packed).len();
+        let cur_count = self.cidr_count();
+        if cur_count > 0 {
+            let drift = new_count.abs_diff(cur_count) as f64 / cur_count as f64;
+            if drift > 0.20 {
+                return Err(format!(
+                    "规则条数异常变化 {cur_count} -> {new_count}，已拒绝更新"
+                ));
+            }
+        }
+        let ver = Self::today_iso();
+        match self.apply_packed_base64(&packed, &ver) {
+            Some(applied) => Ok((ver, applied, packed)),
+            None => Err("规则内容校验失败".into()),
+        }
     }
 
     /// O(log n) binary search against all merged IPv4 CIDRs (~30 ns).

@@ -2,7 +2,7 @@
 
 use crate::crypto::{
     PathJoin, TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaSession,
-    CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
+    CAP_310, CAP_312, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
 };
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{MimicClientHandshake, MimicError, WireShaper, DEFAULT_SHAPE};
@@ -155,7 +155,11 @@ impl UDPMultiPath {
         within: Duration,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Duration), TsubasaEngineError> {
-        let caps = (if enable_pq { CAP_PQ } else { 0 }) | CAP_STREAM | CAP_DATAGRAM;
+        let caps = (if enable_pq { CAP_PQ } else { 0 })
+            | CAP_STREAM
+            | CAP_DATAGRAM
+            | CAP_312
+            | CAP_310;
         let deadline = Instant::now() + within;
         let mut buf = vec![0u8; 4096];
         let mut attempts: Vec<(TsubasaInitiator, Instant)> = Vec::new();
@@ -167,16 +171,27 @@ impl UDPMultiPath {
             }
             let initiator = TsubasaInitiator::new(psk, caps)
                 .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
-            let hello = initiator
-                .make_hello()
-                .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
-            let wire = match shaper {
-                Some(s) => s.wrap(&hello),
-                None => hello,
-            };
+            if enable_pq {
+                // 1-RTT PQ InPieces; old responders answer plain and the
+                // link-layer two-step TypeKEM upgrade still applies.
+                initiator.enable_in_pieces();
+            }
+            let burst = initiator.pieces_count();
+            let mut wires = Vec::with_capacity(burst);
+            for _ in 0..burst {
+                let hello = initiator
+                    .make_hello()
+                    .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+                wires.push(match shaper {
+                    Some(s) => s.wrap(&hello),
+                    None => hello,
+                });
+            }
             let attempt_start = Instant::now();
             attempts.push((initiator, attempt_start));
-            let _ = sock.send(&wire).await;
+            for wire in &wires {
+                let _ = sock.send(wire).await;
+            }
 
             let attempt_end = (attempt_start + Duration::from_millis(500)).min(deadline);
             while Instant::now() < attempt_end {
@@ -212,6 +227,9 @@ impl UDPMultiPath {
                                         peer_max,
                                     });
                                 }
+                                Err(TsubasaCryptoError::NeedMore) => {
+                                    // InPieces response piece taken; wait for more.
+                                }
                                 Err(_) => {}
                             }
                         }
@@ -246,7 +264,7 @@ impl UDPMultiPath {
                 "QUIC 拟态模式需要配置伪装域名 (sni / look_name)".into(),
             ));
         }
-        let caps = CAP_PQ | CAP_STREAM | CAP_DATAGRAM;
+        let caps = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_312;
         let (mut hs, flight) = match path {
             Some(pj) => MimicClientHandshake::start_path(psk, name, caps, DEFAULT_SHAPE, pj),
             None => MimicClientHandshake::start(psk, name, caps, DEFAULT_SHAPE),

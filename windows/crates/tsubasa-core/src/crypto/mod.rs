@@ -18,6 +18,7 @@ use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -35,6 +36,21 @@ pub const CAP_STREAM: u64 = 1 << 3;
 pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 pub const CAP_HOPS: u64 = 1 << 6;
+/// v312 short wire header: 8B (`sid[4] | ctr[0] | ctr[5..7]`) instead of 12B,
+/// saving 4B/packet. Matches Swift `cap312` / Go `Cap312`.
+pub const CAP_312: u64 = 1 << 15;
+/// Cap310: report on >32 stripes + datagram stripes (Go `Cap310`, two bits).
+/// Announced alongside Cap312 for 310.34 peers; only with CapStream.
+pub const CAP_310: u64 = (1 << 7) | (1 << 8);
+/// CapTwoKeys: look hello with separate X25519/hybrid keys (server-side).
+pub const CAP_TWO_KEYS: u64 = 1 << 16;
+/// CapWaits: session kept for a day while client silent (with CapStream).
+pub const CAP_WAITS: u64 = 1 << 18;
+/// CapThirds: reads a handshake in thirds (pieces.go). Defined for
+/// negotiation checks; this client does not yet send thirds.
+pub const CAP_THIRDS: u64 = 1 << 24;
+pub const SHORT_HEADER: usize = 8;
+pub const SHORT_OVERHEAD: usize = SHORT_HEADER + 16; // 24
 
 const PUB_SIZE: usize = 32;
 const NONCE_SIZE: usize = 12;
@@ -49,11 +65,29 @@ pub const HS_RESP_MIN: usize = HS_RESP_HEAD + 8 + 4 + TAG_SIZE; // 72
 const PHASE_BIT: u64 = 1 << 63;
 const PATH_SHIFT: u64 = 56;
 const NUMBER_MASK: u64 = (1 << 56) - 1;
+const SHORT_NUMBERS: u64 = 1 << 24;
+
+/// Reconstructs a 56-bit packet number from its low 24 bits (Cap312 short
+/// header), choosing the candidate nearest to `next` (Go `nearest`).
+pub fn nearest_packet_number(next: u64, low: u64) -> u64 {
+    let mut n = (next & !(SHORT_NUMBERS - 1)) | (low & (SHORT_NUMBERS - 1));
+    if n + SHORT_NUMBERS / 2 <= next {
+        n += SHORT_NUMBERS;
+    } else if n > next + SHORT_NUMBERS / 2 && n >= SHORT_NUMBERS {
+        n -= SHORT_NUMBERS;
+    }
+    n & NUMBER_MASK
+}
 
 const FIELD_END: u8 = 0;
 const FIELD_VERSIONS: u8 = 1;
 const FIELD_CAPS: u8 = 2;
 const FIELD_PATH: u8 = 3;
+const FIELD_PIECE: u8 = 5;
+const FIELD_LONG_PIECE: u8 = 7;
+pub const PIECES_LEAST: usize = 8;
+pub const PIECES_MOST: usize = 10;
+pub const PIECES_MAX: usize = 2 * PIECES_MOST;
 
 pub const HYBRID_KEM_KEY_SIZE: usize = ENCAPSULATION_KEY_SIZE_768;
 pub const HYBRID_KEM_CIPHER_SIZE: usize = CIPHERTEXT_SIZE_768;
@@ -87,6 +121,8 @@ pub enum TsubasaCryptoError {
     InvalidPublicKey,
     #[error("crypto: the session takes no upgrade")]
     NoUpgrade,
+    #[error("crypto: a piece of a handshake, more needed")]
+    NeedMore,
 }
 
 /// Matches Go `tsubasa/crypto.DerivePSK(password)` bit-for-bit:
@@ -140,6 +176,16 @@ pub fn rand_handshake_len() -> usize {
 }
 
 fn put_fields(buf: &mut [u8], offset: usize, versions: &[u8], caps: u64) {
+    put_fields_piece(buf, offset, versions, caps, None)
+}
+
+fn put_fields_piece(
+    buf: &mut [u8],
+    offset: usize,
+    versions: &[u8],
+    caps: u64,
+    piece: Option<&[u8]>,
+) {
     let mut off = offset;
     buf[off] = FIELD_VERSIONS;
     buf[off + 1] = versions.len() as u8;
@@ -150,11 +196,165 @@ fn put_fields(buf: &mut [u8], offset: usize, versions: &[u8], caps: u64) {
     buf[off + 1] = 8;
     off += 2;
     buf[off..off + 8].copy_from_slice(&caps.to_le_bytes());
+    off += 8;
+    if let Some(p) = piece {
+        // p = [n, which, piece...]; field value must fit u8 (n>=8 pieces do).
+        if 2 + p.len() <= buf.len() && p.len() <= u8::MAX as usize {
+            buf[off] = FIELD_PIECE;
+            buf[off + 1] = p.len() as u8;
+            buf[off + 2..off + 2 + p.len()].copy_from_slice(p);
+        }
+    }
 }
 
-fn parse_fields(slice: &[u8]) -> Option<(Vec<u8>, u64)> {
+/// Length of piece `which` of a `size`-byte value cut in `n` (Go pieceLen).
+pub fn piece_len(size: usize, n: usize, which: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut each = (size + n - 1) / n;
+    if which >= n {
+        each += 2; // repair sums carry the length header
+    }
+    each
+}
+
+/// Splits a blob into systematic pieces then GF(256) repair pieces
+/// (Go `cut` / Swift `HandshakePieceCutter`).
+pub struct PieceCutter {
+    n: usize,
+    sources: Vec<Vec<u8>>,
+    block: Option<crate::fec::FECBlock>,
+    next: usize,
+}
+
+impl PieceCutter {
+    pub fn new(blob: &[u8], n: usize) -> Self {
+        let n = n.clamp(1, PIECES_MAX);
+        let each = (blob.len() + n - 1) / n;
+        let mut padded = vec![0u8; n * each];
+        padded[..blob.len()].copy_from_slice(blob);
+        let sources = (0..n)
+            .map(|i| padded[i * each..(i + 1) * each].to_vec())
+            .collect();
+        Self { n, sources, block: None, next: 0 }
+    }
+    pub fn n(&self) -> usize {
+        self.n
+    }
+    /// Next fieldPiece value `[n, which, piece...]`.
+    pub fn next_field_value(&mut self) -> Vec<u8> {
+        let which = (self.next & 0xff) as u8;
+        self.next += 1;
+        let w = which as usize;
+        let piece = if w < self.n {
+            self.sources[w].clone()
+        } else {
+            if self.block.is_none() {
+                self.block = Some(crate::fec::FECBlock::new(&self.sources));
+            }
+            self.block.as_ref().unwrap().repair(w - self.n).1
+        };
+        let mut v = Vec::with_capacity(2 + piece.len());
+        v.push(self.n as u8);
+        v.push(which);
+        v.extend_from_slice(&piece);
+        v
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceTake {
+    Accepted,
+    Replay,
+    Invalid,
+}
+
+/// Collects pieces until the blob reconstructs (Go `pieces` / Swift collector).
+pub struct PieceCollector {
+    size: usize,
+    n: usize,
+    have: Vec<Option<Vec<u8>>>,
+    repairs: Vec<crate::fec::BlockRepair>,
+    had: [u64; 4],
+    finished: bool,
+}
+
+impl PieceCollector {
+    pub fn new(size: usize, n: usize) -> Self {
+        let n = n.clamp(1, PIECES_MAX);
+        Self {
+            size,
+            n,
+            have: vec![None; n],
+            repairs: Vec::new(),
+            had: [0; 4],
+            finished: false,
+        }
+    }
+    pub fn n(&self) -> usize {
+        self.n
+    }
+    pub fn take(&mut self, v: &[u8]) -> PieceTake {
+        if v.len() < 2 || v[0] == 0 || v[0] as usize > PIECES_MAX {
+            return PieceTake::Invalid;
+        }
+        let (n, which) = (v[0] as usize, v[1] as usize);
+        if n != self.n || v.len() - 2 != piece_len(self.size, n, which) {
+            return PieceTake::Invalid;
+        }
+        if self.had[which / 64] >> (which % 64) & 1 != 0 {
+            return PieceTake::Replay;
+        }
+        self.had[which / 64] |= 1 << (which % 64);
+        if self.finished {
+            return PieceTake::Accepted;
+        }
+        if which < n {
+            self.have[which] = Some(v[2..].to_vec());
+        } else {
+            self.repairs.push(crate::fec::BlockRepair {
+                seed: crate::fec::FECEncoder::repair_seed(0, which - n),
+                coded: v[2..].to_vec(),
+            });
+        }
+        PieceTake::Accepted
+    }
+    pub fn whole(&mut self) -> Option<Vec<u8>> {
+        if self.have.iter().any(|h| h.is_none()) {
+            let each = (self.size + self.n - 1) / self.n;
+            let have_refs: Vec<Option<&[u8]>> =
+                self.have.iter().map(|h| h.as_deref()).collect();
+            let rebuilt = crate::fec::fec_rebuild(&have_refs, &self.repairs, each + 2)?;
+            for (i, sym) in rebuilt {
+                if sym.len() != each {
+                    return None;
+                }
+                self.have[i] = Some(sym);
+            }
+        }
+        let mut v = Vec::with_capacity(self.n * ((self.size + self.n - 1) / self.n));
+        for h in &self.have {
+            v.extend_from_slice(h.as_ref()?);
+        }
+        if v.len() < self.size {
+            return None;
+        }
+        v.truncate(self.size);
+        self.finished = true;
+        Some(v)
+    }
+    pub fn release_payloads(&mut self) {
+        self.have = vec![None; self.n];
+        self.repairs.clear();
+        self.finished = true;
+    }
+}
+
+fn parse_fields(slice: &[u8]) -> Option<(Vec<u8>, u64, Option<Vec<u8>>)> {
     let mut versions = Vec::new();
     let mut caps: u64 = 0;
+    let mut piece: Option<Vec<u8>> = None;
     let mut idx = 0;
     while slice.len().saturating_sub(idx) >= 2 && slice[idx] != FIELD_END {
         let t = slice[idx];
@@ -171,11 +371,29 @@ fn parse_fields(slice: &[u8]) -> Option<(Vec<u8>, u64)> {
                 cb[..n].copy_from_slice(&val[..n]);
                 caps = u64::from_le_bytes(cb);
             }
+            FIELD_PIECE => piece = Some(val.to_vec()),
+            FIELD_LONG_PIECE => {
+                // Long piece: value is [n, which], piece bytes end the plaintext
+                // (Go pieceIn). Reconstruct fieldPiece value form.
+                if l == 2 && val[0] != 0 {
+                    let n = val[0] as usize;
+                    let which = val[1] as usize;
+                    for size in [HYBRID_KEM_KEY_SIZE, HYBRID_KEM_CIPHER_SIZE] {
+                        let plen = piece_len(size, n, which);
+                        if plen <= slice.len() {
+                            let mut v = val.to_vec();
+                            v.extend_from_slice(&slice[slice.len() - plen..]);
+                            piece = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         idx += 2 + l;
     }
-    Some((versions, caps))
+    Some((versions, caps, piece))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +622,17 @@ impl TsubasaSession {
         (self.peer_caps & cap) != 0
     }
 
+    /// Cleartext wire header length (8B when Cap312 negotiated, else 12B).
+    #[inline]
+    pub fn header_size(&self) -> usize {
+        if self.has_capability(CAP_312) { SHORT_HEADER } else { 12 }
+    }
+
+    #[inline]
+    pub fn overhead(&self) -> usize {
+        self.header_size() + TAG_SIZE
+    }
+
     #[inline]
     pub fn upgraded(&self) -> bool {
         self.state.lock().upgraded
@@ -476,9 +705,17 @@ impl TsubasaSession {
         assert!(num <= NUMBER_MASK, "crypto: packet numbers exhausted");
         let ctr: u64 = ((ph as u64) << 63) | ((path as u64) << PATH_SHIFT) | num;
 
+        let head_len = self.header_size();
         let mut header = [0u8; 12];
         header[0..4].copy_from_slice(&self.id.to_be_bytes());
-        header[4..12].copy_from_slice(&ctr.to_be_bytes());
+        if head_len == SHORT_HEADER {
+            header[4] = (ctr >> PATH_SHIFT) as u8;
+            header[5] = (ctr >> 16) as u8;
+            header[6] = (ctr >> 8) as u8;
+            header[7] = ctr as u8;
+        } else {
+            header[4..12].copy_from_slice(&ctr.to_be_bytes());
+        }
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
@@ -490,43 +727,56 @@ impl TsubasaSession {
                 nonce,
                 Payload {
                     msg: plaintext,
-                    aad: &header,
+                    aad: &header[..head_len],
                 },
             )
             .expect("AES-GCM seal");
 
-        let mut out = Vec::with_capacity(12 + ct_and_tag.len());
-        out.extend_from_slice(&header);
+        let mut out = Vec::with_capacity(head_len + ct_and_tag.len());
+        out.extend_from_slice(&header[..head_len]);
         out.extend_from_slice(&ct_and_tag);
         out
     }
 
     pub fn open_packet(&self, wire: &[u8]) -> Result<(Vec<u8>, TsubasaPacketHeader), TsubasaCryptoError> {
-        if wire.len() < 12 + TAG_SIZE {
+        let head_len = self.header_size();
+        if wire.len() < head_len + TAG_SIZE {
             return Err(TsubasaCryptoError::ShortPacket);
         }
         let pkt_id = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]);
         if pkt_id != self.id {
             return Err(TsubasaCryptoError::WrongSession);
         }
-        let ctr = u64::from_be_bytes([
-            wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
-        ]);
-        let pk = TsubasaPacketHeader::parse(ctr);
-        if (pk.path as usize) >= MAX_PATHS {
+        let path_byte = wire[4];
+        let path = path_byte & 0x7F;
+        if (path as usize) >= MAX_PATHS {
             return Err(TsubasaCryptoError::AuthFailed);
         }
-        let ph = if pk.upgraded { 1usize } else { 0usize };
-        let keys = {
+        let ph = (path_byte >> 7) as usize;
+        let (keys, next_num) = {
             let st = self.state.lock();
-            st.phase[ph].clone()
+            let next = st.windows[ph][path as usize]
+                .as_ref()
+                .filter(|w| w.initialized)
+                .map(|w| w.last + 1)
+                .unwrap_or(0);
+            (st.phase[ph].clone(), next)
         };
         let Some(keys) = keys else {
             return Err(TsubasaCryptoError::AuthFailed);
         };
+        let ctr = if head_len == SHORT_HEADER {
+            let low = ((wire[5] as u64) << 16) | ((wire[6] as u64) << 8) | wire[7] as u64;
+            ((path_byte as u64) << PATH_SHIFT) | nearest_packet_number(next_num, low)
+        } else {
+            u64::from_be_bytes([
+                wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
+            ])
+        };
+        let pk = TsubasaPacketHeader::parse(ctr);
 
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&wire[4..12]);
+        nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let pt = keys
@@ -534,8 +784,8 @@ impl TsubasaSession {
             .decrypt(
                 nonce,
                 Payload {
-                    msg: &wire[12..],
-                    aad: &wire[0..12],
+                    msg: &wire[head_len..],
+                    aad: &wire[..head_len],
                 },
             )
             .map_err(|_| TsubasaCryptoError::AuthFailed)?;
@@ -557,10 +807,18 @@ impl TsubasaSession {
 /// 1-RTT X25519 + PSK client handshake initiator.
 pub struct TsubasaInitiator {
     psk: [u8; PSK_SIZE],
+    pieces: Mutex<Option<InitiatorPieces>>,
     secret: StaticSecret,
     min_ver: u8,
     max_ver: u8,
     caps: u64,
+}
+
+struct InitiatorPieces {
+    dk: DecapsulationKey768,
+    ek: Vec<u8>,
+    out: PieceCutter,
+    incoming: Option<(Vec<u8>, PieceCollector)>, // (eph_s, ct collector)
 }
 
 impl TsubasaInitiator {
@@ -578,6 +836,7 @@ impl TsubasaInitiator {
             min_ver: MIN_PROTOCOL_VERSION,
             max_ver: PROTOCOL_VERSION,
             caps,
+            pieces: Mutex::new(None),
         })
     }
 
@@ -586,6 +845,34 @@ impl TsubasaInitiator {
         self.min_ver = min_ver;
         self.max_ver = max_ver;
         self
+    }
+
+    /// Enables 1-RTT PQ InPieces (fieldPiece) when CAP_PQ|CAP_312 announced.
+    /// No-op otherwise (legacy two-step TypeKEM upgrade then applies).
+    pub fn enable_in_pieces(&self) {
+        self.enable_in_pieces_n(None)
+    }
+    pub fn enable_in_pieces_n(&self, forced_n: Option<usize>) {
+        if self.caps & (CAP_PQ | CAP_312) != (CAP_PQ | CAP_312) {
+            return;
+        }
+        let mut g = self.pieces.lock();
+        if g.is_some() {
+            return;
+        }
+        let dk = DecapsulationKey768::generate();
+        let ek = dk.encapsulation_key_bytes();
+        let n = forced_n
+            .filter(|n| (1..=PIECES_MAX).contains(n))
+            .unwrap_or_else(|| rand::thread_rng().gen_range(PIECES_LEAST..=PIECES_MOST));
+        let out = PieceCutter::new(&ek, n);
+        *g = Some(InitiatorPieces { dk, ek, out, incoming: None });
+    }
+    pub fn is_in_pieces(&self) -> bool {
+        self.pieces.lock().is_some()
+    }
+    pub fn pieces_count(&self) -> usize {
+        self.pieces.lock().as_ref().map(|p| p.out.n()).unwrap_or(1)
     }
 
     pub fn make_hello(&self) -> Result<Vec<u8>, TsubasaCryptoError> {
@@ -601,11 +888,24 @@ impl TsubasaInitiator {
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let target_len = rand_handshake_len();
+        let piece = self
+            .pieces
+            .lock()
+            .as_mut()
+            .map(|p| p.out.next_field_value());
+        let fields_min = 8 + 4 + 10 + piece.as_ref().map(|p| 2 + p.len()).unwrap_or(0);
+        let least = HS_INIT_HEAD + fields_min + TAG_SIZE;
+        let target_len = rand_handshake_len().max(least);
         let pt_len = target_len - HS_INIT_HEAD - TAG_SIZE;
         let mut pt = vec![0u8; pt_len];
         pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
-        put_fields(&mut pt, 8, &[self.min_ver, self.max_ver], self.caps);
+        put_fields_piece(
+            &mut pt,
+            8,
+            &[self.min_ver, self.max_ver],
+            self.caps,
+            piece.as_deref(),
+        );
 
         let ct_and_tag = cipher
             .encrypt(
@@ -668,7 +968,7 @@ impl TsubasaInitiator {
         }
 
         let sid = u32::from_be_bytes([pt[8], pt[9], pt[10], pt[11]]);
-        let (versions, peer_caps) =
+        let (versions, peer_caps, resp_piece) =
             parse_fields(&pt[12..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
         if sid == 0 {
             if versions.len() == 2 {
@@ -681,6 +981,56 @@ impl TsubasaInitiator {
         }
         if versions.len() != 1 || versions[0] < self.min_ver || versions[0] > self.max_ver {
             return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+
+        if let Some(piece_val) = resp_piece {
+            let mut g = self.pieces.lock();
+            if let Some(p) = g.as_mut() {
+                if piece_val.len() < 2 || piece_val[0] == 0 || piece_val[0] as usize > PIECES_MAX {
+                    return Err(TsubasaCryptoError::MalformedHandshake);
+                }
+                let n = piece_val[0] as usize;
+                let stale = match &p.incoming {
+                    Some((e, c)) => e.as_slice() != eph_s.as_slice() || c.n() != n,
+                    None => true,
+                };
+                if stale {
+                    p.incoming = Some((
+                        eph_s.to_vec(),
+                        PieceCollector::new(HYBRID_KEM_CIPHER_SIZE, n),
+                    ));
+                }
+                let coll = &mut p.incoming.as_mut().unwrap().1;
+                if coll.take(&piece_val) == PieceTake::Invalid {
+                    return Err(TsubasaCryptoError::MalformedHandshake);
+                }
+                let ct = coll.whole().ok_or(TsubasaCryptoError::NeedMore)?;
+                let peer_pub = PublicKey::from(eph_s);
+                let dh = self.secret.diffie_hellman(&peer_pub);
+                if !dh.was_contributory() {
+                    return Err(TsubasaCryptoError::InvalidPublicKey);
+                }
+                let mut shared = p
+                    .dk
+                    .decapsulate(&ct)
+                    .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+                let sess = hybrid_session(
+                    &self.psk,
+                    dh.as_bytes(),
+                    &eph_c,
+                    &eph_s,
+                    sid,
+                    true,
+                    versions[0],
+                    self.caps,
+                    peer_caps,
+                    &shared,
+                    &p.ek.clone(),
+                    &ct,
+                );
+                volatile_zeroize(&mut shared);
+                return sess;
+            }
         }
 
         let peer_pub = PublicKey::from(eph_s);
@@ -710,6 +1060,17 @@ pub struct TsubasaResponder {
     min_ver: u8,
     max_ver: u8,
     caps: u64,
+    began: Mutex<HashMap<Vec<u8>, BeganPieces>>,
+}
+
+struct BeganPieces {
+    from: String,
+    at: i64,
+    collector: PieceCollector,
+    out: Option<PieceCutter>,
+    eph_s: Vec<u8>,
+    sid: u32,
+    version: u8,
 }
 
 impl TsubasaResponder {
@@ -724,6 +1085,7 @@ impl TsubasaResponder {
             min_ver: MIN_PROTOCOL_VERSION,
             max_ver: PROTOCOL_VERSION,
             caps,
+            began: Mutex::new(HashMap::new()),
         })
     }
 
@@ -779,7 +1141,7 @@ impl TsubasaResponder {
         if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
             return Err(TsubasaCryptoError::StaleTimestamp);
         }
-        let (versions, peer_caps) =
+        let (versions, peer_caps, _piece) =
             parse_fields(&pt[8..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
         if versions.len() != 2 || versions[0] > versions[1] {
             return Err(TsubasaCryptoError::MalformedHandshake);
@@ -890,6 +1252,214 @@ impl TsubasaResponder {
         }
     }
 
+    fn seal_piece_response(
+        &self,
+        eph_c: &[u8],
+        eph_s: &[u8],
+        sid: u32,
+        version: u8,
+        piece: &[u8],
+        now_unix: i64,
+    ) -> Result<Vec<u8>, TsubasaCryptoError> {
+        let mut nonce = [0u8; NONCE_SIZE];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let fields_min = 12 + 3 + 10 + 2 + piece.len();
+        let least = HS_RESP_HEAD + fields_min + TAG_SIZE;
+        let target_len = rand_handshake_len().max(least);
+        let mut pt = vec![0u8; target_len - HS_RESP_HEAD - TAG_SIZE];
+        pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
+        pt[8..12].copy_from_slice(&sid.to_be_bytes());
+        put_fields_piece(&mut pt, 12, &[version], self.caps, Some(piece));
+        let mut bind = [0u8; 64];
+        bind[0..32].copy_from_slice(eph_c);
+        bind[32..64].copy_from_slice(eph_s);
+        let key = handshake_key(&self.psk, &bind);
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload { msg: &pt, aad: eph_s },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let mut out = Vec::with_capacity(target_len);
+        out.extend_from_slice(eph_s);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Accepts plain or InPieces init. Returns (responses, session): empty
+    /// responses while collecting, n responses + session when whole, one
+    /// more response per later new piece. Replay/mismatch -> ReplayDuplicate.
+    pub fn accept_pieces(
+        &self,
+        pkt: &[u8],
+        from: &str,
+    ) -> Result<(Vec<Vec<u8>>, Option<TsubasaSession>), TsubasaCryptoError> {
+        self.accept_pieces_at(pkt, from, unix_now())
+    }
+
+    pub fn accept_pieces_at(
+        &self,
+        pkt: &[u8],
+        from: &str,
+        now_unix: i64,
+    ) -> Result<(Vec<Vec<u8>>, Option<TsubasaSession>), TsubasaCryptoError> {
+        if pkt.len() < HS_INIT_MIN {
+            return Err(TsubasaCryptoError::ShortPacket);
+        }
+        if !is_init(pkt) {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let eph_c = pkt[4..4 + PUB_SIZE].to_vec();
+        let nonce_bytes = &pkt[4 + PUB_SIZE..HS_INIT_HEAD];
+        let key = handshake_key(&self.psk, &eph_c);
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload { msg: &pkt[HS_INIT_HEAD..], aad: &eph_c },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        if pt.len() < 8 {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let raw_ts = u64::from_be_bytes(pt[0..8].try_into().unwrap());
+        if raw_ts > i64::MAX as u64 {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let ts = raw_ts as i64;
+        if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let (versions, peer_caps, piece) =
+            parse_fields(&pt[8..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
+        if versions.len() != 2 || versions[0] > versions[1] {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let version = versions[1].min(self.max_ver);
+        if version < versions[0] || version < self.min_ver {
+            return Err(TsubasaCryptoError::UnsupportedVersion {
+                peer_min: versions[0],
+                peer_max: versions[1],
+            });
+        }
+        let piece = match piece {
+            Some(p)
+                if self.caps & (CAP_PQ | CAP_312) == (CAP_PQ | CAP_312) =>
+            {
+                p
+            }
+            _ => {
+                let (resp, sess) = self.accept_or_refuse_at(pkt, now_unix)?;
+                return Ok((vec![resp], sess));
+            }
+        };
+        if piece.len() < 2 || piece[0] == 0 || piece[0] as usize > PIECES_MAX {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let n = piece[0] as usize;
+        enum Outcome {
+            Wait,
+            Extra(Vec<u8>, Vec<u8>, u32, u8), // eph_s, field, sid, version
+            Whole(Vec<u8>),
+        }
+        let outcome = {
+            let mut map = self.began.lock();
+            map.retain(|_, b| now_unix - b.at <= 30);
+            let b = map.entry(eph_c.clone()).or_insert_with(|| BeganPieces {
+                from: from.to_string(),
+                at: now_unix,
+                collector: PieceCollector::new(HYBRID_KEM_KEY_SIZE, n),
+                out: None,
+                eph_s: Vec::new(),
+                sid: 0,
+                version,
+            });
+            if b.from != from {
+                return Err(TsubasaCryptoError::ReplayDuplicate);
+            }
+            match b.collector.take(&piece) {
+                PieceTake::Replay => return Err(TsubasaCryptoError::ReplayDuplicate),
+                PieceTake::Invalid => return Err(TsubasaCryptoError::MalformedHandshake),
+                PieceTake::Accepted => {}
+            }
+            if let Some(out) = b.out.as_mut() {
+                Outcome::Extra(
+                    b.eph_s.clone(),
+                    out.next_field_value(),
+                    b.sid,
+                    b.version,
+                )
+            } else if let Some(ek) = b.collector.whole() {
+                Outcome::Whole(ek)
+            } else {
+                Outcome::Wait
+            }
+        };
+        match outcome {
+            Outcome::Wait => Ok((Vec::new(), None)),
+            Outcome::Extra(eph_s, field, sid, ver) => Ok((
+                vec![self.seal_piece_response(&eph_c, &eph_s, sid, ver, &field, now_unix)?],
+                None,
+            )),
+            Outcome::Whole(ek_bytes) => {
+                let ek = EncapsulationKey768::from_bytes(&ek_bytes)
+                    .map_err(|_| TsubasaCryptoError::MalformedHandshake)?;
+                let mut raw_secret = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut raw_secret);
+                let secret = StaticSecret::from(raw_secret);
+                let eph_s = PublicKey::from(&secret).to_bytes();
+                let mut eph_c_arr = [0u8; 32];
+                eph_c_arr.copy_from_slice(&eph_c);
+                let dh = secret.diffie_hellman(&PublicKey::from(eph_c_arr));
+                if !dh.was_contributory() {
+                    return Err(TsubasaCryptoError::InvalidPublicKey);
+                }
+                let (mut shared, ct) = ek.encapsulate();
+                let sid: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
+                let sess = hybrid_session(
+                    &self.psk,
+                    dh.as_bytes(),
+                    &eph_c,
+                    &eph_s,
+                    sid,
+                    false,
+                    version,
+                    self.caps,
+                    peer_caps,
+                    &shared,
+                    &ek_bytes,
+                    &ct,
+                );
+                volatile_zeroize(&mut shared);
+                let sess = sess?;
+                let fields: Vec<Vec<u8>> = {
+                    let mut map = self.began.lock();
+                    let b = map
+                        .get_mut(&eph_c)
+                        .ok_or(TsubasaCryptoError::MalformedHandshake)?;
+                    b.collector.release_payloads();
+                    b.out = Some(PieceCutter::new(&ct, n));
+                    b.eph_s = eph_s.to_vec();
+                    b.sid = sid;
+                    b.version = version;
+                    let out = b.out.as_mut().unwrap();
+                    (0..n).map(|_| out.next_field_value()).collect()
+                };
+                let mut resps = Vec::with_capacity(n);
+                for f in &fields {
+                    resps.push(self.seal_piece_response(
+                        &eph_c, &eph_s, sid, version, f, now_unix,
+                    )?);
+                }
+                Ok((resps, Some(sess)))
+            }
+        }
+    }
+
     /// Responder side of the 1-RTT X25519+ML-KEM-768 hybrid handshake (`crypto/hybrid.go`).
     pub fn accept_hybrid_path(
         &self,
@@ -940,7 +1510,7 @@ impl TsubasaResponder {
         if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
             return Err(TsubasaCryptoError::StaleTimestamp);
         }
-        let (versions, peer_caps) =
+        let (versions, peer_caps, _piece) =
             parse_fields(&pt[8..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
         if versions.len() != 2 || versions[0] > versions[1] {
             return Err(TsubasaCryptoError::MalformedHandshake);
@@ -1286,7 +1856,7 @@ impl HybridInitiator {
             return Err(TsubasaCryptoError::StaleTimestamp);
         }
         let sid = u32::from_be_bytes([pt[8], pt[9], pt[10], pt[11]]);
-        let (versions, peer_caps) =
+        let (versions, peer_caps, _piece) =
             parse_fields(&pt[12..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
         if sid == 0 {
             if versions.len() == 2 {
@@ -1402,5 +1972,138 @@ mod tests {
         assert_eq!(srv_sess.open_packet(&w2).unwrap().0, b"pkt-2");
         assert!(srv_sess.open_packet(&w2).is_err());
         assert_eq!(srv_sess.arrived(), (2, 3));
+    }
+
+    #[test]
+    fn cap312_short_header_roundtrip_and_nearest() {
+        assert_eq!(CAP_312, 1 << 15);
+        // nearest reconstruction vectors (Go/Swift semantics)
+        assert_eq!(nearest_packet_number(0, 5), 5);
+        assert_eq!(nearest_packet_number(1 << 24, 3), (1 << 24) + 3);
+        assert_eq!(nearest_packet_number((1 << 24) - 10, 5), (1 << 24) + 5);
+        assert_eq!(nearest_packet_number((1 << 25) + 10, (1 << 24) - 5), (1 << 25) - 5);
+
+        let psk = [0x42u8; PSK_SIZE];
+        let caps = CAP_STREAM | CAP_DATAGRAM | CAP_312;
+        let init = TsubasaInitiator::new(&psk, caps).unwrap();
+        let resp = TsubasaResponder::new(&psk, caps).unwrap();
+        let hello = init.make_hello().unwrap();
+        let (resp_pkt, srv) = resp.accept(&hello).unwrap();
+        let cli = init.finish(&resp_pkt).unwrap();
+        assert!(cli.has_capability(CAP_312));
+        assert_eq!(cli.header_size(), SHORT_HEADER);
+        assert_eq!(cli.overhead(), SHORT_OVERHEAD);
+        let wire = cli.seal(2, b"short-header");
+        assert_eq!(wire.len(), SHORT_OVERHEAD + 12);
+        assert_eq!(wire[4] & 0x7F, 2); // path in short header byte
+        let (pt, hdr) = srv.open_packet(&wire).unwrap();
+        assert_eq!(pt, b"short-header");
+        assert_eq!(hdr.path, 2);
+        assert_eq!(hdr.number, 0);
+        // replay still rejected under short header
+        assert!(srv.open_packet(&wire).is_err());
+        // peer without Cap312 -> full 12B header
+        let init2 = TsubasaInitiator::new(&psk, caps).unwrap();
+        let resp2 = TsubasaResponder::new(&psk, CAP_STREAM).unwrap();
+        let hello2 = init2.make_hello().unwrap();
+        let (resp_pkt2, srv2) = resp2.accept(&hello2).unwrap();
+        let cli2 = init2.finish(&resp_pkt2).unwrap();
+        assert!(!cli2.has_capability(CAP_312));
+        assert_eq!(cli2.header_size(), 12);
+        let wire2 = cli2.seal(0, b"full");
+        assert_eq!(wire2.len(), OVERHEAD + 4);
+        assert_eq!(srv2.open_packet(&wire2).unwrap().0, b"full");
+    }
+
+    #[test]
+    fn inpieces_cutter_collector_and_repair() {
+        // Deterministic blob, n=8 (ek size) and n=10 (ct size)
+        for (size, n) in [(HYBRID_KEM_KEY_SIZE, 8usize), (HYBRID_KEM_CIPHER_SIZE, 10)] {
+            let blob: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            let mut cut = PieceCutter::new(&blob, n);
+            let mut coll = PieceCollector::new(size, n);
+            // Drop first two systematic pieces, use repair pieces instead.
+            let mut vals = Vec::new();
+            for _ in 0..n + 4 {
+                vals.push(cut.next_field_value());
+            }
+            for v in &vals[2..n + 2] {
+                assert_eq!(coll.take(v), PieceTake::Accepted);
+            }
+            assert_eq!(coll.whole().unwrap(), blob);
+            // Replay of same which rejected
+            assert_eq!(coll.take(&vals[2]), PieceTake::Replay);
+            // Wrong n / length invalid
+            let mut bad = vals[0].clone();
+            bad[0] = (n + 1) as u8;
+            let mut coll2 = PieceCollector::new(size, n);
+            assert_eq!(coll2.take(&bad), PieceTake::Invalid);
+        }
+        assert_eq!(piece_len(HYBRID_KEM_KEY_SIZE, 8, 0), 148);
+        assert_eq!(piece_len(HYBRID_KEM_KEY_SIZE, 8, 8), 150);
+        assert_eq!(CAP_310, (1 << 7) | (1 << 8));
+        assert_eq!(CAP_TWO_KEYS, 1 << 16);
+        assert_eq!(CAP_WAITS, 1 << 18);
+        assert_eq!(CAP_THIRDS, 1 << 24);
+    }
+
+    #[test]
+    fn inpieces_full_handshake_and_legacy_fallback() {
+        let psk = [0x42u8; PSK_SIZE];
+        let caps = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_312 | CAP_310;
+        let init = TsubasaInitiator::new(&psk, caps).unwrap();
+        init.enable_in_pieces_n(Some(8));
+        assert!(init.is_in_pieces());
+        assert_eq!(init.pieces_count(), 8);
+        let resp = TsubasaResponder::new(&psk, caps).unwrap();
+        let mut srv = None;
+        let mut responses = Vec::new();
+        for i in 0..8 {
+            let hello = init.make_hello().unwrap();
+            let (resps, sess) = resp.accept_pieces(&hello, "127.0.0.1").unwrap();
+            if i < 7 {
+                assert!(resps.is_empty() && sess.is_none());
+            } else {
+                assert_eq!(resps.len(), 8);
+                srv = sess;
+                responses = resps;
+            }
+        }
+        let srv = srv.expect("server session");
+        assert!(srv.upgraded());
+        // Client needs all 8 response pieces; early ones -> NeedMore.
+        let mut cli = None;
+        for (i, r) in responses.iter().enumerate() {
+            match init.finish(r) {
+                Ok(sess) => {
+                    assert_eq!(i, 7);
+                    cli = Some(sess);
+                }
+                Err(TsubasaCryptoError::NeedMore) => assert!(i < 7),
+                Err(e) => panic!("unexpected finish error: {e}"),
+            }
+        }
+        let cli = cli.expect("client session");
+        assert!(cli.upgraded());
+        assert!(cli.has_capability(CAP_PQ));
+        let wire = cli.seal(0, b"inpieces");
+        assert_eq!(srv.open_packet(&wire).unwrap().0, b"inpieces");
+        // Extra init piece -> one more response piece; replay -> error.
+        let hello = init.make_hello().unwrap();
+        let (resps, sess) = resp.accept_pieces(&hello, "127.0.0.1").unwrap();
+        assert_eq!(resps.len(), 1);
+        assert!(sess.is_none());
+        assert!(resp.accept_pieces(&hello, "127.0.0.1").is_err());
+
+        // Legacy responder (no PQ/312): plain response, phase-0 session.
+        let init2 = TsubasaInitiator::new(&psk, caps).unwrap();
+        init2.enable_in_pieces_n(Some(8));
+        let legacy = TsubasaResponder::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
+        let hello = init2.make_hello().unwrap();
+        let (resps, sess) = legacy.accept_pieces(&hello, "127.0.0.1").unwrap();
+        assert_eq!(resps.len(), 1);
+        assert!(sess.is_some());
+        let cli2 = init2.finish(&resps[0]).unwrap();
+        assert!(!cli2.upgraded());
     }
 }
