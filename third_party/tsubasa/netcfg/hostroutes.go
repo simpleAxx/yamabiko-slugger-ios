@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -29,18 +30,21 @@ import (
 // cleanly left.
 type HostRoutes struct {
 	mu      sync.Mutex
-	tunnel  routeSpec // prefix left empty
-	direct  routeSpec // prefix left empty
-	add     func(routeSpec) (existed bool, err error)
-	del     func(routeSpec) error
-	journal *hostJournal // nil: no journal
-	mine    map[netip.Addr]routeSpec
+	t       *routeTable
+	out     routeSpec                // the way outside: prefix left empty
+	journal *hostJournal             // nil: no journal
+	mine    map[netip.Addr]routeSpec // nil once closed
 }
 
-var errHostRouteTaken = errors.New("a route for the address is there already and is not this run's")
+// ErrHostRouteTaken is Set's of an address that has a route which is not this run's.
+var ErrHostRouteTaken = errors.New("a route for the address is there already and is not this run's")
 
-func newHostRoutes(tunnel, direct routeSpec, add func(routeSpec) (bool, error), del func(routeSpec) error, j *hostJournal) *HostRoutes {
-	return &HostRoutes{tunnel: tunnel, direct: direct, add: add, del: del, journal: j, mine: map[netip.Addr]routeSpec{}}
+func newHostRoutes(t *routeTable, out routeSpec) *HostRoutes {
+	h := &HostRoutes{t: t, out: out, mine: map[netip.Addr]routeSpec{}}
+	if t.dir != "" {
+		h.journal = openHostJournal(filepath.Join(t.dir, "hosts-"+journalName(t.name)+".log"), t.boot, t.snapshot, t.del)
+	}
+	return h
 }
 
 func hostPrefix(a netip.Addr) (string, error) {
@@ -56,13 +60,16 @@ func (h *HostRoutes) Set(a netip.Addr, viaTunnel bool) error {
 	if err != nil {
 		return err
 	}
-	spec := h.direct
-	if viaTunnel {
-		spec = h.tunnel
-	}
-	spec.prefix = prefix
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	spec := h.out
+	if viaTunnel {
+		spec = routeSpec{iface: h.t.tun}
+	}
+	if spec.iface == "" || h.mine == nil {
+		return fmt.Errorf("netcfg: route %s: there is no way out of this machine, or the tunnel is being taken down", prefix)
+	}
+	spec.prefix = prefix
 	if old, ok := h.mine[a]; ok {
 		if old == spec {
 			return nil
@@ -75,13 +82,13 @@ func (h *HostRoutes) Set(a netip.Addr, viaTunnel bool) error {
 	if journaled {
 		h.journal.note('+', spec)
 	}
-	existed, err := h.add(spec)
+	existed, err := h.t.add(spec)
 	if err != nil || existed {
 		if journaled {
 			h.journal.note('-', spec) // not made by this run: not this run's to remove
 		}
 		if err == nil {
-			err = errHostRouteTaken
+			err = ErrHostRouteTaken
 		}
 		return fmt.Errorf("netcfg: route %s: %w", prefix, err)
 	}
@@ -101,14 +108,48 @@ func (h *HostRoutes) Clear(a netip.Addr) error {
 }
 
 func (h *HostRoutes) remove(a netip.Addr, spec routeSpec) error {
-	if err := h.del(spec); err != nil {
+	if err := h.t.del(spec); err != nil {
 		return fmt.Errorf("netcfg: remove route %s: %w", spec.prefix, err)
 	}
 	delete(h.mine, a)
-	if spec.gateway != "" && h.journal != nil {
+	if spec.iface != h.t.tun {
 		h.journal.note('-', spec)
 	}
 	return nil
+}
+
+// lay has those that lead outside do it by out from now on.
+func (h *HostRoutes) lay(out routeSpec) (taken []routeSpec, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.out = out
+	now, err := h.t.snapshot()
+	if err != nil {
+		return nil, fmt.Errorf("netcfg: read the routes: %w", err)
+	}
+	var changes []routeChange
+	for a, was := range h.mine {
+		if was.iface == h.t.tun {
+			continue
+		}
+		r := out
+		r.prefix = was.prefix
+		if now[was] && was != r {
+			changes = append(changes, routeChange{was, true})
+		}
+		if !now[r] {
+			changes = append(changes, routeChange{r, false})
+		}
+		h.mine[a] = r
+		h.journal.note('+', r)
+		if was != r {
+			h.journal.note('-', was)
+		}
+	}
+	if len(changes) == 0 {
+		return nil, nil
+	}
+	return nil, h.t.write(changes)
 }
 
 // Len is how many routes it holds.
@@ -122,6 +163,9 @@ func (h *HostRoutes) Len() int {
 func (h *HostRoutes) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.mine == nil {
+		return
+	}
 	failed := 0
 	for a, spec := range h.mine {
 		if h.remove(a, spec) != nil {
@@ -134,6 +178,7 @@ func (h *HostRoutes) Close() {
 	if h.journal != nil && failed == 0 {
 		h.journal.close()
 	}
+	h.mine = nil
 }
 
 // hostJournal is the journal of routes outside the tunnel: a line naming the
@@ -258,7 +303,7 @@ func readHostJournal(path string, boot int64) []routeSpec {
 // far as they are still there, and starts a journal for this run. j is nil if
 // there can be no journal; the routes then work the same, and only the
 // recovery after a kill is lost.
-func openHostJournal(path string, boot int64, snapshot routeSnapshot, del func(routeSpec) error) *hostJournal {
+func openHostJournal(path string, boot int64, snapshot func() (map[routeSpec]bool, error), del func(routeSpec) error) *hostJournal {
 	if left := readHostJournal(path, boot); len(left) > 0 {
 		now, err := snapshot()
 		removed := 0
@@ -287,4 +332,26 @@ func openHostJournal(path string, boot int64, snapshot routeSnapshot, del func(r
 		return nil
 	}
 	return &hostJournal{path: path, boot: boot, f: f, lines: 1, live: map[routeSpec]bool{}}
+}
+
+// Near says whether no gateway leads to a: it is of this machine, or on a network that
+// one of its interfaces but tunName is on. The route there is narrower than any of a
+// tunnel's, and one of its own by the gateway would only be a detour.
+func Near(tunName string, a netip.Addr) bool {
+	if a.IsLoopback() {
+		return true
+	}
+	ifaces, _ := net.Interfaces()
+	for _, ifc := range ifaces {
+		if ifc.Name == tunName || ifc.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, on := range addrs {
+			if p, err := netip.ParsePrefix(on.String()); err == nil && p.Contains(a) {
+				return true
+			}
+		}
+	}
+	return false
 }

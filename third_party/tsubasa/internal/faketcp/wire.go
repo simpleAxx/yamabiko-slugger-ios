@@ -4,9 +4,20 @@ package faketcp
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"time"
 )
+
+// ErrPortUsed is of a port that another program has.
+var ErrPortUsed = errors.New("another program has it")
+
+// portRange is the ports a wire takes: one, or a range of them.
+type portRange struct{ first, last uint16 }
+
+func onePort(p uint16) portRange { return portRange{p, p} }
+
+func (r portRange) has(p uint16) bool { return p >= r.first && p <= r.last }
 
 // ErrUnsupported is returned by Dial/Listen where raw-socket fake-TCP is not
 // available: off Linux and Windows, and by Listen on Windows (it only dials).
@@ -27,11 +38,13 @@ type WireConn interface {
 type WirePacketConn interface {
 	ReadFrom(b []byte) (int, netip.AddrPort, error)
 	WriteTo(b []byte, peer netip.AddrPort) (int, error)
+	// WriteRun is WriteTo of several datagrams, together. joined says that the peer can take
+	// apart what a stack or a card has joined of them (a reader here can).
+	WriteRun(data [][]byte, peer netip.AddrPort, joined bool) error
 	SetReadDeadline(t time.Time) error
 	Close() error
 }
 
-// Listen opens a fake-TCP listener on port: ListenPorts on one port.
-func Listen(port uint16, baseISN uint32) (WirePacketConn, error) {
-	return ListenPorts(port, port, baseISN)
-}
+// Give gives away a connection to a server that is no client's (Listener.OnDoubt). c is the system's, and has all that came by it still to be read; done is to be called when
+// that is closed. ok is false where it is over, and where it was answered or is a client's.
+type Give = func() (c *net.TCPConn, done func(), ok bool)

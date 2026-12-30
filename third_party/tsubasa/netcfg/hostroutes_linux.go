@@ -6,27 +6,10 @@ package netcfg
 
 import (
 	"fmt"
-	"os/exec"
-	"path/filepath"
 	"strings"
-)
 
-// NewHostRoutes makes single-address routes beside the split routes of
-// tunName: through it, or by the gateway of the default route.
-func NewHostRoutes(tunName string) (*HostRoutes, error) {
-	if err := validateInterfaceName(tunName); err != nil {
-		return nil, err
-	}
-	gw, wan, err := DefaultRoute()
-	if err != nil || gw == "" {
-		return nil, fmt.Errorf("netcfg: single-address routes need a default gateway: %v", err)
-	}
-	var j *hostJournal
-	if rj := newRouteJournal(tunName); rj != nil {
-		j = openHostJournal(filepath.Join(filepath.Dir(rj.Path), "hosts-"+journalName(tunName)+".log"), rj.Boot, linuxRouteSnapshot, linuxDelRoute)
-	}
-	return newHostRoutes(routeSpec{iface: tunName}, routeSpec{iface: wan, gateway: gw}, linuxAddRoute, linuxDelRoute, j), nil
-}
+	"github.com/AFK-in-RL/tsubasa/internal/command"
+)
 
 func linuxRouteArgs(verb string, r routeSpec) []string {
 	args := []string{"route", verb, r.prefix}
@@ -37,7 +20,7 @@ func linuxRouteArgs(verb string, r routeSpec) []string {
 }
 
 func linuxAddRoute(r routeSpec) (existed bool, err error) {
-	out, err := exec.Command("ip", linuxRouteArgs("add", r)...).CombinedOutput()
+	out, err := command.Run("ip", linuxRouteArgs("add", r)...)
 	if err != nil {
 		if strings.Contains(string(out), "File exists") {
 			return true, nil
@@ -48,7 +31,7 @@ func linuxAddRoute(r routeSpec) (existed bool, err error) {
 }
 
 func linuxDelRoute(r routeSpec) error {
-	out, err := exec.Command("ip", linuxRouteArgs("del", r)...).CombinedOutput()
+	out, err := command.Run("ip", linuxRouteArgs("del", r)...)
 	if err != nil && !strings.Contains(string(out), "No such process") {
 		return fmt.Errorf("ip %s: %v (%s)", strings.Join(linuxRouteArgs("del", r), " "), err, strings.TrimSpace(string(out)))
 	}

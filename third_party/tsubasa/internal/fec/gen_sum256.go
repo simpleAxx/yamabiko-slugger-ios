@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //go:build ignore
 
-// gen_sum256 writes sum256_amd64.s: the kernels in 256-bit registers that add
-// many sources, each times its own coefficient, into two or four destinations.
+// gen_sum256 writes sum256_amd64.s: the 256-bit (GFNI, AVX2) and 128-bit
+// (SSSE3) kernels that add many sources, each times its own coefficient, into
+// two or four destinations.
 package main
 
 import (
@@ -26,11 +27,13 @@ func main() {
 // Many sources into two or four destinations: dst[j] ^= c[i][j]*srcs[i], over
 // n bytes, 32 at least. As much of the destinations as there are registers
 // for is summed at a time, every source read once for all of them, and
-// written back once. What is past the last whole 32 bytes is the last 32
-// with the others masked out.
+// written back once. What is past the last whole 32 bytes, a beat, is one
+// more: the last 32 with the others masked out.
 //
 // AX is the table: of matrices, or of the products of nibbles. The sources'
-// addresses are at SI, their coefficients, four bytes to each, at R9.
+// addresses are at SI, their coefficients, four bytes to each, at R9. The
+// packets of a stripe lie anywhere, and another core had many of them last:
+// each source is fetched while the one eight before it is added.
 `)
 	for i := range 8 {
 		w("DATA last<>+%d(SB)/8, $%d", 8*i, -(i / 4))
@@ -40,11 +43,22 @@ func main() {
 		kernel(gfni, 2)
 		kernel(gfni, 4)
 	}
+	w(`
+// Pure 128-bit SSSE3 kernels (no AVX/VEX), over n bytes, 16 at least.
+// What is past the last whole 16 bytes is the last 16 with the others masked out.`)
+	for i := range 4 {
+		w("DATA last16<>+%d(SB)/8, $%d", 8*i, -(i / 2))
+	}
+	w("GLOBL last16<>(SB), RODATA|NOPTR, $32")
+	kernelSSSE3(2)
+	kernelSSSE3(4)
 	if err := os.WriteFile("sum256_amd64.s", []byte(b.String()), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
+
+const fetchAhead = 8 // sumAhead of kernel_amd64.go
 
 var dst = []string{"DI", "R11", "R12", "R13"}
 
@@ -82,7 +96,12 @@ func pass(label string, gfni bool, r, c int, tail bool) {
 	for a := range r * c {
 		w("\tVPXOR Y%[1]d, Y%[1]d, Y%[1]d", a)
 	}
-	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:\n\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14", label)
+	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:", label)
+	w("\tMOVQ %d(R14), CX", 8*fetchAhead)
+	for i := 2; i <= max(c, 2); i += 2 {
+		w("\tPREFETCHT0 %d(CX)(R8*1)", 32*min(i, c)-1)
+	}
+	w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
 	in := 8 // the source's registers begin here
 	if gfni {
 		for i := range c {
@@ -116,6 +135,92 @@ func pass(label string, gfni bool, r, c int, tail bool) {
 				w("\tVPAND Y14, Y%[1]d, Y%[1]d", a)
 			}
 			w("\tVPXOR %[1]d(%[2]s)(R8*1), Y%[3]d, Y%[3]d\n\tVMOVDQU Y%[3]d, %[1]d(%[2]s)(R8*1)", 32*i, dst[j], a)
+		}
+	}
+}
+
+// kernelSSSE3 emits pure 128-bit SSSE3 sum2SSSE3 / sum4SSSE3 (no AVX/VEX),
+// requiring n >= 16. sum2SSSE3 sums 64 bytes/pass (c=4, tables hoisted in
+// X8..X11 across 4 columns); sum4SSSE3 sums 32 bytes/pass (c=2, 8 accumulators
+// X0..X7, 4 source nibbles X8..X11).
+func kernelSSSE3(r int) {
+	name := fmt.Sprintf("sum%dSSSE3", r)
+	w("\n// func %s(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)", name)
+	w("TEXT ·%s(SB), NOSPLIT, $0-48\n\tMOVQ dsts+0(FP), BX", name)
+	for j := range r {
+		w("\tMOVQ %d(BX), %s", 8*j, dst[j])
+	}
+	w("\tMOVQ n+8(FP), DX\n\tMOVQ srcs+16(FP), SI\n\tMOVQ k+24(FP), R10\n\tMOVQ coef+32(FP), R9\n\tMOVQ tab+40(FP), AX\n\tXORL R8, R8")
+	w("\tMOVQ $0x0f0f0f0f0f0f0f0f, CX\n\tMOVQ CX, X15\n\tPUNPCKLQDQ X15, X15")
+	cols := []int{2, 1}
+	if r == 2 {
+		cols = []int{4, 1}
+	}
+	for _, c := range cols {
+		w("%s_%d:\n\tCMPQ DX, $%d\n\tJB   %s_%dend", name, c, 16*c, name, c)
+		passSSSE3(fmt.Sprintf("%s_%ds", name, c), r, c, false)
+		w("\tADDQ $%d, R8\n\tSUBQ $%d, DX\n\tJMP  %s_%d\n%s_%dend:", 16*c, 16*c, name, c, name, c)
+	}
+	w("\tTESTQ DX, DX\n\tJZ   %sdone\n\tLEAQ -16(R8)(DX*1), R8", name)
+	passSSSE3(name+"_t", r, 1, true)
+	w("%sdone:\n\tRET", name)
+}
+
+func passSSSE3(label string, r, c int, tail bool) {
+	acc := func(j, i int) int { return j*c + i }
+	for a := range r * c {
+		w("\tPXOR X%[1]d, X%[1]d", a)
+	}
+	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:", label)
+	w("\tMOVQ %d(R14), CX\n\tPREFETCHT0 %d(CX)(R8*1)", 8*fetchAhead, 16*c-1)
+	if r == 2 && c == 4 {
+		// Hoist both destinations' lo/hi tables into X8..X11 across all 4 columns (64 B).
+		w("\tMOVBQZX 0(R15), CX\n\tSHLQ $5, CX\n\tMOVOU (AX)(CX*1), X8\n\tMOVOU 16(AX)(CX*1), X9")
+		w("\tMOVBQZX 1(R15), CX\n\tSHLQ $5, CX\n\tMOVOU (AX)(CX*1), X10\n\tMOVOU 16(AX)(CX*1), X11")
+		w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
+		for i := range 4 {
+			w("\tMOVOU %d(CX), X12\n\tMOVO X12, X13\n\tPSRLQ $4, X13\n\tPAND X15, X12\n\tPAND X15, X13", 16*i)
+			if i < 3 {
+				w("\tMOVO X8, X14\n\tPSHUFB X12, X14\n\tPXOR X14, X%d", i)
+				w("\tMOVO X9, X14\n\tPSHUFB X13, X14\n\tPXOR X14, X%d", i)
+				w("\tMOVO X10, X14\n\tPSHUFB X12, X14\n\tPXOR X14, X%d", 4+i)
+				w("\tMOVO X11, X14\n\tPSHUFB X13, X14\n\tPXOR X14, X%d", 4+i)
+			} else {
+				w("\tPSHUFB X12, X8\n\tPXOR X8, X%d", i)
+				w("\tPSHUFB X13, X9\n\tPXOR X9, X%d", i)
+				w("\tPSHUFB X12, X10\n\tPXOR X10, X%d", 4+i)
+				w("\tPSHUFB X13, X11\n\tPXOR X11, X%d", 4+i)
+			}
+		}
+	} else {
+		w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
+		in := 8 // X8..X11 hold source nibbles
+		for i := range c {
+			lo, hi := in+2*i, in+2*i+1
+			w("\tMOVOU %d(CX), X%d\n\tMOVO X%d, X%d\n\tPSRLQ $4, X%d\n\tPAND X15, X%d\n\tPAND X15, X%d", 16*i, lo, lo, hi, hi, lo, hi)
+		}
+		for j := range r {
+			w("\tMOVBQZX %d(R15), CX\n\tSHLQ $5, CX", j)
+			if c == 1 {
+				w("\tMOVOU (AX)(CX*1), X12\n\tPSHUFB X8, X12\n\tPXOR X12, X%d", acc(j, 0))
+				w("\tMOVOU 16(AX)(CX*1), X13\n\tPSHUFB X9, X13\n\tPXOR X13, X%d", acc(j, 0))
+			} else {
+				w("\tMOVOU (AX)(CX*1), X12\n\tMOVO X12, X14\n\tPSHUFB X8, X14\n\tPXOR X14, X%d\n\tPSHUFB X10, X12\n\tPXOR X12, X%d", acc(j, 0), acc(j, 1))
+				w("\tMOVOU 16(AX)(CX*1), X13\n\tMOVO X13, X14\n\tPSHUFB X9, X14\n\tPXOR X14, X%d\n\tPSHUFB X11, X13\n\tPXOR X13, X%d", acc(j, 0), acc(j, 1))
+			}
+		}
+	}
+	w("\tADDQ $4, R15\n\tDECQ BX\n\tJNZ  %s", label)
+	if tail {
+		w("\tLEAQ last16<>(SB), CX\n\tMOVOU (CX)(DX*1), X13")
+	}
+	for j := range r {
+		for i := range c {
+			a := acc(j, i)
+			if tail {
+				w("\tPAND X13, X%d", a)
+			}
+			w("\tMOVOU %[1]d(%[2]s)(R8*1), X14\n\tPXOR X14, X%[3]d\n\tMOVOU X%[3]d, %[1]d(%[2]s)(R8*1)", 16*i, dst[j], a)
 		}
 	}
 }

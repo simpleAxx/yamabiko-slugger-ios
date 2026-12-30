@@ -7,34 +7,39 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
-	"os"
+	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/local"
+	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
-// controlListen opens what -control names: a loopback address and port, or
-// unix:PATH, whose file mode says who may use it. Nothing else: the interface
-// changes whom the server serves.
-func controlListen(addr string) (net.Listener, error) {
-	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(path) // left by a server that did not get to remove it
-		}
-		return net.Listen("unix", path)
+// controlListen opens addr (local.Listen). A socket file that this process may not give to who may
+// write the configuration, as under a unit of before, is for the user it runs as and for root.
+func controlListen(addr, config string) (ln net.Listener, where string, err error) {
+	if ln, where, err = local.Listen(addr, config); errors.Is(err, fs.ErrPermission) && config != "" {
+		log.Printf("tsubasa-tun: %v: it is not for who may write %s then, but for root and the user the server runs as", err, config)
+		ln, where, err = local.Listen(addr, "")
 	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("-control %q: %w", addr, err)
+	return ln, where, err
+}
+
+// controlAt says what is wrong with an address for -control: it is a loopback one, or a
+// socket file.
+func controlAt(addr string) error {
+	if strings.HasPrefix(addr, "unix:") {
+		return nil
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return nil, fmt.Errorf("-control %q: a loopback address (127.0.0.1:PORT, [::1]:PORT) or unix:PATH only", addr)
+	if a, err := netip.ParseAddrPort(addr); err != nil || !a.Addr().IsLoopback() {
+		return fmt.Errorf("-control %q: a loopback address (127.0.0.1:PORT, [::1]:PORT) or unix:PATH only", addr)
 	}
-	return net.Listen("tcp", addr)
+	return nil
 }
 
 // control is the server's local control interface (docs/how-it-works.md,
@@ -42,6 +47,8 @@ func controlListen(addr string) (net.Listener, error) {
 type control struct {
 	users *relay.Users
 	peers func() ([]relay.Peer, error) // the -peers file, read again
+	mesh  *relay.Mesh                  // -mesh; nil without
+	set   *settings
 }
 
 // reload reads the -peers file again and gives the servers its clients.
@@ -90,12 +97,35 @@ func (c control) handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
+	if c.set != nil {
+		c.set.handle(mux)
+	}
+	if c.mesh == nil {
+		return mux
+	}
+	mux.HandleFunc("GET /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, c.mesh.State().View())
+	})
+	mux.HandleFunc("POST /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		var a mesh.Ask
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&a)
+		var out mesh.Answer
+		if err == nil {
+			out, err = c.mesh.Do(a)
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
 	return mux
 }
 
-// serve answers on ln until ctx ends.
+// serve answers on ln until ctx ends: at an address and port, where anybody on this machine
+// asks, what tells of the clients, and to read again what the -peers file has.
 func (c control) serve(ctx context.Context, ln net.Listener) {
-	srv := &http.Server{Handler: c.handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: local.Guard(c.handler(), "GET /v1/users", "GET /v1/flows", "POST /v1/reload"), ReadHeaderTimeout: 5 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -103,8 +133,18 @@ func (c control) serve(ctx context.Context, ln net.Listener) {
 	}
 }
 
-// logReload is a reload asked for by a signal, said in the log.
+// logReload is a reload asked for by a signal, said in the log. If the program or its
+// configuration is another by now the server begins anew with that, and what its clients
+// have open goes on.
 func (c control) logReload() {
+	if what := c.set.Changed(); what != "" {
+		if err := c.set.Begins(); err != nil {
+			log.Printf("tsubasa-tun: %s, and it would not start: this one goes on as it is: %v", what, err)
+			return
+		}
+		c.set.Now(what)
+		return
+	}
 	res, err := c.reload()
 	if err != nil {
 		log.Printf("tsubasa-tun: the -peers file was not taken: %v", err)

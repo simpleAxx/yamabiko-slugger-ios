@@ -11,10 +11,12 @@ package subscribe
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -32,11 +34,18 @@ type Node struct {
 	Name       string `json:"name"`
 	Server     string `json:"server"` // host:port
 	Password   string `json:"password"`
-	Transport  string `json:"transport"`   // "udp" (default), "tcp", "faketcp", or "faketcp-auto"
+	Transport  string `json:"transport"`   // "udp" (default), "faketcp", or "faketcp-auto"
 	Obfs       bool   `json:"obfs"`        // outer obfuscation on
-	ObfsPrefix string `json:"obfs_prefix"` // "tls" / "none"
-	SNI        string `json:"sni"`         // the server name asked for: TLS's (tcp transport), or the look's
-	Look       string `json:"look"`        // "", "quic" (udp transport) or "tls" (tcp): the browser's handshake a session opens as, in the obfuscation's place
+	ObfsPrefix string `json:"obfs_prefix"` // "tls": it is on; "none": off
+	SNI        string `json:"sni"`         // the server name the look asks for; "": the client chooses
+	Look       string `json:"look"`        // "", "quic" (over UDP) or "tls" (under TCP headers): the browser's handshake a session opens as, in the obfuscation's place
+	// Hello is "browser" where the server takes the look's hello as a browser makes it, one later
+	// than 312.25: nothing else then has to be sent to find that out.
+	Hello string `json:"hello,omitempty"`
+	// Also is further ways to the server, by commas: an address of its own,
+	// an IPv6 one beside its IPv4 one say, or HOST:PORT of what forwards to
+	// it. The session's paths are tried on them too.
+	Also string `json:"also,omitempty"`
 	// Via is the password of a chain of relays that carries the session: Server
 	// is then its first relay, and the session under Password is with the server
 	// at its end. Transport, obfuscation and look are the first hop's.
@@ -47,25 +56,26 @@ type Node struct {
 	IP string `json:"ip,omitempty"`
 }
 
-// ParseURI parses one tsubasa:// share-link.
+// ParseURI parses one tsubasa:// share-link. Its errors do not quote the link, which has the
+// password in it: they are logged, and logs are sent to others.
 func ParseURI(s string) (Node, error) {
 	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
-		return Node{}, err
+		return Node{}, errors.New("subscribe: the link does not parse")
 	}
 	if u.Scheme != "tsubasa" {
 		return Node{}, fmt.Errorf("subscribe: not a tsubasa:// URI (%q)", u.Scheme)
 	}
 	if u.Host == "" {
-		return Node{}, fmt.Errorf("subscribe: missing host in %q", s)
+		return Node{}, errors.New("subscribe: the link has no host")
 	}
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil || host == "" {
-		return Node{}, fmt.Errorf("subscribe: server must be host:port in %q", s)
+		return Node{}, errors.New("subscribe: the link's server is not host:port")
 	}
 	pn, err := strconv.Atoi(port)
 	if err != nil || pn <= 0 || pn > 0xFFFF {
-		return Node{}, fmt.Errorf("subscribe: bad port %q in %q", port, s)
+		return Node{}, fmt.Errorf("subscribe: bad port %q", port)
 	}
 	q := u.Query()
 	n := Node{
@@ -75,8 +85,10 @@ func ParseURI(s string) (Node, error) {
 		ObfsPrefix: strings.ToLower(q.Get("obfs")),
 		SNI:        q.Get("sni"),
 		Look:       strings.ToLower(q.Get("look")),
+		Hello:      strings.ToLower(q.Get("hello")),
 		Via:        q.Get("via"),
 		IP:         q.Get("ip"),
+		Also:       q.Get("also"),
 	}
 	if u.User != nil {
 		n.Password = u.User.Username()
@@ -87,13 +99,26 @@ func ParseURI(s string) (Node, error) {
 	if n.Transport == "" {
 		n.Transport = "udp"
 	}
+	if n.Transport == "tcp" { // the TCP channel of releases before 312: the same server over UDP
+		if n.Transport = "udp"; n.Look == "tls" {
+			n.Look = "quic"
+		}
+	}
+	if n.Look == "" {
+		n.SNI = "" // that channel's
+	}
 	switch n.Transport {
-	case "udp", "tcp", "faketcp", "faketcp-auto":
+	case "udp", "faketcp", "faketcp-auto":
 	default:
 		return Node{}, fmt.Errorf("subscribe: bad transport %q", n.Transport)
 	}
-	if n.Via != "" && n.Transport == "tcp" {
-		return Node{}, fmt.Errorf("subscribe: via is a chain of relays, which carries datagrams: not over transport=tcp")
+	if n.Also != "" {
+		if len(n.Ways()) != 1+strings.Count(n.Also, ",") {
+			return Node{}, fmt.Errorf("subscribe: also=%q: want IP addresses, or IP:PORT, by commas", n.Also)
+		}
+		if n.Transport != "udp" && n.Transport != "faketcp-auto" || n.Via != "" {
+			return Node{}, fmt.Errorf("subscribe: also is further ways over UDP to a server itself: not for transport=%s, nor beside via", n.Transport)
+		}
 	}
 	switch n.ObfsPrefix {
 	case "", "none", "tls":
@@ -105,15 +130,11 @@ func ParseURI(s string) (Node, error) {
 	case "":
 	case "quic", "tls":
 		// The look is a browser's handshake to a site's name, QUIC over UDP and
-		// TLS over TCP, and stands where the obfuscation would: a link that says
-		// more than one of these is mistaken, and a client that guessed which was
+		// TLS under TCP headers, and stands where the obfuscation would: a link that
+		// says more than one of these is mistaken, and a client that guessed which was
 		// meant would dial the wrong thing.
-		// quic where the session opens over UDP, tls where it opens over TCP or
-		// under TCP headers.
-		transports := map[string][]string{"quic": {"udp", "faketcp-auto"}, "tls": {"tcp", "faketcp"}}[n.Look]
+		transports := map[string][]string{"quic": {"udp", "faketcp-auto"}, "tls": {"faketcp"}}[n.Look]
 		switch {
-		case n.SNI == "":
-			return Node{}, fmt.Errorf("subscribe: look=%s needs sni, the server name to ask for", n.Look)
 		case !slices.Contains(transports, n.Transport):
 			return Node{}, fmt.Errorf("subscribe: look=%s is for the transports %v, not %q", n.Look, transports, n.Transport)
 		case n.Obfs:
@@ -126,6 +147,19 @@ func ParseURI(s string) (Node, error) {
 		n.Name = u.Host // include the port so unnamed nodes on one host stay distinct
 	}
 	return n, nil
+}
+
+// Ways is Also, taken apart; port 0 is the server's own ports.
+func (n Node) Ways() []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, s := range strings.Split(n.Also, ",") {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, netip.AddrPortFrom(a.Unmap(), 0))
+		} else if p, err := netip.ParseAddrPort(s); err == nil && p.Port() != 0 {
+			out = append(out, netip.AddrPortFrom(p.Addr().Unmap(), p.Port()))
+		}
+	}
+	return out
 }
 
 // URI renders the node as a tsubasa:// share-link (inverse of ParseURI).
@@ -151,11 +185,17 @@ func (n Node) URI() string {
 	if n.Look != "" {
 		q.Set("look", n.Look)
 	}
+	if n.Hello != "" {
+		q.Set("hello", n.Hello)
+	}
 	if n.Via != "" {
 		q.Set("via", n.Via)
 	}
 	if n.IP != "" {
 		q.Set("ip", n.IP)
+	}
+	if n.Also != "" {
+		q.Set("also", n.Also)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -189,18 +229,22 @@ func ParseSubscription(body []byte) ([]Node, error) {
 	return nodes, nil
 }
 
-// Fetch downloads a subscription URL and parses it.
+// Fetch downloads a subscription URL and parses it. Its errors do not quote the address: who has
+// that has the subscription.
 func Fetch(ctx context.Context, subURL string) ([]Node, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, subURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("subscribe: the address does not parse")
 	}
 	req.Header.Set("User-Agent", "yamabiko")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		if quotes := (*url.Error)(nil); errors.As(err, &quotes) {
+			err = quotes.Err
+		}
+		return nil, fmt.Errorf("subscribe: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

@@ -1,44 +1,25 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package obfs is tsubasa's outer obfuscation layer (Tier 0/1). It wraps every
-// wire datagram in a PSK-keyed keystream XOR with a fresh per-packet nonce, so
-// that:
+// Package obfs is tsubasa's outer obfuscation. A datagram is XORed with a keystream of the
+// password's under a nonce of its own, so that no two share a fixed byte, and whoever has not
+// the password sees nothing of the session id and counter in front of each packet:
 //
-//   - the cleartext session id + counter that the inner format exposes at the
-//     front of each datagram (a fixed-position, monotonically-increasing
-//     fingerprint) is hidden;
-//   - the body is uniform-keyed-random with no fixed prefix, so two packets
-//     share no static bytes; and
-//   - only a peer holding the PSK can un-obfuscate, so an active prober that
-//     replays or injects traffic gets nothing recognizable back.
+//	[prefix:5][nonce:12][pkt XOR keystream(nonce)]
 //
-// Keyed, and with no fixed bytes: a datagram looks like nothing in particular.
+// The prefix says nothing, and the receiver drops it unread: five random bytes (ModePlain), or
+// a TLS record's header (ModeTLS), for paths that treat traffic with no header they know
+// differently. Its length is the same, so the sender may change from one to the other at any
+// time, as -autotune does, with no word to the peer and no other size of datagram.
 //
-// # Constant overhead, runtime-switchable shaping (Tier 1)
+// So go a handshake's datagrams, and the packets of a session with an older end. Behind its
+// header a packet has nothing to hide: it is sealed, and random already. So where both ends
+// announced crypto.Cap312 the header alone is hidden (Short), and the nonce is the first twelve
+// sealed bytes, as QUIC hides its own:
 //
-// Every wrapped datagram has the SAME layout regardless of mode:
+//	[prefix: the record header in ModeTLS, or none][header XOR keystream(nonce)][sealed]
 //
-//	[prefix:5][nonce:12][body = pkt XOR keystream(nonce)]
-//
-// The 17-byte overhead never changes; only the CONTENT of the 5-byte prefix
-// depends on the mode:
-//
-//   - ModePlain: 5 random bytes (the whole datagram uniformly random, about
-//     four set bits a byte, like any other keyed-random transport).
-//   - ModeTLS: a TLS application-data record header (0x17 0x03 0x03 <len16>),
-//     so that the datagram begins as a TLS record does, for paths that treat
-//     traffic with no recognisable header differently.
-//
-// Because the overhead is mode-independent and the receiver ALWAYS strips a
-// fixed 17 bytes (the prefix content is decorative), the sender can flip modes
-// at any time with no re-negotiation, no auto-detection ambiguity, and no
-// change to the window-dodging size budget. The adaptive tuner (Tier 1) uses
-// this to probe which prefix a given path actually treats better and switch to
-// it mid-flow.
-//
-// The obfuscation key is separate from the data-plane keys; obfs provides no
-// confidentiality of its own (the inner AEAD does), only unlinkability + probe
-// resistance + entropy shaping.
+// The key is not one of the data plane's, and hides from who lacks the password; what keeps a
+// secret is the sealing inside.
 package obfs
 
 import (
@@ -58,6 +39,7 @@ const (
 	prefixLen = 5  // decorative prefix slot (random in ModePlain, fake TLS header in ModeTLS)
 	nonceLen  = 12 // per-packet random nonce: 96-bit keeps the keystream-collision horizon ~2^48 (an 8-byte/64-bit nonce collides near 2^32 packets, which would leak that two flows share a PSK)
 	overhead  = prefixLen + nonceLen
+	Overhead  = overhead // of every Obfuscator
 )
 
 // Mode selects what goes in the prefix slot. It can be changed at runtime via SetMode; both ends agree on overhead
@@ -68,8 +50,6 @@ type Mode int32
 const (
 	ModePlain Mode = iota // random prefix: the whole datagram uniformly random
 	ModeTLS               // a TLS application-data record header
-	ModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)
-	ModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)
 )
 
 // String renders a Mode for logs/scorecards.
@@ -79,10 +59,6 @@ func (m Mode) String() string {
 		return "plain"
 	case ModeTLS:
 		return "tls"
-	case ModeQUIC:
-		return "quic"
-	case ModeDTLS:
-		return "dtls"
 	default:
 		return "mode?"
 	}
@@ -91,18 +67,15 @@ func (m Mode) String() string {
 // Obfuscator wraps/unwraps wire datagrams. Safe for concurrent use; the mode
 // may be changed concurrently with Wrap/Unwrap.
 type Obfuscator struct {
-	ctr     *vaes.CTR
-	cidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs
-	mode    atomic.Int32 // Mode
+	ctr  *vaes.CTR
+	mode atomic.Int32 // Mode
 }
 
 // New derives an AES-256 obfuscation key from the PSK (domain-separated from the
 // data-plane keys) and returns an Obfuscator using the given initial mode.
 func New(psk []byte, mode Mode) *Obfuscator {
 	key := sha256.Sum256(append([]byte("tsubasa-obfs-v1\x00"), psk...))
-	cidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\x00"), psk...))
 	o := &Obfuscator{ctr: vaes.NewCTR(key[:])}
-	copy(o.cidMask[:], cidHash[:4])
 	o.mode.Store(int32(mode))
 	return o
 }
@@ -134,40 +107,32 @@ func (o *Obfuscator) WrapTo(dst, pkt []byte) []byte {
 	return dst
 }
 
-// WrapIn is Wrap of the packet that begins Overhead bytes into b, there.
-func (o *Obfuscator) WrapIn(b []byte) { o.wrap(b, b[overhead:]) }
+// WrapIn is Wrap of the packet that begins at bytes into b, Overhead of them or more: the
+// datagram is made there.
+func (o *Obfuscator) WrapIn(b []byte, at int) []byte {
+	b = b[at-overhead:]
+	o.wrap(b, b[overhead:])
+	return b
+}
 
 func (o *Obfuscator) wrap(out, pkt []byte) {
 	nonce := out[prefixLen : prefixLen+nonceLen]
 	body := out[prefixLen+nonceLen:]
-	switch Mode(o.mode.Load()) {
-	case ModeTLS:
-		// Fake TLS application-data record header; length covers everything
-		// after the 5-byte header (nonce + body), matching a real record.
-		rlen := nonceLen + len(pkt)
-		out[0], out[1], out[2] = 0x17, 0x03, 0x03
-		out[3], out[4] = byte(rlen>>8), byte(rlen)
+	if o.Mode() == ModeTLS {
+		record(out)
 		mustRand(nonce)
-	case ModeQUIC:
-		// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,
-		// remaining 6 bits protected/random, followed by a 4-byte DCID.
-		mustRand(out[:prefixLen+nonceLen])
-		out[0] = 0x40 | (out[0] & 0x3F)
-		if len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {
-			out[1] = pkt[0] ^ o.cidMask[0]
-			out[2] = pkt[1] ^ o.cidMask[1]
-			out[3] = pkt[2] ^ o.cidMask[2]
-			out[4] = pkt[3] ^ o.cidMask[3]
-		}
-	case ModeDTLS:
-		// DTLS 1.2 Application Data magic + version + epoch 1.
-		out[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01
-		mustRand(nonce)
-	default:
+	} else {
 		// Random prefix + nonce in one draw: no fixed bytes anywhere.
 		mustRand(out[:prefixLen+nonceLen])
 	}
 	o.xor(nonce, body, pkt)
+}
+
+// record makes b's first bytes the header of a TLS application-data record, which the
+// rest of b is.
+func record(b []byte) {
+	b[0], b[1], b[2] = 0x17, 0x03, 0x03
+	binary.BigEndian.PutUint16(b[3:], uint16(len(b)-prefixLen))
 }
 
 // drawn keeps random bytes for the packets to come, sixty packets' at a time:

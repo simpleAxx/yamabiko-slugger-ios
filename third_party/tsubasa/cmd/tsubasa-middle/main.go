@@ -48,27 +48,28 @@ func main() {
 	transport := flag.String("transport", "udp", "wire transport to listen with, as on tsubasa-server: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux, root); auto listens on both UDP and faketcp")
 	upTransport := flag.String("up-transport", "", "wire transport toward -next, as on tsubasa-client: udp | faketcp | auto (UDP, and fake-TCP where it is counted to deliver more). Empty: udp where -transport is auto, and otherwise what -transport says")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "toward -next: keepalive interval, so that a chain that sits idle keeps its session there (0 disables)")
-	hop := flag.Duration("hop", 0, "toward -next: after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own (0: never)")
+	hop := flag.String("hop", "", "toward -next: after about this long (give or take a third) a session that has carried something is left, at its next rest, for a new one, from fresh source ports and with a handshake of its own. 0: never. Unless given, 15m with -look, and never without")
 	window := flag.String("window", "auto", "drop window as IPv4 total length LO-HI; 'auto' lets calibration set it")
 	calibrate := flag.Bool("calibrate", true, "self-calibrate the upstream segment: probe and track the next hop's drop window")
 	pmtu := flag.Bool("pmtu", true, "during upstream calibration, also discover the path MTU to the next hop")
 	fecOn := flag.Bool("fec", false, "forward error correction on both segments: recover loss without retransmits")
-	fecGen := flag.Int("fec-gen", 16, "FEC sources per generation")
-	fecMin := flag.Int("fec-min", 0, "FEC: the least repairs per generation asked of the peer. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive. 0: one, and once the path has lost nothing of some thousands of packets (3 over -fec-target) a repair only where it costs little, until a packet goes missing again: a full stream keeps one to a wider generation, a thin one sends none; 1 or more: never fewer")
-	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive")
-	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
+	fecGen := flag.Int("fec-gen", 16, "FEC sources per generation (with a peer of 312 or before)")
+	fecMin := flag.Int("fec-min", 0, "FEC: the least repairs per generation asked of the peer. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive. 0: one, and once the path has lost nothing of some thousands of packets (3 over -fec-target) a repair only where it costs little, until a packet goes missing again: a full stream keeps one to a wider generation, a thin one sends none; 1 or more: never fewer (with a peer of 312 or before)")
+	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive (with a peer of 312 or before)")
+	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off) (with a peer of 312 or before)")
 	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace datagrams at each segment's measured rate (see docs/how-it-works.md)")
-	obfsOn := flag.Bool("obfs", false, "wrap both segments' wire in PSK-keyed obfuscation")
-	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. UDP transport only; the handshake's datagrams are 1250 bytes, so the path must carry those")
-	lookName := flag.String("look-name", "", "with -look quic: the server name this node's handshake to the next hop asks for")
-	lookSite := flag.String("look-site", "", "with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Empty: such flights get no answer")
-	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls (peers decode either, so it need NOT match)")
-	paths := flag.Int("paths", 1, "towards the next hop: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
+	obfsOn := flag.Bool("obfs", false, "wrap the wire to the next hop in PSK-keyed obfuscation (one older than 312.25 has to be given it too); who comes from downstream is answered in what it has")
+	look := flag.String("look", "", "how the wire to the next hop looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. The handshake's datagrams are 1250 bytes, so the path must carry those. A hop older than 312.25 has to be given it too. Who comes from downstream is answered in the look it has")
+	lookName := flag.String("look-name", "", "with -look quic: the name of the site this node's handshake to the next hop asks for. Empty: one is chosen, and another where a network on the way cuts that one off")
+	lookSite := flag.String("look-site", "", "the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients' looks ask for, once one has, at port 443")
+	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either")
+	paths := flag.Int("paths", 1, "towards the next hop: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path")
 	reorder := flag.Bool("reorder", true, "resequence received DATA on both segments so path reordering does not false-trigger retransmits in an inner TCP tunnel")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire (avoid IP fragmentation)")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
+	firewall := flag.Bool("firewall", true, "on Linux: have rules of this server's own in the host's firewall while it runs, beside the host's (docs/how-it-works.md, A server and its host's firewall); the log says which. false: leave the firewall alone")
 	idle := flag.Duration("idle", 2*time.Minute, "drop downstream sessions idle longer than this")
 	workers := flag.Int("workers", 1, "parallel downstream receive workers via SO_REUSEPORT for multi-core (Linux; 1 = single)")
 	password := flag.String("password", "", "downstream PSK password (prefer TSUBASA_PASSWORD env)")
@@ -107,6 +108,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("tsubasa-middle: %v", err)
 	}
+	every, err := relay.ParseHop(*hop)
+	if err != nil {
+		log.Fatalf("tsubasa-middle: -hop: %v", err)
+	}
 
 	// A listener's auto is both wires at once, which is not a client's auto.
 	up := *upTransport
@@ -127,16 +132,13 @@ func main() {
 		if w := relay.ObfsWarning(*obfsOn || *look != "", a); w != "" {
 			log.Printf("tsubasa-middle: %s", w)
 		}
-		if w := relay.FakeTCPWarning(up, *obfsOn, *obfsPrefix, *look, a); w != "" {
+		if w := relay.PrefixWarning(up, *obfsOn, *obfsPrefix, *look, a); w != "" {
 			log.Printf("tsubasa-middle: %s", w)
 		}
 		nexts = append(nexts, addr)
 	}
 	if len(nexts) == 0 {
 		log.Fatal("tsubasa-middle: -next is required")
-	}
-	if w := relay.ObfsWarning(*obfsOn || *look != "", *listen); w != "" {
-		log.Printf("tsubasa-middle: %s", w)
 	}
 	fec := relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq}
 	// Downstream-facing: we are the responder; the downstream peer calibrates and
@@ -145,7 +147,7 @@ func main() {
 		PSK: crypto.DerivePSK(downPw),
 		Win: win, MaxWire: *mtu, Policy: pol,
 		Idle: *idle, FEC: fec, CC: *ccOn, Workers: *workers, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
-		Look: *look, LookTarget: *lookSite,
+		LookTarget:  *lookSite, // and no Look: a client is answered in the one it has
 		Transport:   *transport,
 		Reorder:     *reorder,
 		ReorderHold: *reorderHold, ReorderDepth: *reorderDepth,
@@ -156,7 +158,7 @@ func main() {
 		PSK: crypto.DerivePSK(upPw), Win: win, MaxWire: *mtu, Policy: pol,
 		Calibrate: *calibrate, FEC: fec, CC: *ccOn, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
 		Look: *look, LookName: *lookName,
-		Transport: up, Hop: *hop,
+		Transport: up, Hop: every,
 		Reorder: *reorder, ReorderHold: *reorderHold, ReorderDepth: *reorderDepth, Paths: *paths,
 	}
 	upCfg.Calib.DiscoverMTU = *pmtu
@@ -168,73 +170,37 @@ func main() {
 	if err := downCfg.Validate(); err != nil {
 		log.Fatalf("tsubasa-middle: downstream config: %v", err)
 	}
+	if w := relay.PrefixWarning(*transport, true, *obfsPrefix, *look, "the clients"); w != "" {
+		log.Printf("tsubasa-middle: %s", w)
+	}
 	if err := upCfg.Validate(); err != nil {
 		log.Fatalf("tsubasa-middle: upstream config: %v", err)
 	}
 
+	relay.GoFirst()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The listeners close before main reports a failure: log.Fatalf skips deferred
 	// calls, and closing a fake-TCP listener is what removes its iptables rule.
 	serve := func() error {
-		relay.WarnPackets("tsubasa-middle", "for every client that has this relay for its server", "name the server behind the chain at the client (via= in the link of a yamabiko node), and -carry-listen at that server")
-		run := func(conn wire, cfg relay.Config) error {
-			m := relay.NewMiddleTo(conn, nexts, cfg, upCfg)
-			m.SetKeepalive(*keepalive)
-			log.Printf("tsubasa-middle [%s]: %s <- downstream | upstream [%s] -> %v | window IPtot %s (wire [%d,%d]) | fec=%v | cc=%v | mtu %d",
-				cfg.Transport, conn.LocalAddr(), up, nexts, *window, win.Lo, win.Hi, *fecOn, *ccOn, *mtu)
-			return m.Run(ctx)
-		}
-		if *transport != "auto" {
-			conn, err := relay.ListenWire(*listen, *transport, *workers > 1)
-			if err != nil {
-				return fmt.Errorf("listen: %w", err)
-			}
-			defer conn.Close()
-			return run(conn, downCfg)
-		}
-		udpConn, err := relay.ListenPorts(*listen, *workers > 1)
+		conn, err := relay.ListenWire(*listen, *transport, *workers > 1)
 		if err != nil {
-			return fmt.Errorf("udp listen: %w", err)
+			return fmt.Errorf("listen: %w", err)
 		}
-		defer udpConn.Close()
-		ftConn, err := relay.ListenFakeTCP(*listen)
-		if err != nil {
-			return fmt.Errorf("faketcp listen: %w", err)
+		defer conn.Close()
+		if *firewall {
+			defer relay.SetupHost(conn, &downCfg)()
 		}
-		defer ftConn.Close()
-		udpCfg, ftCfg := downCfg, downCfg
-		udpCfg.Transport, ftCfg.Transport = "udp", "faketcp"
-		stopped := make(chan error, 2)
-		go func() { stopped <- fmt.Errorf("UDP listener: %w", orStopped(run(udpConn, udpCfg))) }()
-		go func() { stopped <- fmt.Errorf("fake-TCP listener: %w", orStopped(run(ftConn, ftCfg))) }()
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-stopped:
-			return err
+		m := relay.NewMiddleTo(conn, nexts, downCfg, upCfg)
+		m.SetKeepalive(*keepalive)
+		log.Printf("tsubasa-middle [%s]: %s <- downstream | upstream [%s] -> %v | window IPtot %s (wire [%d,%d]) | fec=%v | cc=%v | mtu %d",
+			*transport, conn.LocalAddr(), up, nexts, *window, win.Lo, win.Hi, *fecOn, *ccOn, *mtu)
+		m.Plain = func() {
+			relay.WarnPackets("tsubasa-middle", "a client has this relay for its server", "name the server behind the chain at the client (via= in the link of a yamabiko node), and -carry-listen at that server")
 		}
+		return m.Run(ctx)
 	}
 	if err := serve(); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("tsubasa-middle: %v", err)
 	}
-}
-
-// wire is what the relay listens on: a UDP socket, one for each port of a
-// range, or a fake-TCP listener.
-type wire interface {
-	ReadFromUDP(b []byte) (int, *net.UDPAddr, error)
-	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
-	SetReadDeadline(t time.Time) error
-	LocalAddr() net.Addr
-	Close() error
-}
-
-// orStopped is err, or that a listener which was to run until told to stop has
-// stopped by itself.
-func orStopped(err error) error {
-	if err == nil {
-		return errors.New("stopped unexpectedly")
-	}
-	return err
 }

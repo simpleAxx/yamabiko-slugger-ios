@@ -3,6 +3,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -12,33 +13,21 @@ import (
 	"time"
 )
 
-// The hybrid handshake: the handshake of this package and the post-quantum
-// exchange that otherwise follows it, done in one round trip.
-//
-// The plain handshake is two datagrams of at most 280 bytes, too small for an
-// ML-KEM-768 key, so the exchange that gives a session its second keys crosses
-// afterwards in some fifty more. A carrier whose first flight has room for the
-// key -- one shaped as a TLS 1.3 ClientHello, whose hybrid key share is exactly
-// an ML-KEM-768 encapsulation key and an X25519 public key -- can send it at
-// once:
+// The hybrid handshake: the handshake of this package and the post-quantum exchange that
+// otherwise follows it, in one round trip, for a carrier whose first flight has room for an
+// ML-KEM-768 key, as a TLS 1.3 ClientHello has:
 //
 //	initiator -> responder   ephC, the ML-KEM encapsulation key, nonce, sealed(timestamp | fields | padding)
 //	responder -> initiator   ephS, the ML-KEM ciphertext,        nonce, sealed(timestamp | session id | fields | padding)
 //
-// The session that comes of it has the keys the two-step way would have given
-// it, by the same derivation: newSession over the X25519 secret and the
-// pre-shared key, then Upgrade with the ML-KEM secret. So it starts out
-// upgraded, and nothing more is exchanged before data.
+// The session has the keys the two-step way would have given it, by the same derivation:
+// newSession over the X25519 secret and the pre-shared key, then Upgrade with the ML-KEM secret.
 //
-// This file is only the choreography: which bytes are sealed under which key
-// with what bound in. How the four values of each direction are laid out on the
-// wire is the carrier's business. The sealed parts run to whatever length the
-// carrier asks for, the padding inside them.
-//
-// What authenticates is what authenticates the plain handshake: the pre-shared
-// key. Each sealed part is under a key derived from it and from the ephemeral
-// keys, with the ML-KEM value of its direction bound in as associated data, so
-// that neither end accepts a key or a ciphertext the other did not send.
+// What authenticates is the pre-shared key, as in the plain handshake. Each sealed part is
+// under a key derived from it and from the ephemeral keys, with the ML-KEM value of its
+// direction bound in as associated data, so that neither end accepts a key or a ciphertext the
+// other did not send. How the values are laid out on the wire, and how long the sealed parts
+// are, is the carrier's business.
 const (
 	// HybridKEMKeySize and HybridKEMCipherSize are the lengths of the ML-KEM-768
 	// encapsulation key the initiator sends and of the ciphertext it gets back.
@@ -113,6 +102,7 @@ type HybridInitiator struct {
 	min, max uint8
 	caps     Caps
 	path     *PathJoin
+	gone     bool
 }
 
 // PathJoin names a further path of a session. A carrier whose every flow must
@@ -123,24 +113,41 @@ type HybridInitiator struct {
 type PathJoin struct {
 	SID  uint32
 	Path uint8
+	// Back: the flow is in place of one that is over, and what the path has to say goes
+	// behind the hello. The answer says whether the session is there (HybridInitiator.Gone).
+	Back bool
 }
 
 // ForPath makes the handshake one for a further path of a session.
 func (i *HybridInitiator) ForPath(j PathJoin) { i.path = &j }
 
-// pathOf reads the path field of an init's fields, if there is one.
-func pathOf(fields []byte) *PathJoin {
+// Gone reports, of a handshake that is finished, that it was for a path of a session the
+// responder does not have.
+func (i *HybridInitiator) Gone() bool { return i.gone }
+
+// field is the field t of fields, nil if there is none.
+func field(fields []byte, t byte) []byte {
 	for len(fields) >= 2 && fields[0] != fieldEnd {
-		t, l := fields[0], int(fields[1])
+		l := int(fields[1])
 		if 2+l > len(fields) {
 			return nil
 		}
-		if t == fieldPath && l == 5 {
-			return &PathJoin{SID: binary.BigEndian.Uint32(fields[2:6]), Path: fields[6]}
+		if fields[0] == t {
+			return fields[2 : 2+l]
 		}
 		fields = fields[2+l:]
 	}
 	return nil
+}
+
+// pathOf reads the path field of an init's fields, if there is one.
+func pathOf(fields []byte) *PathJoin {
+	v := field(fields, fieldPath)
+	back := len(v) == 6 && v[5] == 1
+	if len(v) != 5 && !back {
+		return nil
+	}
+	return &PathJoin{SID: binary.BigEndian.Uint32(v), Path: v[4], Back: back}
 }
 
 // NewHybridInitiator makes the ephemeral keys of one handshake.
@@ -182,12 +189,15 @@ func (i *HybridInitiator) Init(sealedLen int) (*HybridInit, error) {
 	if i.path != nil {
 		// After the two fields every init has: four bytes and ten.
 		const at = 8 + 4 + 10
-		if len(pt) < at+7 {
+		if len(pt) < at+8 {
 			return nil, errors.New("crypto: hybrid init too short for its path field")
 		}
 		pt[at], pt[at+1] = fieldPath, 5
 		binary.BigEndian.PutUint32(pt[at+2:], i.path.SID)
 		pt[at+6] = i.path.Path
+		if i.path.Back {
+			pt[at+1], pt[at+7] = 6, 1
+		}
 	}
 	return &HybridInit{
 		X25519: ephC,
@@ -233,6 +243,8 @@ func (i *HybridInitiator) Finish(r *HybridReply) (*Session, error) {
 	if len(versions) != 1 || versions[0] < i.min || versions[0] > i.max {
 		return nil, ErrMalformed // a version that was not offered
 	}
+	i.gone = bytes.Equal(field(pt[12:], fieldHere), []byte{0})
+	spare := portsOf(field(pt[12:], fieldSpare))
 	peer, err := ecdh.X25519().NewPublicKey(r.X25519)
 	if err != nil {
 		return nil, err
@@ -245,8 +257,23 @@ func (i *HybridInitiator) Finish(r *HybridReply) (*Session, error) {
 	if err != nil {
 		return nil, ErrAuth
 	}
-	return hybridSession(i.psk, dh, ephC, r.X25519, sid, true, versions[0], i.caps, peerCaps, shared, i.ek, r.KEMCipher)
+	s, err := hybridSession(i.psk, dh, ephC, r.X25519, sid, true, versions[0], i.caps, peerCaps, shared, i.ek, r.KEMCipher)
+	if err == nil {
+		s.spare = spare
+	}
+	return s, err
 }
+
+func portsOf(v []byte) (ports []uint16) {
+	for ; len(v) >= 2; v = v[2:] {
+		ports = append(ports, binary.BigEndian.Uint16(v))
+	}
+	return ports
+}
+
+// Spare is the ports that the server said in its answer to the hello that it has to spare
+// (CapElsewhere).
+func (s *Session) Spare() []uint16 { return s.spare }
 
 // AcceptHybrid is AcceptKey for a hybrid handshake: it authenticates the init
 // under one of the responder's keys (only >= 0: that one alone), and returns
@@ -303,58 +330,81 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 		return nil, nil, 0, nil, ErrAuth
 	}
 	psk := psks[key]
-	versions, peerCaps, now, err := r.vet(in.X25519, pt)
+	init, err := readInit(pt)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
+	if _, err := r.once(in.X25519, init.now, nil); err != nil {
+		return nil, nil, 0, nil, err
+	}
 
-	version := min(versions[1], r.max) // the highest both speak, if there is one
-	if version < versions[0] || version < r.min {
+	version, refused := r.speak(init)
+	if refused != nil {
 		// A refusal only the holder of the key can read: no session, so the
 		// "keys" sent are random bytes of the right lengths.
 		none := make([]byte, pubSize+HybridKEMCipherSize)
 		if _, err := rand.Read(none); err != nil {
 			return nil, nil, 0, nil, err
 		}
-		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], now, 0, []byte{r.min, r.max}, replyLen)
+		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], init.now, 0, []byte{r.min, r.max}, nil, replyLen)
 		if err != nil {
 			return nil, nil, 0, nil, err
 		}
-		return reply, nil, key, pt, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: r.min, Max: r.max}
+		return reply, nil, key, pt, refused
 	}
 
-	ek, err := mlkem.NewEncapsulationKey768(in.KEMKey)
-	if err != nil {
-		return nil, nil, 0, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
-	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	ephS, ct, sess, err := r.hybrid(psk, in.X25519, in.KEMKey, version, init.caps)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
-	ephS := priv.PublicKey().Bytes()
-	peer, err := ecdh.X25519().NewPublicKey(in.X25519)
-	if err != nil {
-		return nil, nil, 0, nil, err
+	var more []byte
+	if path := pathOf(pt[8:]); path != nil && path.Back {
+		more = []byte{fieldHere, 1, 1}
+		if r.Here != nil && !r.Here(key, path.SID) {
+			more[2] = 0
+		}
+	} else if path == nil && r.Spare != nil && init.caps&CapElsewhere != 0 {
+		if sess.spare = r.Spare(); len(sess.spare) > 0 {
+			more = []byte{fieldSpare, byte(2 * len(sess.spare))}
+			for _, p := range sess.spare {
+				more = binary.BigEndian.AppendUint16(more, p)
+			}
+		}
 	}
-	dh, err := priv.ECDH(peer)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	shared, ct := ek.Encapsulate()
-	sid := randSessionID()
-	sess, err := hybridSession(psk, dh, in.X25519, ephS, sid, false, version, r.caps, peerCaps, shared, in.KEMKey, ct)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, now, sid, []byte{version}, replyLen)
+	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, init.now, sess.ID(), []byte{version}, more, replyLen)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
 	return reply, sess, key, pt, nil
 }
 
+// hybrid is what a responder makes of an initiator's two keys: its own key and the ciphertext,
+// which the initiator is to have, and the session.
+func (r *Responder) hybrid(psk, ephC, kemKey []byte, version uint8, peerCaps Caps) (ephS, ct []byte, s *Session, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(kemKey)
+	if err != nil {
+		return nil, nil, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	peer, err := ecdh.X25519().NewPublicKey(ephC)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dh, err := priv.ECDH(peer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ephS = priv.PublicKey().Bytes()
+	shared, ct := ek.Encapsulate()
+	s, err = hybridSession(psk, dh, ephC, ephS, randSessionID(), false, version, r.caps, peerCaps, shared, kemKey, ct)
+	return ephS, ct, s, err
+}
+
 // hybridReply seals a reply: timestamp, session id, fields, padding.
-func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint32, versions []byte, replyLen int) (*HybridReply, error) {
+func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint32, versions, more []byte, replyLen int) (*HybridReply, error) {
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -362,7 +412,9 @@ func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint3
 	pt := make([]byte, replyLen-tagSize)
 	binary.BigEndian.PutUint64(pt[0:8], uint64(now))
 	binary.BigEndian.PutUint32(pt[8:12], sid)
-	putFields(pt[12:], versions, r.caps)
+	if rest := putFields(pt[12:], versions, r.caps); len(rest) >= len(more) {
+		copy(rest, more)
+	}
 	aead, err := newGCM(hybridReplyKey(psk, ephC, ephS))
 	if err != nil {
 		return nil, err

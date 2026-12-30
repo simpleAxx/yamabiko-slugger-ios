@@ -19,24 +19,28 @@
 //	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        128..HSMax
 //	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  128..HSMax
 //	Data            (both):  sid[4] | counter[8] | GCM_session(frame)                                (overhead 28)
+//	Data, Cap312    (both):  sid[4] | counter's first byte and last three | GCM_session(frame)       (overhead 24)
 //
 // The counter is a key phase, a path and a packet number: see Session.
 //
 // The sealed part of a handshake datagram runs to the datagram's end: the padding
 // is inside it, and a handshake may be longer than 128 bytes; each is sent at a
 // length drawn afresh between HSPadTo and HSMax, so that a session does not open
-// with two datagrams of one fixed length. After the fixed
+// with two datagrams of one fixed length (and longer where those are known to pass: pieces.go). After the fixed
 // part come optional fields, each type[1] | length[1] | value, ended by a zero
 // type -- that is, by the padding. A field of a type this build does not know is
-// skipped. Two are defined: the protocol versions the sender speaks (Init: its
-// lowest and highest; Resp: the one chosen) and its capabilities.
+// skipped. Every one has the protocol versions the sender speaks (Init: its
+// lowest and highest; Resp: the one chosen) and its capabilities, and where there is
+// room a piece of what the post-quantum keys are made of (pieces.go).
 package crypto
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -44,6 +48,7 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand/v2"
+	"net/netip"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -56,12 +61,17 @@ import (
 
 const (
 	// Overhead is the wire bytes a data packet adds on top of the inner frame:
-	// sid(4) + counter(8) + GCM tag(16). Mirror this as sizing.Params.Overhead.
+	// sid(4) + counter(8) + GCM tag(16). Of a session with short headers it is less
+	// (Session.Overhead).
 	Overhead = HeaderSize + tagSize
 	// HeaderSize of them come before it.
 	HeaderSize = 4 + 8
-	// HSPadTo is the smallest a handshake datagram is sent, and HSMax the largest:
-	// each is sent at a length drawn between them. HSMax plus the outer
+	// ShortHeader is what goes of the header where both ends announced Cap312: of the
+	// packet's number the last three bytes, the rest of which the receiver has from
+	// those before it.
+	ShortHeader = 4 + 4
+	// HSPadTo is the smallest a handshake datagram is sent, and HSMax the largest where
+	// nothing is known of the path: each is sent at a length drawn between them. HSMax plus the outer
 	// obfuscation's 17 bytes is 297, below the canonical drop window (wire >=
 	// 312), so handshakes pass without special shaping at every length drawn.
 	HSPadTo = 128
@@ -127,18 +137,103 @@ const CapCarry Caps = 1 << 5
 // initiator asks only one that has.
 const CapHops Caps = 1 << 6
 
-// Bits 1 and 2 are not used: releases that spoke version 1 announced an
-// earlier form of streams with them.
+// Cap310 is two bits of 310.34's, which says with one that it reads a report on more than 32
+// stripes, and with the other the frames by which datagrams have stripes of their own. Cap312
+// has both. An end that has that announces these for the sake of 310.34, which knows no other
+// and would do without either, and reports to one that has them on every stripe. Only with
+// CapStream.
+const Cap310 Caps = 1<<7 | 1<<8
+
+// CapBack is about the QUIC look, where a flow on which nothing has crossed for half a
+// minute is over and another opens as a browser's does that has been to the site before
+// (PathJoin.Back). A server that announces it answers such a flow, reads what comes behind
+// its hello, and keeps a session at rest for hours. A client that announces it lets its flows
+// rest when nothing is open in the session, and comes back.
+const CapBack Caps = 1 << 12
+
+// Cap312: the end is of 312 or later, and reads what that began. Of a packet it is not told
+// what it knows: the packet has a ShortHeader, which is all of it that the obfuscation then
+// hides (obfs.Short), and frames have short forms (frame.TypeStreamShort and those behind
+// it). It reads all of the stream layer's (stream.Config.Reads312). It watches the lengths of
+// what it sends, by the reports it asks for, and sends a PROBE of run 0 when nothing of some
+// length arrives any more: a peer that shapes what this end sends (SHAPECFG) need not look for
+// such lengths unasked. And under TCP headers it takes apart what a stack or a card on the way
+// up to it has joined of several segments (faketcp): a run of them goes to it as a stack sends
+// one.
+const Cap312 Caps = 1 << 15
+
+// CapTwoKeys: a server that announces it takes a look's hello as a browser makes one, where
+// the X25519 share and the hybrid one each have a key of their own. Up to 312.25 a server takes
+// only a hello that has the same key in both, which no browser's has.
+const CapTwoKeys Caps = 1 << 16
+
+// CapAlong: the end has error correction on, and reads repairs that go among the packets
+// (frame.TypeSource, TypeRepair): there are no generations then, and it is not asked for
+// repairs but says which packets have come (frame.Ack.Came). Used where both ends announce it.
+const CapAlong Caps = 1 << 17
+
+// CapWaits: a server that announces it, with CapStream, keeps the session of a client that has
+// fallen silent, and what it has open on streams, for a day if it has the room. A client that
+// does keeps its end for as long.
+const CapWaits Caps = 1 << 18
+
+// CapDatagramPacket: a stream's datagram may come as a packet of the tunnel's own, among the
+// others (relay.datagramPacket). Only with CapDatagram, and used where both ends announce it.
+const CapDatagramPacket Caps = 1 << 19
+
+// CapAnyCut: a client that announces it reads the answer to its look's hello under TCP headers
+// however that is cut into segments, and whatever a stack or a card has joined of them: what is
+// sealed for it there ends with the answer's first 1400 bytes at the latest
+// (mimic.TLSSegment). It is then sent as a system's TCP sends a server's.
+const CapAnyCut Caps = 1 << 20
+
+// CapProbed: the end says in its report on a PROBE which packets have come (frame.Ack.Came).
+const CapProbed Caps = 1 << 21
+
+// CapElsewhere is about a look, where a browser goes to one port of a site's. A server that
+// announces it tells a client that does of ports it has beside those it listens on, for when
+// nothing arrives at the one that the client is at: in its answer to the hello (Session.Spare), and
+// of more later, behind a 0 (frame.FieldPorts). And it stands for the sites that all of a session's
+// flows ask for, not the first one's alone.
+const CapElsewhere Caps = 1 << 22
+
+// CapNamed: a stream may be opened to "dns:RESOLVER/NAME:PORT", for a program that has asked a
+// resolver for a name and does not know the answer yet: the end that connects asks the same of
+// the same, and goes by that (relay.namedPrefix). Of a server's with CapStream, and of a node's.
+const CapNamed Caps = 1 << 23
+
+// CapThirds: the end reads a handshake in thirds (pieces.go). An initiator that has met a
+// responder that has it, and has had datagrams of ThirdMost bytes pass both ways there, sends the next so.
+const CapThirds Caps = 1 << 24
+
+// CapBrief: the end reads a report of what has come on a path in its short form (frame.FieldBrief).
+const CapBrief Caps = 1 << 25
+
+// CapRuns: a client that announces it, with CapCarry, takes what is carried for it in bursts. One of
+// 313.43 or before loses beats of a long one where it has one processor.
+const CapRuns Caps = 1 << 26
+
+// CapOutsiders: the end, if it is a node of a network, gives its server what another node hands on of
+// those that come to that one and are this one's clients (frame.ViaOutsider).
+const CapOutsiders Caps = 1 << 27
+
+// Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
+// streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
+// with those, one by one.
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed | CapThirds | CapBrief | CapRuns | CapOutsiders
 
 // Optional handshake fields.
 const (
-	fieldEnd      = 0
-	fieldVersions = 1 // Init: lowest, highest. Resp: the one chosen -- or, beside session id 0, lowest and highest: a refusal
-	fieldCaps     = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
-	fieldPath     = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session
+	fieldEnd       = 0
+	fieldVersions  = 1 // Init: lowest, highest. Resp: the one chosen -- or, beside session id 0, lowest and highest: a refusal
+	fieldCaps      = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
+	fieldPath      = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session. With one byte more, 1, the flow is one come back (PathJoin.Back)
+	fieldHere      = 4 // the answer to one come back: 1, the session is there; 0, it is not
+	fieldSpare     = 6 // Resp of a hybrid handshake only, to who announces CapElsewhere: the ports the server has to spare, 2 bytes each
+	fieldLongPiece = 7 // as fieldPiece, but for the piece itself: longer than a field can be, it ends the plaintext
+	fieldPiece     = 5 // of a value cut in n (1), which (1), and the piece: of the ML-KEM key in an init, of the ciphertext in a response (pieces.go)
 )
 
 // VersionError is a handshake that authenticated and found no protocol version
@@ -153,14 +248,18 @@ func (e *VersionError) Error() string {
 		e.PeerMin, e.PeerMax, e.Min, e.Max)
 }
 
-// putFields writes a handshake's optional fields at the start of b; the zeros
-// that follow end them.
-func putFields(b []byte, versions []byte, caps Caps) {
+// putFields writes a handshake's optional fields at the start of b, and returns what is
+// behind them; the zeros that follow end them.
+func putFields(b []byte, versions []byte, caps Caps) []byte {
 	b[0], b[1] = fieldVersions, byte(len(versions))
 	n := 2 + copy(b[2:], versions)
 	b[n], b[n+1] = fieldCaps, 8
 	binary.LittleEndian.PutUint64(b[n+2:], uint64(caps))
+	return b[n+10:]
 }
+
+// fieldsLen is how long they are.
+func fieldsLen(versions int) int { return 2 + versions + 2 + 8 }
 
 // parseFields reads the optional fields, skipping any it does not know. ok is
 // false if one runs past the end of b.
@@ -309,12 +408,42 @@ type Packet struct {
 	Path     uint8  // the path it was sent on
 	Upgraded bool   // sealed under the keys of Upgrade
 	Number   uint64 // its number on that path, under that phase
+	Counter  uint64 // the three together
 }
 
 // ParseCounter splits the 8-byte counter of a data packet into its fields.
 func ParseCounter(ctr uint64) Packet {
-	return Packet{Path: uint8(ctr >> pathShift & 0x7f), Upgraded: ctr&phaseBit != 0, Number: ctr & numberMask}
+	return Packet{Path: uint8(ctr >> pathShift & 0x7f), Upgraded: ctr&phaseBit != 0, Number: ctr & numberMask, Counter: ctr}
 }
+
+// shortNumbers is how many numbers a ShortHeader tells apart.
+const shortNumbers = 1 << 24
+
+// nearest is the packet number that ends in the three bytes of low and is nearest to next,
+// the one after the highest that has come: millions would have to be lost in a row for it to
+// be another, and that one would not open.
+func nearest(next, low uint64) uint64 {
+	n := next&^(shortNumbers-1) | low
+	switch {
+	case n+shortNumbers/2 <= next:
+		n += shortNumbers
+	case n > next+shortNumbers/2 && n >= shortNumbers:
+		n -= shortNumbers
+	}
+	return n & numberMask
+}
+
+// Path is the path that a sealed packet is for, whichever header it has.
+func Path(wire []byte) uint8 { return wire[4] & 0x7f }
+
+// NumberBefore is the number of a sealed packet with a ShortHeader that was sealed before that
+// numbered by was, on its path.
+func NumberBefore(wire []byte, by uint64) uint64 {
+	return numberBy(by, uint64(wire[5])<<16|uint64(wire[6])<<8|uint64(wire[7]))
+}
+
+// numberBy is the last number up to by that ends in the three bytes of low.
+func numberBy(by, low uint64) uint64 { return by - (by-low)&(shortNumbers-1) }
 
 // keys is one phase's pair of AEADs.
 type keys struct {
@@ -327,9 +456,10 @@ type Session struct {
 	id        uint32
 	initiator bool
 
-	version uint8 // the protocol version the handshake settled on
-	caps    Caps  // capabilities both ends announced
-	peer    Caps  // capabilities the peer announced
+	version uint8    // the protocol version the handshake settled on
+	caps    Caps     // capabilities both ends announced
+	peer    Caps     // capabilities the peer announced
+	spare   []uint16 // Spare
 
 	// chain is what Upgrade derives the second phase's keys from, with the secret
 	// it is given. Kept only on a session whose ends both announced CapPQ.
@@ -348,6 +478,17 @@ func (s *Session) ID() uint32 { return s.id }
 
 // Version is the protocol version the two ends settled on.
 func (s *Session) Version() uint8 { return s.version }
+
+// HeaderSize is how long the header of the session's packets is, and Overhead what a
+// packet adds to the frame in it.
+func (s *Session) HeaderSize() int {
+	if s.Has(Cap312) {
+		return ShortHeader
+	}
+	return HeaderSize
+}
+
+func (s *Session) Overhead() int { return s.HeaderSize() + tagSize }
 
 // Has reports whether both ends announced every capability in c.
 func (s *Session) Has(c Caps) bool { return s.caps&c == c }
@@ -382,23 +523,29 @@ func (s *Session) Upgraded() bool {
 
 // Seal wraps an inner frame into a wire data packet on path 0, under the
 // session's current keys.
-func (s *Session) Seal(frame []byte) []byte { return s.seal(nil, 0, false, frame) }
+func (s *Session) Seal(frame []byte) []byte { return s.SealPath(0, frame) }
 
 // SealPath is Seal on a path of the caller's choosing, below MaxPaths.
-func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(nil, path, false, frame) }
+func (s *Session) SealPath(path uint8, frame []byte) []byte {
+	wire, _ := s.seal(nil, path, false, frame)
+	return wire
+}
 
-// AppendSealed is SealPath onto dst. A frame that lies in dst's spare room,
-// HeaderSize bytes on from its end, is sealed where it lies.
-func (s *Session) AppendSealed(dst []byte, path uint8, frame []byte) []byte {
+// AppendSealed is SealPath onto dst, and gives the packet's counter as well. A frame that
+// lies in dst's spare room, HeaderSize bytes on from its end, is sealed where it lies.
+func (s *Session) AppendSealed(dst []byte, path uint8, frame []byte) (wire []byte, ctr uint64) {
 	return s.seal(dst, path, false, frame)
 }
 
 // SealInitial is Seal under the keys the handshake made, whether or not the
 // session has been upgraded since: for the frames of the exchange that leads to
 // Upgrade, which a peer that has not finished it must still be able to read.
-func (s *Session) SealInitial(frame []byte) []byte { return s.seal(nil, 0, true, frame) }
+func (s *Session) SealInitial(frame []byte) []byte {
+	wire, _ := s.seal(nil, 0, true, frame)
+	return wire
+}
 
-func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) []byte {
+func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire []byte, ctr uint64) {
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
 	}
@@ -417,15 +564,38 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) []byt
 	if num > numberMask {
 		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
 	}
-	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
+	ctr = uint64(ph)<<63 | uint64(path)<<pathShift | num
 
 	if dst == nil {
 		dst = make([]byte, 0, len(frame)+Overhead)
 	}
 	n := len(dst)
-	out := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, s.id), ctr)
-	// AAD = the cleartext header, so id+counter are authenticated.
-	return k.send.Seal(out, nonceFor(ctr), frame, out[n:])
+	out := binary.BigEndian.AppendUint32(dst, s.id)
+	if s.Has(Cap312) {
+		out = append(out, byte(ctr>>pathShift), byte(ctr>>16), byte(ctr>>8), byte(ctr))
+	} else {
+		out = binary.BigEndian.AppendUint64(out, ctr)
+	}
+	// AAD = the cleartext header, so id+counter are authenticated: what a short one
+	// leaves out, by the nonce.
+	return k.send.Seal(out, nonceFor(ctr), frame, out[n:]), ctr
+}
+
+// Sent is the counter of the last packet sealed for a path whose number ends in the three bytes of low; false if
+// there is none.
+func (s *Session) Sent(path uint8, low uint32) (ctr uint64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ph := 0
+	if s.upgraded {
+		ph = 1
+	}
+	next := s.sendNum[ph][path]
+	if next == 0 {
+		return 0, false
+	}
+	num := numberBy(next-1, uint64(low))
+	return uint64(ph)<<63 | uint64(path)<<pathShift | num, num < next
 }
 
 // Open authenticates and decrypts a wire data packet into its inner frame.
@@ -446,37 +616,46 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) { return s.ope
 func (s *Session) OpenPacketIn(wire []byte) ([]byte, Packet, error) { return s.open(wire, true) }
 
 func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
-	if len(wire) < 12+tagSize {
+	head := s.HeaderSize()
+	if len(wire) < head+tagSize {
 		return nil, Packet{}, ErrShort
 	}
 	if id := binary.BigEndian.Uint32(wire[0:4]); id != s.id {
 		return nil, Packet{}, ErrWrongSession
 	}
-	ctr := binary.BigEndian.Uint64(wire[4:12])
-	pk := ParseCounter(ctr)
-	ph := 0
-	if pk.Upgraded {
-		ph = 1
-	}
-	s.mu.Lock()
-	k := s.phase[ph]
-	s.mu.Unlock()
-	if k == nil || pk.Path >= MaxPaths {
+	path, ph := Path(wire), wire[4]>>7
+	if path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
+	s.mu.Lock()
+	k, w := s.phase[ph], s.windows[ph][path]
+	var next uint64
+	if w != nil && w.init {
+		next = w.last + 1
+	}
+	s.mu.Unlock()
+	if k == nil {
+		return nil, Packet{}, ErrAuth
+	}
+	var ctr uint64
+	if head == ShortHeader {
+		ctr = uint64(wire[4])<<pathShift | nearest(next, uint64(wire[5])<<16|uint64(wire[6])<<8|uint64(wire[7]))
+	} else {
+		ctr = binary.BigEndian.Uint64(wire[4:12])
+	}
+	pk := ParseCounter(ctr)
 	var to []byte
 	if in {
-		to = wire[12:12]
+		to = wire[head:head]
 	}
-	pt, err := k.recv.Open(to, nonceFor(ctr), wire[12:], wire[0:12])
+	pt, err := k.recv.Open(to, nonceFor(ctr), wire[head:], wire[:head])
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}
 	s.mu.Lock()
-	w := s.windows[ph][pk.Path]
-	if w == nil {
+	if w = s.windows[ph][path]; w == nil {
 		w = new(replayWindow)
-		s.windows[ph][pk.Path] = w
+		s.windows[ph][path] = w
 	}
 	v := w.admit(pk.Number)
 	s.mu.Unlock()
@@ -591,6 +770,13 @@ type Initiator struct {
 
 	min, max uint8 // the versions offered
 	caps     Caps
+
+	// In pieces (InPieces), and nil if not:
+	dk  *mlkem.DecapsulationKey768
+	ek  []byte
+	out *cut
+	by  []byte // the responder's key, with which came
+	in  pieces // these of the ciphertext
 }
 
 func NewInitiator(psk []byte) (*Initiator, error) {
@@ -609,7 +795,7 @@ func (i *Initiator) Offer(min, max uint8) { i.min, i.max = min, max }
 // build's: for an end that is to do without one of them, and for tests.
 func (i *Initiator) Announce(c Caps) { i.caps = c }
 
-// Hello returns the Handshake-Init datagram to send to the server.
+// Hello returns the Handshake-Init datagram to send to the server: in pieces, the next.
 func (i *Initiator) Hello() ([]byte, error) {
 	ephC := i.priv.PublicKey().Bytes()
 	aead, err := newGCM(handshakeKey(i.psk, ephC)) // per-handshake key bound to ephC
@@ -620,10 +806,10 @@ func (i *Initiator) Hello() ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	size := HandshakeSize()
+	size := handshakeSize(hsInitMin + fieldsLen(2) + i.out.room())
 	pt := make([]byte, size-hsInitHead-tagSize) // timestamp, fields, padding
 	binary.BigEndian.PutUint64(pt, uint64(time.Now().Unix()))
-	putFields(pt[8:], []byte{i.min, i.max}, i.caps)
+	i.out.put(putFields(pt[8:], []byte{i.min, i.max}, i.caps))
 
 	out := make([]byte, 0, size)
 	out = append(out, 0, 0, 0, 0) // sid=0 marks a handshake-init
@@ -632,7 +818,8 @@ func (i *Initiator) Hello() ([]byte, error) {
 	return aead.Seal(out, nonce, pt, ephC), nil // AAD = ephC
 }
 
-// Finish consumes the server's Handshake-Resp and returns the live session.
+// Finish consumes the server's Handshake-Resp and returns the live session; or ErrMore, if it
+// is one of the pieces and there are to be more.
 func (i *Initiator) Finish(resp []byte) (*Session, error) {
 	if len(resp) < hsRespMin {
 		return nil, ErrShort
@@ -673,6 +860,16 @@ func (i *Initiator) Finish(resp []byte) (*Session, error) {
 	if len(versions) != 1 || versions[0] < i.min || versions[0] > i.max {
 		return nil, ErrMalformed // a version that was not offered
 	}
+	var kemCipher []byte
+	if p := pieceIn(pt[12:], HybridKEMCipherSize); p != nil && i.dk != nil {
+		if !bytes.Equal(i.by, ephS) { // it began anew
+			i.by, i.in = bytes.Clone(ephS), pieces{size: HybridKEMCipherSize}
+		}
+		i.in.add(p)
+		if kemCipher = i.in.whole(); kemCipher == nil {
+			return nil, ErrMore
+		}
+	}
 
 	peer, err := ecdh.X25519().NewPublicKey(ephS)
 	if err != nil {
@@ -682,7 +879,14 @@ func (i *Initiator) Finish(resp []byte) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSession(i.psk, dh, i.priv.PublicKey().Bytes(), ephS, sid, true, versions[0], i.caps, peerCaps)
+	if kemCipher != nil {
+		shared, err := i.dk.Decapsulate(kemCipher)
+		if err != nil {
+			return nil, ErrMalformed
+		}
+		return hybridSession(i.psk, dh, ephC, ephS, sid, true, versions[0], i.caps, peerCaps, shared, i.ek, kemCipher)
+	}
+	return newSession(i.psk, dh, ephC, ephS, sid, true, versions[0], i.caps, peerCaps)
 }
 
 // ---- Handshake: responder (server) ----------------------------------------
@@ -693,8 +897,21 @@ type Responder struct {
 	min, max uint8 // the versions spoken
 	caps     Caps
 
+	// Here, set before use, says whether a session made under the key at a place is there: for
+	// flows that come back (PathJoin.Back). nil: it is.
+	Here func(key int, sid uint32) bool
+	// Spare, likewise, is the ports to tell a new session of (CapElsewhere). nil: none.
+	Spare func() []uint16
+
 	mu   sync.Mutex
-	seen map[[pubSize]byte]int64 // ephC -> unix ts, for handshake replay rejection
+	seen map[[pubSize]byte]taken // by ephC, for handshake replay rejection
+}
+
+// taken is a handshake-init that was: when, in unix seconds, and what goes on if it is in
+// pieces.
+type taken struct {
+	at int64
+	*began
 }
 
 func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk}) }
@@ -703,7 +920,7 @@ func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk
 // (see AcceptKey): a server that gives each client its own key learns from the
 // handshake which client it is talking to.
 func NewMultiResponder(psks [][]byte) *Responder {
-	r := &Responder{min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+	r := &Responder{min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]taken)}
 	r.SetKeys(psks)
 	return r
 }
@@ -735,15 +952,20 @@ func IsInit(pkt []byte) bool {
 // authenticated, the two ends share no protocol version, and the response tells
 // the peer so.
 func (r *Responder) Accept(pkt []byte) (resp []byte, s *Session, err error) {
-	resp, s, _, err = r.AcceptKey(pkt, -1)
+	all, s, _, err := r.AcceptKey(pkt, -1, netip.Addr{})
+	if len(all) > 0 {
+		resp = all[0]
+	}
 	return resp, s, err
 }
 
 // AcceptKey is Accept that also reports which of the responder's keys the
 // handshake was made under. only >= 0 tries that key alone -- for a caller that
 // already knows which key the datagram belongs to, as the outer obfuscation tells
-// a server -- and only < 0 tries each in turn.
-func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, key int, err error) {
+// a server -- and only < 0 tries each in turn. One in pieces (pieces.go) takes several
+// inits, all from the address from, and gives ErrMore for each but the one that makes it
+// whole; what there is to answer may be with that as well.
+func (r *Responder) AcceptKey(pkt []byte, only int, from netip.Addr) (resp [][]byte, s *Session, key int, err error) {
 	if len(pkt) < hsInitMin {
 		return nil, nil, 0, ErrShort
 	}
@@ -754,6 +976,13 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 	nonce := pkt[4+pubSize : hsInitHead]
 	ct := pkt[hsInitHead:]
 
+	if only < 0 { // it need not be found out again
+		r.mu.Lock()
+		if b := r.seen[[pubSize]byte(ephC)].began; b != nil {
+			only = b.key
+		}
+		r.mu.Unlock()
+	}
 	var pt []byte
 	key = -1
 	psks := *r.psks.Load()
@@ -773,59 +1002,91 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 	if key < 0 {
 		return nil, nil, 0, ErrAuth
 	}
-	resp, s, err = r.accept(psks[key], ephC, pt)
+	init, err := readInit(pt)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	version, refused := r.speak(init)
+	const both = CapPQ | Cap312 // without the second it is to be as an older one, which knows of no pieces
+	if p := pieceIn(pt[8:], HybridKEMKeySize); p != nil && refused == nil && r.caps&both == both {
+		resp, s, err = r.takePiece(key, psks[key], ephC, p, init, version, from)
+		return resp, s, key, err
+	}
+	if _, err := r.once(ephC, init.now, nil); err != nil {
+		return nil, nil, 0, err
+	}
+	one, s, err := r.accept(psks[key], ephC, init, version, refused)
+	if one != nil {
+		resp = [][]byte{one}
+	}
 	return resp, s, key, err
 }
 
-// vet checks the plaintext of an init that authenticated: its timestamp is
-// within the allowed skew, its fields parse, and its ephemeral key has not been
-// accepted before. It returns the versions and capabilities the peer announced
-// and the time it took for "now". Both kinds of handshake share it, and so one
-// record of the ephemeral keys seen.
-func (r *Responder) vet(ephC, pt []byte) (versions []byte, peerCaps Caps, now int64, err error) {
+// initSaid is what an init that authenticated says: the versions its sender speaks, the lowest
+// and the highest, and its capabilities; and when it was read, in unix seconds.
+type initSaid struct {
+	versions []byte
+	caps     Caps
+	now      int64
+}
+
+// readInit reads the plaintext of an init that authenticated: its timestamp is to be within
+// the allowed skew, and its fields are to parse.
+func readInit(pt []byte) (init initSaid, err error) {
 	if len(pt) < 8 {
-		return nil, 0, 0, ErrMalformed
+		return init, ErrMalformed
 	}
 	rawTS := binary.BigEndian.Uint64(pt[0:8])
 	if rawTS > math.MaxInt64 {
-		return nil, 0, 0, ErrStale
+		return init, ErrStale
 	}
 	ts := int64(rawTS)
-	now = time.Now().Unix()
-	if ts < now-maxSkewS || ts > now+maxSkewS {
-		return nil, 0, 0, ErrStale
+	init.now = time.Now().Unix()
+	if ts < init.now-maxSkewS || ts > init.now+maxSkewS {
+		return init, ErrStale
 	}
-	versions, peerCaps, ok := parseFields(pt[8:])
-	if !ok || len(versions) != 2 || versions[0] > versions[1] {
-		return nil, 0, 0, ErrMalformed
+	var ok bool
+	if init.versions, init.caps, ok = parseFields(pt[8:]); !ok || len(init.versions) != 2 || init.versions[0] > init.versions[1] {
+		return init, ErrMalformed
 	}
-
-	var key [pubSize]byte
-	copy(key[:], ephC)
-	r.mu.Lock()
-	for k, t := range r.seen { // opportunistic prune
-		if now-t > 2*maxSkewS {
-			delete(r.seen, k)
-		}
-	}
-	if _, dup := r.seen[key]; dup {
-		r.mu.Unlock()
-		return nil, 0, 0, ErrReplay
-	}
-	r.seen[key] = now
-	r.mu.Unlock()
-	return versions, peerCaps, now, nil
+	return init, nil
 }
 
-// accept completes a handshake whose init authenticated under psk.
-func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err error) {
-	versions, peerCaps, now, err := r.vet(ephC, pt)
-	if err != nil {
-		return nil, nil, err
+// once takes the ephemeral key of an init for used, whichever kind of handshake it is of. One
+// that was already is refused, but if it is in pieces, as b is, and may go on: that is
+// returned then, and else b.
+func (r *Responder) once(ephC []byte, now int64, b *began) (*began, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, dup := r.seen[[pubSize]byte(ephC)]; dup {
+		if b == nil || t.began == nil {
+			return nil, ErrReplay
+		}
+		return t.began, nil
 	}
+	for k, t := range r.seen { // opportunistic prune
+		if now-t.at > 2*maxSkewS {
+			delete(r.seen, k)
+		} else if t.began != nil && now-t.at > answeredFor {
+			r.seen[k] = taken{at: t.at}
+		}
+	}
+	r.seen[[pubSize]byte(ephC)] = taken{now, b}
+	return b, nil
+}
 
-	version := min(versions[1], r.max) // the highest both speak, if there is one
-	if version < versions[0] || version < r.min {
+// speak is the highest version that both speak, a *VersionError if there is none.
+func (r *Responder) speak(init initSaid) (uint8, error) {
+	version := min(init.versions[1], r.max)
+	if version < init.versions[0] || version < r.min {
+		return 0, &VersionError{PeerMin: init.versions[0], PeerMax: init.versions[1], Min: r.min, Max: r.max}
+	}
+	return version, nil
+}
+
+// accept completes a handshake whose init authenticated under psk, or refuses it.
+func (r *Responder) accept(psk, ephC []byte, init initSaid, version uint8, refused error) (resp []byte, s *Session, err error) {
+	if refused != nil {
 		// Say which versions this end speaks, in a response only the holder of the
 		// key can read, so that the peer's log names the reason and not a timeout.
 		// No session comes of it, so the "ephemeral key" is 32 random bytes.
@@ -833,11 +1094,11 @@ func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err e
 		if _, err := rand.Read(none); err != nil {
 			return nil, nil, err
 		}
-		resp, err := r.respond(psk, ephC, none, now, 0, []byte{r.min, r.max})
+		resp, err := r.respond(psk, ephC, none, init.now, 0, []byte{r.min, r.max}, nil)
 		if err != nil {
 			return nil, nil, err
 		}
-		return resp, nil, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: r.min, Max: r.max}
+		return resp, nil, refused
 	}
 
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -854,28 +1115,29 @@ func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err e
 		return nil, nil, err
 	}
 	sid := randSessionID()
-	sess, err := newSession(psk, dh, ephC, ephS, sid, false, version, r.caps, peerCaps)
+	sess, err := newSession(psk, dh, ephC, ephS, sid, false, version, r.caps, init.caps)
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err = r.respond(psk, ephC, ephS, now, sid, []byte{version})
+	resp, err = r.respond(psk, ephC, ephS, init.now, sid, []byte{version}, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return resp, sess, nil
 }
 
-// respond seals a Handshake-Resp: timestamp, session id, fields, padding.
-func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versions []byte) ([]byte, error) {
+// respond seals a Handshake-Resp: timestamp, session id, fields, the next piece of of if that
+// is not nil, padding.
+func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versions []byte, of *cut) ([]byte, error) {
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	size := HandshakeSize()
+	size := handshakeSize(hsRespMin + fieldsLen(len(versions)) + of.room())
 	pt := make([]byte, size-hsRespHead-tagSize)
 	binary.BigEndian.PutUint64(pt[0:8], uint64(now))
 	binary.BigEndian.PutUint32(pt[8:12], sid)
-	putFields(pt[12:], versions, r.caps)
+	of.put(putFields(pt[12:], versions, r.caps))
 
 	aead, err := newGCM(handshakeKey(psk, concat(ephC, ephS))) // Resp key binds ephC||ephS
 	if err != nil {
@@ -887,9 +1149,15 @@ func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versi
 	return aead.Seal(resp, nonce, pt, ephS), nil // AAD = ephS
 }
 
-// HandshakeSize draws the length of one handshake datagram, from HSPadTo to
-// HSMax. The length is not secret; it only must not be the same every time.
-func HandshakeSize() int { return HSPadTo + mrand.IntN(HSMax-HSPadTo+1) }
+// handshakeSize draws the length of one handshake datagram that takes least bytes, from
+// HSPadTo to HSMax, or from there on. The length is not secret; it only must not be the same every time.
+func handshakeSize(least int) int {
+	if least > HSMax { // with a third
+		return least + mrand.IntN(thirdSpread)
+	}
+	least = max(least, HSPadTo)
+	return least + mrand.IntN(HSMax-least+1)
+}
 
 func randSessionID() uint32 {
 	var b [4]byte
@@ -952,8 +1220,6 @@ const (
 	replayDuplicate
 	replayTooOld
 )
-
-func (w *replayWindow) check(ctr uint64) bool { return w.admit(ctr) == replayAccepted }
 
 func (w *replayWindow) admit(ctr uint64) replayVerdict {
 	v := w.verdict(ctr)

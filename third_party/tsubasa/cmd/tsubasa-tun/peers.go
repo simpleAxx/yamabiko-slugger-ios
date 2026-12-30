@@ -3,7 +3,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -28,9 +30,14 @@ import (
 //	password = "a third"
 //	ips = "none"
 //
+//	[dave]
+//	password = "a fourth"
+//	to = "rome"
+//
 // An address without a prefix length is that one address. "none" says, as it
 // has to be said, that the client has no inner address: it is served streams
-// alone (-streams), and its inner packets are refused.
+// alone (-streams), and its inner packets are refused. "to" is another machine of
+// the server's network (-mesh): the client is that one's, and goes on there.
 func loadPeers(path string) ([]relay.Peer, error) {
 	d, err := conf.ParseFile(path)
 	if err != nil {
@@ -42,7 +49,7 @@ func loadPeers(path string) ([]relay.Peer, error) {
 	var fresh []string
 	peers, err := peersFromDoc(d, func(pw string) []byte {
 		if _, seen := keys[pw]; !seen {
-			if keys[pw] = derived.keys[pw]; keys[pw] == nil {
+			if keys[pw] = known(pw); keys[pw] == nil {
 				fresh = append(fresh, pw)
 			}
 		}
@@ -64,13 +71,58 @@ func loadPeers(path string) ([]relay.Peer, error) {
 // derived is the key of each password in the file as it was last read: read
 // again, the file costs a derivation for each that is new. Sixty-four of them
 // kept two processors busy for seconds, and everyone the server serves waited
-// behind that.
+// behind that. own are those of the server's other passwords (keyOf), and left all that
+// the run before this one had.
 var derived struct {
 	sync.Mutex
-	keys map[string][]byte
+	keys, own, left map[string][]byte
+}
+
+func known(password string) []byte {
+	for _, m := range []map[string][]byte{derived.keys, derived.own, derived.left} {
+		if k := m[password]; k != nil {
+			return k
+		}
+	}
+	return nil
+}
+
+// keyOf is the key of a password that is not of the file's.
+func keyOf(password string) []byte {
+	derived.Lock()
+	defer derived.Unlock()
+	k := known(password)
+	if k == nil {
+		k = derivePSKs(password)[0]
+	}
+	if derived.own == nil {
+		derived.own = map[string][]byte{}
+	}
+	derived.own[password] = k
+	return k
+}
+
+// allKeys is those that a run leaves the next.
+func allKeys() map[string][]byte {
+	derived.Lock()
+	defer derived.Unlock()
+	all := map[string][]byte{}
+	maps.Copy(all, derived.keys)
+	maps.Copy(all, derived.own)
+	return all
 }
 
 var derivePSKs = crypto.DerivePSKs // tests count what it is asked for
+
+// tellsApart is in its place where nothing is made under the keys (-check): they are
+// others where the passwords are.
+func tellsApart(passwords ...string) (keys [][]byte) {
+	for _, p := range passwords {
+		k := sha256.Sum256([]byte(p))
+		keys = append(keys, k[:])
+	}
+	return keys
+}
 
 // peersFromDoc is the file's clients, each under the key derive gives its password.
 func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error) {
@@ -81,8 +133,8 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 		if !ok {
 			return nil, fmt.Errorf("peers: %q is outside any [client] section", key)
 		}
-		if field != "password" && field != "ips" && field != "refuse" {
-			return nil, fmt.Errorf("peers: [%s] has an unknown key %q (want password, ips, refuse)", name, field)
+		if field != "password" && field != "ips" && field != "refuse" && field != "to" {
+			return nil, fmt.Errorf("peers: [%s] has an unknown key %q (want password, ips, refuse, to)", name, field)
 		}
 		if !seen[name] {
 			seen[name] = true
@@ -98,8 +150,15 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 		if pw == "" {
 			return nil, fmt.Errorf("peers: [%s] has no password", name)
 		}
-		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", ""))}
+		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", "")), To: strings.TrimSpace(d.Str(name+".to", ""))}
 		ips := d.Strs(name + ".ips")
+		if p.To != "" {
+			if len(ips) > 0 {
+				return nil, fmt.Errorf("peers: [%s] goes on to %s, where its addresses are said: it has no ips here", name, p.To)
+			}
+			peers = append(peers, p)
+			continue
+		}
 		if len(ips) == 1 && strings.TrimSpace(ips[0]) == "none" {
 			p.StreamsOnly = true
 			peers = append(peers, p)

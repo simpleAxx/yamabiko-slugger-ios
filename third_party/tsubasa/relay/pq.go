@@ -103,23 +103,26 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 
 // announced is caps as this configuration announces them: tests take parts out.
 func (c Config) announced(caps crypto.Caps) crypto.Caps {
-	if c.noPQ || c.DisablePQ {
-		caps &^= crypto.CapPQ
-	}
-	if c.bare && !c.noBare {
+	if c.bare {
 		caps |= crypto.CapCarry
 	}
 	if c.relays {
 		caps |= crypto.CapHops
 	}
-	return caps
+	if c.FEC.Enabled {
+		caps |= crypto.CapAlong
+	}
+	return caps &^ c.without
 }
 
 // newInitiator is a handshake initiator announcing what this configuration does.
-func (c Config) newInitiator() (*crypto.Initiator, error) {
+func (c Config) newInitiator(inThirds bool) (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
-	if err == nil && (c.noPQ || c.DisablePQ || c.bare) {
+	if err == nil {
 		i.Announce(c.announced(crypto.Capabilities))
+	}
+	if err == nil && c.without&(crypto.CapPQ|crypto.Cap312) == 0 {
+		err = i.InPieces(inThirds)
 	}
 	return i, err
 }

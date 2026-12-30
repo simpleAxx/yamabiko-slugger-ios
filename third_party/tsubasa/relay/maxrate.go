@@ -32,19 +32,19 @@ func ParseRate(s string) (int64, error) {
 // that sends little leaves the rest to the others.
 type rateLine struct {
 	mu   sync.Mutex
-	rate float64 // bytes a second
 	next time.Time
 }
 
-// take puts a datagram of n bytes on the line and returns when it is through.
-func (l *rateLine) take(n int) time.Time {
+// take puts a datagram of n bytes on the line, of so many bits a second, and returns when it is
+// through.
+func (l *rateLine) take(n int, bits int64) time.Time {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if floor := now.Add(-2 * time.Millisecond); l.next.Before(floor) {
 		l.next = floor // as a connection's own pacing has it
 	}
-	l.next = l.next.Add(time.Duration(float64(n+ipUDPHeader) / l.rate * float64(time.Second)))
+	l.next = l.next.Add(time.Duration(float64(n+ipUDPHeader) * 8 / float64(bits) * float64(time.Second)))
 	return l.next
 }
 
@@ -54,23 +54,27 @@ func (s *Server) streamReserve(st *serverStreams) func(int) time.Time {
 	if s.cfg.MaxRate <= 0 {
 		return nil
 	}
-	s.rateOnce.Do(func() { s.rateLine = &rateLine{rate: float64(s.cfg.MaxRate) / 8} })
-	return func(n int) time.Time { return s.rateLine.take(n + st.cur.Load().link.StreamOverhead()) }
+	return func(n int) time.Time {
+		_, over := st.cur.Load().link.StreamOverhead()
+		return s.rateLine.take(n+over, s.cfg.MaxRate)
+	}
 }
 
-// streamReserve holds a client's stream connection to its MaxRate.
+// streamReserve holds a client's stream connection to its MaxRate, as it is at the time.
 func (c *Client) streamReserve() func(int) time.Time {
-	if c.cfg.MaxRate <= 0 {
-		return nil
-	}
-	line := &rateLine{rate: float64(c.cfg.MaxRate) / 8}
+	line := new(rateLine)
 	return func(n int) time.Time {
+		rate := c.cfg().MaxRate
+		if rate <= 0 {
+			return time.Time{}
+		}
 		c.mu.Lock()
 		l := c.link
 		c.mu.Unlock()
 		if l != nil {
-			n += l.StreamOverhead()
+			_, over := l.StreamOverhead()
+			n += over
 		}
-		return line.take(n)
+		return line.take(n, rate)
 	}
 }
