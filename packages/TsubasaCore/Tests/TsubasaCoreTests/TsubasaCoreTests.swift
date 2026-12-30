@@ -1870,3 +1870,87 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertTrue(gotHave)
     }
 }
+
+final class CircuitBreakerWindowTests: XCTestCase {
+    func testFailuresInsideWindowAccumulate() {
+        var w = CircuitBreakerWindow(windowSeconds: 60)
+        let t0 = ContinuousClock.Instant.now
+        for i in 1...16 {
+            XCTAssertEqual(w.record(now: t0 + .seconds(Double(i))), i)
+        }
+    }
+
+    func testOldFailuresDecay() {
+        var w = CircuitBreakerWindow(windowSeconds: 60)
+        let t0 = ContinuousClock.Instant.now
+        for i in 0..<15 {
+            _ = w.record(now: t0 + .seconds(Double(i)))
+        }
+        // 61s after the first failure the early ones have aged out: no trip at 16.
+        let count = w.record(now: t0 + .seconds(75))
+        XCTAssertLessThan(count, 16)
+    }
+
+    func testSporadicFailuresNeverTrip() {
+        var w = CircuitBreakerWindow(windowSeconds: 60)
+        let t0 = ContinuousClock.Instant.now
+        var maxCount = 0
+        for i in 0..<100 {
+            maxCount = max(maxCount, w.record(now: t0 + .seconds(Double(i) * 10)))
+        }
+        XCTAssertLessThan(maxCount, 16)
+    }
+
+    func testResetClears() {
+        var w = CircuitBreakerWindow(windowSeconds: 60)
+        let t0 = ContinuousClock.Instant.now
+        _ = w.record(now: t0)
+        w.reset()
+        XCTAssertEqual(w.record(now: t0), 1)
+    }
+
+    func testOutOfOrderSegmentCountCapResetsStream() throws {
+        // maxRecvSets=8 -> segment cap = max(1024, 32) = 1024.
+        let conn = StreamConn(config: StreamConfig(
+            send: { _, _ in true }, maxPacket: { 1200 },
+            streamWindow: 1 << 20, maxRecvSets: 8, initialMSS: 1200))
+        defer { conn.close() }
+        let s = try conn.open(addr: "ooo.test:443")
+        var resetCode: UInt8?
+        // 1-byte segments at sparse offsets past a permanent hole at 0.
+        for i in 0..<2000 {
+            let r = s.ingestData(off: UInt64(2 + i * 2), data: Data([0x41]), fin: false)
+            if let code = r.resetCode { resetCode = code; break }
+        }
+        XCTAssertNotNil(resetCode)
+        XCTAssertLessThanOrEqual(s.bufferedOutOfOrder.segments, 1024)
+    }
+
+    func testOutOfOrderOverlappingBytesCapResetsStream() throws {
+        // Shifted overlapping segments must not store more than the byte cap
+        // (max(streamWindow, protocol initial window) = 8 MiB here).
+        let conn = StreamConn(config: StreamConfig(
+            send: { _, _ in true }, maxPacket: { 1200 },
+            streamWindow: 4096, maxRecvSets: 100_000, initialMSS: 1200))
+        defer { conn.close() }
+        let s = try conn.open(addr: "ooo2.test:443")
+        var resetCode: UInt8?
+        for i in 0..<2000 {
+            let r = s.ingestData(off: UInt64(100 + i), data: Data(repeating: 0x42, count: 8000), fin: false)
+            if let code = r.resetCode { resetCode = code; break }
+        }
+        XCTAssertNotNil(resetCode)
+        XCTAssertLessThanOrEqual(s.bufferedOutOfOrder.bytes, 8 << 20)
+    }
+
+    func testOutOfOrderWithinCapsStillDelivers() throws {
+        let conn = StreamConn(config: StreamConfig(
+            send: { _, _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
+        defer { conn.close() }
+        let s = try conn.open(addr: "ooo3.test:443")
+        XCTAssertNil(s.ingestData(off: 5, data: Data("world".utf8), fin: false).resetCode)
+        XCTAssertNil(s.ingestData(off: 0, data: Data("hello".utf8), fin: false).resetCode)
+        XCTAssertEqual(s.bufferedOutOfOrder.segments, 0)
+        XCTAssertEqual(try s.read(maxBytes: 64, timeoutSeconds: 1.0), Data("helloworld".utf8))
+    }
+}

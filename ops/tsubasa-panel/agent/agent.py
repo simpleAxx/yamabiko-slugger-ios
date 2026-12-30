@@ -4,6 +4,8 @@ import base64
 import datetime as dt
 import fcntl
 import hashlib
+import hmac
+import urllib.parse
 import http.client
 import json
 import os
@@ -31,6 +33,16 @@ QUOTA_STATE_DIR = "/var/lib/tsubasa-quota"
 QUOTA_STATE = "/var/lib/tsubasa-quota/state.json"
 QUOTA_LOCK = "/var/lib/tsubasa-quota/LOCKED"
 AGENT_STATE = "/var/lib/tsubasa-quota/agent_state.json"
+DONE_TASKS_PATH = "/var/lib/tsubasa-quota/done_tasks.json"
+# Task types that must never run twice for the same task id. If the result
+# report to the panel fails, the panel redelivers the task; without this
+# record an upgrade/quota_reset would execute again.
+NON_IDEMPOTENT_TASKS = {
+    "quota_reset", "quota_unlock", "update_config",
+    "upgrade_same_gen", "stage_major_upgrade", "close_old_port",
+    "finalize_major_upgrade", "abort_major_upgrade", "self_update_agent",
+    "restart", "stop", "disable",
+}
 CTL_SOCK = "/run/tsubasa/control.sock"
 CTL_NEXT_SOCK = "/run/tsubasa-next/control.sock"
 MAIN_BIN = "/usr/local/bin/tsubasa-tun"
@@ -134,15 +146,53 @@ def write_env_file(path, data):
 
 
 def read_nic_bytes(iface):
+    """Return (rx, tx) or None on read failure.
+
+    Returning 0 on failure poisoned the quota baseline: the next good read
+    computed delta = full since-boot counter and instantly blew the quota.
+    Callers must treat None as "keep previous values, count nothing".
+    """
     base = f"/sys/class/net/{iface}/statistics"
     try:
         with open(f"{base}/rx_bytes", "r", encoding="utf-8") as f:
             rx = int(f.read().strip())
         with open(f"{base}/tx_bytes", "r", encoding="utf-8") as f:
             tx = int(f.read().strip())
+        if rx < 0 or tx < 0:
+            return None
         return rx, tx
     except Exception:
-        return 0, 0
+        return None
+
+
+# Plausible upper bound for NIC byte counters between two samples.
+# 20 Gbit/s covers any VPS NIC we run on; anything above it in one interval
+# is a counter reset / interface swap / corrupt baseline, not real traffic.
+QUOTA_MAX_RATE_BPS = 2_500_000_000  # bytes/sec
+QUOTA_DELTA_SLACK = 64 * 1024 * 1024
+
+
+def counter_delta(prev, cur, elapsed_s):
+    """Delta between two cumulative NIC counters.
+
+    Returns (delta, anomaly). First sighting (prev None) only establishes a
+    baseline and counts nothing, so pre-install history is never billed to
+    the current cycle. Counter going backwards is treated as a reboot/reset:
+    traffic since the reset (cur) counts if plausible. Implausibly large
+    deltas are dropped (delta=0, anomaly=True) and the caller re-baselines.
+    """
+    if prev is None or cur is None:
+        return 0, False
+    cap = QUOTA_MAX_RATE_BPS * max(1.0, float(elapsed_s or 0)) + QUOTA_DELTA_SLACK
+    if cur >= prev:
+        delta = cur - prev
+        if delta > cap:
+            return 0, True
+        return delta, False
+    # cur < prev: reboot or counter reset
+    if cur > cap:
+        return 0, True
+    return cur, False
 
 
 def detect_default_iface():
@@ -471,27 +521,60 @@ def update_local_quota(quota_cfg):
     cycle_start = get_cycle_start(now.date(), reset_day)
     cycle_key = cycle_start.isoformat()
     next_reset = get_next_reset(cycle_start, reset_day).isoformat()
-    cur_rx, cur_tx = read_nic_bytes(iface)
+    reading = read_nic_bytes(iface)
+    now_ts = time.time()
 
     st = load_json(QUOTA_STATE)
+    state_corrupt = os.path.exists(QUOTA_STATE) and not isinstance(st, dict)
+    if state_corrupt:
+        # Conservative: never auto-unlock on corrupt state. Preserve the
+        # corrupt file for forensics and rebuild a baseline; if a quota
+        # lock was in force it stays in force until quota_reset/unlock
+        # task or cycle rollover with a readable state.
+        try:
+            os.replace(QUOTA_STATE, f"{QUOTA_STATE}.corrupt-{int(now_ts)}")
+        except OSError:
+            pass
+        log("[QUOTA] state file corrupt, rebuilt baseline; existing lock preserved")
+        st = None
     if not st:
+        # First install / rebuilt baseline: count nothing yet. Billing the
+        # since-boot counter to this cycle instantly exhausted the quota.
         st = {
             "cycle_key": cycle_key,
             "next_reset": next_reset,
-            "cycle_rx": cur_rx,
-            "cycle_tx": cur_tx,
-            "last_rx": cur_rx,
-            "last_tx": cur_tx,
-            "stopped_by_quota": False,
-            "locked_at": "",
+            "cycle_rx": 0,
+            "cycle_tx": 0,
+            "last_rx": reading[0] if reading else None,
+            "last_tx": reading[1] if reading else None,
+            "last_iface": iface,
+            "last_counter_ts": now_ts if reading else 0,
+            "stopped_by_quota": bool(state_corrupt and os.path.exists(QUOTA_LOCK)),
+            "lock_unknown_usage": bool(state_corrupt and os.path.exists(QUOTA_LOCK)),
+            "locked_at": now.isoformat(timespec="seconds") if state_corrupt and os.path.exists(QUOTA_LOCK) else "",
             "updated_at": now.isoformat(timespec="seconds"),
             "history": [],
         }
     else:
-        delta_rx = (cur_rx - st.get("last_rx", 0)) if cur_rx >= st.get("last_rx", 0) else cur_rx
-        delta_tx = (cur_tx - st.get("last_tx", 0)) if cur_tx >= st.get("last_tx", 0) else cur_tx
-        st["last_rx"] = cur_rx
-        st["last_tx"] = cur_tx
+        if reading is None:
+            # Read failure: keep previous counters, count nothing, and keep
+            # last_counter_ts so the next good delta gets a wider cap window.
+            delta_rx = delta_tx = 0
+            log("[QUOTA] NIC counter read failed, keeping previous baseline")
+        elif st.get("last_iface") and st.get("last_iface") != iface:
+            delta_rx = delta_tx = 0
+            st["last_rx"], st["last_tx"] = reading
+            st["last_counter_ts"] = now_ts
+            log(f"[QUOTA] interface changed {st.get('last_iface')}->{iface}, re-baselined")
+        else:
+            elapsed = now_ts - float(st.get("last_counter_ts") or now_ts)
+            delta_rx, anom_rx = counter_delta(st.get("last_rx"), reading[0], elapsed)
+            delta_tx, anom_tx = counter_delta(st.get("last_tx"), reading[1], elapsed)
+            if anom_rx or anom_tx:
+                log(f"[QUOTA] implausible counter delta dropped (rx_anom={anom_rx} tx_anom={anom_tx}), re-baselined")
+            st["last_rx"], st["last_tx"] = reading
+            st["last_counter_ts"] = now_ts
+        st["last_iface"] = iface
         if st.get("cycle_key") != cycle_key:
             hist = list(st.get("history", []))
             hist.append({
@@ -509,6 +592,7 @@ def update_local_quota(quota_cfg):
             st["cycle_tx"] = delta_tx
             st["stopped_by_quota"] = False
             st["locked_at"] = ""
+            st["lock_unknown_usage"] = False
             if was_locked:
                 if os.path.exists(QUOTA_LOCK):
                     os.unlink(QUOTA_LOCK)
@@ -533,6 +617,10 @@ def update_local_quota(quota_cfg):
         if need_stop:
             subprocess.run(["systemctl", "stop", "tsubasa-porthop.service", "tsubasa-tun.service", "tsubasa-tun-next.service"], check=False)
             log(f"[QUOTA] limit exceeded ({used}/{limit_bytes}), locked and stopped services")
+    elif st.get("lock_unknown_usage") and os.path.exists(QUOTA_LOCK):
+        # Usage is unknown after state loss; do not auto-unlock.
+        st["stopped_by_quota"] = True
+        log("[QUOTA] state was corrupt and lock present, staying locked")
     else:
         if st.get("stopped_by_quota", False) or os.path.exists(QUOTA_LOCK):
             if os.path.exists(QUOTA_LOCK):
@@ -597,7 +685,10 @@ def apply_peers(peers_toml, peers_hash):
     final_stage = []
     if os.path.exists(NEXT_SVC):
         atomic_save_text(PEERS_NEXT_PATH, peers_toml, mode=0o600)
+    reload_ok = True
     for sock, target in ((CTL_SOCK, final_main), (CTL_NEXT_SOCK, final_stage)):
+        if sock == CTL_NEXT_SOCK and not os.path.exists(NEXT_SVC):
+            continue
         code, body = unix_req(sock, "POST", "/v1/reload")
         if code == 200 and body:
             try:
@@ -607,9 +698,22 @@ def apply_peers(peers_toml, peers_hash):
             except Exception:
                 pass
             log(f"[PEERS] reloaded via {sock}: {body.strip()}")
-        elif code is not None:
-            log(f"[PEERS] reload warning on {sock}: {code} {body}")
-    ast["peers_hash"] = peers_hash
+        elif code is None and not os.path.exists(sock):
+            # Service down (e.g. quota lock): peers file is already written
+            # and will be loaded on next start, so this is not a failure.
+            log(f"[PEERS] control socket {sock} absent, peers file staged for next start")
+        else:
+            reload_ok = False
+            fails = int(ast.get("peers_reload_fails") or 0) + 1
+            ast["peers_reload_fails"] = fails
+            if fails == 1 or fails % 10 == 0:
+                log(f"[PEERS] reload failed on {sock}: code={code} body={str(body)[:200]} (attempt {fails}, will retry next heartbeat)")
+    if reload_ok:
+        ast["peers_hash"] = peers_hash
+        ast.pop("peers_reload_fails", None)
+    # On failure peers_hash is intentionally NOT saved, so the next
+    # heartbeat re-applies and retries the reload instead of silently
+    # leaving deleted/disabled users active.
     atomic_save_json(AGENT_STATE, ast)
     return final_main, final_stage
 
@@ -687,24 +791,24 @@ def download_tsubasa_release(version_tag, dest_path):
     try:
         arc = os.path.join(tmpdir, asset)
         subprocess.run(["curl", "-fsSL", "--max-time", "120", url, "-o", arc], check=True)
-        try:
-            sums_p = os.path.join(tmpdir, "SHA256SUMS")
-            subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
-            expected = ""
-            with open(sums_p, "r", encoding="utf-8") as sf:
-                for line in sf:
-                    if line.strip().endswith(f" {asset}"):
-                        expected = line.strip().split()[0]
-                        break
-            if expected:
-                h = hashlib.sha256()
-                with open(arc, "rb") as af:
-                    for chunk in iter(lambda: af.read(65536), b""):
-                        h.update(chunk)
-                if h.hexdigest() != expected:
-                    raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
-        except subprocess.CalledProcessError:
-            pass
+        # Integrity check is mandatory (fail closed): previously a failed
+        # SHA256SUMS download silently skipped verification entirely.
+        sums_p = os.path.join(tmpdir, "SHA256SUMS")
+        subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
+        expected = ""
+        with open(sums_p, "r", encoding="utf-8") as sf:
+            for line in sf:
+                if line.strip().endswith(f" {asset}"):
+                    expected = line.strip().split()[0]
+                    break
+        if not expected:
+            raise RuntimeError(f"SHA256SUMS has no entry for {asset}; refusing unverified binary")
+        h = hashlib.sha256()
+        with open(arc, "rb") as af:
+            for chunk in iter(lambda: af.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected:
+            raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
         subprocess.run(["tar", "-xzf", arc, "-C", tmpdir], check=True)
         found = ""
         for root, _, files in os.walk(tmpdir):
@@ -1338,6 +1442,36 @@ def _pexit_sock_path(pid):
     return f"/run/tsubasa/pexit-{int(pid)}.sock"
 
 
+def _pexit_unit_text(pid, flags):
+    """systemd unit for a per-user proxy-exit sidecar.
+
+    ExecStart must include the binary path: build_server_flags() returns
+    flags only. (Previously ExecStart was flags-only, so the unit could
+    never start.)
+    """
+    return (
+        "[Unit]\n"
+        f"Description=Tsubasa Per-User Proxy Exit Sidecar (proxy #{int(pid)})\n"
+        "After=network-online.target tsubasa-tun.service\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "RuntimeDirectory=tsubasa\n"
+        "RuntimeDirectoryMode=0750\n"
+        "Environment=GOMEMLIMIT=48MiB\n"
+        "Environment=GOGC=50\n"
+        f"ExecStart={MAIN_BIN} {flags}\n"
+        "ExecReload=/bin/kill -HUP $MAINPID\n"
+        "Restart=on-failure\n"
+        "RestartSec=5s\n"
+        "LimitNOFILE=65536\n"
+        "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n"
+        "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 def _rewrite_proxy_exit_nft(server_exit_mode, server_exit_proxy, user_proxy_exits):
     rules = []
     bypass = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
@@ -1439,7 +1573,7 @@ def sync_user_proxy_exits(server_cfg, user_proxy_exits):
             atomic_save_text(ppath, peers_toml, mode=0o600)
 
         flags = build_server_flags(
-            MAIN_BIN, port, tun_addr, ppath, f"unix:{spath}",
+            MAIN_BIN, port, tun_addr, ppath, spath,
             obfs=obfs, look_mode=look_mode, look_name=look_name,
             tun_iface=tun_iface, mesh_dir="", exit_out="",
         )
@@ -1448,27 +1582,7 @@ def sync_user_proxy_exits(server_cfg, user_proxy_exits):
         if "-conn-window" not in flags:
             flags += " -conn-window 8M"
 
-        unit_txt = (
-            "[Unit]\n"
-            f"Description=Tsubasa Per-User Proxy Exit Sidecar (proxy #{pid})\n"
-            "After=network-online.target tsubasa-tun.service\n"
-            "Wants=network-online.target\n\n"
-            "[Service]\n"
-            "Type=simple\n"
-            "RuntimeDirectory=tsubasa\n"
-            "RuntimeDirectoryMode=0750\n"
-            "Environment=GOMEMLIMIT=48MiB\n"
-            "Environment=GOGC=50\n"
-            f"ExecStart={flags}\n"
-            "ExecReload=/bin/kill -HUP $MAINPID\n"
-            "Restart=on-failure\n"
-            "RestartSec=5s\n"
-            "LimitNOFILE=65536\n"
-            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n"
-            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH\n\n"
-            "[Install]\n"
-            "WantedBy=multi-user.target\n"
-        )
+        unit_txt = _pexit_unit_text(pid, flags)
         cur_unit = open(upath, "r", encoding="utf-8").read() if os.path.exists(upath) else ""
         unit_changed = (cur_unit != unit_txt)
         if unit_changed:
@@ -1625,6 +1739,26 @@ def sync_outbound_policy(policy, allow_restart=True):
         return False, str(e)
 
 
+def _load_done_tasks():
+    data = load_json(DONE_TASKS_PATH, {}) or {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _record_done_task(task_id, status):
+    """Persist a finished/started task id (bounded to the last 200)."""
+    try:
+        done = _load_done_tasks()
+        done[str(task_id)] = {"status": status, "at": dt.datetime.now().isoformat(timespec="seconds")}
+        if len(done) > 200:
+            for k in sorted(done, key=lambda k: done[k].get("at", ""))[: len(done) - 200]:
+                done.pop(k, None)
+        atomic_save_json(DONE_TASKS_PATH, done)
+    except Exception as e:
+        log(f"[TASK] failed to persist done-task record: {e}")
+
+
 def execute_task(task):
     ttype = task.get("task_type", "")
     payload = json.loads(task.get("payload_json") or "{}")
@@ -1676,13 +1810,16 @@ def execute_task(task):
 
     if ttype == "quota_reset":
         iface, _ = resolve_iface(payload.get("interface") or "eth0")
-        cur_rx, cur_tx = read_nic_bytes(iface)
+        reading = read_nic_bytes(iface)
         st = load_json(QUOTA_STATE, {}) or {}
         st["cycle_rx"] = 0
         st["cycle_tx"] = 0
-        st["last_rx"] = cur_rx
-        st["last_tx"] = cur_tx
+        if reading is not None:
+            st["last_rx"], st["last_tx"] = reading
+            st["last_iface"] = iface
+            st["last_counter_ts"] = time.time()
         st["stopped_by_quota"] = False
+        st["lock_unknown_usage"] = False
         st["locked_at"] = ""
         st["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
         atomic_save_json(QUOTA_STATE, st, mode=0o644)
@@ -1698,6 +1835,7 @@ def execute_task(task):
             os.unlink(QUOTA_LOCK)
         st = load_json(QUOTA_STATE, {}) or {}
         st["stopped_by_quota"] = False
+        st["lock_unknown_usage"] = False
         st["locked_at"] = ""
         atomic_save_json(QUOTA_STATE, st, mode=0o644)
         subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
@@ -1995,14 +2133,43 @@ def execute_task(task):
     if ttype == "self_update_agent":
         conf = load_json(CONF_PATH) or {}
         panel_url = (conf.get("panel_url") or "").rstrip("/")
-        if not panel_url:
-            return False, "缺少 panel_url"
+        token = conf.get("agent_token") or ""
+        if not panel_url or not token:
+            return False, "缺少 panel_url/agent_token"
+        # Trust root is the authenticated task channel: panel signs the exact
+        # SHA256 with this node's agent token. Unsigned/legacy payloads and
+        # any mismatch are refused, keeping the running agent untouched.
+        expected_sha = str(payload.get("sha256") or "").strip().lower()
+        sig = str(payload.get("hmac") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not sig:
+            return False, "自更新任务缺少签名（sha256/hmac），已拒绝"
+        want_sig = hmac.new(token.encode(), f"self_update_agent:{expected_sha}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, want_sig):
+            return False, "自更新签名校验失败，已拒绝"
+        parsed = urllib.parse.urlparse(panel_url)
+        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False, "panel_url 非 HTTPS，已拒绝自更新"
         tmp = AGENT_PY + ".tmp"
-        subprocess.run(["curl", "-fsSL", "--max-time", "20", f"{panel_url}/agent/agent.py", "-o", tmp], check=True)
-        subprocess.run([sys.executable, "-m", "py_compile", tmp], check=True)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, AGENT_PY)
-        return True, "Agent 脚本已更新，即将重启", {"restart_agent": True}
+        try:
+            req = urllib.request.Request(
+                f"{panel_url}/agent/agent.py",
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "tsubasa-agent/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                return False, "下载的 agent.py 过大，已拒绝"
+            if hashlib.sha256(data).hexdigest() != expected_sha:
+                return False, "下载的 agent.py SHA256 与签名不一致，已拒绝（保留旧版）"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            subprocess.run([sys.executable, "-m", "py_compile", tmp], check=True)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, AGENT_PY)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return True, "Agent 脚本已更新（签名校验通过），即将重启", {"restart_agent": True}
 
     return False, f"未知任务类型: {ttype}"
 
@@ -2125,14 +2292,27 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
     need_restart_agent = False
     for task in (resp.get("tasks") or []):
         meta = {}
-        try:
-            res = execute_task(task)
-            if isinstance(res, tuple) and len(res) == 3:
-                ok, out, meta = res
-            else:
-                ok, out = res
-        except Exception as e:
-            ok, out = False, str(e)
+        ttype = task.get("task_type", "")
+        if ttype in NON_IDEMPOTENT_TASKS and str(task.get("id")) in _load_done_tasks():
+            # Redelivery after a lost result report: do not re-execute,
+            # just re-report completion so the panel can close the task.
+            log(f"[TASK] #{task.get('id')} {ttype} already executed, skipping duplicate")
+            ok, out = True, "任务此前已执行（重复下发已跳过）"
+        else:
+            if ttype in NON_IDEMPOTENT_TASKS:
+                # Record intent before executing: at-most-once semantics.
+                # A crash mid-task must not cause a second upgrade/reset.
+                _record_done_task(task.get("id"), "started")
+            try:
+                res = execute_task(task)
+                if isinstance(res, tuple) and len(res) == 3:
+                    ok, out, meta = res
+                else:
+                    ok, out = res
+            except Exception as e:
+                ok, out = False, str(e)
+            if ttype in NON_IDEMPOTENT_TASKS:
+                _record_done_task(task.get("id"), "done" if ok else "failed")
         if meta.get("restart_agent"):
             need_restart_agent = True
         try:

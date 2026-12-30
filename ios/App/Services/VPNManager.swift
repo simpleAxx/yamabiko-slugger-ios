@@ -217,10 +217,10 @@ final class VPNManager {
         }
     }
 
-    private func resolveProxyAndExit(for node: NodeConfig) -> (standalone: UpstreamProxyConfig?, chained: UpstreamProxyConfig?, meshExitSpec: String) {
+    private func resolveProxyAndExit(for node: NodeConfig) -> (standalone: UpstreamProxyConfig?, chained: UpstreamProxyConfig?, meshExitSpec: String, error: String?) {
         if node.nodeType == .socks5 || node.nodeType == .http {
             guard let ep = ServerEndpoint.parse(node.server) else {
-                return (nil, nil, "")
+                return (nil, nil, "", nil)
             }
             let sp = UpstreamProxyConfig(
                 protocol: node.nodeType.rawValue,
@@ -229,14 +229,19 @@ final class VPNManager {
                 username: node.proxyUsername,
                 password: node.password
             )
-            return (sp, nil, "")
+            return (sp, nil, "", nil)
         }
         let spec = node.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         if spec.lowercased().hasPrefix("mesh:") {
             var meshName = String(spec.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !meshName.isEmpty && !meshName.contains(">") {
-                // Auto-prepend entry VPS Mesh name when available so traffic routes Entry -> Exit
-                let cleanNodeName = node.name.lowercased().replacingOccurrences(of: "-v6", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                // Always route Entry -> Exit. Node names match Mesh names, so build the
+                // relay spec directly; telemetry (when present) only canonicalizes the
+                // entry name's casing/format. Never fall back to a bare exit name: that
+                // silently makes the phone dial the exit directly, bypassing the entry.
+                let cleanNodeName = node.name.replacingOccurrences(of: "-v6", with: "", options: .caseInsensitive)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var entryName = cleanNodeName
                 if let peers = telemetry?.meshPeers {
                     for entry in peers {
                         let rawLabel = entry.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
@@ -246,14 +251,20 @@ final class VPNManager {
                             }
                             return rawLabel
                         }()
-                        if peerName.lowercased() == cleanNodeName && peerName.lowercased() != meshName.lowercased() {
-                            meshName = "\(peerName)>\(meshName)"
+                        if peerName.lowercased() == cleanNodeName.lowercased() {
+                            entryName = peerName
                             break
                         }
                     }
                 }
+                if entryName.isEmpty {
+                    return (nil, nil, "", "无法确定入口节点名称，出口 relay 无法建立，已阻止直连出口")
+                }
+                if entryName.lowercased() != meshName.lowercased() {
+                    meshName = "\(entryName)>\(meshName)"
+                }
             }
-            return (nil, nil, meshName)
+            return (nil, nil, meshName, nil)
         }
         if spec.lowercased().hasPrefix("proxy_uri:") {
             let uriStr = String(spec.dropFirst(10)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,7 +279,7 @@ final class VPNManager {
                     username: comps.user ?? "",
                     password: comps.password ?? ""
                 )
-                return (nil, cp, "")
+                return (nil, cp, "", nil)
             }
         }
         if spec.lowercased().hasPrefix("proxy:") {
@@ -282,10 +293,10 @@ final class VPNManager {
                     username: pNode.proxyUsername,
                     password: pNode.password
                 )
-                return (nil, cp, "")
+                return (nil, cp, "", nil)
             }
         }
-        return (nil, nil, "")
+        return (nil, nil, "", nil)
     }
 
     private func isPrivateMeshIP(_ ip: String) -> Bool {
@@ -403,10 +414,17 @@ final class VPNManager {
 
         let pskHex = isStandaloneProxy ? "" : await derivePSKHexCached(password: password)
         let resolved = resolveProxyAndExit(for: node)
+        if let err = resolved.error {
+            return (nil, err)
+        }
+        // Direct mode ignores meshExitSpec in the engine; an exit setting must not
+        // silently degrade to local direct, so force rule mode for this tunnel.
+        let hasExit = !resolved.meshExitSpec.isEmpty || resolved.chained != nil
+        let effectivePolicy: RoutingPolicy = (config.routingPolicy == .direct && hasExit) ? .rule : config.routingPolicy
         let cfg = node.toTunnelConfig(
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
-            routingPolicy: config.routingPolicy,
+            routingPolicy: effectivePolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
             standaloneProxy: resolved.standalone,
             chainedProxy: resolved.chained,
@@ -446,10 +464,17 @@ final class VPNManager {
         guard let idx = config.nodes.firstIndex(where: { $0.id == node.id }) else { return }
         config.nodes[idx].exitSpec = exitSpec
         config.nodes[idx].localExitOverride = !exitSpec.isEmpty
+        // Direct routing mode ignores the exit entirely; switch to rule mode so the
+        // exit actually takes effect instead of silently staying local-direct.
+        var switchedToRule = false
+        if !exitSpec.isEmpty && config.routingPolicy == .direct {
+            config.routingPolicy = .rule
+            switchedToRule = true
+        }
         let updated = config.nodes[idx]
         saveConfig()
         let label = exitDisplayLabel(for: updated) ?? "直连出口"
-        showToast("已设置「\(updated.name)」出口：\(label)")
+        showToast("已设置「\(updated.name)」出口：\(label)" + (switchedToRule ? "（已自动切换为规则模式）" : ""))
         if updated.id == config.activeID && vpnStatus == .connected {
             if !(await tryHotSwitch(to: updated)) {
                 await connect(node: updated)

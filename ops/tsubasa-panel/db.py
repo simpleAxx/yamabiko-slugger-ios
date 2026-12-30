@@ -459,7 +459,8 @@ def init_db():
                     host TEXT DEFAULT '',
                     tun_ip TEXT NOT NULL,
                     last_seen TEXT DEFAULT '',
-                    UNIQUE(user_id, device_id)
+                    UNIQUE(user_id, device_id),
+                    UNIQUE(user_id, tun_ip)
                 );
 
                 CREATE TABLE IF NOT EXISTS custom_proxies (
@@ -493,6 +494,10 @@ def init_db():
             _ensure_col("user_server_traffic", "last_stage_raw_down", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "stage_sessions", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "stage_flows", "INTEGER DEFAULT 0")
+            try:
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_user_device_ips_tun ON user_device_ips(user_id, tun_ip)")
+            except Exception:
+                pass  # legacy duplicate rows: allocation txn still prevents new races
             _ensure_col("users", "max_devices", "INTEGER DEFAULT 0")
             _ensure_col("users", "bound_devices", "TEXT DEFAULT '[]'")
             _ensure_col("users", "pw_rotate_hours", "INTEGER DEFAULT 0")
