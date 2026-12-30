@@ -4,8 +4,10 @@ package relay
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
+	"github.com/AFK-in-RL/tsubasa/mesh"
 )
 
 // Peer is a credential of its own for one client of a server, beside or instead
@@ -40,6 +43,12 @@ type Peer struct {
 	// address: its inner packets are refused, and it is served streams alone
 	// (Config.Streams).
 	StreamsOnly bool
+	// To, if set, is the name of another node of the server's network (Config.Mesh): the
+	// client is that one's, where it has a password of its own, and what it sends goes on
+	// there as it is (onward.go). It has nothing of this server.
+	To string
+
+	node mesh.ID // the key is a node's (Mesh)
 }
 
 // MaxClients is how many clients with keys of their own a server takes, and
@@ -58,7 +67,13 @@ type serverKey struct {
 	allowed []netip.Prefix // inner addresses the key is bound to; nil: any not held by a peer
 	refuse  string         // non-empty: handshakes under this key are refused, with this reason
 	streams bool           // streams only: no inner address, and no inner packet taken
-	obf     wireShaper     // what wraps packets under this key: the obfuscation, or the QUIC look's shaper (nil: nothing)
+	to      string         // the client goes on to the node of the name (Peer.To)
+	node    mesh.ID        // a node's
+	at      int            // its place in the ring
+
+	// What wraps a client's packets under this key, as the client has it
+	// (worn.shaper), and those of a session with short headers.
+	long, short shapers
 
 	// Since when the key is taken, whether it no longer is (a reload took
 	// its client away: users.go), and the bytes its sessions that have
@@ -76,8 +91,7 @@ type keyring struct {
 	// those added come after (update).
 	keys     atomic.Pointer[[]*serverKey]
 	resp     *crypto.Responder
-	look     *mimic.Server                  // the QUIC look's handshake, under the same keys (nil without the look)
-	syn      *synGate                       // which fake-TCP SYNs are clients' (syntoken.go)
+	look     *mimic.Server                  // the looks' handshakes, under the same keys
 	reserved atomic.Pointer[[]netip.Prefix] // every address some peer holds
 	mu       sync.Mutex                     // serializes updates
 
@@ -142,51 +156,125 @@ func (g *trialGate) refill(now time.Time) {
 // errBusy is a handshake dropped untried: see trialGate.
 var errBusy = errors.New("relay: over the time allowed for unauthenticated handshakes; not tried")
 
-// newServerKey is the key of a client, or the shared one (name "").
-func newServerKey(cfg Config, p Peer) *serverKey {
-	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly, since: time.Now()}
+// A dress is what a client's datagrams go under. It is the client's to choose:
+// the server knows it by the first four bytes inside (unwrap), and answers in
+// the same.
+type dress uint8
+
+const (
+	bare    dress = iota // nothing
+	veiled               // the obfuscation
+	looking              // a look: QUIC packets, or TLS records under TCP headers
+)
+
+// worn is what one client's datagrams are under: a key, and a dress; short, in the form
+// it has for the packets of a session with short headers (crypto.Cap312).
+type worn struct {
+	key   *serverKey
+	as    dress
+	short bool
+}
+
+// shapers is what wraps a client's datagrams under one key: the obfuscation, and the
+// obfuscation under TCP headers; a look, and a look under TCP headers.
+type shapers struct{ veil, veilTCP, quic, recs wireShaper }
+
+// newServerKey is the key of a client, or the shared one (name ""), at its
+// place in the ring.
+func newServerKey(cfg Config, p Peer, at int) *serverKey {
+	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly || p.To != "", to: p.To, node: p.node, since: time.Now(), at: at,
+		long: shapers{quic: mimic.NewDataShaper(p.PSK, false), recs: mimic.NewRecordShaper(p.PSK)}}
+	cfg.Transport = "udp"
+	sk.long.veil = obfs.New(p.PSK, cfg.obfsMode())
+	cfg.Transport = "faketcp"
+	sk.long.veilTCP = obfs.New(p.PSK, cfg.obfsMode())
+	sk.short = shapers{shorter(sk.long.veil), shorter(sk.long.veilTCP), shorter(sk.long.quic), shorter(sk.long.recs)}
 	if len(p.AllowedIPs) > 0 {
 		sk.allowed = append([]netip.Prefix(nil), p.AllowedIPs...)
 	}
-	switch {
-	case cfg.lookSegments():
-		sk.obf = mimic.NewRecordShaper(p.PSK)
-	case cfg.lookQUIC():
-		sk.obf = mimic.NewDataShaper(p.PSK, false)
-	case cfg.Obfs:
-		sk.obf = obfs.New(p.PSK, cfg.obfsMode())
-	}
 	return sk
+}
+
+// shaper is what wraps the datagrams w is said of, under TCP headers or not.
+func (w worn) shaper(underTCP bool) wireShaper {
+	if w.as == bare {
+		return unwrapped{}
+	}
+	of := &w.key.long
+	if w.short {
+		of = &w.key.short
+	}
+	switch {
+	case w.as == veiled && underTCP:
+		return of.veilTCP
+	case w.as == veiled:
+		return of.veil
+	case underTCP:
+		return of.recs
+	}
+	return of.quic
+}
+
+// unwrapped is the shaper of a client that wraps nothing.
+type unwrapped struct{}
+
+func (unwrapped) Overhead() int                       { return 0 }
+func (unwrapped) Wrap(pkt []byte) []byte              { return pkt }
+func (unwrapped) WrapIn(b []byte, at int) []byte      { return b[at:] }
+func (unwrapped) UnwrapIn(pkt []byte) ([]byte, error) { return pkt, nil }
+func (unwrapped) PeekSID(pkt []byte) (sid uint32, ok bool) {
+	if len(pkt) < 4 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(pkt), true
+}
+
+// wearing is a server's c for a client in d.
+func (c Config) wearing(d dress) Config {
+	if c.Obfs, c.Look = d == veiled, ""; d == looking {
+		c.Look = "quic"
+	}
+	return c
 }
 
 func newKeyring(cfg Config) *keyring {
 	k := &keyring{}
 	var keys []*serverKey
 	if len(cfg.PSK) > 0 || len(cfg.Peers) == 0 {
-		keys = append(keys, newServerKey(cfg, Peer{PSK: cfg.PSK}))
+		keys = append(keys, newServerKey(cfg, Peer{PSK: cfg.PSK}, 0))
 	}
 	for _, p := range cfg.Peers {
-		keys = append(keys, newServerKey(cfg, p))
+		keys = append(keys, newServerKey(cfg, p, len(keys)))
 	}
 	k.keys.Store(&keys)
 	k.reserve(keys)
 	psks := keyPSKs(keys)
 	k.resp = crypto.NewMultiResponder(psks)
-	k.syn = newSynGate(psks)
 	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapDatagramPacket | crypto.Cap310 | crypto.CapWaits // a server takes streams only when told to
+	}
+	if cfg.ClientToClient {
+		caps &^= crypto.CapBack // others may have something for a client that is at rest
 	}
 	k.resp.Announce(caps)
-	if cfg.Look != "" {
-		k.look = mimic.NewServer(psks, mimic.DefaultShape)
-		k.look.Responder().Announce(caps)
-	}
+	k.look = mimic.NewServer(psks, mimic.DefaultShape)
+	k.look.Responder().Announce(caps)
 	return k
 }
 
 // list is the ring's keys, in their places.
 func (k *keyring) list() []*serverKey { return *k.keys.Load() }
+
+// having is the key that is psk, nil if the ring has none.
+func (k *keyring) having(psk []byte) *serverKey {
+	for _, sk := range k.list() {
+		if !sk.removed.Load() && sk.refuse == "" && bytes.Equal(sk.psk, psk) {
+			return sk
+		}
+	}
+	return nil
+}
 
 // keyPSKs is what the responder is given of keys: each in its place, nil for
 // one removed.
@@ -214,20 +302,21 @@ func (k *keyring) reserve(keys []*serverKey) {
 // accept completes a handshake-init under one of the ring's keys (only >= 0: that
 // key alone) and returns the key it was made under. A handshake under a refused
 // key is reported as a failure, after logging why.
-func (k *keyring) accept(cfg Config, pkt []byte, only int, from fmt.Stringer) (resp []byte, sess *crypto.Session, key *serverKey, err error) {
+func (k *keyring) accept(cfg Config, pkt []byte, only int, from *net.UDPAddr) (resp [][]byte, sess *crypto.Session, key *serverKey, err error) {
 	start := time.Now()
 	if only < 0 && !k.gate.open(start) {
 		return nil, nil, nil, errBusy
 	}
-	resp, sess, i, err := k.resp.AcceptKey(pkt, only)
+	resp, sess, i, err := k.resp.AcceptKey(pkt, only, placeAt(from).Addr())
 	if only < 0 && errors.Is(err, crypto.ErrAuth) {
 		k.gate.spent(time.Since(start), time.Now())
 	}
 	if err != nil {
-		// A response beside the error is for a peer that authenticated and cannot
-		// be served (no protocol version in common): it is sent, so that the peer
-		// learns why -- unless its key is one this server refuses in silence.
-		if keys := k.list(); resp != nil && keys[i].refuse == "" && !keys[i].removed.Load() {
+		// A response beside the error is for a peer that authenticated, and has its answer
+		// already but for a piece of it (crypto.ErrMore) or cannot be served (no protocol
+		// version in common): it is sent, so that the peer learns why -- unless its key is
+		// one this server refuses in silence.
+		if keys := k.list(); (resp != nil || errors.Is(err, crypto.ErrMore)) && keys[i].refuse == "" && !keys[i].removed.Load() {
 			return resp, nil, keys[i], err
 		}
 		return nil, nil, nil, err
@@ -247,7 +336,11 @@ func (k *keyring) accept(cfg Config, pkt []byte, only int, from fmt.Stringer) (r
 // every so often.
 func (k *keyring) noteRefused(cfg Config, key *serverKey, from fmt.Stringer) {
 	if n, due := k.refused.count(time.Now()); due {
-		cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), key.refuse)
+		why := key.refuse
+		if why == "" {
+			why = "it goes on to " + key.to + ", and its link has no via="
+		}
+		cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), why)
 	}
 }
 
@@ -338,8 +431,14 @@ func containsAddr(prefixes []netip.Prefix, a netip.Addr) bool {
 
 // validatePeers checks Config.Peers against each other and the shared key.
 func (c Config) validatePeers() error {
-	if len(c.Peers) > maxPeers {
-		return fmt.Errorf("relay config: %d peers, at most %d", len(c.Peers), maxPeers)
+	clients := 0
+	for _, p := range c.Peers { // the nodes of a network are its map's to count
+		if p.node == (mesh.ID{}) {
+			clients++
+		}
+	}
+	if clients > maxPeers {
+		return fmt.Errorf("relay config: %d peers, at most %d", clients, maxPeers)
 	}
 	for i, p := range c.Peers {
 		if len(p.PSK) != crypto.PSKSize {
@@ -348,7 +447,10 @@ func (c Config) validatePeers() error {
 		if p.StreamsOnly && len(p.AllowedIPs) > 0 {
 			return fmt.Errorf("relay config: peer %q is served streams only and holds inner addresses", p.Name)
 		}
-		if p.StreamsOnly && !c.Streams {
+		if p.To != "" && (p.StreamsOnly || len(p.AllowedIPs) > 0) {
+			return fmt.Errorf("relay config: peer %q goes on to %s, where its inner addresses are said, and has none here", p.Name, p.To)
+		}
+		if p.StreamsOnly && !c.Streams && p.node == (mesh.ID{}) {
 			return fmt.Errorf("relay config: peer %q is served streams only, and the server takes no streams: it could do nothing", p.Name)
 		}
 		if bytes.Equal(p.PSK, c.PSK) {
@@ -373,6 +475,16 @@ func (c Config) validatePeers() error {
 					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// Onward is whether those of clients who go on to another node (Peer.To) can, from a server that is one, or none.
+func Onward(clients []Peer, isNode bool) error {
+	for _, p := range clients {
+		if p.To != "" && !isNode {
+			return fmt.Errorf("peer %q goes on to %s, and this server is of no network of machines (-mesh)", p.Name, p.To)
 		}
 	}
 	return nil

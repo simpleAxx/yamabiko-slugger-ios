@@ -27,7 +27,10 @@ var ribSeq atomic.Int32
 
 // ribRoutes reads the table of one family, or both (AF_UNSPEC), as routes
 // out of an interface, by way of a gateway or not.
-func ribRoutes(af int) (map[routeSpec]bool, error) {
+func ribRoutes(af int) (map[routeSpec]bool, error) { return ribRoutesOf(af, ribSkip) }
+
+// ribRoutesOf is ribRoutes but for those whose flags skip says.
+func ribRoutesOf(af int, skip func(flags int) bool) (map[routeSpec]bool, error) {
 	b, err := route.FetchRIB(af, route.RIBTypeRoute, 0)
 	if err != nil {
 		return nil, err
@@ -51,7 +54,7 @@ func ribRoutes(af int) (map[routeSpec]bool, error) {
 	out := map[routeSpec]bool{}
 	for _, m := range msgs {
 		rm, ok := m.(*route.RouteMessage)
-		if !ok || len(rm.Addrs) <= unix.RTAX_GATEWAY || ribSkip(rm.Flags) {
+		if !ok || len(rm.Addrs) <= unix.RTAX_GATEWAY || skip(rm.Flags) {
 			continue
 		}
 		r, ok := ribSpec(rm, ifName)
@@ -196,22 +199,14 @@ func ribWrite(r routeSpec, del bool) error {
 	return nil
 }
 
-// writeRIBRoutes adds or deletes rs; adding stops at the first failure,
-// deleting goes on past them.
-func writeRIBRoutes(rs []routeSpec, del bool) error {
-	var errs []error
-	for _, r := range rs {
-		if err := ribWrite(r, del); err != nil {
-			if del && errors.Is(err, syscall.ESRCH) {
-				continue // gone already
-			}
-			errs = append(errs, err)
-			if !del {
-				break
-			}
+// writeRIBRoutes adds and deletes routes, and says how the first that failed did.
+func writeRIBRoutes(changes []routeChange) (first error) {
+	for _, r := range changes {
+		if err := ribWrite(r.routeSpec, r.del); err != nil && first == nil && !(r.del && errors.Is(err, syscall.ESRCH)) {
+			first = err
 		}
 	}
-	return errors.Join(errs...)
+	return first
 }
 
 // ribDefault is a family's default route: its gateway and interface.
@@ -224,10 +219,13 @@ func ribDefault(af int) (gw, iface string, err error) {
 	if af == unix.AF_INET6 {
 		want = "::/0"
 	}
-	for r := range routes {
-		if r.prefix == want && r.gateway != "" {
-			return r.gateway, r.iface, nil
+	for r := range routes { // of several the same one each time
+		if r.prefix == want && r.gateway != "" && (iface == "" || r.iface+" "+r.gateway < iface+" "+gw) {
+			gw, iface = r.gateway, r.iface
 		}
+	}
+	if iface != "" {
+		return gw, iface, nil
 	}
 	return "", "", fmt.Errorf("netcfg: no %s default route", map[bool]string{false: "IPv4", true: "IPv6"}[af == unix.AF_INET6])
 }

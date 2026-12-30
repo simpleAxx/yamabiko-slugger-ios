@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,19 +88,27 @@ var noFrame = [1]byte{byte(frame.TypeNone)}
 // is a change.
 func (l *Link) declare(tag byte, val []byte) bool {
 	c := &l.ctl
+	by := time.Now().Add(rideFor)
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.declare(tag, val)
+	changed := c.declare(tag, val, by)
+	c.mu.Unlock()
+	if changed {
+		l.By(by)
+	}
+	return changed
 }
 
-func (c *control) declare(tag byte, val []byte) bool {
+// rideFor is how long what an end has to say waits for a datagram that takes it along.
+const rideFor = 5 * time.Millisecond
+
+func (c *control) declare(tag byte, val []byte, by time.Time) bool {
 	d := &c.mine[tag-frame.FieldDeclLo]
 	if d.said && bytes.Equal(d.val, val) || len(val) > 253 {
 		return false
 	}
 	d.val = append(d.val[:0], val...)
 	d.ver++
-	d.said, d.seen, d.tries, d.again = true, false, 0, time.Time{}
+	d.said, d.seen, d.tries, d.again = true, false, 0, by
 	c.due.Or(dueDecl)
 	return true
 }
@@ -117,7 +127,8 @@ func (l *Link) retell(tries int) time.Duration {
 }
 
 // gather takes what is to go on path and fits in room bytes: the versions
-// to name, the declarations not yet named, the report owed there. alone:
+// to name, the declarations not yet named, the reports owed, that of path
+// first and of the others as many as there is room for. alone:
 // the datagram is made for these, and is not one that was going anyway.
 func (l *Link) gather(path uint8, now time.Time, room int, alone bool) []byte {
 	c := &l.ctl
@@ -153,23 +164,79 @@ func (l *Link) gather(path uint8, now time.Time, room int, alone bool) []byte {
 		c.due.And(^dueHops)
 	}
 	c.mu.Unlock()
-	if bit := uint32(1) << path; c.owed.Load()&bit != 0 && len(out)+2+frame.AckLen <= room {
+	for n := l.reportLen(); len(out)+n <= room; {
+		owed, of := c.owed.Load(), path
+		if owed == 0 {
+			break
+		}
+		if owed>>path&1 == 0 {
+			of = uint8(bits.TrailingZeros32(owed))
+		}
+		bit := uint32(1) << of // W1C: this one is cleared, and what was set meanwhile stays
 		l.rmu.Lock()
-		if p := l.paths[path]; c.owed.And(^bit)&bit != 0 && p.pkts > 0 {
+		if p := l.paths[of]; c.owed.And(^bit)&bit != 0 && p.pkts > 0 {
 			// The clock is read with the lock held: no arrival written
 			// down under it is later, and the hold is not before zero.
-			p.toldAt, p.toldPkts = time.Now(), p.pkts
+			p.toldAt, p.toldPkts, p.toldB = time.Now(), p.pkts, p.bytes
 			held := p.toldAt.Sub(p.highAt).Microseconds()
-			out = append(out, frame.FieldReport, frame.AckLen)
-			out = frame.AppendAck(out, frame.Ack{
-				Path: path, Ctr: p.high, Packets: p.pkts, Bytes: p.bytes,
+			a := frame.Ack{
+				Path: of, Ctr: p.high, Packets: p.pkts, Bytes: p.bytes,
 				RecvAt: uint64(p.highAt.Sub(l.epoch).Microseconds()),
 				Hold:   uint32(min(held, math.MaxUint32)),
-			})
+			}
+			size := byte(n - 2)
+			if p.coded && len(out)+n+frame.CameLen <= room {
+				a.Came, p.coded = p.came, false
+				l.probed.Store(false)
+				size += frame.CameLen
+			}
+			if l.sess.Has(crypto.CapBrief) {
+				out = frame.AppendBrief(append(out, frame.FieldBrief, size), a)
+			} else {
+				out = frame.AppendAck(append(out, frame.FieldReport, size), a)
+			}
 		}
 		l.rmu.Unlock()
 	}
 	return out
+}
+
+// reportLen is how long the field of one report is, but for which packets have come.
+func (l *Link) reportLen() int {
+	if l.sess.Has(crypto.CapBrief) {
+		return 2 + frame.BriefLen
+	}
+	return 2 + frame.AckLen
+}
+
+// whole gives a report in the short form the rest of its numbers: of the counter by what this end has sent on
+// the path, of the packets by how many were missing by the report before, of the bytes by that, and of the
+// peer's clock by how long it is by this end's since the peer last said it.
+func (l *Link) whole(a frame.Ack, now time.Time) (frame.Ack, bool) {
+	if a.Path >= crypto.MaxPaths {
+		return a, false
+	}
+	var ok bool
+	if a.Ctr, ok = l.sess.Sent(a.Path, uint32(a.Ctr)); !ok {
+		return a, false
+	}
+	c, p, num := &l.clock, l.paths[a.Path], crypto.ParseCounter(a.Ctr).Number
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.at.IsZero() {
+		c.said, c.at = 1<<32, now // where its zero is does not matter
+	}
+	a.Packets = frame.Near(num-p.missing, a.Packets, 24)
+	a.Bytes = frame.Near(p.reached, a.Bytes, 32)
+	p.missing, p.reached = num-a.Packets, max(p.reached, a.Bytes)
+	then := c.said + uint64(now.Sub(c.at).Microseconds())
+	if a.Hold == math.MaxUint32 {
+		a.RecvAt = frame.Near(then, a.RecvAt, 24) // some time before: such a report measures nothing (cc.Ack)
+		return a, true
+	}
+	a.RecvAt = frame.Near(then-uint64(a.Hold), a.RecvAt, 24)
+	c.said, c.at = a.RecvAt+uint64(a.Hold), now
+	return a, true
 }
 
 // roomBehind is how many bytes of fields may follow a plaintext of n bytes:
@@ -177,7 +244,7 @@ func (l *Link) gather(path uint8, now time.Time, room int, alone bool) []byte {
 // it loses.
 func (l *Link) roomBehind(n int) int {
 	l.pmu.RLock()
-	win, most, ov := l.p.Win, l.baseMaxWire, crypto.Overhead+l.obfsOverhead
+	win, most, ov := l.p.Win, l.baseMaxWire, l.around()
 	l.pmu.RUnlock()
 	room := most - ov - n - 2
 	if win.Hi >= win.Lo && win.Hi > 0 && ov+n < win.Lo {
@@ -192,59 +259,122 @@ func (l *Link) roomBehind(n int) int {
 // the session's keys are not yet the ones fields go under.
 func (l *Link) TellOn(path uint8) []byte { return l.tellOn(path) }
 
+// Answered says that this is the end that answered the handshake. It says nothing of
+// itself until something of the peer's has come: nobody may be there, and what there is to
+// say goes in one datagram then, with the naming of what the peer says. And after a rest it
+// does not send where the peer may no longer be reached (doubtPaths). Set before use.
+func (l *Link) Answered() {
+	l.responder = true
+	l.unheard.Store(true)
+}
+
+// PadWords has the first datagram that goes by itself on each path be of so many bytes, if
+// they are fewer: a connection of the kind this one is to look like has one of that length
+// there.
+func (l *Link) PadWords(n int) {
+	l.words.Store(int32(n))
+	l.greet.Or(1)
+}
+
+// greeting is how long a datagram that goes by itself on a path is to be at least, and what
+// it says with that: the first on a further path asks for an answer, so that each end has a
+// round trip of it before there is anything to send.
+func (l *Link) greeting(path uint8) (least int, flags byte) {
+	bit := uint32(1) << path
+	if l.greet.Load()&bit == 0 || l.greet.And(^bit)&bit == 0 {
+		return 0, 0
+	}
+	if path != 0 {
+		flags = frame.FlagWant
+	}
+	return int(l.words.Load()), flags
+}
+
 func (l *Link) tellOn(path uint8) []byte {
-	if l.PQPending() {
+	if l.PQPending() || l.unheard.Load() {
 		return nil
 	}
 	l.pmu.RLock()
-	win, most, ov := l.p.Win, l.baseMaxWire, crypto.Overhead+l.obfsOverhead
+	win, most, ov := l.p.Win, l.baseMaxWire, l.around()
 	l.pmu.RUnlock()
 	fields := l.gather(path, time.Now(), most-ov-1-2, true)
 	if len(fields) == 0 {
 		return nil
 	}
-	body := noFrame[:]
-	if n := ov + 1 + len(fields) + 2; win.Hi >= win.Lo && win.Hi > 0 && n >= win.Lo && n <= win.Hi {
-		body = make([]byte, 1+win.Hi+1-n) // of a size the path loses: padded to the least it does not
+	n := ov + 1 + len(fields) + 2
+	least, flags := l.greeting(path)
+	pad := max(least-n, 0)
+	if n += pad; win.Hi >= win.Lo && win.Hi > 0 && n >= win.Lo && n <= win.Hi {
+		pad += win.Hi + 1 - n // of a size the path loses: padded to the least it does not
 	}
-	return l.sealWith(path, frame.Join(body, fields), 0, false)
+	body := noFrame[:]
+	if pad > 0 {
+		body = make([]byte, 1+pad)
+	}
+	return l.sealWith(path, frame.Join(body, fields), flags, false)
 }
 
-// Tell returns the datagrams of what is due and has found nothing to ride:
-// a report on each path one is owed on, and with them, or by themselves,
-// the declarations not yet named and the versions to name. The caller comes
-// round every so often (the faster while Asked).
+// TellNow is what there is to tell now, without waiting for a datagram that takes it along.
+func (l *Link) TellNow() []byte { return l.tellOn(l.ps.pick()) }
+
+// Tell is tell, for whoever comes round by the clock.
 func (l *Link) Tell() [][]byte {
+	return l.tell(time.Now(), new(due))
+}
+
+// tell returns the datagrams of what is due and nothing has taken along: the
+// reports owed, and with them, or by themselves, the declarations not yet
+// named and the versions to name; and has d told when a declaration goes
+// again.
+func (l *Link) tell(now time.Time, d *due) [][]byte {
+	if l.unheard.Load() {
+		return nil // it waits to be spoken to, and what comes then sets the alarm
+	}
 	c := &l.ctl
 	var out [][]byte
-	for owed, path := c.owed.Load(), uint8(0); owed != 0; owed, path = owed>>1, path+1 {
-		if owed&1 != 0 {
-			if w := l.tellOn(path); w != nil {
-				out = append(out, w)
-			}
+	for owed := c.owed.Load(); owed != 0; owed = c.owed.Load() {
+		w := l.tellOn(uint8(bits.TrailingZeros32(owed)))
+		if w == nil {
+			break
+		}
+		if out = append(out, w); c.owed.Load() == owed {
+			break // the declarations left it no room
 		}
 	}
-	if out != nil {
-		return out
-	}
-	due := c.due.Load()&^dueDecl != 0
-	if !due && c.due.Load()&dueDecl != 0 {
-		now := time.Now()
+	again := func() (at time.Time, any bool) {
+		if c.due.Load()&dueDecl == 0 {
+			return at, false
+		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		for i := range c.mine {
-			if d := &c.mine[i]; d.said && !d.seen && !now.Before(d.again) {
-				due = true
-				break
+			if m := &c.mine[i]; m.said && !m.seen && (!any || m.again.Before(at)) {
+				at, any = m.again, true
 			}
 		}
-		c.mu.Unlock()
+		return at, any
 	}
-	if due {
+	at, unnamed := again()
+	if out == nil && (c.due.Load()&^dueDecl != 0 || unnamed && !now.Before(at)) {
 		if w := l.tellOn(l.ps.pick()); w != nil {
 			out = append(out, w)
 		}
+		at, unnamed = again()
+	}
+	if unnamed {
+		d.by(at)
 	}
 	return out
+}
+
+// worthTelling says whether a report is due of a path, since the last and with so
+// many bytes come after it, to an end that wants one every so often: as often as
+// that, but no more of them than a thirty-second of what they tell of -- on a path
+// of half a megabit one every 20 ms was a queue of its own -- down to one every
+// ReportEvery. Both ends go by it, the one that sends them and the one that waits.
+func worthTelling(since time.Duration, every int64, came uint64) bool {
+	const worth = 32 * 100 // a report by itself is some hundred bytes on the wire
+	return every > 0 && since >= time.Duration(every) && (came >= worth || since >= ReportEvery)
 }
 
 // ReportsEvery is how often the peer has said it wants a report of a path
@@ -255,6 +385,10 @@ func (l *Link) ReportsEvery() time.Duration { return time.Duration(l.ctl.every.L
 // Due says whether something waits for a datagram to ride.
 func (l *Link) Due() bool { return l.ctl.owed.Load() != 0 || l.ctl.due.Load() != 0 }
 
+// WantReportsOfData is WantReports from the first datagram of the application's on, which
+// takes the word along: an end that sends none has nothing to be told.
+func (l *Link) WantReportsOfData(d time.Duration) { l.wantThen.Store(int64(d)) }
+
 // WantReports has the peer told that this end wants a report, at least every
 // d, of each path its packets arrive on: for an end that measures its
 // sending. A link with several paths wants one every ReportEvery without
@@ -262,14 +396,19 @@ func (l *Link) Due() bool { return l.ctl.owed.Load() != 0 || l.ctl.due.Load() !=
 func (l *Link) WantReports(d time.Duration) {
 	us := min(max(d.Microseconds(), 1), math.MaxUint32)
 	c := &l.ctl
+	by := time.Now().Add(rideFor)
 	c.mu.Lock()
-	if c.want == 0 || us < c.want {
+	news := c.want == 0 || us < c.want
+	if news {
 		c.want = us
-		c.declare(frame.FieldEvery, binary.BigEndian.AppendUint32(nil, uint32(us)))
+		c.declare(frame.FieldEvery, binary.BigEndian.AppendUint32(nil, uint32(us)), by)
 		l.ps.every.Store(us * int64(time.Microsecond))
 	}
 	c.mu.Unlock()
 	l.timed.Store(true)
+	if news {
+		l.By(by)
+	}
 }
 
 // told takes the fields of a datagram that came by path. fresh reports
@@ -288,6 +427,12 @@ func (l *Link) told(fields []byte, path uint8, now time.Time, wake bool) (evs []
 		case tag == frame.FieldReport:
 			if a, ok := frame.ParseAck(v); ok {
 				l.reported(a, now, wake)
+			}
+		case tag == frame.FieldBrief:
+			if a, ok := frame.ParseBrief(v); ok {
+				if a, ok = l.whole(a, now); ok {
+					l.reported(a, now, wake)
+				}
 			}
 		case tag == frame.FieldWantHops:
 			var hops []HopStatus
@@ -387,7 +532,7 @@ func (l *Link) declared(tag byte, v []byte) []Event {
 		if len(v) < 1 {
 			return nil
 		}
-		return []Event{{Type: EventCarry, Carry: int(v[0])}}
+		return []Event{{Type: EventCarry, Carry: int(v[0] &^ (CarryAlone | CarryFew)), Alone: v[0]&CarryAlone != 0, Few: v[0]&CarryFew != 0}}
 	case frame.FieldPorts:
 		ports := make([]uint16, 0, len(v)/2)
 		for ; len(v) >= 2 && len(ports) < frame.MaxPorts; v = v[2:] {
@@ -413,6 +558,21 @@ func (l *Link) declared(tag byte, v []byte) []Event {
 		if len(v) >= 4 {
 			l.ctl.every.Store(int64(binary.BigEndian.Uint32(v)) * int64(time.Microsecond))
 		}
+	case frame.FieldHave:
+		if len(v) == len(l.had.v)+4 {
+			l.had.Lock()
+			l.had.v, l.had.half, l.had.said = [8]byte(v), binary.BigEndian.Uint32(v[len(l.had.v):]), true
+			l.had.Unlock()
+			return []Event{{Type: EventHave}}
+		}
+	case frame.FieldFrom:
+		if len(v) == 1+4+2 || len(v) == 1+16+2 {
+			a, _ := netip.AddrFromSlice(v[1 : len(v)-2])
+			l.had.Lock()
+			l.had.from = netip.AddrPortFrom(a, binary.BigEndian.Uint16(v[len(v)-2:]))
+			l.had.Unlock()
+			return []Event{{Type: EventFrom}}
+		}
 	}
 	return nil
 }
@@ -432,70 +592,95 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 		// One this end did not ask to measure by -- a keepalive's answer --
 		// says the path is there: what was asked on it is answered.
 		l.ps.mu.Lock()
-		l.ps.send[a.Path].asked, l.ps.send[a.Path].dead = 0, false
+		s := &l.ps.send[a.Path]
+		s.asked, s.dead, s.mute = 0, false, false
 		l.ps.mu.Unlock()
 		return
 	}
 	p := l.paths[a.Path]
 	l.pathReporting(a.Path, now)
-	by, sampled := answerTime(p.est.View()), p.est.RTTSamples()
-	p.est.OnAck(cc.Ack{
+	told := p.est.OnAck(cc.Ack{
 		Ctr: a.Ctr, Number: crypto.ParseCounter(a.Ctr).Number,
 		Packets: a.Packets, Bytes: a.Bytes,
 		RecvAt: time.Duration(a.RecvAt) * time.Microsecond,
 		Hold:   time.Duration(a.Hold) * time.Microsecond,
 	}, now)
-	if l.ps.lossless && p.est.RTTSamples() > sampled {
-		l.ps.mu.Lock()
-		s := &l.ps.send[a.Path]
-		s.answers++
-		if sampled > 0 && p.est.LastRTT() > by {
-			s.late++
+	if told.RTT > 0 {
+		if at := now.Add(-told.RTT - time.Duration(a.Hold)*time.Microsecond).UnixNano(); at > l.ps.arrived.Load() {
+			l.ps.arrived.Store(at)
 		}
-		l.ps.mu.Unlock()
+	}
+	if l.along != nil {
+		p.fates.told(crypto.ParseCounter(a.Ctr).Number, a.Came, told.Queue, now)
+	}
+	l.reached(a.Path, crypto.ParseCounter(a.Ctr).Number, a.Came, told, now)
+	if told.Bytes >= crypto.ThirdMost {
+		l.long(longWent, now)
+	}
+	if a.Came != [2]uint64{} {
+		l.toldAfter(a.Path, crypto.ParseCounter(a.Ctr).Number, a.Came)
+	}
+	if told.Vanished > 0 && told.Vanished != told.Drops { // and longer ones come
+		l.vanished.Store(int32(told.Vanished))
+		l.By(now)
 	}
 	l.pathAcked(a.Path, now)
 	if fs := l.onReport.Load(); fs != nil && wake {
 		for _, f := range *fs {
-			f()
+			(*f)()
 		}
 	}
 }
+
+// Vanished is a length, about, of which nothing this end sends arrives any more, though
+// others do; 0 where there is none, or it has been said. The alarm goes off when there is.
+func (l *Link) Vanished() int { return int(l.vanished.Swap(0)) }
 
 // OnReport has f called, too, when a report of this end's sending has been
-// taken: for a sender that waits on the path's account to let it send more.
-func (l *Link) OnReport(f func()) {
-	for {
-		old := l.onReport.Load()
-		var fs []func()
-		if old != nil {
-			fs = append(fs, *old...)
+// taken, until stop is: the doorbell of a sender that waits on the path's
+// account to let it send more. The link holds what f refers to for as long.
+func (l *Link) OnReport(f func()) (stop func()) {
+	change := func(to func([]*func()) []*func()) {
+		for {
+			old := l.onReport.Load()
+			var fs []*func()
+			if old != nil {
+				fs = slices.Clone(*old)
+			}
+			if fs = to(fs); l.onReport.CompareAndSwap(old, &fs) {
+				return
+			}
 		}
-		fs = append(fs, f)
-		if l.onReport.CompareAndSwap(old, &fs) {
-			return
-		}
+	}
+	change(func(fs []*func()) []*func() { return append(fs, &f) })
+	return func() {
+		change(func(fs []*func()) []*func() {
+			return slices.DeleteFunc(fs, func(g *func()) bool { return g == &f })
+		})
 	}
 }
 
-// ReportNow has a report go with the next datagram, of each path something
-// has arrived on since its last report: for the layer above when its own
-// acknowledgement goes, so that the peer hears of its packets and of the
-// path at once. Nothing is owed a peer that has not asked for reports.
+// ReportNow has a report go with the next datagram of each path traffic has
+// arrived on since its last report, and of path, which that datagram goes on:
+// for the layer above when its own acknowledgement goes, so that the peer
+// hears of its packets and of the path at once. (A path that carries
+// keepalives alone is reported when that is due, on the path itself: its
+// round trip is then its own.) Nothing is owed a peer that has not asked for
+// reports.
 //
 // again: the layer above says its last again, in case that was lost. The
 // reports that went with it were lost with it, and go again too, though
 // nothing has arrived since. (They did not, and a sender heard of its
 // packets from the layer above while its account of the path still held
 // them on their way: the window they filled did not open.)
-func (l *Link) ReportNow(again bool) {
+func (l *Link) ReportNow(path uint8, again bool) {
 	if l.ctl.every.Load() == 0 {
 		return
 	}
 	var news uint32
 	l.rmu.Lock()
 	for i, p := range l.paths {
-		if p.pkts != p.toldPkts {
+		if p.pkts != p.toldPkts && (i == int(path) || !p.dataAt.Before(p.toldAt)) {
 			news |= 1 << i
 		}
 	}
@@ -521,6 +706,7 @@ func (l *Link) AskHops() bool {
 	}
 	c.hopsAt.Store(now)
 	c.due.Or(dueAsk)
+	l.By(time.Now())
 	return true
 }
 
@@ -578,6 +764,15 @@ func (l *Link) AskShape(win sizing.Window, maxWire int) bool {
 	return l.declare(frame.FieldShape, binary.BigEndian.AppendUint16(v, u16Clamp(maxWire)))
 }
 
+// CarryAlone, with what SayCarry says, puts the server's traffic on the path
+// apart (Apart), where the session has one.
+const CarryAlone = 0x80
+
+// CarryFew, with it, says that the client tries flows though the server has
+// one port, by another of its addresses: so its traffic, too, is to go by the
+// best few.
+const CarryFew = 0x40
+
 // SayCarry tells a server the most paths that may carry traffic at once (0:
 // no limit); it answers with its ports.
 func (l *Link) SayCarry(carry int) bool {
@@ -620,4 +815,31 @@ func (l *Link) SayAddrs(addrs []netip.Prefix) bool {
 // one, which only an end with the keys of both can have made.
 func (l *Link) SayInPlaceOf(old *Link) bool {
 	return l.declare(frame.FieldPlace, old.sealWith(old.ps.pick(), frame.BuildKeepMoved(l.ID()), 0, false))
+}
+
+// SayHave tells the peer, a node of the same network, the digest of all this
+// end holds of it, and this end's half of their talk's name; Had is what the peer
+// last told of its own.
+func (l *Link) SayHave(digest [8]byte, half uint32) bool {
+	return l.declare(frame.FieldHave, binary.BigEndian.AppendUint32(digest[:], half))
+}
+
+func (l *Link) Had() (digest [8]byte, half uint32, said bool) {
+	l.had.Lock()
+	defer l.had.Unlock()
+	return l.had.v, l.had.half, l.had.said
+}
+
+// SayFrom tells the peer where this end sees its packets come from; SeenFrom is
+// what the peer has told of that, the zero value before it has.
+func (l *Link) SayFrom(a netip.AddrPort) bool {
+	b := a.Addr().Unmap().AsSlice()
+	v := append([]byte{byte(len(b))}, b...)
+	return l.declare(frame.FieldFrom, binary.BigEndian.AppendUint16(v, a.Port()))
+}
+
+func (l *Link) SeenFrom() netip.AddrPort {
+	l.had.Lock()
+	defer l.had.Unlock()
+	return l.had.from
 }

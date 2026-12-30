@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -58,12 +59,9 @@ func TestHybridHandshakeGivesAnUpgradedSession(t *testing.T) {
 		wire := dir.from.Seal([]byte("application data"))
 		// The key phase bit is set from the first packet: nothing is sent under the
 		// first keys.
-		if pk := ParseCounter(binary.BigEndian.Uint64(wire[4:12])); !pk.Upgraded || pk.Number != 0 {
-			t.Fatalf("%s: first packet has phase bit %v and number %d", dir.name, pk.Upgraded, pk.Number)
-		}
 		pt, pk, err := dir.to.OpenPacket(wire)
-		if err != nil || string(pt) != "application data" || !pk.Upgraded {
-			t.Fatalf("%s: opened %q (upgraded %v), %v", dir.name, pt, pk.Upgraded, err)
+		if err != nil || string(pt) != "application data" || !pk.Upgraded || pk.Number != 0 || wire[4]&0x80 == 0 {
+			t.Fatalf("%s: opened %q (upgraded %v, number %d), %v", dir.name, pt, pk.Upgraded, pk.Number, err)
 		}
 	}
 	// Neither end keeps the first keys: nothing is sent under them, and a packet
@@ -543,5 +541,55 @@ func TestPathFieldIsReadOnlyWhole(t *testing.T) {
 		if p := pathOf(fields); p != nil {
 			t.Errorf("%s: read as %+v", name, p)
 		}
+	}
+}
+
+// The answer to a hello tells who knows of ports to spare which those are, a hello for a further
+// path of a session not; and one that is too short for them says all else.
+func TestTheAnswerToAHelloTellsOfPortsToSpare(t *testing.T) {
+	ports := []uint16{20000, 31000, 10001}
+	for _, tc := range []struct {
+		name string
+		caps Caps
+		long int
+		path *PathJoin
+		want []uint16
+	}{
+		{"told", Capabilities, 200, nil, ports},
+		{"an older client", Capabilities &^ CapElsewhere, 200, nil, nil},
+		{"no room", Capabilities, HybridReplyMin, nil, nil},
+		{"a further path", Capabilities, 200, &PathJoin{SID: 7, Path: 1}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			psk := hybridPSK()
+			i, err := NewHybridInitiator(psk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i.Announce(tc.caps)
+			if tc.path != nil {
+				i.ForPath(*tc.path)
+			}
+			init, err := i.Init(176)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewResponder(psk)
+			r.Spare = func() []uint16 { return ports }
+			reply, srv, _, err := r.AcceptHybrid(init, -1, tc.long)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli, err := i.Finish(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cli.Spare(); !slices.Equal(got, tc.want) || !cli.PeerAnnounced(CapElsewhere) {
+				t.Errorf("the client is told of %v, want %v", got, tc.want)
+			}
+			if tc.caps&CapElsewhere == 0 && len(srv.Spare()) != 0 {
+				t.Errorf("the server has it that an older client was told of %v", srv.Spare())
+			}
+		})
 	}
 }

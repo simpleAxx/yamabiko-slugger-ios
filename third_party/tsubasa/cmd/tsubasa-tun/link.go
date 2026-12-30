@@ -18,11 +18,11 @@ import (
 // served is what a server's settings say to its clients.
 type served struct {
 	listen, transport string
-	obfs              bool
-	look, lookSite    string
+	look, lookSite    string // "": its clients obfuscate, which it knows them by
 	tunAddr           string
 	multi             bool
 	password          string
+	via               string    // theirs at another machine that they come by, which links is then given the address of
 	peers             *conf.Doc // the -peers file; nil without one
 }
 
@@ -42,14 +42,14 @@ func (s served) links(at string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	node := subscribe.Node{Name: host, Server: net.JoinHostPort(host, port), Transport: s.transport, Password: s.password}
+	node := subscribe.Node{Name: host, Server: net.JoinHostPort(host, port), Transport: s.transport, Password: s.password, Via: s.via}
 	if s.transport == "auto" {
 		node.Transport = "faketcp-auto"
 	}
 	if s.look != "" {
-		node.Look = s.look
+		node.Look, node.Hello = s.look, "browser"
 		node.SNI, _, _ = net.SplitHostPort(s.lookSite)
-	} else if s.obfs {
+	} else {
 		node.Obfs, node.ObfsPrefix = true, "tls"
 	}
 	link := func(n subscribe.Node) (string, error) {
@@ -77,6 +77,10 @@ func (s served) links(at string) ([]string, error) {
 	}
 	var out []string
 	for _, p := range peers {
+		if p.To != "" {
+			out = append(out, fmt.Sprintf("%s  goes on to %s: the link is made there, with -link %s and, for -via-password, the password here", p.Name, p.To, node.Server))
+			continue
+		}
 		n := node
 		n.Password = s.peers.Str(p.Name+".password", "")
 		var ips [2]string // IPv4, IPv6

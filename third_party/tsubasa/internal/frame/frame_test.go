@@ -156,7 +156,7 @@ func TestPipeline(t *testing.T) {
 	for _, n := range sizes {
 		app := make([]byte, n)
 		rng.Read(app)
-		chunks, err := p.Plan(n)
+		chunks, err := p.Plan(nil, n)
 		if err != nil {
 			t.Fatalf("Plan(%d): %v", n, err)
 		}
@@ -209,4 +209,14 @@ func TestPipeline(t *testing.T) {
 			t.Fatalf("n=%d: reconstructed %d bytes, mismatch", n, len(got))
 		}
 	}
+}
+
+// BuildKeepalive encodes a KEEPALIVE frame padded to padTo bytes.
+func BuildKeepalive(padTo int) []byte {
+	if padTo < 1 {
+		padTo = 1
+	}
+	b := make([]byte, 1, padTo)
+	b[0] = byte(TypeKeepalive)
+	return zeroPad(b, padTo)
 }
