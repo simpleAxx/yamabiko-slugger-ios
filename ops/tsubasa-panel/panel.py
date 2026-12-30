@@ -532,6 +532,7 @@ def client_matches_stage(s_row, upg, client_gen=0, client_ver=""):
 
 
 def get_eligible_users_for_server(conn, s_row):
+    roll_all_user_cycles(conn)
     users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
     return [u for u in users if user_is_active(u) and user_can_use_server(u, s_row)]
 
@@ -1873,6 +1874,47 @@ def roll_user_cycle_if_needed(conn, u_row):
     return ck
 
 
+def roll_all_user_cycles(conn):
+    """Roll every user's quota cycle if the reset day has passed.
+
+    Previously a cycle only rolled when that user generated traffic, so a
+    quota-exceeded user (excluded from peers, hence no traffic) stayed
+    exceeded forever into the new cycle. Called from the heartbeat path
+    (before peers are computed) so exceeded users recover automatically.
+    Returns number of users rolled.
+    """
+    rolled = 0
+    for u in conn.execute("SELECT * FROM users").fetchall():
+        before = u["quota_cycle_key"]
+        if roll_user_cycle_if_needed(conn, u) != before:
+            rolled += 1
+    return rolled
+
+
+def run_retention_cleanup(conn):
+    """Low-frequency retention: audit/tasks/client errors 90d, traffic
+    history and per-cycle traffic rows 13 months. Runs at most once per
+    day (guarded by a settings marker), never on every heartbeat scan.
+    Pending/running tasks are never deleted."""
+    today = db.now_dt().date().isoformat()
+    row = conn.execute("SELECT value FROM settings WHERE key='last_retention_cleanup'").fetchone()
+    if row and row["value"] == today:
+        return
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES('last_retention_cleanup', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (today,))
+    cutoff_90d = (db.now_dt() - dt.timedelta(days=90)).isoformat(timespec="seconds")
+    cutoff_13m = (db.now_dt() - dt.timedelta(days=396)).date().isoformat()
+    conn.execute("DELETE FROM audit_logs WHERE created_at < ?", (cutoff_90d,))
+    conn.execute("DELETE FROM client_error_logs WHERE created_at < ?", (cutoff_90d,))
+    conn.execute(
+        "DELETE FROM server_tasks WHERE created_at < ? AND status NOT IN ('pending','running')",
+        (cutoff_90d,),
+    )
+    conn.execute("DELETE FROM traffic_history WHERE cycle_key < ?", (cutoff_13m,))
+    conn.execute("DELETE FROM user_server_traffic WHERE cycle_key < ?", (cutoff_13m,))
+
+
 def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0, flows=0, is_final=False, instance="main", update_presence=True):
     is_prev = bool(name and name.endswith("__prev"))
     if is_prev:
@@ -1901,8 +1943,24 @@ def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0
     next_raw_down = 0 if is_final else rd
 
     if not row:
-        d_up = ru
-        d_down = rd
+        # New cycle row: carry the raw-counter baseline from the most recent
+        # previous cycle on this server. The agent reports cumulative tun
+        # counters, so counting the full raw value here would re-charge the
+        # whole history to the new cycle (instant quota exceed). Only a
+        # genuinely first-ever row counts from zero.
+        prev = conn.execute(
+            "SELECT * FROM user_server_traffic WHERE user_id=? AND server_id=? AND cycle_key<? ORDER BY cycle_key DESC LIMIT 1",
+            (u["id"], server_id, ck),
+        ).fetchone()
+        if prev:
+            pkeys = prev.keys()
+            base_up = int((prev[up_col] if up_col in pkeys else 0) or 0)
+            base_down = int((prev[down_col] if down_col in pkeys else 0) or 0)
+            d_up = (ru - base_up) if ru >= base_up else ru
+            d_down = (rd - base_down) if rd >= base_down else rd
+        else:
+            d_up = ru
+            d_down = rd
         init_cols = {
             "last_raw_up": 0, "last_raw_down": 0,
             "last_prev_raw_up": 0, "last_prev_raw_down": 0,
@@ -2410,6 +2468,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             u = conn.execute("SELECT * FROM users WHERE sub_token=?", (db.encrypt_field("users.sub_token", token),)).fetchone()
             if not u:
                 return self.send_text(404, "Not Found")
+            # Roll quota cycle first so an exceeded user recovers in the
+            # new cycle even before any agent heartbeat arrives.
+            roll_user_cycle_if_needed(conn, u)
+            u = conn.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
 
             # Record client version headers (or fallback to User-Agent)
             ua = (self.headers.get("User-Agent") or "").strip()[:120]
@@ -2659,6 +2721,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 srv = conn.execute("SELECT * FROM servers WHERE id=?", (srv["id"],)).fetchone()
 
                 if path == "/api/agent/heartbeat" and self.command == "POST":
+                    roll_all_user_cycles(conn)
+                    run_retention_cleanup(conn)
                     q = body.get("quota") or {}
                     upg = server_upgrade_info(srv)
                     st_status = body.get("stage_status") or "none"
