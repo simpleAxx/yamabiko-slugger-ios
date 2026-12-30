@@ -737,7 +737,7 @@ impl YamabikoRoot {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(pal.text_secondary)
-                                    .child(cur_policy.subtitle()),
+                                    .child(format!("{} · Windows 端为单节点直连，不支持链式/Mesh 出口（面板出口不受影响）", cur_policy.subtitle())),
                             ),
                     )
                     .child(

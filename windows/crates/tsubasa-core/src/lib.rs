@@ -16,7 +16,8 @@ pub use crypto::{
     derive_psk, derive_psk_hex, sha256_hex, DecapsulationKey768, EncapsulationKey768, HybridInit,
     HybridInitiator, HybridReply, MlkemError, PathJoin, ReplayVerdict, ReplayWindow,
     TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession,
-    CAP_CARRY, CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, CIPHERTEXT_SIZE_768,
+    piece_len, PieceCollector, PieceCutter, PieceTake, CAP_310, CAP_312, CAP_CARRY,
+    CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, CAP_THIRDS, CAP_TWO_KEYS, CAP_WAITS, CIPHERTEXT_SIZE_768,
     ENCAPSULATION_KEY_SIZE_768, HYBRID_INIT_MIN, HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE,
     HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
 };

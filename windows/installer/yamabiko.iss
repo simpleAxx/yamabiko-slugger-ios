@@ -33,6 +33,11 @@ WizardStyle=modern
 OutputDir={#OutputDirPath}
 OutputBaseFilename={#OutputName}
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
+SetupLogging=yes
+MinVersion=10.0
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\Yamabiko.exe
 
@@ -65,3 +70,6 @@ Filename: "{app}\yamabiko-daemon.exe"; Parameters: "--uninstall-service"; Flags:
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\Service"
 Type: filesandordirs; Name: "{commonappdata}\Yamabiko"
+; Logs/cache only; user config under {localappdata}\Yamabiko is kept for reinstall.
+Type: filesandordirs; Name: "{localappdata}\Yamabiko\logs"
+Type: filesandordirs; Name: "{localappdata}\Yamabiko\cache"

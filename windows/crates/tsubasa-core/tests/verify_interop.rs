@@ -2153,3 +2153,26 @@ fn v320_pq_mimic_faketcp_and_quickwins_unit_suite() {
     });
     assert_eq!(aw.phase(), AutoPhase::Probing);
 }
+
+#[test]
+fn interop_inpieces_field_piece_vectors() {
+    use tsubasa_core::{piece_len, PieceCollector, PieceCutter, PieceTake, CAP_310, CAP_312};
+    // Go pieces.go: ek 1184 cut in 8 -> 148B pieces, repair 150B.
+    assert_eq!(piece_len(1184, 8, 0), 148);
+    assert_eq!(piece_len(1184, 8, 8), 150);
+    assert_eq!(piece_len(1088, 10, 0), 109);
+    assert_eq!(CAP_310, (1 << 7) | (1 << 8));
+    assert_eq!(CAP_312, 1 << 15);
+    let blob: Vec<u8> = (0..1184u32).map(|i| (i % 251) as u8).collect();
+    let mut cut = PieceCutter::new(&blob, 8);
+    let first = cut.next_field_value();
+    assert_eq!(&first[..2], &[8u8, 0]);
+    assert_eq!(&first[2..], &blob[..148]);
+    let mut coll = PieceCollector::new(1184, 8);
+    assert_eq!(coll.take(&first), PieceTake::Accepted);
+    assert_eq!(coll.take(&first), PieceTake::Replay);
+    for _ in 1..8 {
+        assert_eq!(coll.take(&cut.next_field_value()), PieceTake::Accepted);
+    }
+    assert_eq!(coll.whole().unwrap(), blob);
+}

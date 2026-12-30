@@ -182,6 +182,104 @@ mod imp {
         Ok(())
     }
 
+
+    /// DPAPI (current-user scope) protection for node passwords at rest.
+    /// Stored form: `dpapi:v1:<hex>`. Plaintext without the prefix is a
+    /// legacy value and is returned as-is so callers can migrate it.
+    pub const DPAPI_PREFIX: &str = "dpapi:v1:";
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn hex_decode(s: &str) -> Option<Vec<u8>> {
+        if s.len() % 2 != 0 {
+            return None;
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    }
+
+    fn crypt_blob(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Cryptography::{
+            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: input.len() as u32,
+            pbData: input.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &in_blob,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            } else {
+                CryptUnprotectData(
+                    &in_blob,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            }
+        };
+        if ok.is_err() {
+            return Err(format!("DPAPI {} failed: {:?}", if protect { "protect" } else { "unprotect" }, ok));
+        }
+        let out = unsafe {
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+        };
+        unsafe {
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                out_blob.pbData as *mut core::ffi::c_void,
+            )));
+        }
+        Ok(out)
+    }
+
+    pub fn protect_secret(plain: &str) -> String {
+        if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
+            return plain.to_string();
+        }
+        match crypt_blob(plain.as_bytes(), true) {
+            Ok(enc) => format!("{DPAPI_PREFIX}{}", hex_encode(&enc)),
+            // Never lose the credential: fall back to plaintext only if
+            // DPAPI itself is unavailable (should not happen on Windows).
+            Err(_) => plain.to_string(),
+        }
+    }
+
+    pub fn unprotect_secret(stored: &str) -> String {
+        let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) else {
+            return stored.to_string();
+        };
+        match hex_decode(hex).and_then(|enc| crypt_blob(&enc, false).ok()) {
+            Some(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    pub fn is_protected_secret(stored: &str) -> bool {
+        stored.is_empty() || stored.starts_with(DPAPI_PREFIX)
+    }
+
     pub fn acquire_single_instance() -> Option<single_instance::SingleInstance> {
         let inst = single_instance::SingleInstance::new("yamabiko-windows-single-instance").ok()?;
         if inst.is_single() { Some(inst) } else { None }
@@ -335,6 +433,12 @@ mod imp {
         Err("Windows TUN 系统服务仅在 Windows 平台可用".into())
     }
 
+
+    pub const DPAPI_PREFIX: &str = "dpapi:v1:";
+    pub fn protect_secret(plain: &str) -> String { plain.to_string() }
+    pub fn unprotect_secret(stored: &str) -> String { stored.to_string() }
+    pub fn is_protected_secret(_stored: &str) -> bool { true }
+
     pub fn acquire_single_instance() -> Option<()> {
         Some(())
     }
@@ -344,5 +448,6 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance, app_data_dir, control_token_path, install_windows_service_uac,
-    recover_system_proxy_if_dirty, set_system_proxy, spawn_user_daemon, start_tray_thread,
+    is_protected_secret, protect_secret, recover_system_proxy_if_dirty, set_system_proxy,
+    spawn_user_daemon, start_tray_thread, unprotect_secret,
 };
