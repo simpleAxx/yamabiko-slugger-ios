@@ -1680,19 +1680,36 @@ final class VPNManager {
         return url
     }
 
-    func uploadErrorLogs() async {
+    /// Manual upload from Settings. Returns a message for the Settings page
+    /// to present locally — never writes global problem/toast (those surface
+    /// on the dashboard, which is wrong while the user is in Settings).
+    /// On HTTP 404 from a manual URL, retries once with the subscription-
+    /// derived URL and clears the stale manual value.
+    func uploadErrorLogs() async -> String {
         guard let url = effectiveErrorUploadURL else {
-            problem = "未配置订阅地址，无法确定面板日志上传地址（也可在设置中手动填写上传 URL）"
-            return
+            return "未配置订阅地址，无法确定面板日志上传地址（也可在设置中手动填写上传 URL）"
         }
-        _ = await performErrorLogUpload(url: url, manual: true)
+        let first = await performErrorLogUpload(url: url, manual: true)
+        if first.ok { return "诊断日志已上传 (HTTP \(first.code))" }
+        if first.code == 404,
+           let derived = ErrorLogUploadResolver.derivedURL(subscriptionURL: config.subscriptionURL),
+           derived != url {
+            let retry = await performErrorLogUpload(url: derived, manual: true)
+            if retry.ok {
+                config.errorUploadURL = ""
+                saveConfig()
+                return "旧上传地址已失效，已改用当前订阅地址上传成功 (HTTP \(retry.code))，旧地址已清除"
+            }
+            return "日志上传失败：手动地址与当前订阅地址均返回 HTTP \(retry.code)"
+        }
+        return first.message
     }
 
     /// Shared upload path. Manual uploads surface toast/problem; automatic
     /// uploads are silent. Returns true on HTTP 2xx.
     @discardableResult
-    private func performErrorLogUpload(url: URL, manual: Bool) async -> Bool {
-        guard !uploadingLogs else { return false }
+    private func performErrorLogUpload(url: URL, manual: Bool) async -> (ok: Bool, code: Int, message: String) {
+        guard !uploadingLogs else { return (false, 0, "正在上传…") }
         uploadingLogs = true
         defer { uploadingLogs = false }
         do {
@@ -1733,14 +1750,11 @@ final class VPNManager {
             let (_, resp) = try await uploadSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
-                if manual { showToast("诊断日志已上传 (HTTP \(code))") }
-                return true
+                return (true, code, "诊断日志已上传 (HTTP \(code))")
             }
-            if manual { problem = "日志上传失败 (HTTP \(code))" }
-            return false
+            return (false, code, "日志上传失败 (HTTP \(code))")
         } catch {
-            if manual { problem = "日志上传失败：\(error.localizedDescription)" }
-            return false
+            return (false, 0, "日志上传失败：\(error.localizedDescription)")
         }
     }
 

@@ -47,14 +47,25 @@ public enum ErrorLogUploadResolver {
         return comps.url
     }
 
-    /// Manual URL (when non-empty and parseable) takes precedence; otherwise
-    /// fall back to the URL derived from the current subscription.
+    /// Manual URL takes precedence, EXCEPT a stale panel-style manual URL:
+    /// same host as the subscription, path .../error-logs, but a token that
+    /// no longer matches the subscription token (e.g. after token rotation).
+    /// That residue 404s forever, so the derived URL wins and callers should
+    /// clear the stale manual value.
     public static func resolve(manualURL: String, subscriptionURL: String) -> URL? {
         let manual = manualURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let derived = derivedURL(subscriptionURL: subscriptionURL)
         if !manual.isEmpty, let url = URL(string: manual), url.host != nil {
+            if let derived, isStalePanelURL(url, derived: derived) { return derived }
             return url
         }
-        return derivedURL(subscriptionURL: subscriptionURL)
+        return derived
+    }
+
+    public static func isStalePanelURL(_ manual: URL, derived: URL) -> Bool {
+        guard manual.host?.lowercased() == derived.host?.lowercased(),
+              manual.path.hasSuffix("/error-logs"), manual != derived else { return false }
+        return true
     }
 
     private static func isPlausibleToken(_ s: String) -> Bool {

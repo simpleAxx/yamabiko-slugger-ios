@@ -69,6 +69,13 @@ final class ErrorLogUploadTests: XCTestCase {
                        "https://panel.example/sub/tok_12345678/error-logs")
     }
 
+    func testStalePanelManualURLLosesToDerived() {
+        let url = ErrorLogUploadResolver.resolve(
+            manualURL: "https://panel.example/sub/oldTOKEN1234/error-logs",
+            subscriptionURL: "https://panel.example/sub/tok_12345678/nodes.txt")
+        XCTAssertEqual(url?.absoluteString, "https://panel.example/sub/tok_12345678/error-logs")
+    }
+
     func testResolveNilWhenNothingConfigured() {
         XCTAssertNil(ErrorLogUploadResolver.resolve(manualURL: "", subscriptionURL: ""))
     }
