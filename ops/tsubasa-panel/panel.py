@@ -66,7 +66,7 @@ def clear_login_fail(ip):
 
 def make_session_token(actor="admin"):
     secret = db.get_setting("session_secret").encode("utf-8")
-    exp = int(time.time()) + 7 * 86400
+    exp = int(time.time()) + 3 * 86400
     payload = f"{actor}.{exp}.{secrets.token_hex(8)}"
     sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
@@ -88,6 +88,8 @@ def verify_session_token(token):
     payload = f"{actor}.{exp_s}.{nonce}"
     expected = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
+        return None
+    if db.is_session_revoked(nonce):
         return None
     return actor
 
@@ -220,7 +222,7 @@ def build_proxy_uri_from_row(row):
     host_fmt = f"[{host}]" if ":" in host else host
     port = int(row["port"] or (1080 if proto == "socks5" else 8080))
     user = (row["username"] or "").strip()
-    pw = row["password"] or ""
+    pw = db.decrypt_field("custom_proxies.password", row["password"]) or ""
     auth = ""
     if user:
         enc_u = urllib.parse.quote(user, safe="")
@@ -350,7 +352,7 @@ def resolve_effective_user_server_exit(conn, u_row, s_row, mesh_ip_map=None):
                     "host": (row["host"] or "").strip(),
                     "port": int(row["port"] or 0),
                     "username": row["username"] or "",
-                    "password": row["password"] or "",
+                    "password": db.decrypt_field("custom_proxies.password", row["password"]) or "",
                     "uri": build_proxy_uri_from_row(row),
                 }
             else:
@@ -397,7 +399,7 @@ def resolve_server_exit_cfg(conn, srv):
                 "host": (row["host"] or "").strip(),
                 "port": int(row["port"] or 0),
                 "username": row["username"] or "",
-                "password": row["password"] or "",
+                "password": db.decrypt_field("custom_proxies.password", row["password"]) or "",
             }
         else:
             exit_mode = "direct"
@@ -620,7 +622,7 @@ def rotate_user_password(conn, u_row, grace_hours=6, actor="system", reason="", 
         prev_until = ""
     conn.execute(
         "UPDATE users SET password=?, prev_password=?, prev_password_until=?, pw_rotated_at=? WHERE id=?",
-        (new_pw, prev_pw, prev_until, now_s, u_row["id"]),
+        (db.encrypt_field("users.password", new_pw), prev_pw, prev_until, now_s, u_row["id"]),
     )
     db.log_audit(
         conn,
@@ -1045,14 +1047,14 @@ def build_user_proxy_exits_for_server(conn, server_row):
         lines = []
         for u in g["users"]:
             uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
-            pw_esc = u["password"].replace("\\", "\\\\").replace('"', '\\"')
+            pw_esc = db.decrypt_field("users.password", u["password"]).replace("\\", "\\\\").replace('"', '\\"')
             uip = pexit_user_ip(pid, u["id"])
             lines.append(f"[{uname}]")
             lines.append(f'password = "{pw_esc}"')
             lines.append(f'ips = ["{uip}/32"]')
             lines.append("")
             if has_active_prev_password(u):
-                prev_esc = u["prev_password"].replace("\\", "\\\\").replace('"', '\\"')
+                prev_esc = db.decrypt_field("users.password", u["prev_password"]).replace("\\", "\\\\").replace('"', '\\"')
                 lines.append(f"[{uname}__prev]")
                 lines.append(f'password = "{prev_esc}"')
                 lines.append('ips = "none"')
@@ -1101,8 +1103,8 @@ def build_peers_toml_for_server(conn, server_row):
         if not user_is_active(u):
             continue
         uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
-        pw_esc = u["password"].replace("\\", "\\\\").replace('"', '\\"')
-        prev_esc = u["prev_password"].replace("\\", "\\\\").replace('"', '\\"') if has_active_prev_password(u) else None
+        pw_esc = db.decrypt_field("users.password", u["password"]).replace("\\", "\\\\").replace('"', '\\"')
+        prev_esc = db.decrypt_field("users.password", u["prev_password"]).replace("\\", "\\\\").replace('"', '\\"') if has_active_prev_password(u) else None
 
         if user_can_use_server(u, server_row):
             ex_src, ex_mode, ex_mesh, ex_proxy, _, _ = resolve_effective_user_server_exit(conn, u, server_row)
@@ -1254,7 +1256,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "exit_mode": ex_mode,
                 "exit_ip": server_exit_ip_val,
                 "exit_name": server_exit_name_val,
-                "link": format_tsubasa_link(u_row["password"], s["ipv4"], use_port, s["name"], s["obfs_prefix"], use_tun_ip, is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
+                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv4"], use_port, s["name"], s["obfs_prefix"], use_tun_ip, is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
             })
 
         ep_v6 = f"{s['id']}:ipv6"
@@ -1274,7 +1276,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "exit_mode": ex_mode,
                 "exit_ip": server_exit_ip_val,
                 "exit_name": server_exit_name_val,
-                "link": format_tsubasa_link(u_row["password"], s["ipv6"], use_port, label, s["obfs_prefix"], use_tun_ip, is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
+                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv6"], use_port, label, s["obfs_prefix"], use_tun_ip, is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
             })
 
     if preferred_key:
@@ -1285,7 +1287,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
 
 def format_tailscale_link(row):
     from urllib.parse import quote, urlparse
-    auth_key = (row["auth_key"] or "").strip()
+    auth_key = (db.decrypt_field("tailscale_nodes.auth_key", row["auth_key"]) or "").strip()
     if not auth_key:
         return ""
     control_url = (row["control_url"] or "").strip()
@@ -1453,6 +1455,7 @@ def serialize_tailscale_node(row):
     d["enabled"] = int(d.get("enabled") or 0)
     d["sort_order"] = int(d.get("sort_order") or 100)
     d["link"] = format_tailscale_link(row)
+    d["auth_key"] = db.decrypt_field("tailscale_nodes.auth_key", d.get("auth_key")) or ""
     ak = d.get("auth_key") or ""
     d["auth_key_masked"] = (ak[:14] + "..." + ak[-4:]) if len(ak) > 20 else ("***" if ak else "")
     return d
@@ -1554,7 +1557,8 @@ def build_nodes_txt(conn, u_row, sub_prefix, client_gen=0, client_ver="", status
 def get_user_sub_urls(u_row):
     pub = db.get_setting("public_url", "https://serve-sub.999330.xyz").rstrip("/")
     legacy_tok = db.get_setting("legacy_sub_token", "")
-    sub_prefix = f"/{u_row['sub_token']}" if (legacy_tok and u_row["sub_token"] == legacy_tok) else f"/sub/{u_row['sub_token']}"
+    _sub_tok = db.decrypt_field("users.sub_token", u_row["sub_token"])
+    sub_prefix = f"/{_sub_tok}" if (legacy_tok and _sub_tok == legacy_tok) else f"/sub/{_sub_tok}"
     sub_url = f"{pub}{sub_prefix}/nodes.txt"
     manifest_url = f"{pub}{sub_prefix}/manifest.json"
     return sub_prefix, sub_url, manifest_url
@@ -2008,6 +2012,10 @@ def serialize_server(conn, s):
 def serialize_user(u, conn=None):
     d = dict(u)
     d.pop("prev_password", None)
+    if d.get("password"):
+        d["password"] = db.decrypt_field("users.password", d["password"])
+    if d.get("sub_token"):
+        d["sub_token"] = db.decrypt_field("users.sub_token", d["sub_token"])
     d["allowed_server_ids"] = get_allowed_server_ids(u)
     d["disabled_endpoints"] = sorted(get_disabled_endpoints(u)) if "disabled_endpoints" in u.keys() else []
     bdevs = get_bound_devices(u)
@@ -2099,13 +2107,18 @@ def serialize_user(u, conn=None):
 
 
 class PanelHandler(BaseHTTPRequestHandler):
-    server_version = "tsubasa-panel/1.0"
+    server_version = "panel"
+    sys_version = ""
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[{db.now_iso()}] {self.client_address[0]} {fmt % args}\n")
 
     def client_ip(self):
-        return self.headers.get("CF-Connecting-IP") or self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
+        # Only trust forwarded headers from the local reverse proxy (Caddy),
+        # which overwrites X-Real-IP with the verified client IP.
+        if self.client_address[0] in ("127.0.0.1", "::1"):
+            return self.headers.get("X-Real-IP") or self.client_address[0]
+        return self.client_address[0]
 
     def send_json(self, code, obj, headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -2170,7 +2183,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             return None
         rows = conn.execute("SELECT * FROM servers").fetchall()
         for r in rows:
-            if hmac.compare_digest(r["agent_token"], tok):
+            if hmac.compare_digest(r["agent_token"], db.encrypt_field("servers.agent_token", tok)):  # deterministic enc, equality lookup
                 return r
         return None
 
@@ -2210,6 +2223,15 @@ class PanelHandler(BaseHTTPRequestHandler):
 
         # Panel Admin API
         if path.startswith(PANEL_PREFIX + "/api/"):
+            # CSRF defence-in-depth: state-changing admin calls (login
+            # excepted) must carry a same-origin Origin header. Bearer
+            # routes (agent/sub/ota) are handled elsewhere, unaffected.
+            if self.command in ("POST", "PUT", "DELETE") and path != PANEL_PREFIX + "/api/login":
+                origin = self.headers.get("Origin", "")
+                host = self.headers.get("Host", "")
+                origin_host = urllib.parse.urlparse(origin).netloc if origin else ""
+                if not origin_host or origin_host != host:
+                    return self.send_json(403, {"error": "CSRF check failed: missing or cross-origin Origin"})
             return self._handle_admin_api(path[len(PANEL_PREFIX + "/api"):], qs)
 
         # OTA iOS install & upload routes: /ota/upload and /ota/<slug>/...
@@ -2223,7 +2245,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             if len(parts) == 2:
                 return self._handle_subscription(parts[0], parts[1], f"/sub/{parts[0]}", is_head)
 
-        legacy_token = db.get_setting("legacy_sub_token", "9bQZ5Mh2YYO8ZzMx8oSSlwed58nueOBG")
+        legacy_token = db.get_setting("legacy_sub_token", "")
         if legacy_token and path.startswith(f"/{legacy_token}/"):
             rest = path[len(legacy_token) + 2:]
             return self._handle_subscription(legacy_token, rest, f"/{legacy_token}", is_head)
@@ -2325,7 +2347,7 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _handle_subscription(self, token, rest, sub_prefix, is_head=False):
         conn = db.get_conn()
         try:
-            u = conn.execute("SELECT * FROM users WHERE sub_token=?", (token,)).fetchone()
+            u = conn.execute("SELECT * FROM users WHERE sub_token=?", (db.encrypt_field("users.sub_token", token),)).fetchone()
             if not u:
                 return self.send_text(404, "Not Found")
 
@@ -3021,6 +3043,16 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True}, headers={"Set-Cookie": cookie})
 
         if route == "/logout" and self.command == "POST":
+            _ck = http.cookies.SimpleCookie()
+            try:
+                _ck.load(self.headers.get("Cookie", ""))
+                _m = _ck.get("tsb_session")
+                if _m:
+                    _parts = _m.value.split(".")
+                    if len(_parts) == 4:
+                        db.revoke_session(_parts[2], int(_parts[1]))
+            except Exception:
+                pass
             cookie = f"tsb_session=; Path={PANEL_PREFIX}; HttpOnly; SameSite=Lax; Secure; Max-Age=0"
             return self.send_json(200, {"ok": True}, headers={"Set-Cookie": cookie})
 
@@ -3104,7 +3136,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                            enabled, sort_order, quota_limit_gb, quota_mode, quota_reset_day, quota_units, group_tag, notes, created_at)
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
-                            name, tok,
+                            name, db.encrypt_field("servers.agent_token", tok),
                             (b.get("ipv4") or "").strip(),
                             (b.get("ipv6") or "").strip().strip("[]"),
                             1 if b.get("enable_ipv4", True) else 0,
@@ -3220,7 +3252,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     _slm = (srv["look_mode"] if "look_mode" in srv.keys() else "") or ""
                     _sln = (srv["look_name"] if "look_name" in srv.keys() else "") or ""
                     _slk = f" LOOK_MODE={_slm} LOOK_NAME={_sln}" if _slm == "quic" else ""
-                    cmd = f"curl -fsSL {pub}/agent/install.sh | env PANEL_URL={pub} AGENT_TOKEN={srv['agent_token']} PORT={srv['port']} HOP={srv['hop_range'] or 'none'} OBFS_PREFIX={srv['obfs_prefix']}{_slk} bash"
+                    cmd = f"curl -fsSL {pub}/agent/install.sh | env PANEL_URL={pub} AGENT_TOKEN={db.decrypt_field('servers.agent_token', srv['agent_token'])} PORT={srv['port']} HOP={srv['hop_range'] or 'none'} OBFS_PREFIX={srv['obfs_prefix']}{_slk} bash"
                     return self.send_json(200, {"install_cmd": cmd})
 
                 m = re.match(r"^/servers/(\d+)/task$", route)
@@ -3579,7 +3611,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                            exit_mode, exit_mesh_node, exit_proxy_id, node_exits_json, notes, created_at)
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
-                            username, pw, sub_tok, tip,
+                            username, db.encrypt_field("users.password", pw), db.encrypt_field("users.sub_token", sub_tok), tip,
                             1 if b.get("enabled", True) else 0,
                             (b.get("expires_at") or "").strip(),
                             float(b.get("quota_limit_gb") or 0),
@@ -3653,7 +3685,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?, node_exits_json=?, notes=?
                                WHERE id=?""",
                             (
-                                (b.get("password") or u["password"]).strip(),
+                                db.encrypt_field("users.password", (b.get("password") or u["password"]).strip()),
                                 (b.get("tun_ip", u["tun_ip"]) or "none").strip(),
                                 1 if b.get("enabled", bool(u["enabled"])) else 0,
                                 (b.get("expires_at", u["expires_at"]) or "").strip(),
@@ -3691,7 +3723,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     b = self.read_json_body()
                     new_pw = secrets.token_urlsafe(18) if b.get("password", True) else u["password"]
                     new_tok = secrets.token_urlsafe(24) if b.get("sub_token", True) else u["sub_token"]
-                    conn.execute("UPDATE users SET password=?, prev_password='', prev_password_until='', pw_rotated_at=?, sub_token=? WHERE id=?", (new_pw, db.now_iso(), new_tok, uid))
+                    conn.execute("UPDATE users SET password=?, prev_password='', prev_password_until='', pw_rotated_at=?, sub_token=? WHERE id=?", (db.encrypt_field("users.password", new_pw), db.now_iso(), db.encrypt_field("users.sub_token", new_tok), uid))
                     db.log_audit(conn, actor, "reset_creds", u["username"], "", ip)
                     u = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
                     return self.send_json(200, {"user": serialize_user(u)})
@@ -3854,7 +3886,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                 (
                                     name,
-                                    auth_key,
+                                    db.encrypt_field("tailscale_nodes.auth_key", auth_key),
                                     (b.get("control_url") or "").strip(),
                                     (b.get("hostname") or "").strip(),
                                     (b.get("tailnet_domain") or "").strip().lstrip("."),
@@ -3891,7 +3923,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                    WHERE id=?""",
                                 (
                                     (b.get("name") or row["name"]).strip(),
-                                    new_ak,
+                                    db.encrypt_field("tailscale_nodes.auth_key", new_ak),
                                     (b.get("control_url", row["control_url"]) or "").strip(),
                                     (b.get("hostname", row["hostname"]) or "").strip(),
                                     (b.get("tailnet_domain", row["tailnet_domain"]) or "").strip().lstrip("."),
@@ -4132,6 +4164,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     out = []
                     for r in rows:
                         d = dict(r)
+                        d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
                         d["has_auth"] = bool((d.get("username") or "").strip())
                         out.append(d)
                     return self.send_json(200, {"proxies": out})
@@ -4147,11 +4180,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                     cur = conn.execute(
                         """INSERT INTO custom_proxies(name, protocol, host, port, username, password, enabled, notes, created_at)
                            VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (name, proto, host, port, (b.get("username") or "").strip(), b.get("password") or "", 1 if b.get("enabled", True) else 0, (b.get("notes") or "").strip(), db.now_iso()),
+                        (name, proto, host, port, (b.get("username") or "").strip(), db.encrypt_field("custom_proxies.password", b.get("password") or ""), 1 if b.get("enabled", True) else 0, (b.get("notes") or "").strip(), db.now_iso()),
                     )
                     db.log_audit(conn, actor, "create_proxy", name, f"{proto}://{host}:{port}", ip)
                     row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (cur.lastrowid,)).fetchone()
-                    return self.send_json(200, {"proxy": dict(row)})
+                    d = dict(row); d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
+                    return self.send_json(200, {"proxy": d})
 
                 mp = re.match(r"^/proxies/(\d+)$", route)
                 if mp:
@@ -4172,7 +4206,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             (
                                 name, proto, host, port,
                                 (b.get("username", row["username"]) or "").strip(),
-                                b["password"] if "password" in b else (row["password"] or ""),
+                                db.encrypt_field("custom_proxies.password", b["password"] if "password" in b else (row["password"] or "")),
                                 1 if b.get("enabled", bool(row["enabled"])) else 0,
                                 (b.get("notes", row["notes"]) or "").strip(),
                                 pid,
@@ -4182,7 +4216,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                             enqueue_server_config_update(conn, sref)
                         db.log_audit(conn, actor, "update_proxy", name, f"{proto}://{host}:{port}", ip)
                         new_row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (pid,)).fetchone()
-                        return self.send_json(200, {"proxy": dict(new_row)})
+                        d = dict(new_row); d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
+                        return self.send_json(200, {"proxy": d})
                     if self.command == "DELETE":
                         refs = conn.execute("SELECT id FROM servers WHERE exit_mode='proxy' AND exit_proxy_id=?", (pid,)).fetchall()
                         conn.execute("DELETE FROM custom_proxies WHERE id=?", (pid,))

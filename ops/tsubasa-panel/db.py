@@ -93,6 +93,179 @@ def verify_password(password, stored):
         return False
 
 
+
+# ---- Credential encryption at rest (AES-256-GCM, deterministic nonce) ----
+# Stored format: enc:v1:<base64url(nonce12 || ciphertext+tag)>
+# Nonce = HMAC-SHA256(master_key, "nonce:<context>:" + plaintext)[:12], so the
+# same plaintext in the same field always encrypts to the same ciphertext.
+# That preserves equality lookups (agent Bearer token, subscription token)
+# without decrypting, at the cost of leaking equality within one field.
+# Master key: file named by TSUBASA_PANEL_MASTER_KEY_FILE, containing base64
+# (or hex, or raw 32 bytes). If the env var is unset the panel refuses to
+# start rather than run with plaintext credentials. If the file is missing
+# it is generated (0600) ONLY when the DB contains no enc:v1: values yet
+# (first deployment); if encrypted data exists but the key is gone, startup
+# fails loudly instead of silently generating a wrong key.
+import base64 as _b64
+import sys as _sys
+import time as _time
+
+ENC_PREFIX = "enc:v1:"
+ENCRYPTED_SETTINGS = {"session_secret", "legacy_sub_token"}
+# (table, column, context) -- users.prev_password shares the password context
+# so rotation can copy the current ciphertext into prev_password verbatim.
+ENCRYPTED_FIELDS = [
+    ("servers", "agent_token", "servers.agent_token"),
+    ("users", "password", "users.password"),
+    ("users", "prev_password", "users.password"),
+    ("users", "sub_token", "users.sub_token"),
+    ("tailscale_nodes", "auth_key", "tailscale_nodes.auth_key"),
+    ("custom_proxies", "password", "custom_proxies.password"),
+]
+_master_key_cache = None
+
+
+def _db_has_encrypted_values():
+    for suffix in ("", "-wal"):
+        p = DB_PATH + suffix
+        try:
+            with open(p, "rb") as f:
+                if b"enc:v1:" in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _load_master_key():
+    global _master_key_cache
+    if _master_key_cache is not None:
+        return _master_key_cache
+    path = os.environ.get("TSUBASA_PANEL_MASTER_KEY_FILE", "").strip()
+    if not path:
+        raise SystemExit(
+            "TSUBASA_PANEL_MASTER_KEY_FILE is not set; refusing to start with "
+            "plaintext credentials. Point it at a 0600 file holding a base64 "
+            "32-byte key (it will be generated on first deployment)."
+        )
+    if not os.path.exists(path):
+        if _db_has_encrypted_values():
+            raise SystemExit(
+                f"master key file {path} missing but DB already contains "
+                "encrypted credentials; refusing to generate a new key."
+            )
+        key = secrets.token_bytes(32)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(_b64.b64encode(key).decode() + "\n")
+        _sys.stderr.write(f"[panel] generated new master key file {path} (0600); back it up separately from the DB\n")
+        _master_key_cache = key
+        return key
+    mode = os.stat(path).st_mode & 0o777
+    if mode & 0o077:
+        _sys.stderr.write(f"[panel] WARNING master key file {path} mode {oct(mode)}, should be 0600\n")
+    raw = open(path, "rb").read().strip()
+    key = None
+    for cand in (raw,):
+        try:
+            dec = _b64.b64decode(cand, validate=True)
+            if len(dec) == 32:
+                key = dec
+                break
+        except Exception:
+            pass
+        try:
+            dec = bytes.fromhex(cand.decode())
+            if len(dec) == 32:
+                key = dec
+                break
+        except Exception:
+            pass
+        if len(cand) == 32:
+            key = cand
+    if key is None:
+        raise SystemExit(f"master key file {path} does not contain a 32-byte key (base64/hex/raw)")
+    _master_key_cache = key
+    return key
+
+
+def encrypt_field(context, value):
+    if value is None or value == "":
+        return value
+    value = str(value)
+    if value.startswith(ENC_PREFIX):
+        return value
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = _load_master_key()
+    nonce = hmac.new(key, f"nonce:{context}:{value}".encode("utf-8"), hashlib.sha256).digest()[:12]
+    ct = AESGCM(key).encrypt(nonce, value.encode("utf-8"), context.encode("utf-8"))
+    return ENC_PREFIX + _b64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
+
+
+def decrypt_field(context, value):
+    if value is None or value == "":
+        return value
+    value = str(value)
+    if not value.startswith(ENC_PREFIX):
+        return value  # pre-migration plaintext
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = _load_master_key()
+    blob = _b64.urlsafe_b64decode(value[len(ENC_PREFIX):] + "=" * (-len(value[len(ENC_PREFIX):]) % 4))
+    return AESGCM(key).decrypt(blob[:12], blob[12:], context.encode("utf-8")).decode("utf-8")
+
+
+def migrate_encrypted_fields(conn):
+    """Idempotent: encrypt any plaintext credential fields in place."""
+    changed = 0
+    for table, col, ctx in ENCRYPTED_FIELDS:
+        try:
+            rows = conn.execute(f"SELECT id, {col} FROM {table}").fetchall()
+        except Exception:
+            continue
+        for r in rows:
+            v = r[col]
+            if v and not str(v).startswith(ENC_PREFIX):
+                conn.execute(f"UPDATE {table} SET {col}=? WHERE id=?", (encrypt_field(ctx, v), r["id"]))
+                changed += 1
+    for key in ENCRYPTED_SETTINGS:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if row and row["value"] and not row["value"].startswith(ENC_PREFIX):
+            conn.execute("UPDATE settings SET value=? WHERE key=?",
+                         (encrypt_field(f"settings.{key}", row["value"]), key))
+            changed += 1
+    if changed:
+        _sys.stderr.write(f"[panel] encrypted {changed} plaintext credential field(s) at rest\n")
+    return changed
+
+
+def revoke_session(nonce, expires_at):
+    with _db_lock:
+        conn = get_conn()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO revoked_sessions(nonce_hash, expires_at) VALUES(?, ?)",
+                (hashlib.sha256(str(nonce).encode()).hexdigest(), int(expires_at)),
+            )
+            conn.execute("DELETE FROM revoked_sessions WHERE expires_at < ?", (int(_time.time()),))
+        finally:
+            conn.close()
+
+
+def is_session_revoked(nonce):
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM revoked_sessions WHERE nonce_hash=? AND expires_at>=?",
+            (hashlib.sha256(str(nonce).encode()).hexdigest(), int(_time.time())),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
 def get_conn():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(FILES_DIR, exist_ok=True)
@@ -252,6 +425,11 @@ def init_db():
                     updated_at TEXT DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS revoked_sessions (
+                    nonce_hash TEXT PRIMARY KEY,
+                    expires_at INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS audit_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     actor TEXT DEFAULT 'system',
@@ -359,18 +537,25 @@ def init_db():
                 os.chmod(pw_file, 0o600)
             if not _get_setting(conn, "github_cache_json"):
                 _set_setting(conn, "github_cache_json", "{}")
+            migrate_encrypted_fields(conn)
             if not _get_setting(conn, "legacy_sub_token"):
-                _set_setting(conn, "legacy_sub_token", "9bQZ5Mh2YYO8ZzMx8oSSlwed58nueOBG")
+                _set_setting(conn, "legacy_sub_token", secrets.token_urlsafe(32))
         finally:
             conn.close()
 
 
 def _get_setting(conn, key, default=""):
     row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-    return row["value"] if row else default
+    if not row:
+        return default
+    if key in ENCRYPTED_SETTINGS:
+        return decrypt_field(f"settings.{key}", row["value"])
+    return row["value"]
 
 
 def _set_setting(conn, key, value):
+    if key in ENCRYPTED_SETTINGS:
+        value = encrypt_field(f"settings.{key}", str(value))
     conn.execute(
         "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, str(value)),

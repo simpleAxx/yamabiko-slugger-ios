@@ -4,6 +4,8 @@
 
 Unofficial native multi-platform clients (**iOS**, **macOS**, **Android**, **Windows**) and deployment tooling for the **[`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2 (`310.34-yamabiko`)** — built with **Swift + C NEON SIMD (Apple)**, **Kotlin/JVM (Android)**, and **Rust + GPUI (Windows)**, with no Go runtime on clients, no Electron/WebView, and no bundled nodes.
 
+> **Fork maintenance status (simpleAxx/yamabiko-slugger-ios)**: this fork actively maintains the **iOS client, tsubasa-panel/agent (ops/) and node deployment**. The Android, Windows and macOS clients in this tree are inherited from upstream `theslugger/yamabiko-slugger`, are **not built or tested in this fork's CI**, and may lag upstream; use upstream releases for those platforms. Release downloads linked below may point to upstream builds.
+
 ---
 
 ## Upstream Attribution & Disclaimer
