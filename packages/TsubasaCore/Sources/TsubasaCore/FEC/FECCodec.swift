@@ -677,7 +677,23 @@ public final class FECDecoder {
     }
 
     private static let retiredSolved = RetiredGen(all: true)
-    private static let lateGrace: Duration = .milliseconds(200)
+    /// Official `lateGrace` floor (200ms, `internal/fec/fec.go` v313.91):
+    /// how long after a generation was rebuilt its own sources may still
+    /// arrive and count as arrived. Raised with RTT (see `setLateGrace`) so
+    /// high-RTT paths do not book merely-late sources as line loss, which
+    /// pinned measured inbound loss and the repair ask at their caps.
+    public static let lateGraceFloor: Duration = .milliseconds(200)
+    public static let lateGraceCeiling: Duration = .milliseconds(1000)
+    private var lateGrace: Duration = FECDecoder.lateGraceFloor
+
+    /// RTT-adaptive late grace: `clamp(2.5 * RTT, 200ms, 1s)`.
+    public func setLateGrace(rttSeconds: Double) {
+        guard rttSeconds > 0 else { return }
+        let ms = min(max(200.0, 2.5 * rttSeconds * 1000.0), 1000.0)
+        lateGrace = .milliseconds(Int(ms))
+    }
+
+    public var currentLateGrace: Duration { lateGrace }
 
     private var gens: [UInt32: GenState] = [:]
     private var order: [UInt32] = []
@@ -874,7 +890,7 @@ public final class FECDecoder {
 
     private func sweep(now: ContinuousClock.Instant) {
         while rebuiltHead < rebuilt.count, let first = rebuilt[rebuiltHead] {
-            if (now - first.solvedAt) < Self.lateGrace { break }
+            if (now - first.solvedAt) < lateGrace { break }
             finalize(first)
             rebuilt[rebuiltHead] = nil
             rebuiltHead += 1
