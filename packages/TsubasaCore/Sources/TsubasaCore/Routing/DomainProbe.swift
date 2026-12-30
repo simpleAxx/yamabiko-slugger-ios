@@ -5,11 +5,13 @@ import os
 /// Domain-probe sorting for hostnames no imported rule covers.
 ///
 /// Flow: DNS answers immediately with a FakeIP (never waits for the probe); an
-/// asynchronous probe asks the configured domestic DNS (`domesticDNS`) for the
-/// hostname's A records from a domestic vantage point. Only when the answer is
-/// complete and *every* A record falls inside the imported GEOIP-CN table is
-/// the site sorted `direct`; mixed / non-CN / empty / truncated / NXDOMAIN /
-/// timeout / any failure all sort `proxy` (fail-closed to the tunnel).
+/// asynchronous probe asks AliDNS over DoH (`https://dns.alidns.com/dns-query`,
+/// bootstrap 223.5.5.5 / 223.6.6.6, direct local egress — never the tunnel,
+/// never plaintext UDP) for the hostname's A records from a domestic vantage
+/// point. Only when the answer is complete and *every* A record falls inside
+/// the imported GEOIP-CN table is the site sorted `direct`; mixed / non-CN /
+/// empty / truncated / NXDOMAIN / timeout / any failure all sort `proxy`
+/// (fail-closed to the tunnel).
 /// The verdict is cached per registrable domain (whole site) for 6 hours and
 /// persisted, so subsequent connections (and later tunnel sessions) reuse it
 /// without re-probing. Definitive answers persist; probe failures only get a
@@ -20,9 +22,10 @@ public enum DomainProbeVerdict: String, Codable, Sendable {
     case proxy
 }
 
-/// Raw domestic-DNS probe answer. `nil` from a probe function means the query
-/// itself failed or timed out; a non-nil answer may still be unusable
-/// (non-zero rcode, truncation, no A records) and classifies as `proxy`.
+/// Raw domestic-vantage (AliDNS DoH) probe answer. `nil` from a probe
+/// function means the query itself failed or timed out; a non-nil answer may
+/// still be unusable (non-zero rcode, truncation, no A records) and
+/// classifies as `proxy`.
 public struct DomainProbeAnswer: Sendable {
     public let rcode: Int
     public let ipv4s: [UInt32]
@@ -346,11 +349,11 @@ public final class DomainProbeStore: @unchecked Sendable {
     }
 }
 
-/// Asynchronous, deduplicated prober. The actual domestic-DNS query is injected
-/// by `PacketDNSInterceptor` (which owns the configured `domesticDNS` servers
-/// and the physical-interface socket binding); when no query function is
-/// registered — strict-privacy DNS, direct mode, FakeIP off — kicking is a
-/// no-op and uncovered domains simply stay on the proxy.
+/// Asynchronous, deduplicated prober. The actual AliDNS DoH query is injected
+/// by `PacketDNSInterceptor` (which owns the fixed bootstrap IPs and the
+/// direct, tunnel-bypassing `NWConnection` egress); when no query function
+/// is registered — strict-privacy DNS, direct mode, FakeIP off — kicking is
+/// a no-op and uncovered domains simply stay on the proxy.
 public final class DomainProber: @unchecked Sendable {
     public static let shared = DomainProber()
 
@@ -371,7 +374,7 @@ public final class DomainProber: @unchecked Sendable {
         self.store = store
     }
 
-    /// Registers the domestic-DNS query function; returns a token the owner
+    /// Registers the AliDNS DoH query function; returns a token the owner
     /// passes back to `unregister` so a stale interceptor cannot clear a
     /// newer registration during hot-switch.
     @discardableResult

@@ -74,15 +74,17 @@ final class GeositeAndListTests: XCTestCase {
             domain:nflxvideo.net @hd
             domain:ads.example.net @ads
             full:api.nflxvideo.net @hd
+            full:api.other.net @hd
             """,
         ]
         let ref = GeositeRuleRef.parse("netflix")!
         let data = await GeositeData.resolve(ref: ref) { files[$0] }
         XCTAssertNotNil(data)
         // @hd selective include keeps nflxvideo.net, drops ads.example.net;
-        // the include cycle back into netflix terminates.
+        // the include cycle back into netflix terminates. Minimization drops
+        // api.nflxvideo.net (covered by the nflxvideo.net suffix).
         XCTAssertEqual(data?.suffixes, ["netflix.com", "nflxvideo.net"])
-        XCTAssertEqual(data?.fullDomains, ["api.nflxvideo.net"])
+        XCTAssertEqual(data?.fullDomains, ["api.other.net"])
         XCTAssertEqual(data?.droppedRegexpCount, 1)
 
         // Missing root file -> nil, so callers keep the previous cache.

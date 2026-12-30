@@ -418,6 +418,143 @@ final class DomainProbeTests: XCTestCase {
         XCTAssertEqual(failDialed, "www.example.com:443")
     }
 
+    // MARK: - AliDNS DoH request / HTTP response parsing (pure, no network)
+
+    func testDoHRequestFormat() {
+        XCTAssertEqual(PacketDNSInterceptor.probeDoHHost, "dns.alidns.com")
+        XCTAssertEqual(PacketDNSInterceptor.probeDoHBootstrapIPs, ["223.5.5.5", "223.6.6.6"])
+        let query = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        let req = PacketDNSInterceptor.buildDoHRequest(query: query)
+        let head = "POST /dns-query HTTP/1.1\r\n"
+            + "Host: dns.alidns.com\r\n"
+            + "Content-Type: application/dns-message\r\n"
+            + "Accept: application/dns-message\r\n"
+            + "Content-Length: \(query.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        XCTAssertEqual(req, Data(head.utf8) + query)
+    }
+
+    func testDoHResponseContentLength() {
+        let body = Data([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0])
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+            + "Content-Length: \(body.count)\r\n\r\n"
+        let full = Data(head.utf8) + body
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(full), .complete(body))
+        // Extra bytes past Content-Length are ignored.
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(full + Data([0xFF, 0xFF])),
+            .complete(body)
+        )
+        // Truncated body: incomplete while streaming, invalid at EOF.
+        let truncated = full.dropLast(3)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(Data(truncated)), .incomplete)
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(Data(truncated), endOfStream: true),
+            .invalid
+        )
+        // Header names are case-insensitive; media-type parameters tolerated.
+        let lower = "HTTP/1.1 200 OK\r\ncontent-type: Application/DNS-Message; charset=binary\r\n"
+            + "content-length: \(body.count)\r\n\r\n"
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(Data(lower.utf8) + body),
+            .complete(body)
+        )
+        // Bad Content-Length values.
+        for bad in ["-1", "99999999", "abc"] {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(bad)\r\n\r\n"
+            XCTAssertEqual(
+                PacketDNSInterceptor.parseDoHHTTPResponse(Data(resp.utf8) + body),
+                .invalid, bad
+            )
+        }
+    }
+
+    func testDoHResponseChunked() {
+        let body = Data([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0])
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+            + "Transfer-Encoding: chunked\r\n\r\n"
+        // Two chunks (one with an extension) + terminal chunk + trailer.
+        var wire = Data(head.utf8)
+        wire += Data("5\r\n".utf8) + body.prefix(5) + Data("\r\n".utf8)
+        wire += Data("7;ext=1\r\n".utf8) + body.suffix(7) + Data("\r\n".utf8)
+        wire += Data("0\r\nX-Trailer: 1\r\n\r\n".utf8)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(wire), .complete(body))
+        // Uppercase hex size and no trailers.
+        var wire2 = Data(head.utf8)
+        wire2 += Data("C\r\n".utf8) + body + Data("\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(wire2), .complete(body))
+        // Stream closing right after the terminal chunk is tolerated.
+        var wire3 = Data(head.utf8)
+        wire3 += Data("C\r\n".utf8) + body + Data("\r\n0\r\n".utf8)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(wire3), .incomplete)
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(wire3, endOfStream: true),
+            .complete(body)
+        )
+        // Cut mid-chunk: incomplete while streaming, invalid at EOF.
+        let cut = Data(head.utf8) + Data("C\r\n".utf8) + body.prefix(5)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(cut), .incomplete)
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(cut, endOfStream: true),
+            .invalid
+        )
+        // Malformed chunk size / missing CRLF after chunk data.
+        let badSize = Data(head.utf8) + Data("zz\r\nhello\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(badSize), .invalid)
+        var badCRLF = Data(head.utf8)
+        badCRLF += Data("5\r\n".utf8) + body.prefix(5) + Data("XX0\r\n\r\n".utf8)
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(badCRLF), .invalid)
+    }
+
+    func testDoHResponseErrorsAndCloseDelimited() {
+        let body = Data([0x12, 0x34, 0x81, 0x80])
+        // Non-200 statuses are invalid even with a well-formed body.
+        for status in [301, 400, 500] {
+            let resp = "HTTP/1.1 \(status) Nope\r\nContent-Type: application/dns-message\r\n"
+                + "Content-Length: \(body.count)\r\n\r\n"
+            XCTAssertEqual(
+                PacketDNSInterceptor.parseDoHHTTPResponse(Data(resp.utf8) + body),
+                .invalid, "\(status)"
+            )
+        }
+        // Wrong content type.
+        let wrongType = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            + "Content-Length: \(body.count)\r\n\r\n"
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(Data(wrongType.utf8) + body),
+            .invalid
+        )
+        // Malformed status line / header line.
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(Data("GARBAGE\r\n\r\n".utf8)),
+            .invalid
+        )
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(
+                Data("HTTP/1.1 200 OK\r\nNoColonHere\r\n\r\n".utf8)
+            ),
+            .invalid
+        )
+        // Headers not yet terminated.
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(Data("HTTP/1.1 200 OK\r\nContent-".utf8)),
+            .incomplete
+        )
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(
+                Data("HTTP/1.1 200 OK\r\nContent-".utf8), endOfStream: true
+            ),
+            .invalid
+        )
+        // No Content-Length / chunked: body is close-delimited.
+        let closeDelimited = Data("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".utf8) + body
+        XCTAssertEqual(PacketDNSInterceptor.parseDoHHTTPResponse(closeDelimited), .incomplete)
+        XCTAssertEqual(
+            PacketDNSInterceptor.parseDoHHTTPResponse(closeDelimited, endOfStream: true),
+            .complete(body)
+        )
+    }
+
     func testInterceptorStrictPrivacyDisablesProbe() {
         let interceptor = PacketDNSInterceptor(
             virtualDNS: "10.9.0.254",

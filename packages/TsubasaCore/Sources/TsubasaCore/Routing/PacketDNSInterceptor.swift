@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Darwin
 import Foundation
+import Network
 import os
 
 /// Lightweight Layer-3 UDP:53 Smart-DNS interceptor for TUN-based Rule Mode (iOS & macOS Global TUN).
@@ -67,7 +68,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     private let shouldFakeIPForMitM: (@Sendable (String) -> Bool)?
     /// Domain-probe sorting for rule-uncovered hostnames (see `DomainProbe.swift`).
     /// Effective only with FakeIP on, outside direct mode, and never under
-    /// strict-privacy DNS (probing is a plaintext domestic query by design).
+    /// strict-privacy DNS: the probe is encrypted (AliDNS DoH, see
+    /// `probeDomesticA`), but it still reveals the hostname to a domestic
+    /// resolver, which strict-privacy mode forbids.
     public let domainProbeEnabled: Bool
     private let probeQueryOverride: (@Sendable (String) -> DomainProbeAnswer?)?
     private var probeToken: UInt64 = 0
@@ -110,8 +113,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
         if self.domainProbeEnabled {
-            // The prober queries through this interceptor so it inherits the
-            // configured `domesticDNS` servers and physical-interface binding.
+            // The prober queries through this interceptor, which owns the
+            // AliDNS DoH probe (fixed bootstrap IPs, direct `NWConnection`
+            // egress bypassing the tunnel — see `probeDomesticA`).
             probeToken = DomainProber.shared.register { [weak self] host in
                 guard let self else { return nil }
                 if let override = self.probeQueryOverride {
@@ -134,15 +138,23 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
     }
 
-    /// Domestic-vantage A query for domain probing. `nil` = failure/timeout.
+    /// Domestic-vantage A query for domain probing, over AliDNS DoH
+    /// (`https://dns.alidns.com/dns-query`) only. `nil` = failure/timeout,
+    /// which the classifier sorts `proxy`; there is deliberately no
+    /// plaintext-UDP fallback, so a DoH outage can never downgrade the probe
+    /// to a cleartext domestic query.
     private func probeDomesticA(host: String) -> DomainProbeAnswer? {
         guard !stateLock.withLock({ $0.stopped }),
               let query = Self.buildAQuery(domain: host),
-              let resp = queryDomesticDNS(query: query, timeoutMs: 600) else {
+              let resp = Self.queryAliDoH(query: query),
+              resp.count >= 12,
+              resp[resp.startIndex] == query[query.startIndex],
+              resp[resp.startIndex + 1] == query[query.startIndex + 1],
+              (resp[resp.startIndex + 2] & 0x80) != 0 else { // QR=1
             return nil
         }
         let (rcode, ips) = Self.extractARecords(from: resp)
-        let truncated = resp.count >= 3 && (resp[resp.startIndex + 2] & 0x02) != 0
+        let truncated = (resp[resp.startIndex + 2] & 0x02) != 0
         return DomainProbeAnswer(rcode: rcode, ipv4s: ips, truncated: truncated)
     }
 
@@ -307,8 +319,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
 
         // Domain-probe sorting: rule-uncovered A queries answer FakeIP
-        // immediately (never wait for the probe) and kick an async domestic
-        // probe; the cached whole-site verdict decides subsequent connections
+        // immediately (never wait for the probe) and kick an async AliDNS
+        // DoH probe; the cached whole-site verdict decides subsequent connections
         // in `LocalTCPBridge`. No fresh verdict yet = proxy for now.
         if let probeReg, question.qtype == 1 {
             let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
@@ -703,7 +715,290 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
     }
 
-    // MARK: - Direct Domestic UDP DNS Query
+    // MARK: - Domain-Probe AliDNS DoH Query
+
+    /// AliDNS DoH endpoint for domain probing. Bootstrap IPs are dialed
+    /// directly (no DNS lookup for the resolver itself); the TLS SNI /
+    /// certificate hostname is `probeDoHHost` regardless of which bootstrap
+    /// IP answers.
+    static let probeDoHHost = "dns.alidns.com"
+    static let probeDoHBootstrapIPs = ["223.5.5.5", "223.6.6.6"]
+    /// Overall probe budget across both bootstrap IPs (~2 s). The first
+    /// attempt is capped at half the remaining budget so a hung primary
+    /// still leaves time for the backup; a fast failure hands the backup
+    /// nearly the whole budget. Expiry sorts `proxy` (see classifier).
+    static let probeDoHTimeout: TimeInterval = 2.0
+
+    /// Synchronous AliDNS DoH query for the probe. Extension-originated
+    /// `NWConnection` sockets bypass `utun` and egress via the physical
+    /// interface (see `DirectTCPEndpoint`), so this is a local direct
+    /// connection, never through the tunnel. Returns the raw DNS response
+    /// message, or `nil` on any failure — callers must not fall back to
+    /// plaintext UDP.
+    private static func queryAliDoH(query: Data, timeout: TimeInterval = probeDoHTimeout) -> Data? {
+        let deadline = DispatchTime.now() + timeout
+        for (index, bootstrapIP) in probeDoHBootstrapIPs.enumerated() {
+            let remainingNs = Int64(bitPattern: deadline.uptimeNanoseconds)
+                - Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)
+            let remaining = Double(remainingNs) / 1_000_000_000
+            guard remaining > 0.05 else { break }
+            let attemptsLeft = Double(probeDoHBootstrapIPs.count - index)
+            let session = AliDoHSession(query: query, bootstrapIP: bootstrapIP)
+            if let resp = session?.run(timeout: remaining / attemptsLeft) {
+                return resp
+            }
+        }
+        return nil
+    }
+
+    /// One TLS connection to a bootstrap IP carrying a single HTTP/1.1 DoH
+    /// POST. Certificate validation is the system default (chain + hostname
+    /// against the SNI name); no verify block is installed, so an invalid
+    /// certificate fails the probe instead of being accepted.
+    private final class AliDoHSession: @unchecked Sendable {
+        private let conn: NWConnection
+        private let request: Data
+        private let queue = DispatchQueue(label: "com.yamabiko.domainprobe.doh", qos: .userInitiated)
+        private let semaphore = DispatchSemaphore(value: 0)
+        private struct State {
+            var buffer = Data()
+            var finished = false
+            var result: Data?
+        }
+        private let lock = OSAllocatedUnfairLock(initialState: State())
+
+        init?(query: Data, bootstrapIP: String) {
+            guard let ipv4 = IPv4Address(bootstrapIP) else { return nil }
+            let tlsOptions = NWProtocolTLS.Options()
+            let secOptions = tlsOptions.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
+            PacketDNSInterceptor.probeDoHHost.withCString { cStr in
+                sec_protocol_options_set_tls_server_name(secOptions, cStr)
+            }
+            "http/1.1".withCString { cStr in
+                sec_protocol_options_add_tls_application_protocol(secOptions, cStr)
+            }
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+            self.conn = NWConnection(to: .hostPort(host: .ipv4(ipv4), port: .https), using: params)
+            self.request = PacketDNSInterceptor.buildDoHRequest(query: query)
+        }
+
+        /// Blocks the calling (probe) thread until the response body is
+        /// complete, the connection fails, or `timeout` expires.
+        func run(timeout: TimeInterval) -> Data? {
+            conn.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .failed, .cancelled:
+                    self?.finish(nil)
+                case .waiting(let error):
+                    // TLS failures (e.g. certificate validation) surface as
+                    // `.waiting`; fail fast so the backup IP gets its turn.
+                    // Other waiting states (path changes) ride out the
+                    // attempt timeout.
+                    if case .tls = error { self?.finish(nil) }
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+            // `NWConnection` queues the send until TLS is ready.
+            conn.send(content: request, completion: .contentProcessed { [weak self] error in
+                if error != nil { self?.finish(nil) }
+            })
+            pumpReceive()
+            let waited = semaphore.wait(timeout: .now() + timeout)
+            conn.cancel()
+            guard waited == .success else { return nil }
+            return lock.withLock { $0.result }
+        }
+
+        private func pumpReceive() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+                guard let self else { return }
+                let ended = isComplete || error != nil
+                let parsed: DoHHTTPParseResult = self.lock.withLock { st in
+                    if let data, !data.isEmpty { st.buffer.append(data) }
+                    if st.buffer.count > 256 * 1024 { return .invalid }
+                    return PacketDNSInterceptor.parseDoHHTTPResponse(st.buffer, endOfStream: ended)
+                }
+                switch parsed {
+                case .complete(let body):
+                    self.finish(body)
+                case .invalid:
+                    self.finish(nil)
+                case .incomplete:
+                    if ended { self.finish(nil) } else { self.pumpReceive() }
+                }
+            }
+        }
+
+        private func finish(_ result: Data?) {
+            let first = lock.withLock { st -> Bool in
+                if st.finished { return false }
+                st.finished = true
+                st.result = result
+                return true
+            }
+            if first { semaphore.signal() }
+        }
+    }
+
+    /// HTTP/1.1 DoH request (RFC 8484 wire format). The body is the plain
+    /// DNS message from `buildAQuery`, which carries no EDNS OPT record —
+    /// so no ECS (EDNS Client Subnet) is sent; AliDNS sees only the
+    /// connection's own source address, which is the domestic vantage point
+    /// the probe wants.
+    static func buildDoHRequest(query: Data) -> Data {
+        var req = Data(
+            ("POST /dns-query HTTP/1.1\r\n"
+                + "Host: \(probeDoHHost)\r\n"
+                + "Content-Type: application/dns-message\r\n"
+                + "Accept: application/dns-message\r\n"
+                + "Content-Length: \(query.count)\r\n"
+                + "Connection: close\r\n"
+                + "\r\n").utf8
+        )
+        req.append(query)
+        return req
+    }
+
+    enum DoHHTTPParseResult: Equatable {
+        /// More bytes needed (only returned when `endOfStream == false`).
+        case incomplete
+        /// Malformed response, non-200 status, wrong content type, oversized
+        /// header/body, or a body cut short by end-of-stream.
+        case invalid
+        /// Complete response body (the DNS message).
+        case complete(Data)
+    }
+
+    /// Pure parser for the DoH HTTP/1.1 response: status line, headers,
+    /// and a `Content-Length`, `chunked`, or close-delimited body. Safe to
+    /// call incrementally on a growing buffer; `endOfStream` marks that no
+    /// more bytes will arrive.
+    static func parseDoHHTTPResponse(_ data: Data, endOfStream: Bool = false) -> DoHHTTPParseResult {
+        let maxHeaderBytes = 16 * 1024
+        let maxBodyBytes = 65_535 // largest possible DNS message
+        let bytes = [UInt8](data)
+
+        guard let headerEnd = findDoubleCRLF(bytes, from: 0) else {
+            return (endOfStream || bytes.count > maxHeaderBytes) ? .invalid : .incomplete
+        }
+        guard headerEnd <= maxHeaderBytes,
+              let headerText = String(bytes: bytes[0..<headerEnd], encoding: .ascii) else {
+            return .invalid
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { return .invalid }
+        let statusParts = statusLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"),
+              let status = Int(statusParts[1]), status == 200 else {
+            return .invalid
+        }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { return .invalid }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { return .invalid }
+            headers[name] = value
+        }
+        if let contentType = headers["content-type"] {
+            let mediaType = contentType.split(separator: ";", omittingEmptySubsequences: false).first?
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            guard mediaType == "application/dns-message" else { return .invalid }
+        }
+
+        let body = Array(bytes[(headerEnd + 4)...])
+        let transferEncoding = headers["transfer-encoding"]?.lowercased() ?? ""
+        if transferEncoding.split(separator: ",").contains(where: {
+            $0.trimmingCharacters(in: .whitespaces) == "chunked"
+        }) {
+            return decodeChunkedBody(body, endOfStream: endOfStream, maxBodyBytes: maxBodyBytes)
+        }
+        if let lengthValue = headers["content-length"] {
+            guard let length = Int(lengthValue), length >= 0, length <= maxBodyBytes else {
+                return .invalid
+            }
+            guard body.count >= length else { return endOfStream ? .invalid : .incomplete }
+            return .complete(Data(body.prefix(length)))
+        }
+        // Close-delimited body (we send `Connection: close`).
+        guard body.count <= maxBodyBytes else { return .invalid }
+        return endOfStream ? .complete(Data(body)) : .incomplete
+    }
+
+    private static func decodeChunkedBody(
+        _ body: [UInt8],
+        endOfStream: Bool,
+        maxBodyBytes: Int
+    ) -> DoHHTTPParseResult {
+        var offset = 0
+        var out: [UInt8] = []
+        var chunks = 0
+        while true {
+            chunks += 1
+            guard chunks <= 4096 else { return .invalid }
+            // Chunk-size line, optionally with `;extensions`.
+            guard let lineEnd = findCRLF(body, from: offset) else {
+                let pending = body.count - offset
+                return (endOfStream || pending > 64) ? .invalid : .incomplete
+            }
+            guard let sizeText = String(bytes: body[offset..<lineEnd], encoding: .ascii) else {
+                return .invalid
+            }
+            let sizeField = sizeText.split(separator: ";", omittingEmptySubsequences: false).first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard !sizeField.isEmpty, sizeField.allSatisfy({ $0.isHexDigit }),
+                  let size = Int(sizeField, radix: 16) else {
+                return .invalid
+            }
+            offset = lineEnd + 2
+            if size == 0 {
+                // Trailer section ends with an empty line; tolerate a
+                // stream that closes right after the terminal chunk.
+                let rest = Array(body[offset...])
+                if rest.count >= 2, rest[0] == 0x0D, rest[1] == 0x0A { return .complete(Data(out)) }
+                if findDoubleCRLF(rest, from: 0) != nil { return .complete(Data(out)) }
+                if endOfStream { return .complete(Data(out)) }
+                return rest.count > 16 * 1024 ? .invalid : .incomplete
+            }
+            guard size <= maxBodyBytes, out.count + size <= maxBodyBytes else { return .invalid }
+            guard body.count >= offset + size + 2 else {
+                return endOfStream ? .invalid : .incomplete
+            }
+            out.append(contentsOf: body[offset..<(offset + size)])
+            offset += size
+            guard body[offset] == 0x0D, body[offset + 1] == 0x0A else { return .invalid }
+            offset += 2
+        }
+    }
+
+    private static func findCRLF(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard start >= 0, bytes.count >= 2 else { return nil }
+        var i = start
+        while i + 1 < bytes.count {
+            if bytes[i] == 0x0D, bytes[i + 1] == 0x0A { return i }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func findDoubleCRLF(_ bytes: [UInt8], from start: Int) -> Int? {
+        guard start >= 0, bytes.count >= 4 else { return nil }
+        var i = start
+        while i + 3 < bytes.count {
+            if bytes[i] == 0x0D, bytes[i + 1] == 0x0A, bytes[i + 2] == 0x0D, bytes[i + 3] == 0x0A {
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    // MARK: - Direct Domestic UDP DNS Query (non-probe paths)
 
     private func queryDomesticDNS(query: Data, timeoutMs: Int32) -> Data? {
         for ipHost in domesticDNSIPs {
