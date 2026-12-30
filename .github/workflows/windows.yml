@@ -1,0 +1,48 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cargo test
+        run: cargo test --workspace
+      - name: Clippy
+        # Not -D warnings yet: existing code has not been clippy-cleaned.
+        run: cargo clippy --workspace --all-targets
+      - name: Release build
+        run: cargo build --workspace --release
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: yamabiko-windows-release
+          path: |
+            windows/target/release/Yamabiko.exe
+            windows/target/release/yamabiko-daemon.exe
+          if-no-files-found: error
