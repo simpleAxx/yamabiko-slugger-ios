@@ -1778,10 +1778,10 @@ function Get-MeshDeviceName {
 
 function Ensure-MeshCompanion {
     param([object]$Cloud = $null)
-    $localScript = Join-Path $BaseDir "tsubasa-mesh\start-mesh.ps1"
-    if (Test-Path $localScript -PathType Leaf) { return $localScript }
     $siblingScript = Join-Path (Split-Path -Parent $BaseDir) "tsubasa-mesh\start-mesh.ps1"
     if (Test-Path $siblingScript -PathType Leaf) { return $siblingScript }
+    $localScript = Join-Path $BaseDir "tsubasa-mesh\start-mesh.ps1"
+    if (Test-Path $localScript -PathType Leaf) { return $localScript }
     $manifestUrl = ""
     if ($null -ne $Cloud -and $Cloud.ManifestUrl) { $manifestUrl = ([string]$Cloud.ManifestUrl).Trim() }
     if ([string]::IsNullOrWhiteSpace($manifestUrl) -or $manifestUrl -notmatch '^https://') {
