@@ -131,6 +131,9 @@ final class VPNManager {
     @ObservationIgnored private var expectingTunnelStart: Bool = false
     @ObservationIgnored private var userInitiatedDisconnect: Bool = false
     @ObservationIgnored private var plannedStopInProgress: Bool = false
+    /// App-initiated restart (node/policy switch, post-update recycle),
+    /// distinct from a manual disconnect for disconnect-reason logging.
+    @ObservationIgnored private var plannedRestartInProgress: Bool = false
     @ObservationIgnored private var desiredConnected: Bool = false
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var autoErrorUploadThrottle = ErrorLogUploadThrottle()
@@ -686,6 +689,7 @@ final class VPNManager {
                     }
                     markCoreLogSessionClosed()
                     plannedStopInProgress = true
+                    plannedRestartInProgress = true
                     userInitiatedDisconnect = true
                     expectingTunnelStart = false
                     // An always-on demand rule would immediately relaunch the old profile.
@@ -818,6 +822,7 @@ final class VPNManager {
 
         userInitiatedDisconnect = true
         plannedStopInProgress = true
+        plannedRestartInProgress = false
         desiredConnected = false
         UserDefaults.standard.set(false, forKey: Self.desiredConnectedKey)
         reconnectTask?.cancel()
@@ -3048,10 +3053,21 @@ final class VPNManager {
                     if self.vpnStatus == .disconnected {
                         self.markCoreLogSessionClosed()
                         self.resetMetricsBuffers()
-                        let unexpected = (self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting) && !self.userInitiatedDisconnect && !self.plannedStopInProgress
+                        let wasActive = self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting
+                        let unexpected = wasActive && !self.userInitiatedDisconnect && !self.plannedStopInProgress
+                        let wasUserInitiated = self.userInitiatedDisconnect
+                        let wasPlannedRestart = self.plannedRestartInProgress
                         self.expectingTunnelStart = false
                         self.userInitiatedDisconnect = false
                         self.plannedStopInProgress = false
+                        self.plannedRestartInProgress = false
+                        // Record manual / planned / passive + interruption
+                        // cause into persisted logs before any reconnect,
+                        // so the next diagnostic upload can定位断连原因.
+                        await self.recordDisconnectReason(prevStatus: prevStatus,
+                                                          wasActiveOrConnecting: wasActive,
+                                                          userInitiated: wasUserInitiated,
+                                                          plannedRestart: wasPlannedRestart)
                         if unexpected {
                             await self.surfaceLastDisconnectErrorIfAny()
                             self.scheduleAutomaticReconnect()
@@ -3109,6 +3125,55 @@ final class VPNManager {
         }
         vpnStatus = conn.status
         connectedDate = conn.connectedDate
+    }
+
+    private static func statusName(_ status: NEVPNStatus) -> String {
+        switch status {
+        case .connected: return "connected"
+        case .connecting: return "connecting"
+        case .reasserting: return "reasserting"
+        case .disconnecting: return "disconnecting"
+        case .disconnected: return "disconnected"
+        case .invalid: return "invalid"
+        @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    /// Persists one disconnect-reason line (manual / planned / passive,
+    /// with the interruption cause for passive stops) into the system
+    /// log, and additionally into the error log for passive stops.
+    /// `fetchLastDisconnectError` is queried for every passive stop so
+    /// the cause is recorded even when no toast is shown.
+    private func recordDisconnectReason(prevStatus: NEVPNStatus,
+                                        wasActiveOrConnecting: Bool,
+                                        userInitiated: Bool,
+                                        plannedRestart: Bool) async {
+        var nsErr: NSError?
+        if !userInitiated && !plannedRestart && wasActiveOrConnecting,
+           let conn = manager?.connection {
+            let err: Error? = await withCheckedContinuation { continuation in
+                conn.fetchLastDisconnectError { continuation.resume(returning: $0) }
+            }
+            nsErr = err as NSError?
+        }
+        guard let record = DisconnectClassifier.classify(
+            userInitiated: userInitiated,
+            plannedStop: plannedRestart,
+            wasActiveOrConnecting: wasActiveOrConnecting,
+            lastErrorDomain: nsErr?.domain,
+            lastErrorCode: nsErr?.code,
+            lastErrorMessage: nsErr?.localizedDescription) else { return }
+        let line = record.logLine(previousStatus: Self.statusName(prevStatus),
+                                  desiredConnected: desiredConnected,
+                                  activeNode: activeNode?.name ?? "")
+        let ts = ISO8601DateFormatter().string(from: Date())
+        if config.logSettings.systemEnabled {
+            logState = LogHistory.appendingCoreLine("[\(ts)] \(line)", to: logState)
+        }
+        if record.kind == .passive && config.logSettings.errorEnabled {
+            logState = LogHistory.appendingError("[\(ts)] \(line)", to: logState)
+        }
+        persistLogs()
     }
 
     private func surfaceLastDisconnectErrorIfAny() async {

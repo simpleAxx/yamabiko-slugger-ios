@@ -246,6 +246,22 @@ public enum LogHistory {
         return Array(history.suffix(comparable)) == Array(overlap.suffix(comparable))
     }
 
+    /// Appends one app-side line to the core (system) history, e.g. a
+    /// disconnect-reason record written after the extension has exited
+    /// and its ring can no longer be fetched. Timestamp is aligned for
+    /// retention pruning like fetched core lines.
+    public static func appendingCoreLine(_ line: String,
+                                         to state: PersistedLogState,
+                                         limit: Int = coreLineLimit,
+                                         now: Date = Date()) -> PersistedLogState {
+        var next = state
+        let lines = state.coreLines + [line]
+        let stamps = state.coreLineTimestamps + [now.timeIntervalSince1970]
+        (next.coreLines, next.coreLineTimestamps) = cappedCore(
+            lines: lines, timestamps: stamps, limit: limit, now: now)
+        return next
+    }
+
     /// Appends one formatted error line, trimming to the error cap.
     public static func appendingError(_ line: String,
                                       to state: PersistedLogState,

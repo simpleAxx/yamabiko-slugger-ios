@@ -781,8 +781,32 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        logger.info("stopTunnel reason=\(reason.rawValue)")
-        engine.logExternal("tunnel: stopTunnel reason=\(reason.rawValue)")
+        // Extension does not link YamabikoShared; keep this mapping in
+        // sync with DisconnectClassifier.stopReasonName there.
+        let reasonName: String
+        switch reason {
+        case .none: reasonName = "none"
+        case .userInitiated: reasonName = "userInitiated"
+        case .providerFailed: reasonName = "providerFailed"
+        case .noNetworkAvailable: reasonName = "noNetworkAvailable"
+        case .unrecoverableNetworkChange: reasonName = "unrecoverableNetworkChange"
+        case .providerDisabled: reasonName = "providerDisabled"
+        case .authenticationCanceled: reasonName = "authenticationCanceled"
+        case .configurationFailed: reasonName = "configurationFailed"
+        case .idleTimeout: reasonName = "idleTimeout"
+        case .configurationDisabled: reasonName = "configurationDisabled"
+        case .configurationRemoved: reasonName = "configurationRemoved"
+        case .superceded: reasonName = "superceded"
+        case .userLogout: reasonName = "userLogout"
+        case .userSwitch: reasonName = "userSwitch"
+        case .connectionFailed: reasonName = "connectionFailed"
+        case .sleep: reasonName = "sleep"
+        // .appUpdate (raw 16) may not exist in older SDKs; @unknown default covers it.
+        @unknown default: reasonName = "unknown(\(reason.rawValue))"
+        }
+        let kind = (reason == .userInitiated || reason == .superceded) ? "manual/planned" : "passive"
+        logger.info("stopTunnel reason=\(reason.rawValue) (\(reasonName))")
+        engine.logExternal("tunnel: stopTunnel reason=\(reason.rawValue) (\(reasonName)) kind=\(kind)")
         stoppingLock.withLock { $0 = true }
         meshSettingsRefreshItem?.cancel()
         meshSettingsRefreshItem = nil
@@ -818,6 +842,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     public override func sleep(completionHandler: @escaping () -> Void) {
+        engine.logExternal("tunnel: sleep (device sleeping, session may be interrupted by system)")
         tunnelQueue.async { [weak self] in
             self?.goMeshBackend.setDeviceSleeping(true)
             self?.engine.handleSleep()
@@ -826,6 +851,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     public override func wake() {
+        engine.logExternal("tunnel: wake (device woke, checking session liveness)")
         tunnelQueue.async { [weak self] in
             guard let self else { return }
             self.engine.handleWake()
