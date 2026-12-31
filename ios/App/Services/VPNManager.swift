@@ -14,6 +14,31 @@ struct NodeProbeResult: Equatable, Sendable {
     let message: String
 }
 
+/// Keeps a connect/disconnect transaction running briefly after the app
+/// moves to the background, so tapping Connect then leaving the app does
+/// not freeze before startVPNTunnel() is reached. Released on completion
+/// or system expiration; not a general background keep-alive.
+@MainActor
+final class BackgroundTaskGuard {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    init(name: String) {
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+    }
+    func end() {
+        guard taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
+        taskID = .invalid
+    }
+    deinit {
+        if taskID != .invalid {
+            let id = taskID
+            Task { @MainActor in UIApplication.shared.endBackgroundTask(id) }
+        }
+    }
+}
+
 /// Main App state controller & cached `NETunnelProviderManager` coordinator.
 ///
 /// Key Apple NE performance optimizations vs v1.0.x:
@@ -641,6 +666,14 @@ final class VPNManager {
 
     func connect(node: NodeConfig, automatic: Bool = false) async {
         guard !isBusy else { return }
+        // A: background execution for the whole connect transaction
+        // (geosite refresh, old-tunnel stop, save/load, startVPNTunnel).
+        let bgGuard = BackgroundTaskGuard(name: "yamabiko.connect")
+        defer { bgGuard.end() }
+        // B: persist intent BEFORE any On-Demand disable window below, so
+        // a kill mid-switch is recoverable on next launch/foreground.
+        desiredConnected = true
+        UserDefaults.standard.set(true, forKey: Self.desiredConnectedKey)
         if !automatic {
             reconnectTask?.cancel()
             reconnectTask = nil
@@ -708,6 +741,12 @@ final class VPNManager {
                     plannedStopInProgress = false
                     expectingTunnelStart = false
                     guard oldStatus == .disconnected || oldStatus == .invalid else {
+                        // B: do not leave On-Demand persistently disabled
+                        // with desiredConnected=true; nehelper must be
+                        // able to recover the tunnel while suspended.
+                        mgr.isOnDemandEnabled = true
+                        try? await mgr.saveToPreferences()
+                        try? await mgr.loadFromPreferences()
                         showToast("旧 VPN 会话正在断开，请稍后重试", kind: .warning)
                         return
                     }
@@ -817,6 +856,8 @@ final class VPNManager {
 
     func disconnect() async {
         guard !isBusy else { return }
+        let bgGuard = BackgroundTaskGuard(name: "yamabiko.disconnect")
+        defer { bgGuard.end() }
         isBusy = true
         defer { isBusy = false }
 
@@ -3212,6 +3253,8 @@ final class VPNManager {
         let delay = delays[min(reconnectAttempt, delays.count - 1)]
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
+            let bgGuard = BackgroundTaskGuard(name: "yamabiko.reconnect")
+            defer { bgGuard.end() }
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             self.reconnectTask = nil
