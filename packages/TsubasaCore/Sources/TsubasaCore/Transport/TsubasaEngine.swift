@@ -1668,6 +1668,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             look: lookLower,
             lookName: effectiveLookName,
             hello: cfg.hello,
+            fecEnabled: cfg.fecEnabled,
             pqEnabled: cfg.pqEnabled,
             hopRange: hopRange,
             hopIntervalSeconds: hopInterval,
@@ -1856,7 +1857,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         retireOldTransport(oldTransport)
         let obfsTag = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look:\(lookLower)"
         let deadStreak = stateLock.withLock { $0.consecutiveDeadUDPs }
-        logger.log("UDP connected session=\(link.id) mode=\(UDPBlackholePolicy.normalizedMode(cfg.transport)) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(effectiveMaxWire) streams=\(hasStreams ? "v2-stripes" : "off") deadUDP=\(deadStreak)/\(UDPBlackholePolicy.escalationThreshold)")
+        logger.log("UDP connected session=\(link.id) mode=\(UDPBlackholePolicy.normalizedMode(cfg.transport)) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(effectiveMaxWire) streams=\(hasStreams ? "v2-stripes" : "off") fec=\(link.isAlongFEC ? "along" : (cfg.fecEnabled ? "generation" : "off")) deadUDP=\(deadStreak)/\(UDPBlackholePolicy.escalationThreshold)")
         if !hasStreams {
             logger.log("server does not announce Wire v2 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
         }
@@ -1869,7 +1870,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
 
         // Immediately announce HARQ capability if enabled (`FecCfgKeep` before inbound symbols arrive).
-        if cfg.fecEnabled && cfg.fecHARQ {
+        if cfg.fecEnabled && cfg.fecHARQ && !link.isAlongFEC {
             if let harqWire = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
                 wire.send(harqWire)
                 path0SentCount += 1
@@ -2078,7 +2079,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         if let shapeWire = link.encodeShapeCfg(win: DropWindow(), maxWire: baseMaxWire) {
             wire.send(shapeWire)
         }
-        if cfg.fecEnabled && cfg.fecHARQ {
+        if cfg.fecEnabled && cfg.fecHARQ && !link.isAlongFEC {
             if let harqWire = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
                 wire.send(harqWire)
             }
@@ -2867,7 +2868,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             for w in link.flush() {
                 sendWire(w, over: transport)
             }
-            if cfg.fecHARQ && announcedID != link.id {
+            if cfg.fecHARQ && !link.isAlongFEC && announcedID != link.id {
                 if let w = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
                     sendWire(w, over: transport)
                 }
@@ -3041,6 +3042,21 @@ public final class TsubasaEngine: @unchecked Sendable {
         dataAge: Double,
         lastData: ContinuousClock.Instant
     ) {
+        if link.isAlongFEC {
+            // CapAlong streaming FEC sizes repairs from arrival reports
+            // (official relay asker returns nil when Along); generation
+            // asks (incl. FecCfgRest) must not be sent in this mode.
+            let line: String? = stateLock.withLock { st in
+                st.fecAdaptRounds += 1
+                if st.fecAdaptRounds < 10 { return nil }
+                st.fecAdaptRounds = 0
+                let rep = link.repairStats()
+                let harq = link.harqStats()
+                return String(format: "fec: along streaming | egress sources %llu repairs %llu | harq: %llu nacks, %llu ans-in, %llu ans-out", rep.sources, rep.repairs, harq.nacksSent, harq.answersIn, rep.answered)
+            }
+            if let line { logger.log(line) }
+            return
+        }
         link.setFECLateGrace(rttSeconds: link.slowestRTT())
         link.setHARQDeadline(rttSeconds: link.slowestRTT())
         let (loss, symbols) = link.inboundLossSample()
