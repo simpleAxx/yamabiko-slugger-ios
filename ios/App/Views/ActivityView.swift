@@ -67,7 +67,7 @@ struct ActivityView: View {
                                 Label("复制脱敏诊断报告", systemImage: "doc.on.doc")
                             }
                             Button(role: .destructive) {
-                                vpn.errorLogs.removeAll()
+                                vpn.clearErrorLogs()
                             } label: {
                                 Label("清空错误日志", systemImage: "trash")
                             }
@@ -221,7 +221,7 @@ struct LogsDetailView: View {
         ScrollView {
             if filteredLogs.isEmpty {
                 VStack(spacing: 8) {
-                    Text(vpn.isConnectedOrConnecting ? "暂无新日志…" : "连接 VPN 后将自动同步核心日志。")
+                    Text(vpn.isConnectedOrConnecting ? "暂无新日志…" : "暂无历史日志。连接 VPN 后将自动同步核心日志，并保留在此页。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if let ipcErr = vpn.ipcError, !ipcErr.isEmpty {
@@ -269,6 +269,13 @@ struct LogsDetailView: View {
                     vpn.showToast("已复制全部日志", kind: .success)
                 } label: {
                     Image(systemName: "doc.on.doc")
+                }
+                .disabled(vpn.logs.isEmpty)
+
+                Button(role: .destructive) {
+                    vpn.clearCoreLogs()
+                } label: {
+                    Image(systemName: "trash")
                 }
                 .disabled(vpn.logs.isEmpty)
             }

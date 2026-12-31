@@ -20,7 +20,8 @@ struct NodeProbeResult: Equatable, Sendable {
 /// - Caches `NETunnelProviderManager` once (zero repeated `loadAllFromPreferences` polling)
 /// - Subscribes to `.NEVPNStatusDidChange` for 0 ms instant state updates
 /// - Suspends 1 Hz telemetry IPC automatically when backgrounded (`scenePhase != .active`)
-/// - Splits lightweight `"status"` (~400 B) from on-demand `"logs"` IPC
+/// - Splits lightweight `"status"` (~400 B) from `"logs"` IPC snapshots,
+///   merged into persisted log history (throttled while connected)
 /// - Runs 64 MiB Argon2id PSK derivation asynchronously off-MainActor with in-memory cache
 @MainActor
 @Observable
@@ -76,8 +77,15 @@ final class VPNManager {
     var currentDownMbps: Double = 0
     var currentUpMbps: Double = 0
 
-    // Diagnostics logs (fetched strictly on-demand!)
-    var logs: [String] = []
+    // Diagnostics logs: core-log snapshots fetched from the extension are
+    // merged into a persisted history (Application Support) that survives
+    // disconnects and app restarts; only a manual clear removes it. The
+    // extension ring itself is in-memory only and there is no App Group,
+    // so this app-side history is the durable copy.
+    private(set) var logState: PersistedLogState
+    var logs: [String] { logState.coreLines }
+    var errorLogs: [String] { logState.errorLines }
+    /// Latest extension log sequence seen (telemetry or log fetch).
     var logSeq: UInt64 = 0
     var logCap: Int = RingLogger.defaultCapacity
     var isLoadingLogs: Bool = false
@@ -100,7 +108,6 @@ final class VPNManager {
     var problem: String?
     var ipcError: String?
     var lastDisconnectError: String?
-    var errorLogs: [String] = []
     var probeResults: [String: NodeProbeResult] = [:]
     var flows: [FlowRecord] = []
     var routeTrace: [String] = []
@@ -147,6 +154,16 @@ final class VPNManager {
     /// fallback), refreshed by `resolveMitMCAKey()`.
     @ObservationIgnored private var mitmKeyOutcome: MitMCAKeyMigration.Outcome?
     @ObservationIgnored private var lastSubCheckAt: Date?
+    @ObservationIgnored private let logStore: LogHistoryStore
+    /// In-flight core-log fetch, coalesced so a manual disconnect can await
+    /// a fresh final fetch instead of racing the telemetry-triggered one.
+    @ObservationIgnored private var logsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastLogFetchAt: Date?
+    /// Bumped when history is cleared or a session is marked closed, so a
+    /// fetch that was in flight across that change merges against the
+    /// current state instead of resurrecting cleared lines / reopening a
+    /// closed session.
+    @ObservationIgnored private var logStateGeneration: Int = 0
 
     private struct CachedRulePack: Codable {
         let version: String
@@ -164,6 +181,11 @@ final class VPNManager {
         self.listCacheURL = dir.appendingPathComponent("custom-list-cache.json")
         self.listCacheV2URL = dir.appendingPathComponent("custom-list-cache-v2.json")
         self.geositeCacheURL = dir.appendingPathComponent("geosite-cache.json")
+        let logStore = LogHistoryStore(fileURL: dir.appendingPathComponent("persisted-logs.json"))
+        self.logStore = logStore
+        let persistedLogs = logStore.load()
+        self.logState = persistedLogs
+        self.logSeq = persistedLogs.lastFetchedCoreSeq
         self.desiredConnected = UserDefaults.standard.bool(forKey: Self.desiredConnectedKey)
         let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let prevBuild = UserDefaults.standard.string(forKey: Self.lastLaunchedBuildKey) ?? ""
@@ -645,6 +667,13 @@ final class VPNManager {
             if pendingPostUpdateRecycle || (mgr.connection.status != .disconnected && mgr.connection.status != .invalid) {
                 let needsStop = mgr.connection.status != .disconnected && mgr.connection.status != .invalid
                 if needsStop {
+                    // Capture the old session's log tail before the
+                    // extension exits; the new session then appends behind
+                    // a separator instead of replacing history.
+                    if vpnStatus == .connected {
+                        await refreshLogs()
+                    }
+                    markCoreLogSessionClosed()
                     plannedStopInProgress = true
                     userInitiatedDisconnect = true
                     expectingTunnelStart = false
@@ -785,6 +814,14 @@ final class VPNManager {
         reconnectAttempt = 0
         expectingTunnelStart = false
         clearIPCError()
+        // Fetch the last batch of core logs before the extension exits;
+        // after stopVPNTunnel its in-memory ring is gone.
+        if vpnStatus == .connected {
+            await refreshLogs()
+        }
+        if vpnStatus != .disconnected && vpnStatus != .invalid {
+            markCoreLogSessionClosed()
+        }
         if let mgr = manager {
             // With on-demand enabled a bare stopVPNTunnel() is immediately undone by
             // nehelper. Persist the user's intent first, then stop the active session.
@@ -1067,10 +1104,8 @@ final class VPNManager {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let ts = ISO8601DateFormatter().string(from: Date())
-        errorLogs.append("[\(ts)] \(trimmed)")
-        if errorLogs.count > 250 {
-            errorLogs.removeFirst(errorLogs.count - 250)
-        }
+        logState = LogHistory.appendingError("[\(ts)] \(trimmed)", to: logState)
+        persistLogs()
         problem = trimmed
         showToast(toastText ?? trimmed, kind: .error)
         scheduleAutoErrorLogUpload()
@@ -2664,12 +2699,44 @@ final class VPNManager {
 
     // MARK: - Split IPC (Status vs On-Demand Logs)
 
+    /// Fetches the extension's core-log ring and merges it into the
+    /// persisted history (new lines appended, new sessions behind a
+    /// separator; history is never replaced). Concurrent callers coalesce:
+    /// a caller that arrives while a fetch is in flight waits for it and
+    /// then fetches once more, so the pre-disconnect final fetch is never
+    /// satisfied by a slightly stale in-flight snapshot.
     func refreshLogs() async {
+        while let inFlight = logsRefreshTask {
+            await inFlight.value
+            if logsRefreshTask == inFlight {
+                logsRefreshTask = nil
+            }
+        }
+        guard vpnStatus == .connected else {
+            return
+        }
+        let task = Task { [weak self] in
+            await self?.performLogsFetch()
+        }
+        logsRefreshTask = task
+        await task.value
+        if logsRefreshTask == task {
+            logsRefreshTask = nil
+        }
+    }
+
+    private func performLogsFetch() async {
         guard vpnStatus == .connected else {
             return
         }
         isLoadingLogs = true
         defer { isLoadingLogs = false }
+        lastLogFetchAt = Date()
+        // Session-closed state as of fetch start: this snapshot belongs to
+        // the session that was current when the fetch began, even if a
+        // disconnect marks it closed while the IPC is in flight.
+        let closedAtFetchStart = logState.coreSessionClosed
+        let generationAtFetchStart = logStateGeneration
 
         let res = await queryTunnelIPC(cmd: "logs")
         guard let data = res.data else {
@@ -2678,13 +2745,62 @@ final class VPNManager {
         }
         do {
             let snap = try JSONDecoder().decode(LogsSnapshot.self, from: data)
-            logs = snap.logs
+            var base = logState
+            base.coreSessionClosed = closedAtFetchStart
+            let separator = "—— 新会话 \(Self.logSeparatorFormatter.string(from: Date())) ——"
+            var merged = LogHistory.mergeCoreSnapshot(state: base,
+                                                      snapshotLines: snap.logs,
+                                                      snapshotSeq: snap.logSeq,
+                                                      separator: separator)
+            if logStateGeneration != generationAtFetchStart {
+                // Cleared or closed mid-fetch: keep the current closed
+                // flag (the merge above already ran against current
+                // history, so cleared lines stay cleared).
+                merged.coreSessionClosed = logState.coreSessionClosed
+            }
+            logState = merged
             logSeq = snap.logSeq
             logCap = snap.logCap
+            persistLogs()
             clearIPCError()
         } catch {
             recordIPCErrorOnce("解析日志失败：\(error.localizedDescription)")
         }
+    }
+
+    private static let logSeparatorFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private func persistLogs() {
+        logStore.save(logState)
+    }
+
+    /// Marks the current core-log session ended so the next session's logs
+    /// append behind a separator. History itself is kept.
+    private func markCoreLogSessionClosed() {
+        guard !logState.coreSessionClosed else { return }
+        logState.coreSessionClosed = true
+        logStateGeneration += 1
+        persistLogs()
+    }
+
+    /// Manual clear from the runtime-log page: wipes persisted core
+    /// history (the fetched sequence is kept, so already-seen ring lines
+    /// do not come back on the next fetch).
+    func clearCoreLogs() {
+        logState = LogHistory.clearedCore(logState)
+        logStateGeneration += 1
+        persistLogs()
+    }
+
+    /// Manual clear from the error-log page: wipes persisted error history.
+    func clearErrorLogs() {
+        logState = LogHistory.clearedErrors(logState)
+        logStateGeneration += 1
+        persistLogs()
     }
 
     private func pollTelemetryOnce() async {
@@ -2702,6 +2818,15 @@ final class VPNManager {
             logSeq = snap.logSeq
             logCap = snap.logCap
             clearIPCError()
+            // Keep the persisted core-log history fresh while connected:
+            // when telemetry shows the extension logged past what we have
+            // fetched, grab a snapshot, throttled to about once per 10 s.
+            // A sequence that stopped moving is still picked up once the
+            // throttle expires, so the tail is not left behind.
+            if snap.logSeq != logState.lastFetchedCoreSeq,
+               lastLogFetchAt.map({ Date().timeIntervalSince($0) >= 10 }) ?? true {
+                Task { [weak self] in await self?.refreshLogs() }
+            }
             if snap.running {
                 ingestTelemetrySample(snap)
             }
@@ -2832,6 +2957,7 @@ final class VPNManager {
                     self.telemetryTask?.cancel()
                     self.telemetryTask = nil
                     if self.vpnStatus == .disconnected {
+                        self.markCoreLogSessionClosed()
                         self.resetMetricsBuffers()
                         let unexpected = (self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .connected || prevStatus == .reasserting) && !self.userInitiatedDisconnect && !self.plannedStopInProgress
                         self.expectingTunnelStart = false
