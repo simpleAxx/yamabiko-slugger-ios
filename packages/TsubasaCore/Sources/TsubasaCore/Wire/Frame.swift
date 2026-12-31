@@ -168,9 +168,17 @@ public enum FrameCodec {
     // v313.05 Mesh declaration tags
     public static let fieldHave: UInt8 = 0x18
     public static let fieldFrom: UInt8 = 0x19
+    // v314.67 declaration tags (`internal/frame/frame.go`)
+    public static let fieldCredit: UInt8 = 0x1a
+    public static let fieldLine: UInt8 = 0x1b
+    /// n x (port u16 | server port u16 | nonce u16): ask server to begin flows.
+    public static let fieldKnock: UInt8 = 0x1c
+    /// Same shape: knocks the server has sent (server port 0 = refused).
+    public static let fieldKnocked: UInt8 = 0x1d
+    public static let knockMax = 8
 
     public static let fieldDeclLo: UInt8 = fieldFEC
-    public static let fieldDeclHi: UInt8 = fieldFrom
+    public static let fieldDeclHi: UInt8 = fieldKnocked
 
     public static let hopLen = 13
     /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.

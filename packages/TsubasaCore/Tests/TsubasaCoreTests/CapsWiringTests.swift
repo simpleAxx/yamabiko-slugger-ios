@@ -22,8 +22,10 @@ final class CapsWiringTests: XCTestCase {
         XCTAssertEqual(all & newer, 0)
         XCTAssertEqual(TsubasaCrypto.capCredit, 1 << 28)
         XCTAssertEqual(TsubasaCrypto.officialCapabilities31391, 0x1FFD_9199)
-        XCTAssertEqual(all | newer, TsubasaCrypto.officialCapabilities31391)
-        XCTAssertEqual(all, 0x007D_9199)
+        XCTAssertEqual((all & ~TsubasaCrypto.capKnock) | newer, TsubasaCrypto.officialCapabilities31391)
+        XCTAssertEqual(all, 0x8000_007D_9199)
+        XCTAssertEqual(TsubasaCrypto.capKnock, 1 << 31)
+        XCTAssertEqual(all & TsubasaCrypto.capKnock, TsubasaCrypto.capKnock)
         // Mesh advertises only what its talk path implements: no TwoKeys/Elsewhere.
         XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capTwoKeys, 0)
         XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capElsewhere, 0)
@@ -196,5 +198,20 @@ final class FECAskCapTests: XCTestCase {
     }
     func testHighLossWiderCap() {
         XCTAssertEqual(FECMath.cappedAsk(r: 8, k: 16, loss: 0.2, symbols: 128, floorR: 1), 8)
+    }
+}
+
+extension CapsWiringTests {
+    func testKnockCodecRoundTrip() {
+        let ks = [Knock(port: 54321, server: 16100, nonce: 7),
+                  Knock(port: 54322, server: 0, nonce: 8)]
+        XCTAssertEqual(Knock.decode(Data(Knock.encode(ks))), ks)
+        XCTAssertEqual(FrameCodec.fieldKnock, 0x1c)
+        XCTAssertEqual(FrameCodec.fieldKnocked, 0x1d)
+        XCTAssertEqual(FrameCodec.fieldDeclHi, FrameCodec.fieldKnocked)
+        // truncated tail ignored, cap at knockMax
+        XCTAssertEqual(Knock.decode(Data([0, 1, 2])).count, 0)
+        let many = (0..<12).map { Knock(port: UInt16($0), server: 16100, nonce: UInt16($0)) }
+        XCTAssertEqual(Knock.decode(Data(Knock.encode(many))).count, FrameCodec.knockMax)
     }
 }

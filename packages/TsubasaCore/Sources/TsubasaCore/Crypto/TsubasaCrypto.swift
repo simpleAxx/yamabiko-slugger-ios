@@ -80,15 +80,19 @@ public enum TsubasaCrypto {
     public static let capRuns: UInt64 = 1 << 26       // carried traffic in bursts (with CapCarry)
     public static let capOutsiders: UInt64 = 1 << 27  // mesh ViaOutsider hand-on
     public static let capCredit: UInt64 = 1 << 28     // per-path flow credit (FieldCredit, 313.90)
+    public static let capLine: UInt64 = 1 << 29       // line-rate report (FieldLine, 314.67); not implemented/advertised
+    /// v314.67 `CapKnock`: server begins a flow (FieldKnock/FieldKnocked) so a
+    /// network that cuts client-begun flows after a few datagrams lets it be.
+    public static let capKnock: UInt64 = 1 << 31
     /// Go v313.91 `crypto.Capabilities` (`0x1FFD_9199`), for reference only.
     public static let officialCapabilities31391: UInt64 = 0x1FFD_9199
-    /// Advertised tunnel capabilities (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
+    /// Advertised tunnel capabilities (`0x8000_007D_9199`); add `capAlong` when FEC is enabled.
     /// This is the implemented subset of Go v313.91 `crypto.Capabilities`
     /// (`0x1FFD_9199`): bits 23...28 are not implemented here and are
     /// deliberately not advertised.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
-        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
+        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere | capKnock
 
     static let pubSize = 32
     static let nonceSize = 12

@@ -722,6 +722,8 @@ final class UDPMultiPath: @unchecked Sendable {
     private let capBack: Bool
     private let peerTwoKeys: Bool
     private let peerElsewhere: Bool
+    private let peerKnock: Bool
+    private weak var link: TsubasaLink?
     private let flowOverSeconds: Double
     private let look: String
     private let lookName: String
@@ -1057,6 +1059,8 @@ final class UDPMultiPath: @unchecked Sendable {
             capBack: hasCapBack,
             peerTwoKeys: peerTwoKeys,
             peerElsewhere: peerElsewhere,
+            peerKnock: session.peerAnnounced(TsubasaCrypto.capKnock),
+            link: link,
             flowOverSeconds: flowOverSeconds,
             look: lookLower,
             lookName: rawLookName,
@@ -1864,6 +1868,8 @@ final class UDPMultiPath: @unchecked Sendable {
         capBack: Bool,
         peerTwoKeys: Bool,
         peerElsewhere: Bool,
+        peerKnock: Bool = false,
+        link: TsubasaLink? = nil,
         flowOverSeconds: Double,
         look: String,
         lookName: String,
@@ -1890,6 +1896,8 @@ final class UDPMultiPath: @unchecked Sendable {
         self.capBack = capBack
         self.peerTwoKeys = peerTwoKeys
         self.peerElsewhere = peerElsewhere
+        self.peerKnock = peerKnock
+        self.link = link
         self.flowOverSeconds = flowOverSeconds
         self.look = look
         self.lookName = lookName
@@ -2019,6 +2027,23 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
+    static func localPort(fd: Int32) -> UInt16? {
+        var storage = sockaddr_storage()
+        var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let ok = withUnsafeMutablePointer(to: &storage) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) == 0 }
+        }
+        guard ok else { return nil }
+        if Int32(storage.ss_family) == AF_INET {
+            return withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+            }
+        }
+        return withUnsafePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
+        }
+    }
+
     private func resumeCapBackFlow(at pathIdx: Int, replacing expiredSlot: UDPSocketSlot, attempt: Int = 0) -> UDPSocketSlot? {
         // Upstream v314.03 look storm limiter: cap new look flow openings to <= 12/sec so an
         // unresponsive low-latency/LAN server cannot exhaust ephemeral sockets. When the
@@ -2077,6 +2102,21 @@ final class UDPMultiPath: @unchecked Sendable {
         ) else {
             Darwin.close(newFD)
             return nil
+        }
+        // v314.67 knock: have the server begin this renewed flow before our
+        // first datagram on it, where it announced CapKnock. Ask over the
+        // still-carrying old slot, wait 4xRTT+250ms (official knockSlack);
+        // on timeout/refusal proceed anyway (flow may still pass).
+        if peerKnock, let link, !link.knockRefused(server: port),
+           let localPort = Self.localPort(fd: newFD) {
+            let k = link.wantKnock(port: localPort, server: port)
+            if let tell = link.tellOn(path: UInt8(pathIdx)) {
+                _ = expiredSlot.send(tell)
+            }
+            let wait = 4 * link.handshakeRTTSeconds() + 0.250
+            if link.awaitKnock(k, timeoutSeconds: wait) {
+                logger.log("knock: server began renewed flow :\(port) (local \(localPort))")
+            }
         }
         let flowShaper = hs.flowShaper(short: cap312)
         for d in flight {

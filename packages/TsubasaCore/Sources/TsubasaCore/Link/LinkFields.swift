@@ -22,8 +22,38 @@ public struct HopStatus: Equatable, Sendable {
 ///
 /// Lock hierarchy invariant: `flagLock` is a strict leaf lock (never calls out), so
 /// `ctlLock -> flagLock` and `recvLock -> flagLock` form an acyclic lock DAG.
+/// One v314.67 knock: flow from local `port` to server `server`, told apart by `nonce`.
+public struct Knock: Equatable, Sendable {
+    public var port: UInt16
+    public var server: UInt16
+    public var nonce: UInt16
+    public init(port: UInt16, server: UInt16, nonce: UInt16) {
+        self.port = port; self.server = server; self.nonce = nonce
+    }
+    public static func encode(_ ks: [Knock]) -> [UInt8] {
+        var out: [UInt8] = []
+        for k in ks.prefix(FrameCodec.knockMax) {
+            FrameCodec.appendBE16(&out, k.port)
+            FrameCodec.appendBE16(&out, k.server)
+            FrameCodec.appendBE16(&out, k.nonce)
+        }
+        return out
+    }
+    public static func decode(_ v: Data) -> [Knock] {
+        var out: [Knock] = []
+        var pos = v.startIndex
+        while pos + 6 <= v.endIndex && out.count < FrameCodec.knockMax {
+            out.append(Knock(port: FrameCodec.readBE16(v, pos),
+                             server: FrameCodec.readBE16(v, pos + 2),
+                             nonce: FrameCodec.readBE16(v, pos + 4)))
+            pos += 6
+        }
+        return out
+    }
+}
+
 final class LinkControl: @unchecked Sendable {
-    static let nDecl = Int(FrameCodec.fieldDeclHi - FrameCodec.fieldDeclLo) + 1 // 10 (0x10..0x19)
+    static let nDecl = Int(FrameCodec.fieldDeclHi - FrameCodec.fieldDeclLo) + 1 // 14 (0x10..0x1d)
 
     static let dueSeen: UInt32 = 1 << 0
     static let dueDecl: UInt32 = 1 << 1
@@ -60,6 +90,11 @@ final class LinkControl: @unchecked Sendable {
         var hopsVal: [UInt8] = []
         var wantMicros: Int64 = 0
         var hopsProvider: (@Sendable () -> [HopStatus])?
+        // v314.67 knock (`link/knock.go`)
+        var knockWant: [Knock] = []
+        var knockGot: [Knock] = []
+        var knockNext: UInt16 = 0
+        var knockRefused: Set<UInt16> = []
     }
 
     let flagLock = OSAllocatedUnfairLock(initialState: Flags())
@@ -520,6 +555,10 @@ extension TsubasaLink {
             let half = FrameCodec.readBE32(v, base + 8)
             return [.have(digest: digest, half: half)]
 
+        case FrameCodec.fieldKnocked:
+            let ks = Knock.decode(v)
+            ctl.ctlLock.withLock { $0.knockGot = ks }
+            return []
         case FrameCodec.fieldFrom:
             guard v.count >= 1 else { return [] }
             let addrLen = Int(v[base])
@@ -826,5 +865,57 @@ extension TsubasaLink {
         if n <= 0 { return 0 }
         if n > 0xFFFF { return 0xFFFF }
         return UInt16(n)
+    }
+}
+
+extension TsubasaLink {
+    /// v314.67 `link.WantKnock`: ask the server to begin the flow from local
+    /// `port` to its `server` port. Caller must flush the declaration (tellOn)
+    /// over a carrying flow, then `awaitKnock` before the flow's first datagram.
+    public func wantKnock(port: UInt16, server: UInt16) -> Knock {
+        let (k, want) = ctl.ctlLock.withLock { st -> (Knock, [Knock]) in
+            st.knockNext &+= 1
+            let k = Knock(port: port, server: server, nonce: st.knockNext)
+            st.knockWant.append(k)
+            return (k, st.knockWant)
+        }
+        ctl.declare(tag: FrameCodec.fieldKnock, val: Knock.encode(want))
+        return k
+    }
+
+    public func knockRefused(server: UInt16) -> Bool {
+        ctl.ctlLock.withLock { $0.knockRefused.contains(server) }
+    }
+
+    /// v314.67 `link.AwaitKnock`: wait up to `timeoutSeconds` for the server to
+    /// name `k` knocked (or refused, server port 0). Either way the ask is
+    /// withdrawn so the server forgets it. Polls at 2ms; renew-path only.
+    public func awaitKnock(_ k: Knock, timeoutSeconds: Double) -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(max(1, Int(timeoutSeconds * 1000)))
+        while true {
+            let (named, refused) = ctl.ctlLock.withLock { st -> (Bool, Bool) in
+                let named = st.knockGot.contains(k)
+                let refused = !named && st.knockGot.contains(Knock(port: k.port, server: 0, nonce: k.nonce))
+                if refused { st.knockRefused.insert(k.server) }
+                return (named, refused)
+            }
+            if named || refused {
+                forgetKnock(k)
+                return named
+            }
+            if ContinuousClock.now >= deadline {
+                forgetKnock(k)
+                return false
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+    }
+
+    private func forgetKnock(_ k: Knock) {
+        let want = ctl.ctlLock.withLock { st -> [Knock] in
+            st.knockWant.removeAll { $0 == k }
+            return st.knockWant
+        }
+        ctl.declare(tag: FrameCodec.fieldKnock, val: Knock.encode(want))
     }
 }
