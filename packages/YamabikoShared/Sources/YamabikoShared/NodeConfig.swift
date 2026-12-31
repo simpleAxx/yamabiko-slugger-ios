@@ -1407,3 +1407,83 @@ public enum Formatters {
         return "\(Int(mbps.rounded()))M"
     }
 }
+
+// MARK: - Content fingerprints (identity-free)
+
+/// Zero UUID used to strip per-import identity from content fingerprints.
+/// Rule/module/script items get a fresh UUID on every parse/import, so a
+/// fingerprint over the raw JSON changed on every subscription sync even
+/// when the panel content was identical — which tore the tunnel down on
+/// every app launch (speed tests interrupted by a phantom
+/// 「订阅配置变更」 reconnect).
+public let yamabikoZeroUUID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+
+extension RoutingRule {
+    /// Copy with identity stripped, for content-change fingerprints.
+    public var normalizedForContentFingerprint: RoutingRule {
+        var copy = self
+        copy.id = yamabikoZeroUUID
+        return copy
+    }
+}
+
+extension RewriteRuleItem {
+    public var normalizedForContentFingerprint: RewriteRuleItem {
+        var copy = self
+        copy.id = yamabikoZeroUUID
+        return copy
+    }
+}
+
+extension ModuleScriptItem {
+    public var normalizedForContentFingerprint: ModuleScriptItem {
+        var copy = self
+        copy.id = yamabikoZeroUUID
+        return copy
+    }
+}
+
+extension YamabikoModule {
+    /// Copy with identity/re-stamp fields stripped (module id, updatedAt,
+    /// and every nested rule/rewrite/script UUID), so re-downloading
+    /// identical module content does not read as a change.
+    public var normalizedForContentFingerprint: YamabikoModule {
+        var copy = self
+        copy.id = ""
+        copy.updatedAt = ""
+        copy.rules = rules.map(\.normalizedForContentFingerprint)
+        copy.rewrites = rewrites.map(\.normalizedForContentFingerprint)
+        copy.scripts = scripts.map(\.normalizedForContentFingerprint)
+        return copy
+    }
+}
+
+extension MitMSettings {
+    /// Copy with the CA private key removed and rewrite identities
+    /// stripped, for content-change fingerprints.
+    public var normalizedForContentFingerprint: MitMSettings {
+        var copy = self
+        copy.caKeyPEM = ""
+        copy.rewrites = rewrites.map(\.normalizedForContentFingerprint)
+        return copy
+    }
+}
+
+extension NodeConfig {
+    /// Identity-free key over every field that affects the live tunnel
+    /// (server, ports, paths, transport, hello, pq, look, FEC, exit…).
+    /// Subscription refresh compares this instead of a hand-picked field
+    /// subset, so panel-pushed paths/transport/hello/pq/ports changes
+    /// actually take effect — and unchanged nodes do not reconnect.
+    public var connectionFingerprintKey: String {
+        var copy = self
+        copy.id = ""
+        copy.source = .manual
+        copy.name = ""
+        copy.localExitOverride = false
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(copy)) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+}

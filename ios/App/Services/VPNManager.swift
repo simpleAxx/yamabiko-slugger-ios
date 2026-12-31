@@ -59,6 +59,7 @@ final class VPNManager {
     private static let tunnelDescription = "Yamabiko"
     private static let desiredConnectedKey = "yamabiko.vpn.desiredConnected"
     private static let lastLaunchedBuildKey = "yamabiko.app.lastLaunchedBuild"
+    private static let lastSubCheckAtKey = "yamabiko.subscription.lastCheckAt"
 
     /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
     /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
@@ -224,6 +225,11 @@ final class VPNManager {
         self.logState = persistedLogs
         self.logSeq = persistedLogs.lastFetchedCoreSeq
         self.desiredConnected = UserDefaults.standard.bool(forKey: Self.desiredConnectedKey)
+        // Persisted across launches: without this the 24h check interval
+        // was meaningless — every cold start force-fetched the
+        // subscription (and, via the UUID fingerprint bug, reconnected).
+        let lastSubCheck = UserDefaults.standard.double(forKey: Self.lastSubCheckAtKey)
+        self.lastSubCheckAt = lastSubCheck > 0 ? Date(timeIntervalSince1970: lastSubCheck) : nil
         let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let prevBuild = UserDefaults.standard.string(forKey: Self.lastLaunchedBuildKey) ?? ""
         if !curBuild.isEmpty && curBuild != prevBuild {
@@ -538,8 +544,9 @@ final class VPNManager {
     /// `updatedAt` re-stamp on every download, so re-installing identical
     /// content does not light up 「应用并重连」).
     var modulesFingerprint: String {
-        var modules = config.modules
-        for i in modules.indices { modules[i].updatedAt = "" }
+        // Identity-free: nested rule/rewrite/script UUIDs are re-minted
+        // on every module parse, so raw JSON differed on every sync.
+        let modules = config.modules.map(\.normalizedForContentFingerprint)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = (try? encoder.encode(modules)) ?? Data()
@@ -550,8 +557,7 @@ final class VPNManager {
     /// identity, hostname whitelist, rewrites). The CA private key itself
     /// never enters the fingerprint; its public fingerprint identifies it.
     var mitmFingerprint: String {
-        var mitm = config.mitm
-        mitm.caKeyPEM = ""
+        let mitm = config.mitm.normalizedForContentFingerprint
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = (try? encoder.encode(mitm)) ?? Data()
@@ -669,6 +675,12 @@ final class VPNManager {
         }
         config.activeID = node.id
         saveConfig()
+        // The tunnel now runs the current rules/modules/MitM config;
+        // without this the 「应用并重连」 buttons stay lit after a
+        // hot switch that already applied them.
+        appliedRulesFingerprint = currentRulesFingerprint
+        appliedModulesFingerprint = modulesFingerprint
+        appliedMitMFingerprint = mitmFingerprint
         resetMetricsBuffers()
         telemetry = snap
         problem = nil
@@ -1276,6 +1288,8 @@ final class VPNManager {
             let statusHeader = http.value(forHTTPHeaderField: "X-Tsubasa-Status") ?? ""
             let parsed = SubscriptionParser.parse(body: body, statusHeader: statusHeader)
             lastSubCheckAt = Date()
+            UserDefaults.standard.set(lastSubCheckAt!.timeIntervalSince1970,
+                                      forKey: Self.lastSubCheckAtKey)
 
             let fmt = DateFormatter()
             fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -1324,7 +1338,10 @@ final class VPNManager {
             if let prev = prevActive, prev.source == .subscription {
                 if let match = nextSubNodes.first(where: { $0.name == prev.name }) ?? nextSubNodes.first(where: { $0.server == prev.server }) {
                     config.activeID = match.id
-                    if match.password != prev.password || match.server != prev.server || match.portHop != prev.portHop || match.exitSpec != prev.exitSpec {
+                    // Full connection-field comparison (paths/transport/
+                    // hello/pq/ports/look/FEC…), not just the old
+                    // password/server/portHop/exit subset.
+                    if match.connectionFingerprintKey != prev.connectionFingerprintKey {
                         needReconnect = isConnectedOrConnecting
                     }
                 } else if let first = nextSubNodes.first {
@@ -1346,8 +1363,15 @@ final class VPNManager {
             }
             if needReconnect || resourcesChanged, let nextNode = activeNode,
                isConnectedOrConnecting {
-                showToast("检测到订阅配置变更，正在无缝重连…")
-                await connect(node: nextNode)
+                // B: hot-switch first — the IPC `switch:` channel swaps
+                // the running config without tearing the tunnel down,
+                // so an in-flight speed test / download survives a real
+                // subscription change. Full reconnect only as fallback
+                // (not connected yet, post-update recycle, IPC failure).
+                showToast("检测到订阅配置变更，正在热切换…")
+                if !(await tryHotSwitch(to: nextNode)) {
+                    await connect(node: nextNode)
+                }
             }
         } catch {
             if !silent {
@@ -1417,11 +1441,13 @@ final class VPNManager {
     /// `updatedAt` (re-stamped on every download) so an unchanged sync
     /// does not trigger a reconnect.
     private var subscriptionResourcesFingerprint: String {
-        var modules = config.modules
-        for i in modules.indices { modules[i].updatedAt = "" }
+        // Identity-free content fingerprint: rule/module UUIDs are
+        // re-minted on every import, so the raw-JSON fingerprint changed
+        // on every sync and forced a tunnel teardown on every launch.
+        let modules = config.modules.map(\.normalizedForContentFingerprint)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let rulesData = (try? encoder.encode(config.customRules)) ?? Data()
+        let rulesData = (try? encoder.encode(config.customRules.map(\.normalizedForContentFingerprint))) ?? Data()
         let modulesData = (try? encoder.encode(modules)) ?? Data()
         return ErrorLogUploadThrottle.fingerprint(
             String(decoding: rulesData, as: UTF8.self) + String(decoding: modulesData, as: UTF8.self)
