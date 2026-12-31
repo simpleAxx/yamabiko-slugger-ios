@@ -368,7 +368,8 @@ final class GeositeAndListTests: XCTestCase {
         """
         let all = GeositeData.categoryFromResolved(
             ref: GeositeRuleRef.parse("google")!, text: flat)
-        XCTAssertEqual(all?.suffixes, ["ads.google.com", "google.com"])
+        // Minimized: ads.google.com is covered by the google.com suffix.
+        XCTAssertEqual(all?.suffixes, ["google.com"])
         XCTAssertEqual(all?.fullDomains, ["exact.example.com"])
         XCTAssertEqual(all?.keywords, ["doubleclick"])
         XCTAssertEqual(all?.droppedRegexpCount, 1)
