@@ -947,13 +947,24 @@ final class UDPMultiPath: @unchecked Sendable {
                     Darwin.close(p.fd)
                 }
             }
-            // Fill any remaining requested paths.
+            // Fill any remaining requested paths. Ports are dispersed, not
+            // independently random: with a hop range, path 1 anchors on the
+            // base port (survives hop-range filtering, the jp-aliyun
+            // blackhole shape) and the rest stratify across disjoint
+            // segments of the hop range, avoiding ports already in use.
             while nextPathIdx < nPaths {
                 let targetPort: UInt16
                 if !serverPorts.isEmpty {
                     targetPort = serverPorts[nextPathIdx % serverPorts.count]
+                } else if let range = effectiveHopRange {
+                    let existing = Set([firstPort] + extraFDs.map(\.port))
+                    targetPort = dispersedPort(
+                        pathIndex: nextPathIdx, pathCount: nPaths,
+                        basePort: endpoint.port, hopRange: range,
+                        existingPorts: existing
+                    )
                 } else {
-                    targetPort = effectiveHopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+                    targetPort = endpoint.port
                 }
                 let setDF = (lookLower != "quic" || baseAddr.family != AF_INET6)
                 do {
@@ -2018,8 +2029,18 @@ final class UDPMultiPath: @unchecked Sendable {
         let port: UInt16
         if !serverPorts.isEmpty {
             port = serverPorts[(pathIdx + max(0, attempt)) % serverPorts.count]
+        } else if let range = hopRange {
+            // Renew into this path's own segment, avoiding sibling ports;
+            // the anchor path (base port) renews back onto the base port.
+            let existing = stateLock.withLock { Set($0.slots.map(\.port)) }
+            port = Self.dispersedPort(
+                pathIndex: pathIdx,
+                pathCount: max(existing.count, pathIdx + 1),
+                basePort: basePort, hopRange: range,
+                existingPorts: existing.subtracting([expiredSlot.port])
+            )
         } else {
-            port = hopRange.map { Self.randomPort(lo: $0.lo, hi: $0.hi) } ?? expiredSlot.port
+            port = expiredSlot.port
         }
         let dialAddr = targetAddr.withPort(port)
         guard let newFD = try? UDPSocketSlot.dialRaw(to: dialAddr) else {
@@ -2223,16 +2244,29 @@ final class UDPMultiPath: @unchecked Sendable {
     }
 
     private func performHop(range: (lo: UInt16, hi: UInt16)) {
-        let (shouldSkip, targetIdx) = stateLock.withLock { st -> (Bool, Int) in
+        let snapshot = stateLock.withLock { st -> (skip: Bool, idx: Int, ports: [UInt16]) in
             if st.closed || st.idle || st.sleeping || st.slots.isEmpty {
-                return (true, 0)
+                return (true, 0, [])
             }
-            return (false, st.nextHopPath % st.slots.count)
+            return (false, st.nextHopPath % st.slots.count, st.slots.map(\.port))
         }
-        guard !shouldSkip else { return }
+        guard !snapshot.skip else { return }
+        let targetIdx = snapshot.idx
+        // Never hop the base-port anchor away: it is the path that
+        // survives hop-range filtering. Skip to the next path instead.
+        if snapshot.ports.count > 1, snapshot.ports[targetIdx] == basePort,
+           !(Int(range.lo)...Int(range.hi)).contains(Int(basePort)) {
+            stateLock.withLock { $0.nextHopPath &+= 1 }
+            scheduleNextHop()
+            return
+        }
 
         let targetBase = targetIdx < slotAddrs.count ? slotAddrs[targetIdx] : baseAddr
-        let newPort = Self.randomPort(lo: range.lo, hi: range.hi)
+        let newPort = Self.dispersedPort(
+            pathIndex: targetIdx, pathCount: snapshot.ports.count,
+            basePort: basePort, hopRange: range,
+            existingPorts: Set(snapshot.ports)
+        )
         if look == "quic" {
             // Run bounded PathJoin off ioQueue so we never stall data I/O on active sockets.
             hopQueue.async { [weak self] in
@@ -2275,7 +2309,7 @@ final class UDPMultiPath: @unchecked Sendable {
                         kind: self.flowKind,
                         port: newPort
                     )
-                    self.installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort), site: hopSite)
+                    self.installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort), site: hopSite, targetIdx: targetIdx)
                 }
                 self.ioQueue.async { [weak self] in
                     self?.scheduleNextHop()
@@ -2285,12 +2319,12 @@ final class UDPMultiPath: @unchecked Sendable {
         }
 
         if let fd = try? UDPSocketSlot.dialRaw(to: targetBase.withPort(newPort)) {
-            installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort))
+            installHoppedFD(fd, newPort: newPort, addr: targetBase.withPort(newPort), targetIdx: targetIdx)
         }
         scheduleNextHop()
     }
 
-    private func installHoppedFD(_ fd: Int32, newPort: UInt16, addr: ResolvedAddress, site: String = "") {
+    private func installHoppedFD(_ fd: Int32, newPort: UInt16, addr: ResolvedAddress, site: String = "", targetIdx: Int) {
         let newSlot = UDPSocketSlot(
             fd: fd,
             port: newPort,
@@ -2300,9 +2334,11 @@ final class UDPMultiPath: @unchecked Sendable {
             onDatagramBatch: onDatagramBatch
         )
         let swapped: (old: UDPSocketSlot, idx: Int)? = stateLock.withLock { st in
-            guard !st.closed, !st.slots.isEmpty else { return nil }
-            let idx = st.nextHopPath % st.slots.count
-            st.nextHopPath &+= 1
+            guard !st.closed, targetIdx >= 0, targetIdx < st.slots.count else { return nil }
+            // Install into the path chosen when the hop started, not
+            // whatever nextHopPath points at after the async PathJoin.
+            let idx = targetIdx
+            st.nextHopPath = idx + 1
             st.lastHopAt = .now
             let old = st.slots[idx]
             st.slots[idx] = newSlot
@@ -2327,5 +2363,52 @@ final class UDPMultiPath: @unchecked Sendable {
     static func randomPort(lo: UInt16, hi: UInt16) -> UInt16 {
         guard hi > lo else { return lo }
         return UInt16.random(in: lo...hi)
+    }
+
+    /// Dispersed destination port for `pathIndex` of `pathCount` paths.
+    ///
+    /// Anti-blackhole rationale (2026-12-31 jp-aliyun): carrier filtering
+    /// is per destination IP+port-range / per flow, so paths only help if
+    /// they are actually spread out. Independently random hop ports can
+    /// cluster or collide, and if the whole hop range is filtered every
+    /// path dies together while the base port still answers handshakes.
+    /// So with >= 2 paths, path 1 anchors on `basePort` (when it lies
+    /// outside the hop range) and the remaining paths stratify across
+    /// disjoint segments of the hop range. Two paths (one hop + anchor)
+    /// is the sweet spot: independent failure domains without the extra
+    /// NAT mappings / flow-open exposure of 4+ paths to the same IP.
+    static func dispersedPort(
+        pathIndex: Int,
+        pathCount: Int,
+        basePort: UInt16,
+        hopRange: (lo: UInt16, hi: UInt16),
+        existingPorts: Set<UInt16>
+    ) -> UInt16 {
+        let lo = Int(hopRange.lo)
+        let hi = Int(hopRange.hi)
+        guard hi > lo else { return hopRange.lo }
+        if pathCount >= 2, pathIndex == 1,
+           !(lo...hi).contains(Int(basePort)),
+           !existingPorts.contains(basePort) {
+            return basePort
+        }
+        // Segment index among the non-anchor paths (path 0 plus 2...).
+        let segments = max(1, pathCount - 1)
+        let segIndex = pathIndex <= 0 ? 0 : min(pathIndex - 1, segments - 1)
+        let span = hi - lo + 1
+        let segLo = lo + span * segIndex / segments
+        let segHi = max(segLo, lo + span * (segIndex + 1) / segments - 1)
+        for _ in 0..<16 {
+            let p = UInt16.random(in: UInt16(segLo)...UInt16(segHi))
+            if !existingPorts.contains(p) { return p }
+        }
+        // Deterministic fallback scan of the segment, then the whole range.
+        for p in segLo...segHi where !existingPorts.contains(UInt16(p)) {
+            return UInt16(p)
+        }
+        for p in lo...hi where !existingPorts.contains(UInt16(p)) {
+            return UInt16(p)
+        }
+        return UInt16(segLo)
     }
 }
