@@ -1963,6 +1963,11 @@ final class VPNManager {
         return .failure(lastError)
     }
 
+    /// Whether any geosite category data is cached locally (drives the
+    /// delete button: shown whenever data exists, even if the opt-in
+    /// toggle was turned off with the cache kept).
+    var hasGeositeLocalData: Bool { !cachedGeosite.isEmpty }
+
     /// Delete downloaded geosite cache and turn opt-in off.
     func clearGeositeData() {
         cachedGeosite = [:]
@@ -1970,6 +1975,19 @@ final class VPNManager {
         config.geositeDownloadEnabled = false
         saveConfig()
         showToast("已删除 Geosite 本地数据")
+        if isConnectedOrConnecting { Task { await reconnect() } }
+    }
+
+    /// Delete the downloaded GeoIP CN database (packed ranges live in
+    /// config). Mirrors clearGeositeData so each geo database has its
+    /// own download + delete pair; rules referencing GEOIP,CN fall back
+    /// to no-match until the database is downloaded again.
+    func clearGeoIPData() {
+        config.geoipCNPackedBase64 = ""
+        config.geoipCNCount = 0
+        syncImportedRuleStatus()
+        saveConfig()
+        showToast("已删除 GeoIP 中国 IP 库")
         if isConnectedOrConnecting { Task { await reconnect() } }
     }
 

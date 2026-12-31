@@ -385,6 +385,20 @@ private struct RuleSubscriptionView: View {
                     Task { await vpn.downloadGeositeData() }
                 }
 
+                // Each geo database gets its own download + delete pair,
+                // grouped together; delete only shows when local data
+                // actually exists.
+                if vpn.hasGeositeLocalData {
+                    HIGActionRow(
+                        title: "删除 Geosite 本地数据",
+                        icon: "trash",
+                        iconColor: .red,
+                        role: .destructive
+                    ) {
+                        vpn.clearGeositeData()
+                    }
+                }
+
                 HIGActionRow(
                     title: "下载 / 更新 GeoIP 中国 IP 库",
                     icon: "arrow.down.circle",
@@ -393,14 +407,14 @@ private struct RuleSubscriptionView: View {
                     Task { await vpn.downloadGeoIPData() }
                 }
 
-                if vpn.config.geositeDownloadEnabled {
+                if vpn.config.geoipCNCount > 0 {
                     HIGActionRow(
-                        title: "删除 Geosite 本地数据",
+                        title: "删除 GeoIP 中国 IP 库",
                         icon: "trash",
                         iconColor: .red,
                         role: .destructive
                     ) {
-                        vpn.clearGeositeData()
+                        vpn.clearGeoIPData()
                     }
                 }
 
