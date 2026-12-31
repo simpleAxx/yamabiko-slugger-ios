@@ -140,6 +140,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             case .none, .stream: return false
             }
         }
+
+        var isUsable: Bool {
+            if case .none = self { return false }
+            return true
+        }
     }
 
     private struct CoreState {
@@ -186,6 +191,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         var reconnecting: Bool = false
         var pendingPathChange: Bool = false
         var pathGeneration: UInt64 = 0
+        /// Monotonic identity of the in-flight path-change liveness probe;
+        /// a newer path change (or stop/hotSwitch) supersedes older probes.
+        var pathProbeGeneration: UInt64 = 0
         /// Bumped by every `stop()` (hence every `start()`/hotSwitch);
         /// see `SessionGeneration`.
         var sessionGeneration = SessionGeneration()
@@ -1304,20 +1312,77 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     public func handleNetworkPathChange() {
         ResolvedAddress.clearCache()
-        let shouldStart = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping && st.config?.isDirectMode != true && st.config?.standaloneProxy == nil else { return false }
-            st.pathGeneration &+= 1
+        // Probe before reconnect (PathChangePolicy B): a path-change
+        // notification does not prove the session died — IPv6 rotation and
+        // interface flaps used to tear down healthy downloads every few
+        // minutes (Build 90). Snapshot progress, send a keepalive probe,
+        // and only reconnect if the old session stays silent.
+        enum Action {
+            case ignore
+            case reconnectNow
+            case probe(generation: UInt64, sessionGeneration: UInt64,
+                       link: TsubasaLink, transport: ActiveTransport,
+                       bytesDown: UInt64, progressAt: ContinuousClock.Instant)
+        }
+        let action = stateLock.withLock { st -> Action in
+            guard st.running && !st.sleeping && st.config?.isDirectMode != true && st.config?.standaloneProxy == nil else { return .ignore }
             if st.reconnecting {
+                // A reconnect is already dialing on the old interface:
+                // bump the generation so it re-dials on the new one.
+                st.pathGeneration &+= 1
                 st.pendingPathChange = true
-                return false
+                return .ignore
             }
-            return true
+            guard let link = st.link, st.transport.isUsable else {
+                st.pathGeneration &+= 1
+                return .reconnectNow
+            }
+            st.pathProbeGeneration &+= 1
+            if st.udpCanaryVerified {
+                st.lastKeepaliveProbeAt = .now
+            }
+            return .probe(
+                generation: st.pathProbeGeneration,
+                sessionGeneration: st.sessionGeneration.value,
+                link: link, transport: st.transport,
+                bytesDown: st.bytesDown, progressAt: st.lastProgressRX
+            )
         }
-        guard shouldStart else {
+        switch action {
+        case .ignore:
             return
+        case .reconnectNow:
+            logger.log("network path changed -> make-before-break reconnect")
+            triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
+        case .probe(let generation, let sessionGeneration, let link, let transport, let bytesDown, let progressAt):
+            logger.log("network path changed -> probing existing session before reconnect")
+            sendWire(link.keepalive(), over: transport)
+            controlQueue.asyncAfter(deadline: .now() + PathChangePolicy.probeWaitSeconds) { [weak self] in
+                guard let self else { return }
+                let verdict = self.stateLock.withLock { st -> Bool? in
+                    guard st.running && !st.sleeping,
+                          st.pathProbeGeneration == generation,
+                          st.sessionGeneration.owns(sessionGeneration),
+                          !st.reconnecting else { return nil }
+                    let alive = PathChangePolicy.shouldSkipReconnect(
+                        bytesDownBefore: bytesDown,
+                        bytesDownAfter: st.bytesDown,
+                        progressAdvanced: st.lastProgressRX > progressAt
+                    )
+                    if !alive {
+                        st.pathGeneration &+= 1
+                    }
+                    return alive
+                }
+                guard let alive = verdict else { return }
+                if alive {
+                    self.logger.log("network path changed but session still making progress -> keeping session, no reconnect")
+                } else {
+                    self.logger.log("network path changed and session silent after probe -> make-before-break reconnect")
+                    self.triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
+                }
+            }
         }
-        logger.log("network path changed -> make-before-break reconnect")
-        triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
     }
 
     /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, bridge timer, and calibration to preserve battery.

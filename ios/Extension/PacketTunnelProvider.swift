@@ -76,6 +76,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
+    /// Coalesced path-change action (PathChangePolicy A debounce): both
+    /// NWPathMonitor and NE defaultPath KVO funnel into this one item.
+    private var pendingPathChangeItem: DispatchWorkItem?
     private var meshRoutes: [String] = []
     private var activeSettingsConfig: TunnelConfig?
     private var activeSettingsServerHost: String = ""
@@ -869,6 +872,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathObservation = nil
         nwPathMonitor?.cancel()
         nwPathMonitor = nil
+        pendingPathChangeItem?.cancel()
+        pendingPathChangeItem = nil
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
         latestNWPathLock.withLock { $0 = nil }
@@ -1139,8 +1144,95 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Wi-Fi <-> 5G Network Path Transition Observer
 
+    /// IPv4 address of one physical interface, for the narrow path
+    /// signature. IPv6 is deliberately excluded: temporary-address
+    /// rotation is routine and must not trigger a reconnect.
+    private func primaryIPv4Address(interfaceName: String?) -> String? {
+        guard let interfaceName else { return nil }
+        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrsPtr) == 0, let first = ifaddrsPtr else { return nil }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let addr = cur {
+            defer { cur = addr.pointee.ifa_next }
+            guard let namePtr = addr.pointee.ifa_name,
+                  String(cString: namePtr) == interfaceName,
+                  let sa = addr.pointee.ifa_addr,
+                  Int32(sa.pointee.sa_family) == AF_INET else { continue }
+            var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(buf.count)) != nil {
+                let ip = String(cString: buf)
+                if !ip.hasPrefix("169.254.") && ip != "0.0.0.0" { return ip }
+            }
+        }
+        return nil
+    }
+
+    /// Debounced, coalesced path-change action (PathChangePolicy A):
+    /// NWPathMonitor and NE KVO both land here; only the last trigger
+    /// inside the quiet window fires, once. The engine then probes the
+    /// existing session before deciding to reconnect (layer B).
+    private func schedulePathChangeAction(reason: String) {
+        pendingPathChangeItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPathChangeItem = nil
+            let stopping = self.stoppingLock.withLock { $0 }
+            guard !stopping else { return }
+            self.engine.logExternal("tunnel: path change (\(reason)) -> endpoint refresh + session probe")
+            self.refreshEndpointsForPathChange()
+            self.engine.handleNetworkPathChange()
+            self.goMeshBackend.handleNetworkPathChange()
+        }
+        pendingPathChangeItem = item
+        tunnelQueue.asyncAfter(deadline: .now() + PathChangePolicy.debounceSeconds, execute: item)
+    }
+
+    /// Wi-Fi <-> 5G endpoint refresh (upstream v3.5.8): re-resolve the
+    /// domain-name server endpoint and peer hosts on the new physical
+    /// path, fold new IPs into the TUN excluded routes. IPv4-literal
+    /// servers keep the NAT64-synthesized exclusion refresh.
+    private func refreshEndpointsForPathChange() {
+        guard let cfg = activeSettingsConfig,
+              let ep = ServerEndpoint.parse(cfg.server) else { return }
+        let originalHost = activeSettingsServerHost
+        if isIPv4Literal(originalHost) {
+            let (v4s, nat64V6s) = resolveEndpointLiterals(originalHost)
+            let desiredServer = (v4s.isEmpty ? nat64V6s.first : nil)
+                .map { formatHostPort($0, port: ep.port) }
+                ?? formatHostPort(originalHost, port: ep.port)
+            if desiredServer != cfg.server {
+                engine.updateResolvedEndpoints(server: desiredServer)
+                activeSettingsConfig?.server = desiredServer
+                engine.logExternal("tunnel: NWPath endpoint refresh -> engine server=\(desiredServer)")
+            }
+        }
+        var added = false
+        var hostsToRefresh: [String] = [originalHost.isEmpty ? ep.host : originalHost]
+        for host in activeSettingsPeerHosts
+        where !isIPv4Literal(host) && !isIPv6Literal(host)
+            && !hostsToRefresh.contains(host) {
+            hostsToRefresh.append(host)
+        }
+        for host in hostsToRefresh {
+            let (v4s, v6s) = resolveEndpointLiterals(host)
+            let fresh = isIPv4Literal(host) ? v6s : (v4s + v6s)
+            for ip in fresh where !activeSettingsPeerHosts.contains(ip) {
+                activeSettingsPeerHosts.append(ip)
+                added = true
+            }
+        }
+        if added {
+            engine.logExternal("tunnel: NWPath endpoint refresh -> peerHosts=\(activeSettingsPeerHosts.joined(separator: ","))")
+            scheduleMeshRouteRefresh()
+        }
+    }
+
     private func startObservingDefaultPath() {
-        // 1. Primary: NWPathMonitor detects exact interface transitions (en0 <-> pdp_ip0, Wi-Fi <-> Wi-Fi, 5G IP handoff).
+        // 1. Primary: NWPathMonitor, narrow signature (primary interface +
+        // its IPv4 only; PathChangePolicy A). IPv6 rotation and
+        // non-primary interface churn no longer reconnect.
         nwPathMonitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -1150,79 +1242,31 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let stopping = self.stoppingLock.withLock { $0 }
                 guard !stopping else { return }
                 let physIf = Self.primaryPhysicalInterfaceName(from: path)
-                let ifaces = path.availableInterfaces
-                    .filter { $0.type != .other && $0.type != .loopback }
-                    .map { "\($0.name):\($0.type)" }
-                    .joined(separator: ",")
-                let addrs = self.currentPhysicalAddressSignature()
-                let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)|\(addrs)"
+                let sig = PathChangePolicy.signature(
+                    status: "\(path.status)",
+                    isExpensive: path.isExpensive,
+                    primaryInterface: physIf,
+                    primaryIPv4: self.primaryIPv4Address(interfaceName: physIf)
+                )
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
                 if path.status == .satisfied {
                     self.engine.setOutboundInterface(name: physIf)
                 }
-                guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
-                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public), physIf=\(physIf ?? "auto", privacy: .public)) -> make-before-break reconnect")
-                // Wi-Fi <-> 5G endpoint refresh (upstream v3.5.8): re-resolve the
-                // domain-name server endpoint and peer hosts on the new physical
-                // path (server domain itself resolves direct via bypassDomains,
-                // never through utun), fold any new IPs into the TUN excluded
-                // routes, then reconnect. `handleNetworkPathChange()` clears the
-                // engine's resolved-address cache, so the reconnect dials the
-                // freshly resolved endpoint instead of the stale Wi-Fi/5G one.
-                // IPv4-literal servers keep the NAT64-synthesized exclusion refresh.
-                if let cfg = self.activeSettingsConfig,
-                   let ep = ServerEndpoint.parse(cfg.server) {
-                    // NAT64 rewrite refresh: `cfg.server` may hold a synthesized
-                    // IPv6 literal from the old path while the original IPv4
-                    // literal lives in `activeSettingsServerHost`. Re-derive the
-                    // engine endpoint on the new path (back to plain IPv4 on
-                    // Wi-Fi, or the new carrier's NAT64 synth on 5G) and push it
-                    // into the engine before the reconnect below. Domain-name
-                    // servers need no push: the engine re-resolves after
-                    // `handleNetworkPathChange()` clears its address cache.
-                    let originalHost = self.activeSettingsServerHost
-                    if self.isIPv4Literal(originalHost) {
-                        let (v4s, nat64V6s) = self.resolveEndpointLiterals(originalHost)
-                        let desiredServer = (v4s.isEmpty ? nat64V6s.first : nil)
-                            .map { self.formatHostPort($0, port: ep.port) }
-                            ?? self.formatHostPort(originalHost, port: ep.port)
-                        if desiredServer != cfg.server {
-                            self.engine.updateResolvedEndpoints(server: desiredServer)
-                            self.activeSettingsConfig?.server = desiredServer
-                            self.engine.logExternal("tunnel: NWPath endpoint refresh -> engine server=\(desiredServer)")
-                        }
-                    }
-                    var added = false
-                    var hostsToRefresh: [String] = [originalHost.isEmpty ? ep.host : originalHost]
-                    for host in self.activeSettingsPeerHosts
-                    where !self.isIPv4Literal(host) && !self.isIPv6Literal(host)
-                        && !hostsToRefresh.contains(host) {
-                        hostsToRefresh.append(host)
-                    }
-                    for host in hostsToRefresh {
-                        let (v4s, v6s) = self.resolveEndpointLiterals(host)
-                        // Domain hosts: exclude every freshly resolved IP from utun.
-                        // IPv4 literal: only its NAT64-synthesized IPv6 needs excluding.
-                        let fresh = self.isIPv4Literal(host) ? v6s : (v4s + v6s)
-                        for ip in fresh where !self.activeSettingsPeerHosts.contains(ip) {
-                            self.activeSettingsPeerHosts.append(ip)
-                            added = true
-                        }
-                    }
-                    if added {
-                        self.engine.logExternal("tunnel: NWPath endpoint refresh -> peerHosts=\(self.activeSettingsPeerHosts.joined(separator: ","))")
-                        self.scheduleMeshRouteRefresh()
-                    }
-                }
-                self.engine.handleNetworkPathChange()
-                self.goMeshBackend.handleNetworkPathChange()
+                guard PathChangePolicy.shouldAct(
+                    previous: prev, current: sig, satisfied: path.status == .satisfied
+                ) else { return }
+                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> debounced probe/reconnect")
+                self.engine.logExternal("tunnel: NWPath sig \(prev) -> \(sig)")
+                self.schedulePathChangeAction(reason: "NWPath \(prev) -> \(sig)")
             }
         }
         monitor.start(queue: tunnelQueue)
         nwPathMonitor = monitor
 
-        // 2. Secondary: NEPacketTunnelProvider defaultPath KVO catches edge transitions missed by NWPathMonitor.
+        // 2. Secondary: NEPacketTunnelProvider defaultPath KVO catches edge
+        // transitions missed by NWPathMonitor. Same debounce funnel, so
+        // the two observers can no longer double-trigger a reconnect.
         pathObservation?.invalidate()
         if let cur = defaultPath {
             lastNEPathSig = "\(cur.status.rawValue)|\(cur.isExpensive)|\(cur.isConstrained)"
@@ -1235,9 +1279,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let sig = "\(newPath.status.rawValue)|\(newPath.isExpensive)|\(newPath.isConstrained)"
                 let prev = self.lastNEPathSig
                 self.lastNEPathSig = sig
-                guard !prev.isEmpty, prev != sig, newPath.status == .satisfied else { return }
-                self.engine.handleNetworkPathChange()
-                self.goMeshBackend.handleNetworkPathChange()
+                guard PathChangePolicy.shouldAct(
+                    previous: prev, current: sig, satisfied: newPath.status == .satisfied
+                ) else { return }
+                self.engine.logExternal("tunnel: NEPath sig \(prev) -> \(sig)")
+                self.schedulePathChangeAction(reason: "NEPath \(prev) -> \(sig)")
             }
         }
     }
@@ -1251,50 +1297,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if n.hasPrefix(p) { return false }
         }
         return true
-    }
-
-    /// Returns a stable sorted signature of active physical interface IPv4/global-IPv6 addresses
-    /// so silent 5G/Wi-Fi address rotations trigger `handleNetworkPathChange()`.
-    private func currentPhysicalAddressSignature() -> String {
-        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrsPtr) == 0, let first = ifaddrsPtr else { return "" }
-        defer { freeifaddrs(first) }
-
-        var entries: [String] = []
-        var cur: UnsafeMutablePointer<ifaddrs>? = first
-        while let addr = cur {
-            defer { cur = addr.pointee.ifa_next }
-            let flags = Int32(addr.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0,
-                  (flags & IFF_RUNNING) != 0,
-                  (flags & IFF_LOOPBACK) == 0,
-                  let namePtr = addr.pointee.ifa_name,
-                  let sa = addr.pointee.ifa_addr else {
-                continue
-            }
-            let name = String(cString: namePtr)
-            guard isPhysicalInterfaceName(name) else { continue }
-            let family = Int32(sa.pointee.sa_family)
-            if family == AF_INET {
-                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(buf.count)) != nil {
-                    let ip = String(cString: buf)
-                    if !ip.hasPrefix("169.254.") && ip != "0.0.0.0" {
-                        entries.append("\(name)=\(ip)")
-                    }
-                }
-            } else if family == AF_INET6 {
-                var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                let b0 = withUnsafeBytes(of: &sin6.sin6_addr) { $0[0] }
-                guard (b0 & 0xE0) == 0x20 else { continue } // global unicast 2000::/3 only
-                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(buf.count)) != nil {
-                    entries.append("\(name)=\(String(cString: buf))")
-                }
-            }
-        }
-        return entries.sorted().joined(separator: ",")
     }
 
     private func detectPhysicalInterface(from path: Network.NWPath? = nil) -> (name: String, index: UInt32)? {
