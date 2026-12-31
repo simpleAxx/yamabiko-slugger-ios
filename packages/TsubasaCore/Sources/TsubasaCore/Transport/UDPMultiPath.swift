@@ -749,6 +749,13 @@ final class UDPMultiPath: @unchecked Sendable {
         var lastHopAt: ContinuousClock.Instant = .now
         var hopTimer: DispatchSourceTimer?
         var nextHopPath: Int = 0
+        /// Last fast re-hop per path (dead-path revival, throttled).
+        var lastFastHopAt: [Int: ContinuousClock.Instant] = [:]
+        /// Sole-alive path whose routine hop must defer while busy:
+        /// hopping it mid-burst (2026-12-31 speedtest, path 1 dead,
+        /// path 0 hopped at 15:54:54) collapses the only data path.
+        var hopDeferredPath: Int?
+        var hopDeferredBusy: Bool = false
     }
     private let stateLock: OSAllocatedUnfairLock<State>
 
@@ -2218,12 +2225,44 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
-    private func scheduleNextHop() {
+    /// Engine reports the sole-alive path + whether traffic is flowing,
+    /// so routine port-hop never moves the only working path mid-burst.
+    func setHopDeferral(pathIdx: Int?, busy: Bool) {
+        stateLock.withLock { st in
+            st.hopDeferredPath = pathIdx
+            st.hopDeferredBusy = busy
+        }
+    }
+
+    /// Fast re-hop a dead path instead of waiting for the 120s
+    /// round-robin: a hop onto a carrier-filtered port otherwise
+    /// leaves the path dead for minutes (2026-12-31 log id=43:
+    /// path 1 hopped 15:52:46 -> dead until manual reconnect),
+    /// halving throughput and leaving speedtests on one path.
+    /// Throttled to once per 15s per path.
+    func hopPathNow(_ idx: Int) {
+        guard let range = hopRange else { return }
+        let allowed = stateLock.withLock { st -> Bool in
+            guard !st.closed, !st.idle, !st.sleeping,
+                  idx >= 0, idx < st.slots.count else { return false }
+            if let last = st.lastFastHopAt[idx],
+               durationSeconds(.now - last) < 15.0 { return false }
+            st.lastFastHopAt[idx] = .now
+            return true
+        }
+        guard allowed else { return }
+        logger.log("port-hop: dead path \(idx) fast re-hop")
+        ioQueue.async { [weak self] in
+            self?.performHop(range: range, overrideIdx: idx, fast: true)
+        }
+    }
+
+    private func scheduleNextHop(waitOverride: Double? = nil) {
         guard let range = hopRange else { return }
         let jitter = Double.random(in: 0.75...1.25)
         let targetInterval = max(5.0, hopIntervalSeconds * jitter)
         let elapsed = stateLock.withLock { durationSeconds(.now - $0.lastHopAt) }
-        let waitSec = max(5.0, targetInterval - min(elapsed, targetInterval - 5.0))
+        let waitSec = waitOverride ?? max(5.0, targetInterval - min(elapsed, targetInterval - 5.0))
 
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
         timer.schedule(deadline: .now() + waitSec, leeway: .seconds(2))
@@ -2243,15 +2282,24 @@ final class UDPMultiPath: @unchecked Sendable {
         }
     }
 
-    private func performHop(range: (lo: UInt16, hi: UInt16)) {
-        let snapshot = stateLock.withLock { st -> (skip: Bool, idx: Int, ports: [UInt16]) in
+    private func performHop(range: (lo: UInt16, hi: UInt16), overrideIdx: Int? = nil, fast: Bool = false) {
+        let snapshot = stateLock.withLock { st -> (skip: Bool, idx: Int, ports: [UInt16], deferBusy: Bool) in
             if st.closed || st.idle || st.sleeping || st.slots.isEmpty {
-                return (true, 0, [])
+                return (true, 0, [], false)
             }
-            return (false, st.nextHopPath % st.slots.count, st.slots.map(\.port))
+            let idx = overrideIdx ?? (st.nextHopPath % st.slots.count)
+            let deferBusy = !fast && st.hopDeferredBusy && st.hopDeferredPath == idx
+            return (false, idx, st.slots.map(\.port), deferBusy)
         }
         guard !snapshot.skip else { return }
         let targetIdx = snapshot.idx
+        if snapshot.deferBusy {
+            // Only alive path and traffic is flowing: defer the routine
+            // hop and retry soon; dead paths still fast re-hop above.
+            logger.log("port-hop: deferring sole-alive path \(targetIdx) while busy")
+            scheduleNextHop(waitOverride: 15.0)
+            return
+        }
         // Never hop the base-port anchor away: it is the path that
         // survives hop-range filtering. Skip to the next path instead.
         if snapshot.ports.count > 1, snapshot.ports[targetIdx] == basePort,

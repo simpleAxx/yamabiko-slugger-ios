@@ -2759,6 +2759,21 @@ public final class TsubasaEngine: @unchecked Sendable {
             if changed {
                 logger.log("paths: \(desc)")
             }
+            // Dead-path revival + sole-alive hop deferral (2026-12-31
+            // speedtest interruption): a path that hopped onto a
+            // carrier-filtered port stayed dead for minutes while the
+            // routine 120s round-robin then hopped the only alive
+            // path mid-burst, collapsing the download.
+            if case .udp(let wire) = transport {
+                let alive = paths.filter { !$0.dead }
+                wire.setHopDeferral(
+                    pathIdx: alive.count == 1 ? Int(alive[0].id) : nil,
+                    busy: dataAge < 2.0
+                )
+                for p in paths where p.dead {
+                    wire.hopPathNow(Int(p.id))
+                }
+            }
         }
 
         // 8. Auto-shift to 0 Hz IDLE gear once traffic has been quiet >= 5.5s and all queues are drained.
