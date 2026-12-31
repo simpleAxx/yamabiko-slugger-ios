@@ -33,6 +33,18 @@ public enum UDPBlackholePolicy {
     /// strike rather than a continuation of a zero-progress streak.
     public static let longLivedSessionSeconds: Double = 120.0
 
+    /// How long a failed TCP/TLS escalation suppresses further escalations.
+    /// Build 85 field failure (2026-12-31, jp-aliyun): every UDP session
+    /// handshook (rtt 71-175 ms) yet delivered `sessionDown=0B`, and every
+    /// escalation dialled TCP/TLS to the same endpoint and timed out after
+    /// ~10 s (the node serves UDP only, no TCP listener) — 41 doomed dials
+    /// across two reports, each stretching a ~4 s UDP retry cycle to ~14 s
+    /// and delaying recovery when the UDP path healed. After one failed
+    /// escalation, retry UDP on fresh ports for this long before probing
+    /// TCP/TLS again; a node that later gains a TCP listener is retried
+    /// once the cooldown lapses.
+    public static let streamEscalationCooldownSeconds: Double = 600.0
+
     /// Normalizes a configured transport mode the same way the engine does.
     public static func normalizedMode(_ raw: String) -> String {
         let mode = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -57,8 +69,32 @@ public enum UDPBlackholePolicy {
     }
 
     /// Whether the dead-session streak has reached the escalation threshold.
-    public static func shouldEscalateToStream(mode rawMode: String, consecutiveDeadUDPs: Int) -> Bool {
-        isUDPFirstMode(rawMode) && consecutiveDeadUDPs >= escalationThreshold
+    /// `lastStreamEscalationFailureAgeSeconds` is the age of the most recent
+    /// failed TCP/TLS escalation dial (nil if none): inside the cooldown the
+    /// answer is no, so the caller retries UDP immediately instead of
+    /// burning another ~10 s handshake timeout on a path just proven dead.
+    public static func shouldEscalateToStream(
+        mode rawMode: String,
+        consecutiveDeadUDPs: Int,
+        lastStreamEscalationFailureAgeSeconds: Double? = nil
+    ) -> Bool {
+        guard isUDPFirstMode(rawMode), consecutiveDeadUDPs >= escalationThreshold else {
+            return false
+        }
+        if let age = lastStreamEscalationFailureAgeSeconds,
+           age < streamEscalationCooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    /// Whether a TCP/TLS escalation is currently suppressed by the cooldown
+    /// after a failed escalation dial.
+    public static func streamEscalationInCooldown(
+        lastStreamEscalationFailureAgeSeconds: Double?
+    ) -> Bool {
+        guard let age = lastStreamEscalationFailureAgeSeconds else { return false }
+        return age < streamEscalationCooldownSeconds
     }
 
     /// While temporarily on TCP/TLS, periodically probe whether UDP works

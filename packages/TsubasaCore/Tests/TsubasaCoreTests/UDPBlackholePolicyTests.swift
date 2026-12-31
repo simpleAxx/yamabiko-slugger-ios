@@ -30,6 +30,42 @@ final class UDPBlackholePolicyTests: XCTestCase {
         }
     }
 
+    /// Build 85 field sequence (2026-12-31, jp-aliyun): UDP handshakes
+    /// fine (rtt 71-175 ms) but every session delivers down=0, and every
+    /// TCP/TLS escalation dial times out after ~10 s because the node
+    /// serves UDP only. After the first failed escalation the cooldown
+    /// must suppress further escalations so UDP retries immediately;
+    /// once it lapses, one escalation probe is allowed again.
+    func testFailedStreamEscalationSuppressesFurtherEscalationsDuringCooldown() {
+        let cooldown = UDPBlackholePolicy.streamEscalationCooldownSeconds
+        // No prior failure: escalation allowed at threshold.
+        XCTAssertTrue(UDPBlackholePolicy.shouldEscalateToStream(
+            mode: "udp", consecutiveDeadUDPs: 25,
+            lastStreamEscalationFailureAgeSeconds: nil
+        ))
+        XCTAssertFalse(UDPBlackholePolicy.streamEscalationInCooldown(
+            lastStreamEscalationFailureAgeSeconds: nil
+        ))
+        // Just failed / inside cooldown: suppressed however long the streak.
+        for age in [0.0, 14.0, cooldown - 1] {
+            XCTAssertFalse(UDPBlackholePolicy.shouldEscalateToStream(
+                mode: "udp", consecutiveDeadUDPs: 25,
+                lastStreamEscalationFailureAgeSeconds: age
+            ), "age=\(age)")
+            XCTAssertTrue(UDPBlackholePolicy.streamEscalationInCooldown(
+                lastStreamEscalationFailureAgeSeconds: age
+            ), "age=\(age)")
+        }
+        // Cooldown lapsed: probe again.
+        XCTAssertTrue(UDPBlackholePolicy.shouldEscalateToStream(
+            mode: "udp", consecutiveDeadUDPs: 25,
+            lastStreamEscalationFailureAgeSeconds: cooldown
+        ))
+        XCTAssertFalse(UDPBlackholePolicy.streamEscalationInCooldown(
+            lastStreamEscalationFailureAgeSeconds: cooldown
+        ))
+    }
+
     func testEscalationRequiresThresholdStreak() {
         XCTAssertFalse(UDPBlackholePolicy.shouldEscalateToStream(mode: "udp", consecutiveDeadUDPs: 0))
         XCTAssertFalse(UDPBlackholePolicy.shouldEscalateToStream(mode: "udp", consecutiveDeadUDPs: 1))

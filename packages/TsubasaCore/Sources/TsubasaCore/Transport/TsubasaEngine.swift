@@ -176,6 +176,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         var consecutiveDeadUDPs: Int = 0
         /// Last automatic fallback-node switch (anti-flap cooldown).
         var lastNodeSwitchAt: Date?
+        /// Last failed TCP/TLS escalation dial; suppresses further
+        /// escalations for `UDPBlackholePolicy.streamEscalationCooldownSeconds`
+        /// so a UDP-only node does not burn ~10 s per retry cycle.
+        var lastStreamEscalationFailureAt: ContinuousClock.Instant?
         /// Dynamic path sizing: frequent blackholes step effective paths
         /// down below `cfg.paths`, sustained health steps them back up.
         var adaptivePaths = AdaptivePathPolicy.State(configuredPaths: 4)
@@ -2098,7 +2102,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     canaryVerified: false
                 )
                 let escalate = UDPBlackholePolicy.shouldEscalateToStream(
-                    mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
+                    mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs,
+                    lastStreamEscalationFailureAgeSeconds: st.lastStreamEscalationFailureAt.map {
+                        durationSeconds(ContinuousClock.Instant.now - $0)
+                    }
                 )
                 let adaptive = AdaptivePathPolicy.recordBlackhole(
                     state: &st.adaptivePaths, now: Date().timeIntervalSince1970
@@ -3273,7 +3280,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.txUnansweredSince = nil
 
             let escalate = UDPBlackholePolicy.shouldEscalateToStream(
-                mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
+                mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs,
+                lastStreamEscalationFailureAgeSeconds: st.lastStreamEscalationFailureAt.map {
+                    durationSeconds(now - $0)
+                }
             )
             // Only zero-progress deaths are blackhole evidence for path
             // reduction; a substantial-traffic session dying (handoff,
@@ -3374,6 +3384,16 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    /// Records a failed TCP/TLS escalation dial and starts the cooldown
+    /// that suppresses further escalations (see
+    /// `UDPBlackholePolicy.streamEscalationCooldownSeconds`).
+    private func recordStreamEscalationFailure(_ error: Error) {
+        stateLock.withLock { st in
+            st.lastStreamEscalationFailureAt = .now
+        }
+        logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP; suppressing TCP/TLS escalation for \(Int(UDPBlackholePolicy.streamEscalationCooldownSeconds))s")
+    }
+
     private func triggerReconnect(
         reason: String,
         preferStream: Bool = false,
@@ -3412,7 +3432,16 @@ public final class TsubasaEngine: @unchecked Sendable {
             let hasFakeTCP = self.fakeTCPDialerLock.withLock { $0.dialer != nil }
             // Temporary TCP/TLS escalation applies to every UDP-first mode,
             // not just `auto` (previously `transport=udp` ignored it forever).
+            let escalationFailureAge = self.stateLock.withLock { st in
+                st.lastStreamEscalationFailureAt.map { durationSeconds(ContinuousClock.Instant.now - $0) }
+            }
             var tryStreamFirst = preferStream && UDPBlackholePolicy.isUDPFirstMode(mode)
+                && !UDPBlackholePolicy.streamEscalationInCooldown(
+                    lastStreamEscalationFailureAgeSeconds: escalationFailureAge
+                )
+            if preferStream && !tryStreamFirst && UDPBlackholePolicy.isUDPFirstMode(mode) {
+                self.logger.log("reconnect: TCP/TLS escalation in cooldown after failed dial, retrying UDP directly")
+            }
             var tryFakeTCPFirst = preferFakeTCP && hasFakeTCP
             var udpConsecutiveFails = 0
 
@@ -3455,7 +3484,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                                 try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
                                 if !self.isCurrentSession(sessionGen) { return }
-                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                self.recordStreamEscalationFailure(error)
                                 tryStreamFirst = false
                                 try self.establishUDP(
                                     endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
@@ -3496,7 +3525,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                                 try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
                                 if !self.isCurrentSession(sessionGen) { return }
-                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                self.recordStreamEscalationFailure(error)
                                 tryStreamFirst = false
                                 try self.establishUDP(
                                     endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
@@ -3546,7 +3575,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                                 try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
                                 if !self.isCurrentSession(sessionGen) { return }
-                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                self.recordStreamEscalationFailure(error)
                                 tryStreamFirst = false
                                 try self.establishUDP(
                                     endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
