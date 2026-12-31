@@ -115,6 +115,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     private struct CoreState {
         var running: Bool = false
         var sleeping: Bool = false
+        var sleepStartedAt: ContinuousClock.Instant?
         var config: TunnelConfig?
         var endpoint: ServerEndpoint?
         var psk: Data?
@@ -1236,16 +1237,25 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, bridge timer, and calibration to preserve battery.
     public func handleSleep() {
-        let (fastTimer, kaTimer, transport, calibrator, activeConn, bridge) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
-            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil, nil) }
+        let (fastTimer, kaTimer, transport, calibrator, activeConn, bridge, sleepLog) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?, String?) in
+            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil, nil, nil) }
             st.sleeping = true
+            st.sleepStartedAt = .now
             st.fastTimerSuspended = false
             st.keepaliveTimerSuspended = false
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
             st.fastTimer = nil
             st.keepaliveTimer = nil
-            return (ft, kt, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge)
+            let mode = UDPBlackholePolicy.normalizedMode(st.config?.transport ?? "")
+            let sessionAge = durationSeconds(ContinuousClock.Instant.now - st.lastHS)
+            let log = String(
+                format: "sleep: mode=%@ transport=%@ sessionAge=%.0fs sessionDown=%lluB deadUDP=%d/%d canaryVerified=%@ totalUp=%lluB totalDown=%lluB",
+                mode, st.transport.name, sessionAge, st.udpSessionBytesDown,
+                st.consecutiveDeadUDPs, UDPBlackholePolicy.escalationThreshold,
+                st.udpCanaryVerified ? "yes" : "no", st.bytesUp, st.bytesDown
+            )
+            return (ft, kt, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge, log)
         }
         fastTimer?.cancel()
         kaTimer?.cancel()
@@ -1259,21 +1269,34 @@ public final class TsubasaEngine: @unchecked Sendable {
         if case .udp(let wire) = transport {
             wire.setSleeping(true)
         }
+        if let sleepLog {
+            logger.log(sleepLog)
+        }
         logger.log("device entering sleep -> paused background timers, bridge, port-hop & trimmed idle memory")
     }
 
     /// Apple NE `wake()` hook: resumes timers, bridge, port hopping, calls `StreamConn.astray()`, and sends an immediate keepalive probe.
     public func handleWake() {
-        let (resumed, link, transport, calibrator, activeStream, bridge) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
-            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil, nil) }
+        let (resumed, link, transport, calibrator, activeStream, bridge, wakeLog) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?, String?) in
+            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil, nil, nil) }
             st.sleeping = false
             let now: ContinuousClock.Instant = .now
+            let sleptSeconds = st.sleepStartedAt.map { durationSeconds(now - $0) } ?? -1
+            st.sleepStartedAt = nil
+            let mode = UDPBlackholePolicy.normalizedMode(st.config?.transport ?? "")
+            let sessionAge = durationSeconds(now - st.lastHS)
+            let log = String(
+                format: "wake: slept=%.0fs mode=%@ transport=%@ sessionAge=%.0fs sessionDown=%lluB deadUDP=%d/%d canaryVerified=%@ totalUp=%lluB totalDown=%lluB",
+                sleptSeconds, mode, st.transport.name, sessionAge, st.udpSessionBytesDown,
+                st.consecutiveDeadUDPs, UDPBlackholePolicy.escalationThreshold,
+                st.udpCanaryVerified ? "yes" : "no", st.bytesUp, st.bytesDown
+            )
             st.lastRX = now
             st.lastProgressRX = now
             st.txUnansweredSince = nil
             st.lastDataActivity = now
             st.allDeadSince = nil
-            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge)
+            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge, log)
         }
         guard resumed else { return }
         calibrator?.setPaused(false)
@@ -1281,6 +1304,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         if case .udp(let wire) = transport {
             wire.setSleeping(false)
             wire.setIdle(false)
+        }
+        if let wakeLog {
+            logger.log(wakeLog)
         }
         logger.log("device woke -> resuming timers")
         installTimers()
@@ -1547,7 +1573,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             let prevLink: TsubasaLink? = st.link
             let prevCal = st.calibrator
             let now: ContinuousClock.Instant = .now
-            let isAuto = cfg.transport.lowercased() == "auto"
+            // Canary verification applies to every UDP-first mode (`auto`,
+            // `udp`, `faketcp-auto`): a `transport=udp` node whose data plane
+            // is blackholed must be detected and escalated, not trusted.
+            let runCanary = UDPBlackholePolicy.shouldRunCanary(mode: cfg.transport)
             st.transport = .udp(wire)
             st.link = link
             st.calibrator = calibrator
@@ -1563,8 +1592,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fastTickCount = 0
             st.udpSessionBytesDown = 0
             st.udpCanaryLinkID = link.id
-            st.udpCanaryTargetNum = isAuto ? 4 : 0
-            st.udpCanaryVerified = !isAuto
+            st.udpCanaryTargetNum = runCanary ? 4 : 0
+            st.udpCanaryVerified = !runCanary
             st.udpRecoveryProbing = false
             st.lastKeepaliveProbeAt = nil
             _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
@@ -1650,7 +1679,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Make-before-break: drain old UDP sockets for 2s before closing.
         retireOldTransport(oldTransport)
         let obfsTag = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look:\(lookLower)"
-        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(effectiveMaxWire) streams=\(hasStreams ? "v2-stripes" : "off")")
+        let deadStreak = stateLock.withLock { $0.consecutiveDeadUDPs }
+        logger.log("UDP connected session=\(link.id) mode=\(UDPBlackholePolicy.normalizedMode(cfg.transport)) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(obfsTag) pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(effectiveMaxWire) streams=\(hasStreams ? "v2-stripes" : "off") deadUDP=\(deadStreak)/\(UDPBlackholePolicy.escalationThreshold)")
         if !hasStreams {
             logger.log("server does not announce Wire v2 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
         }
@@ -1678,7 +1708,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Rebind surviving StreamConn token to the new UDP session immediately!
         liveStream?.ping()
 
-        if cfg.transport.lowercased() == "auto" {
+        if UDPBlackholePolicy.shouldRunCanary(mode: cfg.transport) {
             startUDPCanary(link: link, wire: wire, initialPath0Sent: path0SentCount, rttMs: rttMs)
         }
 
@@ -1920,24 +1950,33 @@ public final class TsubasaEngine: @unchecked Sendable {
         let deadlineSec = max(3.5, min(5.0, (Double(rttMs) / 1000.0) * 8.0))
         controlQueue.asyncAfter(deadline: .now() + deadlineSec) { [weak self] in
             guard let self else { return }
-            let action: Bool? = self.stateLock.withLock { st -> Bool? in
+            let action: (escalate: Bool, deadCount: Int, sessionDown: UInt64, mode: String)? = self.stateLock.withLock { st in
                 guard st.running && !st.sleeping && !st.reconnecting else { return nil }
                 guard st.udpCanaryLinkID == linkID else { return nil }
                 guard !st.udpCanaryVerified else { return nil }
-                guard st.udpSessionBytesDown < 8192 else {
+                if UDPBlackholePolicy.shouldResetDeadCount(sessionBytesDown: st.udpSessionBytesDown) {
                     st.udpCanaryVerified = true
                     st.consecutiveDeadUDPs = 0
                     return nil
                 }
-                st.consecutiveDeadUDPs += 1
-                return st.consecutiveDeadUDPs >= 2
+                let mode = UDPBlackholePolicy.normalizedMode(st.config?.transport ?? "")
+                st.consecutiveDeadUDPs = UDPBlackholePolicy.recordDeadSession(
+                    previousCount: st.consecutiveDeadUDPs,
+                    sessionAgeSeconds: durationSeconds(ContinuousClock.Instant.now - st.lastHS),
+                    sessionBytesDown: st.udpSessionBytesDown,
+                    canaryVerified: false
+                )
+                let escalate = UDPBlackholePolicy.shouldEscalateToStream(
+                    mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
+                )
+                return (escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, mode)
             }
-            if let escalateToStream = action {
-                if escalateToStream {
-                    self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, repeat) -> auto-switching to TCP/TLS", deadlineSec))
+            if let action {
+                if action.escalate {
+                    self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> temporarily switching to TCP/TLS (UDP recovery probe will switch back)", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
                     self.triggerReconnect(reason: "UDP blackholed after handshake", preferStream: true)
                 } else {
-                    self.logger.log(String(format: "UDP canary unacked after %.1fs -> retrying UDP on fresh port before TCP/TLS", deadlineSec))
+                    self.logger.log(String(format: "UDP canary unacked after %.1fs (sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> retrying UDP on fresh port before TCP/TLS", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
                     self.triggerReconnect(reason: "UDP canary unacked (retry UDP)", preferStream: false)
                 }
             }
@@ -2000,7 +2039,7 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         link.wantReports(0.250)
 
-        let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64) in
+        let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers, prevDeadUDPs) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int) in
             let old = st.transport
             let prevLink = st.link
             if case .stream = old, let prevL = st.link {
@@ -2062,8 +2101,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.lastProgressRX = now
             st.txUnansweredSince = nil
             st.allDeadSince = nil
+            let prevDead = st.consecutiveDeadUDPs
             st.consecutiveDeadUDPs = 0
-            return (old, prevLink, prevCal, sc, br, st.streamLate, st.streamAnswers)
+            return (old, prevLink, prevCal, sc, br, st.streamLate, st.streamAnswers, prevDead)
         }
         if let prevLink = oldPrevLink {
             _ = link.sayInPlaceOf(prevLink)
@@ -2093,7 +2133,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
         let tlsMode = lookLower.isEmpty ? "sni=\(cfg.tcpSNI.isEmpty ? "auto" : cfg.tcpSNI)" : "look=tls(\(effectiveLookName))"
-        logger.log("TCP/TLS connected session=\(link.id) rtt=\(rttMs)ms \(tlsMode) pq=\(link.isSecured ? "mlkem768" : "off")")
+        let mode = UDPBlackholePolicy.normalizedMode(cfg.transport)
+        let temporaryNote = (UDPBlackholePolicy.isUDPFirstMode(mode) && lookLower != "tls")
+            ? " temporary escalation from UDP (deadUDP=\(prevDeadUDPs)/\(UDPBlackholePolicy.escalationThreshold), UDP recovery probe in \(Int(Self.udpRecoveryIntervalSeconds))s)"
+            : ""
+        logger.log("TCP/TLS connected session=\(link.id) mode=\(mode) rtt=\(rttMs)ms \(tlsMode) pq=\(link.isSecured ? "mlkem768" : "off")\(temporaryNote)")
     }
 
     private func handleStreamDisconnect(reason: String) {
@@ -2322,12 +2366,13 @@ public final class TsubasaEngine: @unchecked Sendable {
         let path0Ack = maxPath0AckNum
         let curLinkID = link.id
         let needsFastFlush = !isStream && (link.isDue || link.isAsking)
-        let wireToWake: UDPMultiPath? = stateLock.withLock { st in
+        let (wireToWake, canaryLog): (UDPMultiPath?, String?) = stateLock.withLock { st in
             st.lastRX = now
+            var log: String? = nil
             if streamDownDelta > 0 {
                 st.bytesDown &+= streamDownDelta
                 st.udpSessionBytesDown &+= streamDownDelta
-                if st.udpSessionBytesDown >= 8192 {
+                if UDPBlackholePolicy.shouldResetDeadCount(sessionBytesDown: st.udpSessionBytesDown) {
                     st.udpCanaryVerified = true
                     st.consecutiveDeadUDPs = 0
                 }
@@ -2335,7 +2380,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             if st.udpCanaryLinkID == curLinkID && !st.udpCanaryVerified {
                 if gotProbe || gotOtherPathAck || gotStreamFrame || (path0Ack > 0 && st.udpCanaryTargetNum > 0 && path0Ack >= st.udpCanaryTargetNum) {
                     st.udpCanaryVerified = true
-                    st.consecutiveDeadUDPs = 0
+                    // Deliberately do NOT clear the dead-session streak here:
+                    // handshake/canary success with a blackholed data plane
+                    // (down=0) is exactly the field failure. Only substantial
+                    // downstream bytes clear it (see UDPBlackholePolicy).
+                    log = "UDP canary verified session=\(curLinkID) sessionDown=\(st.udpSessionBytesDown)B deadUDP=\(st.consecutiveDeadUDPs)/\(UDPBlackholePolicy.escalationThreshold)"
                 }
             }
             var echoProgress = false
@@ -2353,16 +2402,20 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.allDeadSince = nil
             }
             if gotData {
-                st.consecutiveDeadUDPs = 0
+                // A trickle of data does not clear the dead-session streak;
+                // substantial downstream bytes do (handled above/deliverDown).
                 st.lastDataActivity = now
-                return Self.wakeFastTimerLocked(&st, resumePortHop: true)
+                return (Self.wakeFastTimerLocked(&st, resumePortHop: true), log)
             }
             if needsFastFlush {
                 // Wake fastTimer briefly (without resetting idle timer) so owed reports/answers flush
                 // and fastTimer immediately returns to 0 Hz sleep.
                 _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
             }
-            return nil
+            return (nil, log)
+        }
+        if let canaryLog {
+            logger.log(canaryLog)
         }
         wireToWake?.setIdle(false)
 
@@ -2444,7 +2497,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         stateLock.withLock { st in
             st.bytesDown &+= downDelta
             st.udpSessionBytesDown &+= downDelta
-            if st.udpSessionBytesDown >= 8192 {
+            if UDPBlackholePolicy.shouldResetDeadCount(sessionBytesDown: st.udpSessionBytesDown) {
                 st.udpCanaryVerified = true
                 st.consecutiveDeadUDPs = 0
             }
@@ -2858,7 +2911,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                 return .sendDatagramKeepalive(link, st.transport)
 
             case .stream:
-                guard let cfg = st.config, cfg.transport.lowercased() == "auto",
+                // Recovery probing covers every UDP-first mode so a node
+                // temporarily escalated from `transport=udp` returns to UDP
+                // once the path works again instead of staying on TCP/TLS.
+                guard let cfg = st.config, UDPBlackholePolicy.shouldProbeUDPRecovery(mode: cfg.transport),
                       cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "tls",
                       !st.reconnecting, !st.udpRecoveryProbing,
                       let ep = st.endpoint, let psk = st.psk else {
@@ -2919,8 +2975,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     isCancelled: { !stillEligible() }
                 )
                 if ok && stillEligible() {
-                    self.logger.log("UDP recovery probe succeeded -> switching back from TCP/TLS to UDP+BBR")
+                    self.logger.log("UDP recovery probe succeeded (post-handshake probe acked) -> switching back from TCP/TLS to UDP+BBR")
                     self.triggerReconnect(reason: "UDP recovery from TCP/TLS", preferStream: false)
+                } else if stillEligible() {
+                    self.logger.log("UDP recovery probe failed -> staying on TCP/TLS, will re-probe")
                 }
             }
         }
@@ -2928,7 +2986,7 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private func onFailoverTick() {
         let now: ContinuousClock.Instant = .now
-        let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
+        let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool, deadCount: Int, sessionDown: UInt64, sessionAge: Double, mode: String)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
             guard st.running && !st.sleeping && !st.reconnecting else { return (nil, nil) }
             guard case .udp(let wire) = st.transport, let link = st.link, let cfg = st.config else { return (nil, nil) }
             guard let tx = st.lastTX else { return (nil, nil) }
@@ -2975,28 +3033,41 @@ public final class TsubasaEngine: @unchecked Sendable {
 
             guard let reason = triggerReason else { return (nil, probeToSend) }
 
-            if hsAge > 30.0 {
-                st.consecutiveDeadUDPs = 1
-            } else {
-                st.consecutiveDeadUDPs += 1
-            }
+            // Count this dead session regardless of configured transport.
+            // A healthy long-lived/substantial-traffic session dying is a
+            // first strike; a fresh zero-progress session extends the streak
+            // (previously `hsAge > 30` reset the streak and `auto`-only
+            // escalation meant `transport=udp` retried UDP forever).
+            let mode = UDPBlackholePolicy.normalizedMode(cfg.transport)
+            st.consecutiveDeadUDPs = UDPBlackholePolicy.recordDeadSession(
+                previousCount: st.consecutiveDeadUDPs,
+                sessionAgeSeconds: hsAge,
+                sessionBytesDown: st.udpSessionBytesDown,
+                canaryVerified: st.udpCanaryVerified
+            )
             st.allDeadSince = nil
             st.txUnansweredSince = nil
 
-            let isAuto = cfg.transport.lowercased() == "auto"
-            let escalate = isAuto && st.consecutiveDeadUDPs >= 2
-            return ((reason, escalate), nil)
+            let escalate = UDPBlackholePolicy.shouldEscalateToStream(
+                mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
+            )
+            return ((reason, escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, hsAge, mode), nil)
         }
 
         if let (link, wire) = halfTimeoutKeepalive, action == nil {
             wire.send(link.keepalive())
         }
         if let action {
+            let detail = String(
+                format: "sessionAge=%.0fs sessionDown=%lluB deadUDP=%d/%d mode=%@",
+                action.sessionAge, action.sessionDown, action.deadCount,
+                UDPBlackholePolicy.escalationThreshold, action.mode
+            )
             if action.escalateStream {
-                logger.log("\(action.reason) (repeat in auto mode) -> escalating to TCP/TLS")
+                logger.log("\(action.reason) (\(detail)) -> temporarily escalating to TCP/TLS (UDP recovery probe will switch back)")
                 triggerReconnect(reason: action.reason, preferStream: true)
             } else {
-                logger.log("\(action.reason) -> make-before-break UDP reconnect")
+                logger.log("\(action.reason) (\(detail)) -> make-before-break UDP reconnect")
                 triggerReconnect(reason: action.reason, preferStream: false)
             }
         }
@@ -3030,10 +3101,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             var curGen = initialGen
             var backoffMs = 200
-            let mode = cfg.transport.lowercased()
+            let mode = UDPBlackholePolicy.normalizedMode(cfg.transport)
             let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let hasFakeTCP = self.fakeTCPDialerLock.withLock { $0.dialer != nil }
-            var tryStreamFirst = preferStream && mode == "auto"
+            // Temporary TCP/TLS escalation applies to every UDP-first mode,
+            // not just `auto` (previously `transport=udp` ignored it forever).
+            var tryStreamFirst = preferStream && UDPBlackholePolicy.isUDPFirstMode(mode)
             var tryFakeTCPFirst = preferFakeTCP && hasFakeTCP
             var udpConsecutiveFails = 0
 
@@ -3063,12 +3136,39 @@ public final class TsubasaEngine: @unchecked Sendable {
                     case "udp":
                         if lookLower == "tls" {
                             try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                        } else if tryStreamFirst {
+                            do {
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            } catch {
+                                if self.isStopped() { return }
+                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                tryStreamFirst = false
+                                try self.establishUDP(
+                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                                    cancelCheck: cancelledForAttempt
+                                )
+                            }
                         } else {
-                            try self.establishUDP(
-                                endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
-                                hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
-                                cancelCheck: cancelledForAttempt
-                            )
+                            do {
+                                try self.establishUDP(
+                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                                    cancelCheck: cancelledForAttempt
+                                )
+                            } catch {
+                                if self.isStopped() { return }
+                                if cancelledForAttempt() { continue }
+                                // Repeated handshake failure is also a
+                                // zero-progress streak: temporarily escalate
+                                // instead of retrying UDP forever.
+                                udpConsecutiveFails += 1
+                                if udpConsecutiveFails >= UDPBlackholePolicy.escalationThreshold {
+                                    self.logger.log("reconnect: UDP handshake failed \(udpConsecutiveFails)x (\(error.localizedDescription)), temporarily trying TCP/TLS")
+                                    tryStreamFirst = true
+                                }
+                                throw error
+                            }
                         }
                     case "faketcp":
                         if hasFakeTCP {
@@ -3077,7 +3177,20 @@ public final class TsubasaEngine: @unchecked Sendable {
                             try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
                         }
                     case "faketcp-auto":
-                        if tryFakeTCPFirst {
+                        if tryStreamFirst && lookLower != "tls" {
+                            do {
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            } catch {
+                                if self.isStopped() { return }
+                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                tryStreamFirst = false
+                                try self.establishUDP(
+                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                                    cancelCheck: cancelledForAttempt
+                                )
+                            }
+                        } else if tryFakeTCPFirst {
                             do {
                                 try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
                             } catch {

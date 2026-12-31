@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+import Foundation
+
+/// Pure decision policy for UDP data-plane blackholes (Build 82 field failure):
+/// after ~43 min in the background every proxy flow had `down=0` while the core
+/// re-handshook successfully every 6-7 s — cellular NAT/DPI was blackholing UDP
+/// payloads, yet the tunnel never escalated because the canary, the failover
+/// escalation and the reconnect stream preference were all gated on
+/// `transport == "auto"`, so a `transport=udp` node retried UDP forever.
+///
+/// The policy is deliberately transport-agnostic for every UDP-first mode
+/// (`auto`, `udp`, `faketcp-auto`): run the post-handshake canary, count
+/// consecutive dead/zero-progress UDP sessions, temporarily escalate to
+/// TCP/TLS at the threshold, and probe for UDP recovery while on TCP/TLS so
+/// the tunnel returns to UDP once the path works again. Modes whose primary
+/// transport is not UDP (`tcp`, `faketcp`) never enter this machinery.
+public enum UDPBlackholePolicy {
+    /// Consecutive dead UDP sessions required before temporarily escalating
+    /// to TCP/TLS. The first death retries UDP on a fresh port (a stale NAT
+    /// pinhole usually heals that way); the second consecutive zero-progress
+    /// session proves the path itself is blackholed.
+    public static let escalationThreshold = 2
+
+    /// Downstream bytes a single UDP session must carry before it counts as
+    /// real data-plane progress that clears the dead-session counter.
+    /// Handshake success, canary probe replies, ACKs or a trickle of data
+    /// below this bar do NOT clear it: in the field failure every fresh
+    /// session handshook fine and still delivered `down=0`.
+    public static let substantialProgressBytes: UInt64 = 8192
+
+    /// A verified session that lived at least this long before dying was a
+    /// working session (possibly low-traffic/idle), so its death is a first
+    /// strike rather than a continuation of a zero-progress streak.
+    public static let longLivedSessionSeconds: Double = 120.0
+
+    /// Normalizes a configured transport mode the same way the engine does.
+    public static func normalizedMode(_ raw: String) -> String {
+        let mode = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mode.isEmpty ? "auto" : mode
+    }
+
+    /// Modes whose primary transport is UDP and which may therefore
+    /// temporarily escalate to TCP/TLS (and later recover back to UDP).
+    public static func isUDPFirstMode(_ rawMode: String) -> Bool {
+        switch normalizedMode(rawMode) {
+        case "auto", "udp", "faketcp-auto":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The post-handshake canary (pkt >= 6 must be acked/probed) runs for
+    /// every UDP-first mode, not just `auto`.
+    public static func shouldRunCanary(mode rawMode: String) -> Bool {
+        isUDPFirstMode(rawMode)
+    }
+
+    /// Whether the dead-session streak has reached the escalation threshold.
+    public static func shouldEscalateToStream(mode rawMode: String, consecutiveDeadUDPs: Int) -> Bool {
+        isUDPFirstMode(rawMode) && consecutiveDeadUDPs >= escalationThreshold
+    }
+
+    /// While temporarily on TCP/TLS, periodically probe whether UDP works
+    /// again — for every UDP-first mode, so an escalated `udp` node returns
+    /// to UDP instead of staying on TCP/TLS for the rest of the tunnel.
+    public static func shouldProbeUDPRecovery(mode rawMode: String) -> Bool {
+        isUDPFirstMode(rawMode)
+    }
+
+    /// Records one dead UDP session and returns the new streak length.
+    ///
+    /// - A session that carried substantial downstream traffic, or a
+    ///   canary-verified session that lived a long time, was healthy: its
+    ///   death starts a new streak at 1 (retry UDP on a fresh port first).
+    /// - Any other death — canary unacked, or verified/handshaking yet
+    ///   delivering near-zero downstream bytes — extends the streak.
+    public static func recordDeadSession(
+        previousCount: Int,
+        sessionAgeSeconds: Double,
+        sessionBytesDown: UInt64,
+        canaryVerified: Bool
+    ) -> Int {
+        if sessionBytesDown >= substantialProgressBytes {
+            return 1
+        }
+        if canaryVerified && sessionAgeSeconds >= longLivedSessionSeconds {
+            return 1
+        }
+        return max(previousCount, 0) + 1
+    }
+
+    /// Whether downstream progress in the current session is substantial
+    /// enough to clear the dead-session streak entirely.
+    public static func shouldResetDeadCount(sessionBytesDown: UInt64) -> Bool {
+        sessionBytesDown >= substantialProgressBytes
+    }
+}
