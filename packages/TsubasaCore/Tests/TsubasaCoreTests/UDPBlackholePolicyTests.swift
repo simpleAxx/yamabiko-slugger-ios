@@ -211,7 +211,7 @@ final class UDPBlackholePolicyTests: XCTestCase {
         XCTAssertEqual(back.fallbacks.count, 1)
         XCTAssertEqual(back.fallbacks.first?.name, "jp-cloud-v6")
         // Old payload without fallback_nodes decodes as none.
-        let old = #"{"name":"a","server":"1.2.3.4:16100","psk_hex":""# + String(repeating: "ab", count: 32) + #"}"#
+        let old = #"{"name":"a","server":"1.2.3.4:16100","psk_hex":""# + String(repeating: "ab", count: 32) + "\"}"
         let decoded = try JSONDecoder().decode(TunnelConfig.self, from: Data(old.utf8))
         XCTAssertTrue(decoded.fallbacks.isEmpty)
     }
