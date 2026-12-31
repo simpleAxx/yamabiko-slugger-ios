@@ -346,11 +346,7 @@ private struct RuleSubscriptionView: View {
                     iconColor: .blue
                 ) {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
-                        if let pack = RulePresetImporter.parse(text: text) {
-                            vpn.applyRulePack(pack, replaceRules: true)
-                        } else {
-                            vpn.reportProblem("剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则")
-                        }
+                        Task { await vpn.importFromClipboard(text, context: .rules) }
                     } else {
                         vpn.showToast("剪贴板为空", kind: .warning)
                     }

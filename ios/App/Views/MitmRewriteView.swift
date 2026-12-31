@@ -37,7 +37,7 @@ struct MitmRewriteView: View {
             } header: {
                 Text("HTTPS 解密 (MitM)")
             } footer: {
-                Text("基于纯 Swift CryptoKit + Network.framework，仅解密下方白名单中的域名，其余 TLS 流量完全透传。修改后重连 VPN 生效。")
+                Text("基于纯 Swift CryptoKit + Network.framework，仅解密下方白名单中的域名，其余 TLS 流量完全透传。手动修改与保存只保存配置，不会自动重连；修改本页内容后点右上角「应用并重连」生效。")
             }
 
             Section {
@@ -225,14 +225,7 @@ struct MitmRewriteView: View {
                     iconColor: .blue
                 ) {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
-                        let parsed = RulePresetImporter.parseRewriteLines(text)
-                        if parsed.isEmpty {
-                            vpn.showToast("剪贴板未解析出有效重写规则", kind: .warning)
-                        } else {
-                            vpn.config.mitm.rewrites.append(contentsOf: parsed)
-                            vpn.saveConfigPublic()
-                            vpn.showToast("已导入 \(parsed.count) 条 URL 重写规则", kind: .success)
-                        }
+                        Task { await vpn.importFromClipboard(text, context: .mitm) }
                     } else {
                         vpn.showToast("剪贴板为空", kind: .warning)
                     }
@@ -252,6 +245,8 @@ struct MitmRewriteView: View {
                     Button("应用并重连") {
                         Task { await vpn.reconnect() }
                     }
+                    .font(.subheadline)
+                    .disabled(!vpn.hasPendingMitMChanges || vpn.isBusy)
                 }
             }
         }

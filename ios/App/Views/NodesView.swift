@@ -97,7 +97,7 @@ struct NodesView: View {
                             Divider()
                             Button {
                                 if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                    vpn.importLinks(from: clip)
+                                    Task { await vpn.importFromClipboard(clip, context: .nodes) }
                                 } else {
                                     vpn.showToast("剪贴板为空", kind: .warning)
                                 }
@@ -769,7 +769,7 @@ private struct ImportNodeSheet: View {
                         .font(.caption.weight(.semibold))
                     }
                 } footer: {
-                    Text("支持 tsubasa://、socks5://、http:// 链接格式。")
+                    Text("支持 tsubasa://、socks5://、http:// 链接导入为节点；vmess/vless/ss/trojan 等链接可识别但当前引擎暂不支持。订阅/规则/模块 URL 与 Clash/sing-box/Surge 配置请用「从剪贴板批量导入」，自动识别。")
                 }
 
                 Section("备注名称（可选）") {
@@ -792,11 +792,20 @@ private struct ImportNodeSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("导入") {
-                        do {
-                            _ = try vpn.importNode(input: inputText, customName: customName)
+                        if customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            // URL / config content / multiple links /
+                            // vmess-vless-ss-trojan recognition all route
+                            // through the unified clipboard importer.
+                            let text = inputText
+                            Task { await vpn.importFromClipboard(text, context: .nodes) }
                             dismiss()
-                        } catch {
-                            errorMsg = error.localizedDescription
+                        } else {
+                            do {
+                                _ = try vpn.importNode(input: inputText, customName: customName)
+                                dismiss()
+                            } catch {
+                                errorMsg = error.localizedDescription
+                            }
                         }
                     }
                     .fontWeight(.semibold)

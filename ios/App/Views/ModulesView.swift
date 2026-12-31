@@ -50,7 +50,7 @@ struct ModulesView: View {
                     guard !target.isEmpty else { return }
                     installing = true
                     Task {
-                        await vpn.importModuleFromURL(target)
+                        await vpn.importModuleFromURL(target, deferReconnect: true)
                         installing = false
                         moduleURL = ""
                     }
@@ -65,7 +65,7 @@ struct ModulesView: View {
                     if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         installing = true
                         Task {
-                            await vpn.importModule(text: clip)
+                            await vpn.importFromClipboard(clip, context: .modules)
                             installing = false
                         }
                     } else {
@@ -82,7 +82,7 @@ struct ModulesView: View {
                 ) {
                     refreshing = true
                     Task {
-                        await vpn.refreshAllModules()
+                        await vpn.refreshAllModules(deferReconnect: true)
                         refreshing = false
                     }
                 }
@@ -90,7 +90,7 @@ struct ModulesView: View {
             } header: {
                 Text("安装模块")
             } footer: {
-                Text("兼容 Surge .sgmodule、Shadowrocket .module、Loon .plugin 及 QX 重写格式。支持 [Rule]、[URL Rewrite]、[Map Local]、[Body Rewrite]、[Script] (JavaScriptCore) 与 [MITM]。")
+                Text("兼容 Surge .sgmodule、Shadowrocket .module、Loon .plugin 及 QX 重写格式。支持 [Rule]、[URL Rewrite]、[Map Local]、[Body Rewrite]、[Script] (JavaScriptCore) 与 [MITM]。剪贴板也可直接粘贴模块/规则/订阅 URL、配置内容或代理链接，自动识别导入。手动安装、更新与开关只保存，不会自动重连；修改本页内容后点右上角「应用并重连」生效。")
             }
 
             Section("已安装模块（\(vpn.config.modules.count)）") {
@@ -161,6 +161,8 @@ struct ModulesView: View {
                     Button("应用并重连") {
                         Task { await vpn.reconnect() }
                     }
+                    .font(.subheadline)
+                    .disabled(!vpn.hasPendingModuleChanges || vpn.isBusy)
                 }
             }
         }

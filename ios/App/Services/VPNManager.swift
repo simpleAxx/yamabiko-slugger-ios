@@ -87,6 +87,11 @@ final class VPNManager {
     var ruleCount: Int = 0
     var isUpdatingRules: Bool = false
     var appliedRulesFingerprint: String = ""
+    /// Page-scoped snapshots of what the running tunnel was started with,
+    /// so the Modules / HTTPS-decryption pages can keep their
+    /// 「应用并重连」 button disabled until that page's own content changes.
+    var appliedModulesFingerprint: String = ""
+    var appliedMitMFingerprint: String = ""
 
     // Subscription, diagnostics, MitM & rule extensions
     var refreshingSub: Bool = false
@@ -171,6 +176,8 @@ final class VPNManager {
         loadCachedListRules()
         loadCachedGeosite()
         appliedRulesFingerprint = currentRulesFingerprint
+        appliedModulesFingerprint = modulesFingerprint
+        appliedMitMFingerprint = mitmFingerprint
         Task {
             await loadOrRefreshManager()
             await autoRefreshSubscriptionIfNeeded()
@@ -441,8 +448,8 @@ final class VPNManager {
     var currentRulesFingerprint: String {
         let rulesPart = config.customRules.map { "\($0.enabled ? 1 : 0)|\($0.kind.rawValue)|\($0.value)|\($0.action)|\($0.noResolve ? 1 : 0)" }.joined(separator: ";")
         let cidrsPart = config.directCIDRs.joined(separator: ",")
-        let modsPart = config.modules.map { "\($0.id)|\($0.enabled ? 1 : 0)|\($0.updatedAt)|\($0.rules.count)|\($0.rewrites.count)|\($0.scripts.count)" }.joined(separator: ";")
-        let mitmPart = "\(config.mitm.enabled ? 1 : 0)|\(config.mitm.skipVerify ? 1 : 0)|\(config.mitm.caFingerprint)|\(config.mitm.hostnames.joined(separator: ","))|\(config.mitm.rewrites.map { "\($0.enabled ? 1 : 0):\($0.kind.rawValue):\($0.pattern):\($0.replacement)" }.joined(separator: ","))"
+        let modsPart = modulesFingerprint
+        let mitmPart = mitmFingerprint
         let listPart = cachedListRules.keys.sorted().map { k in
             "\(k):\(Int(cachedListRules[k]?.fetchedAt ?? 0)):\(cachedListRules[k]?.entries.count ?? 0)"
         }.joined(separator: ";")
@@ -454,6 +461,40 @@ final class VPNManager {
 
     var hasPendingRuleChanges: Bool {
         !appliedRulesFingerprint.isEmpty && currentRulesFingerprint != appliedRulesFingerprint
+    }
+
+    /// Content fingerprint of the installed modules (excluding the
+    /// `updatedAt` re-stamp on every download, so re-installing identical
+    /// content does not light up 「应用并重连」).
+    var modulesFingerprint: String {
+        var modules = config.modules
+        for i in modules.indices { modules[i].updatedAt = "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(modules)) ?? Data()
+        return ErrorLogUploadThrottle.fingerprint(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Content fingerprint of the HTTPS-decryption page (switches, CA
+    /// identity, hostname whitelist, rewrites). The CA private key itself
+    /// never enters the fingerprint; its public fingerprint identifies it.
+    var mitmFingerprint: String {
+        var mitm = config.mitm
+        mitm.caKeyPEM = ""
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(mitm)) ?? Data()
+        return ErrorLogUploadThrottle.fingerprint(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Modules page changed since the tunnel was (re)started with it.
+    var hasPendingModuleChanges: Bool {
+        !appliedModulesFingerprint.isEmpty && modulesFingerprint != appliedModulesFingerprint
+    }
+
+    /// HTTPS-decryption page changed since the tunnel was (re)started.
+    var hasPendingMitMChanges: Bool {
+        !appliedMitMFingerprint.isEmpty && mitmFingerprint != appliedMitMFingerprint
     }
 
     private func buildTunnelConfig(for node: NodeConfig) async -> (config: TunnelConfig?, error: String?) {
@@ -659,6 +700,8 @@ final class VPNManager {
                 provCfg["custom_rules_z"] = compressed
             }
             appliedRulesFingerprint = currentRulesFingerprint
+            appliedModulesFingerprint = modulesFingerprint
+            appliedMitMFingerprint = mitmFingerprint
             provCfg["mesh_enabled"] = config.meshEnabled || !tunnelCfg.meshExitSpec.isEmpty || !configuredLaneSpecs.isEmpty
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
@@ -895,6 +938,17 @@ final class VPNManager {
     // MARK: - Node & Theme Management
 
     func importNode(input: String, customName: String = "") throws -> NodeConfig {
+        // Recognise (and explain) the pastes this single-node path cannot
+        // run, instead of a generic format error: import URLs and
+        // vmess/vless/ss/trojan-style links go through the unified
+        // clipboard importer, which reports unsupported protocols by name.
+        let classified = ClipboardImporter.parse(input, context: .nodes)
+        if classified.kind == .url {
+            throw NSError(domain: "Yamabiko", code: 20, userInfo: [NSLocalizedDescriptionKey: "这是导入 URL，请用「从剪贴板批量导入」或订阅管理导入"])
+        }
+        if classified.nodes.isEmpty, let link = classified.unsupportedLinks.first {
+            throw NSError(domain: "Yamabiko", code: 21, userInfo: [NSLocalizedDescriptionKey: "已识别 \(link.summary)，但当前引擎暂不支持 \(link.scheme) 协议，未导入"])
+        }
         let node = try NodeConfig.parseImport(input, customName: customName)
         config.nodes.append(node)
         config.activeID = node.id
@@ -1232,24 +1286,160 @@ final class VPNManager {
     }
 
     func importLinks(from text: String) {
-        var added = 0
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let low = line.lowercased()
-            guard low.hasPrefix("tsubasa://") || low.hasPrefix("socks5://") || low.hasPrefix("socks5h://") || low.hasPrefix("http://") || low.hasPrefix("https://") else { continue }
-            if var node = try? NodeConfig.parseImport(line) {
+        Task { await importFromClipboard(text, context: .nodes) }
+    }
+
+    // MARK: - Unified Clipboard Import
+
+    /// Single entry point for every 「从剪贴板导入」 button. Recognises
+    /// import URLs (fetched, then classified), raw configuration content
+    /// (Clash YAML / sing-box JSON / Surge-Loon-QX config & modules / JSON
+    /// rule packs / plain rule & rewrite text / base64 subscription blobs)
+    /// and proxy share links (tsubasa/socks5/http imported as nodes;
+    /// vmess/vless/ss/trojan/hysteria2/tuic/anytls/… recognised and
+    /// reported by protocol, since the engine has no client for them).
+    ///
+    /// Manual import only saves: rule/module/MitM changes never trigger an
+    /// automatic reconnect — the user taps 「应用并重连」 when ready.
+    func importFromClipboard(_ text: String, context: ClipboardImportContext = .generic) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast("剪贴板为空", kind: .warning)
+            return
+        }
+        var result = ClipboardImporter.parse(trimmed, context: context)
+        var sourceURL = ""
+        if result.kind == .url, let url = result.url {
+            do {
+                let fetched = try await fetchImportText(from: url)
+                let inner = ClipboardImporter.parse(fetched, context: context)
+                guard inner.kind != .url, inner.kind != .unknown else {
+                    showToast("该 URL 内容无法识别为订阅、规则、模块或代理配置", kind: .warning)
+                    return
+                }
+                result = inner
+                sourceURL = url.absoluteString
+            } catch {
+                recordError("导入 URL 失败：\(error.localizedDescription)")
+                return
+            }
+        }
+        await applyClipboardImport(result, sourceURL: sourceURL, context: context)
+    }
+
+    private func fetchImportText(from url: URL) async throws -> String {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(domain: "Yamabiko", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+        }
+        guard data.count <= 5_000_000 else {
+            throw NSError(domain: "Yamabiko", code: 22,
+                          userInfo: [NSLocalizedDescriptionKey: "内容过大（超过 5 MB），已取消导入"])
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func applyClipboardImport(_ result: ClipboardImportResult, sourceURL: String,
+                                      context: ClipboardImportContext) async {
+        var parts: [String] = []
+        var needsApplyReconnect = false
+
+        if !result.nodes.isEmpty {
+            var added = 0
+            var skippedDuplicates = 0
+            for var node in result.nodes {
                 node.source = .manual
+                let key = "\(node.nodeType.rawValue)|\(node.server)|\(node.proxyUsername)|\(node.password)"
+                let exists = config.nodes.contains {
+                    "\($0.nodeType.rawValue)|\($0.server)|\($0.proxyUsername)|\($0.password)" == key
+                }
+                if exists {
+                    skippedDuplicates += 1
+                    continue
+                }
                 config.nodes.append(node)
                 if config.activeID.isEmpty { config.activeID = node.id }
                 added += 1
             }
+            if added > 0 {
+                saveConfig()
+                parts.append("已导入 \(added) 个节点")
+            }
+            if skippedDuplicates > 0 {
+                parts.append("跳过 \(skippedDuplicates) 个重复节点")
+            }
         }
-        if added > 0 {
-            saveConfig()
-            showToast("已导入 \(added) 个节点")
-        } else {
-            reportProblem("剪贴板未解析出有效的 tsubasa:// / socks5:// / http:// 节点")
+
+        if let pack = result.rulePack {
+            // Only a paste on the rules page adopts the fetched URL as the
+            // saved rule source; elsewhere it is a one-off import and must
+            // not hijack the configured subscription/rule address.
+            applyRulePack(pack, replaceRules: true,
+                          sourceURL: context == .rules ? sourceURL : nil,
+                          silent: true, deferReconnect: true)
+            parts.append("已导入规则 \(config.customRules.count) 条")
+            needsApplyReconnect = true
         }
+
+        if let module = result.module {
+            let moduleSource = sourceURL
+            if await importModule(text: module.rawContent, sourceURL: moduleSource,
+                                  silent: true, deferReconnect: true) {
+                parts.append("已安装模块「\(module.name)」")
+                needsApplyReconnect = true
+            }
+        }
+
+        if !result.rewrites.isEmpty {
+            var added = 0
+            for rewrite in result.rewrites
+            where !config.mitm.rewrites.contains(where: { $0.pattern == rewrite.pattern && $0.kind == rewrite.kind }) {
+                config.mitm.rewrites.append(rewrite)
+                added += 1
+            }
+            if added > 0 {
+                saveConfig()
+                parts.append("已导入 \(added) 条 URL 重写规则")
+                needsApplyReconnect = true
+            }
+        }
+
+        if !result.mitmHostnames.isEmpty {
+            var added = 0
+            for host in result.mitmHostnames where !config.mitm.hostnames.contains(host) {
+                config.mitm.hostnames.append(host)
+                added += 1
+            }
+            if added > 0 {
+                saveConfig()
+                parts.append("已添加 \(added) 个解密域名")
+                needsApplyReconnect = true
+            }
+        }
+
+        if !result.unsupportedLinks.isEmpty {
+            var counts: [String: Int] = [:]
+            for link in result.unsupportedLinks { counts[link.scheme, default: 0] += 1 }
+            let schemes = counts.keys.sorted()
+                .map { counts[$0]! > 1 ? "\($0)×\(counts[$0]!)" : $0 }
+                .joined(separator: "/")
+            parts.append("已识别 \(result.unsupportedLinks.count) 个 \(schemes) 节点（当前引擎暂不支持，未导入）")
+        }
+
+        if parts.isEmpty {
+            showToast("剪贴板内容无法识别：支持订阅/规则/模块 URL、Clash/sing-box/Surge 配置、规则/重写文本及 tsubasa/socks5/http/vmess/vless/ss/trojan 等代理链接",
+                      kind: .warning)
+            return
+        }
+        if needsApplyReconnect && isConnectedOrConnecting {
+            parts.append("已保存，点「应用并重连」后生效")
+        }
+        let onlyUnsupported = result.nodes.isEmpty && result.rulePack == nil
+            && result.module == nil && result.rewrites.isEmpty && result.mitmHostnames.isEmpty
+        showToast(parts.joined(separator: " · "), kind: onlyUnsupported ? .warning : .success)
     }
 
     // MARK: - Node Latency Probing
@@ -1946,7 +2136,11 @@ final class VPNManager {
         saveConfig()
         if !silent {
             let scNote = mod.scripts.isEmpty ? "" : " · 脚本 \(scriptLoaded)/\(mod.scripts.count)"
-            showToast("已安装模块「\(mod.name)」\(scNote)")
+            // Manual install/update only saves; applying is the user's
+            // explicit 「应用并重连」 tap, never an automatic reconnect.
+            let applyNote = deferReconnect && isConnectedOrConnecting
+                ? "，点「应用并重连」后生效" : ""
+            showToast("已安装模块「\(mod.name)」\(scNote)\(applyNote)")
         }
         if !deferReconnect, isConnectedOrConnecting {
             await reconnect()
