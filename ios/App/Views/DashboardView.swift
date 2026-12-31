@@ -20,39 +20,6 @@ struct DashboardView: View {
             ScrollView {
                 VStack(spacing: 12) {
                     heroCard
-                    if let prob = (vpn.problem?.isEmpty == false ? vpn.problem : vpn.ipcError), !prob.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.red)
-                                Text(prob)
-                                    .font(.footnote)
-                                    .foregroundStyle(.primary)
-                                Spacer(minLength: 4)
-                                Button {
-                                    if vpn.problem != nil {
-                                        vpn.problem = nil
-                                    } else {
-                                        vpn.ipcError = nil
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24, height: 24)
-                                }
-                            }
-                            if let url = vpn.buildDiagnosticReportURL() {
-                                ShareLink(item: url) {
-                                    Label("导出诊断报告 (.txt)", systemImage: "square.and.arrow.up")
-                                        .font(.footnote.weight(.medium))
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.red.opacity(0.10)))
-                    }
                     routingPolicyCard
                     scorecardCard
                     throughputChartCard

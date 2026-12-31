@@ -6,7 +6,6 @@ struct SettingsView: View {
     @Environment(VPNManager.self) private var vpn
     @Environment(\.colorScheme) private var colorScheme
     @State private var themeHaptic = 0
-    @State private var uploadResult: String?
 
     private var appVersion: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.6"
@@ -91,7 +90,7 @@ struct SettingsView: View {
                         iconColor: .blue,
                         isLoading: vpn.uploadingLogs
                     ) {
-                        Task { uploadResult = await vpn.uploadErrorLogs() }
+                        Task { await vpn.uploadErrorLogs() }
                     }
                     .disabled(vpn.uploadingLogs || vpn.effectiveErrorUploadURL == nil)
 
@@ -135,7 +134,7 @@ struct SettingsView: View {
                         trailingIcon: "doc.on.doc"
                     ) {
                         UIPasteboard.general.string = DeviceIdentity.deviceID
-                        vpn.showToast("已复制设备指纹 X-Device-Id")
+                        vpn.showToast("已复制设备指纹 X-Device-Id", kind: .success)
                     }
                 }
 
@@ -150,11 +149,6 @@ struct SettingsView: View {
                 }
             }
             .yamabikoCompactList()
-            .alert("日志上传", isPresented: Binding(get: { uploadResult != nil }, set: { if !$0 { uploadResult = nil } })) {
-                Button("好", role: .cancel) { uploadResult = nil }
-            } message: {
-                Text(uploadResult ?? "")
-            }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
             .sensoryFeedback(.selection, trigger: themeHaptic)

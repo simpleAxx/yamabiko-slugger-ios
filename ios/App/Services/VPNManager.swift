@@ -65,7 +65,9 @@ final class VPNManager {
     var vpnStatus: NEVPNStatus = .disconnected
     var connectedDate: Date?
     var isBusy: Bool = false
-    var toastMessage: String?
+    /// Currently floating global toast (top of screen, every tab). Interaction
+    /// results go through here instead of a fixed dashboard card or alert.
+    var toast: ToastMessage?
 
     // Live telemetry & derived visualizations
     var telemetry: TelemetrySnapshot?
@@ -230,7 +232,7 @@ final class VPNManager {
         } else if let node = activeNode {
             await connect(node: node)
         } else {
-            showToast("请先前往「节点」添加服务器")
+            showToast("请先前往「节点」添加服务器", kind: .warning)
         }
     }
 
@@ -511,7 +513,7 @@ final class VPNManager {
         }
         let built = await buildTunnelConfig(for: node)
         guard let tunnelCfg = built.config else {
-            if let msg = built.error { showToast(msg) }
+            if let msg = built.error { showToast(msg, kind: .error) }
             return false
         }
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg) else { return false }
@@ -526,8 +528,7 @@ final class VPNManager {
         resetMetricsBuffers()
         telemetry = snap
         problem = nil
-        ipcError = nil
-        lastRecordedIPCError = nil
+        clearIPCError()
         return true
     }
 
@@ -568,7 +569,7 @@ final class VPNManager {
         }
         let built = await buildTunnelConfig(for: node)
         guard let tunnelCfg = built.config else {
-            if let msg = built.error { showToast(msg) }
+            if let msg = built.error { showToast(msg, kind: .error) }
             return
         }
 
@@ -583,7 +584,7 @@ final class VPNManager {
 
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-            showToast("无法序列化隧道配置")
+            showToast("无法序列化隧道配置", kind: .error)
             return
         }
 
@@ -613,7 +614,7 @@ final class VPNManager {
                     plannedStopInProgress = false
                     expectingTunnelStart = false
                     guard oldStatus == .disconnected || oldStatus == .invalid else {
-                        showToast("旧 VPN 会话正在断开，请稍后重试")
+                        showToast("旧 VPN 会话正在断开，请稍后重试", kind: .warning)
                         return
                     }
                     userInitiatedDisconnect = false
@@ -690,8 +691,7 @@ final class VPNManager {
 
             resetMetricsBuffers()
             problem = nil
-            ipcError = nil
-            lastRecordedIPCError = nil
+            clearIPCError()
             ipcChannel = "none"
             ipcTransportNote = ""
             lastDisconnectError = nil
@@ -714,7 +714,6 @@ final class VPNManager {
                 lastDisconnectError = msg
             } else {
                 recordError(msg)
-                showToast(msg)
                 scheduleAutomaticReconnect()
             }
         }
@@ -733,8 +732,7 @@ final class VPNManager {
         reconnectTask = nil
         reconnectAttempt = 0
         expectingTunnelStart = false
-        ipcError = nil
-        lastRecordedIPCError = nil
+        clearIPCError()
         if let mgr = manager {
             // With on-demand enabled a bare stopVPNTunnel() is immediately undone by
             // nehelper. Persist the user's intent first, then stop the active session.
@@ -756,7 +754,7 @@ final class VPNManager {
         config.routingPolicy = policy
         saveConfig()
         if policy != .rule && !configuredLaneSpecs.isEmpty {
-            showToast("已切换为\(policy.title)（存在指定出口规则，隧道仍按规则模式运行）")
+            showToast("已切换为\(policy.title)（存在指定出口规则，隧道仍按规则模式运行）", kind: .warning)
         } else {
             showToast("已切换为\(policy.title)")
         }
@@ -783,7 +781,7 @@ final class VPNManager {
     /// and refreshes /32 routes) without disconnecting the parent VPN tunnel.
     func reconnectMesh() async {
         guard isConnectedOrConnecting else {
-            showToast("请先连接 VPN")
+            showToast("请先连接 VPN", kind: .warning)
             return
         }
         let res = await queryTunnelIPC(cmd: "mesh:reconnect")
@@ -791,7 +789,7 @@ final class VPNManager {
             telemetry = snap
             showToast("已触发组网重连")
         } else {
-            showToast("组网重连失败：\(res.error ?? "无响应")")
+            showToast("组网重连失败：\(res.error ?? "无响应")", kind: .error)
         }
     }
 
@@ -932,7 +930,10 @@ final class VPNManager {
         saveConfig()
     }
 
-    func recordError(_ message: String) {
+    /// Records an error (log + `problem` + auto-upload) and surfaces it as a
+    /// floating error toast. `toastText` lets callers keep technical suffixes
+    /// (error domain/code) in the log while showing a clean message.
+    func recordError(_ message: String, toastText: String? = nil) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let ts = ISO8601DateFormatter().string(from: Date())
@@ -941,6 +942,7 @@ final class VPNManager {
             errorLogs.removeFirst(errorLogs.count - 250)
         }
         problem = trimmed
+        showToast(toastText ?? trimmed, kind: .error)
         scheduleAutoErrorLogUpload()
     }
 
@@ -952,7 +954,7 @@ final class VPNManager {
     }
 
     /// Debounced, throttled, silent automatic upload after an error is
-    /// recorded. No toast/problem is surfaced for the automatic path, and it
+    /// recorded. The automatic upload itself surfaces no toast/problem and
     /// never calls recordError, so it cannot retrigger itself.
     private func scheduleAutoErrorLogUpload() {
         guard config.errorUploadAutoEnabled, effectiveErrorUploadURL != nil else { return }
@@ -996,7 +998,7 @@ final class VPNManager {
     func refreshSubscription(silent: Bool = false) async {
         let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: urlStr), url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else {
-            if !silent { problem = "订阅地址无效，请输入正确的 https://.../nodes.txt" }
+            if !silent { reportProblem("订阅地址无效，请输入正确的 https://.../nodes.txt") }
             return
         }
         guard !refreshingSub else { return }
@@ -1040,7 +1042,6 @@ final class VPNManager {
                     await disconnect()
                 }
                 recordError(reason)
-                showToast(reason)
                 return
             }
 
@@ -1118,7 +1119,7 @@ final class VPNManager {
             saveConfig()
             showToast("已导入 \(added) 个节点")
         } else {
-            problem = "剪贴板未解析出有效的 tsubasa:// / socks5:// / http:// 节点"
+            reportProblem("剪贴板未解析出有效的 tsubasa:// / socks5:// / http:// 节点")
         }
     }
 
@@ -1340,7 +1341,7 @@ final class VPNManager {
     func importRulePackFromURL(_ rawURL: String) async {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
-            problem = "规则 URL 无效"
+            reportProblem("规则 URL 无效")
             return
         }
         isUpdatingRules = true
@@ -1355,7 +1356,7 @@ final class VPNManager {
             }
             let text = String(decoding: data, as: UTF8.self)
             guard let pack = RulePresetImporter.parse(text: text) else {
-                problem = "未能识别该 URL 内容为 JSON 规则集或 Clash YAML"
+                reportProblem("未能识别该 URL 内容为 JSON 规则集或 Clash YAML")
                 return
             }
             applyRulePack(pack, replaceRules: true, sourceURL: trimmed)
@@ -1654,7 +1655,7 @@ final class VPNManager {
             lastEncoded = encoded
             if fits(encoded) {
                 if let cap {
-                    showToast("规则量较大，已自动裁剪远程列表至 \(cap) 条以满足系统限制")
+                    showToast("规则量较大，已自动裁剪远程列表至 \(cap) 条以满足系统限制", kind: .warning)
                 }
                 return encoded
             }
@@ -1669,7 +1670,7 @@ final class VPNManager {
             guard let encoded = payload.encodeCompressed() else { break }
             lastEncoded = encoded
             if fits(encoded) {
-                showToast("规则数据过大，已暂不下发 Geosite 分类：\(droppedGeosite.joined(separator: ", "))")
+                showToast("规则数据过大，已暂不下发 Geosite 分类：\(droppedGeosite.joined(separator: ", "))", kind: .warning)
                 return encoded
             }
         }
@@ -1737,7 +1738,7 @@ final class VPNManager {
     func importModuleFromURL(_ rawURL: String) async {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
-            showToast("模块 URL 无效")
+            showToast("模块 URL 无效", kind: .error)
             return
         }
         do {
@@ -1757,7 +1758,7 @@ final class VPNManager {
 
     func importModule(text: String, sourceURL: String = "") async {
         guard var mod = ModuleParser.parse(text: text, sourceURL: sourceURL) else {
-            showToast("未能识别模块内容")
+            showToast("未能识别模块内容", kind: .error)
             return
         }
         var scriptLoaded = 0
@@ -1826,7 +1827,7 @@ final class VPNManager {
             config.mitm.caFingerprint = generated.fingerprintSHA256
             saveConfig()
             if let outcome = mitmKeyOutcome, !outcome.legacyPlaintextRemovable {
-                showToast("已生成新的 MitM 根证书（Keychain 写入失败，私钥暂保留在本地配置中）")
+                showToast("已生成新的 MitM 根证书（Keychain 写入失败，私钥暂保留在本地配置中）", kind: .warning)
             } else {
                 showToast("已生成新的 MitM 根证书")
             }
@@ -1967,17 +1968,20 @@ final class VPNManager {
         return url
     }
 
-    /// Manual upload from Settings. Returns a message for the Settings page
-    /// to present locally — never writes global problem/toast (those surface
-    /// on the dashboard, which is wrong while the user is in Settings).
+    /// Manual upload from Settings; the result floats as a global toast over
+    /// the Settings tab (no modal alert, nothing parked on the dashboard).
     /// On HTTP 404 from a manual URL, retries once with the subscription-
     /// derived URL and clears the stale manual value.
-    func uploadErrorLogs() async -> String {
+    func uploadErrorLogs() async {
         guard let url = effectiveErrorUploadURL else {
-            return "未配置订阅地址，无法确定面板日志上传地址（也可在设置中手动填写上传 URL）"
+            showToast("未配置订阅地址，无法确定面板日志上传地址（也可在设置中手动填写上传 URL）", kind: .error)
+            return
         }
         let first = await performErrorLogUpload(url: url, manual: true)
-        if first.ok { return "诊断日志已上传 (HTTP \(first.code))" }
+        if first.ok {
+            showToast("诊断日志已上传 (HTTP \(first.code))", kind: .success)
+            return
+        }
         if first.code == 404,
            let derived = ErrorLogUploadResolver.derivedURL(subscriptionURL: config.subscriptionURL),
            derived != url {
@@ -1985,14 +1989,16 @@ final class VPNManager {
             if retry.ok {
                 config.errorUploadURL = ""
                 saveConfig()
-                return "旧上传地址已失效，已改用当前订阅地址上传成功 (HTTP \(retry.code))，旧地址已清除"
+                showToast("旧上传地址已失效，已改用当前订阅地址上传成功 (HTTP \(retry.code))，旧地址已清除", kind: .success)
+            } else {
+                showToast("日志上传失败：手动地址与当前订阅地址均返回 HTTP \(retry.code)", kind: .error)
             }
-            return "日志上传失败：手动地址与当前订阅地址均返回 HTTP \(retry.code)"
+            return
         }
-        return first.message
+        showToast(first.message, kind: .error)
     }
 
-    /// Shared upload path. Manual uploads surface toast/problem; automatic
+    /// Shared upload path. The manual caller toasts the result; automatic
     /// uploads are silent. Returns true on HTTP 2xx.
     @discardableResult
     private func performErrorLogUpload(url: URL, manual: Bool) async -> (ok: Bool, code: Int, message: String) {
@@ -2066,15 +2072,42 @@ final class VPNManager {
         saveConfig()
     }
 
-    func showToast(_ message: String) {
+    /// Presents a floating toast at the top of the screen, over whichever tab
+    /// is showing. A new toast replaces the current one; errors/warnings and
+    /// long messages stay up longer so they can actually be read.
+    func showToast(_ message: String, kind: ToastKind = .info) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         toastTask?.cancel()
-        toastMessage = message
-        toastTask = Task {
-            try? await Task.sleep(for: .seconds(2.4))
-            if !Task.isCancelled {
-                toastMessage = nil
-            }
+        let toast = ToastMessage(text: text, kind: kind)
+        self.toast = toast
+        let readingTime = 1.8 + Double(text.count) / 16.0
+        let duration = min(9.0, max(kind.minimumDuration, readingTime))
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            self?.dismissToast(id: toast.id)
         }
+    }
+
+    /// Dismisses the toast only if it is still the one on screen (a tap/swipe
+    /// on an already-replaced toast must not kill its successor).
+    func dismissToast(id: UUID) {
+        guard toast?.id == id else { return }
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
+    }
+
+    /// Records an interaction problem for diagnostics / flow control (e.g. the
+    /// subscription sheet stays open while `problem != nil`) and surfaces it
+    /// immediately as a floating error toast, wherever the user currently is —
+    /// instead of parking it in a fixed card on the dashboard.
+    func reportProblem(_ message: String) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        problem = text
+        showToast(text, kind: .error)
     }
 
     // MARK: - Split IPC (Status vs On-Demand Logs)
@@ -2096,8 +2129,7 @@ final class VPNManager {
             logs = snap.logs
             logSeq = snap.logSeq
             logCap = snap.logCap
-            ipcError = nil
-            lastRecordedIPCError = nil
+            clearIPCError()
         } catch {
             recordIPCErrorOnce("解析日志失败：\(error.localizedDescription)")
         }
@@ -2117,8 +2149,7 @@ final class VPNManager {
             telemetry = snap
             logSeq = snap.logSeq
             logCap = snap.logCap
-            ipcError = nil
-            lastRecordedIPCError = nil
+            clearIPCError()
             if snap.running {
                 ingestTelemetrySample(snap)
             }
@@ -2127,11 +2158,25 @@ final class VPNManager {
         }
     }
 
+    /// Clears IPC diagnostic state and retracts its toast if it is still up
+    /// (a transient poll failure that already recovered should not linger).
+    private func clearIPCError() {
+        if let ipcError, toast?.kind == .error, toast?.text == ipcError, let id = toast?.id {
+            dismissToast(id: id)
+        }
+        ipcError = nil
+        lastRecordedIPCError = nil
+    }
+
     private func recordIPCErrorOnce(_ message: String) {
         ipcError = message
         // Transient XPC/loopback cancellation during deliberate connect/disconnect is
         // kept in the dedicated IPC diagnostic fields, not appended to Error Logs.
+        // Telemetry polls at 1 Hz, so only a *new* distinct error floats a toast;
+        // repeats stay silent until a success clears `lastRecordedIPCError`.
+        guard lastRecordedIPCError != message else { return }
         lastRecordedIPCError = message
+        showToast(message, kind: .error)
     }
 
     private func ingestTelemetrySample(_ snap: TelemetrySnapshot) {
@@ -2319,11 +2364,10 @@ final class VPNManager {
             }
             lastDisconnectError = formatted
             recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
-            showToast("VPN 会话被系统中断，正在自动恢复…")
+            showToast("VPN 会话被系统中断，正在自动恢复…", kind: .warning)
         } else {
             lastDisconnectError = formatted
-            recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]")
-            showToast(formatted)
+            recordError("\(formatted) [\(nsErr.domain) \(nsErr.code)]", toastText: formatted)
         }
     }
 

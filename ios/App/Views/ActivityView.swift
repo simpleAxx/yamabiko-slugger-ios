@@ -62,7 +62,7 @@ struct ActivityView: View {
                         Menu {
                             Button {
                                 UIPasteboard.general.string = vpn.buildDiagnosticReportText()
-                                vpn.showToast("已复制脱敏诊断报告")
+                                vpn.showToast("已复制脱敏诊断报告", kind: .success)
                             } label: {
                                 Label("复制脱敏诊断报告", systemImage: "doc.on.doc")
                             }
@@ -266,7 +266,7 @@ struct LogsDetailView: View {
 
                 Button {
                     UIPasteboard.general.string = vpn.logs.joined(separator: "\n")
-                    vpn.showToast("已复制全部日志")
+                    vpn.showToast("已复制全部日志", kind: .success)
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }

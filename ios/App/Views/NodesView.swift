@@ -99,7 +99,7 @@ struct NodesView: View {
                                 if let clip = UIPasteboard.general.string, !clip.isEmpty {
                                     vpn.importLinks(from: clip)
                                 } else {
-                                    vpn.showToast("剪贴板为空")
+                                    vpn.showToast("剪贴板为空", kind: .warning)
                                 }
                             } label: {
                                 Label("从剪贴板批量导入", systemImage: "doc.on.clipboard")
@@ -300,7 +300,7 @@ struct NodesView: View {
         return Button {
             if !peer.ip.isEmpty {
                 UIPasteboard.general.string = peer.ip
-                vpn.showToast("已复制 \(peer.name) 内网 IP: \(peer.ip)")
+                vpn.showToast("已复制 \(peer.name) 内网 IP: \(peer.ip)", kind: .success)
             }
         } label: {
             HStack(spacing: 10) {
@@ -333,14 +333,14 @@ struct NodesView: View {
             if !peer.ip.isEmpty {
                 Button {
                     UIPasteboard.general.string = peer.ip
-                    vpn.showToast("已复制 \(peer.name) 内网 IP")
+                    vpn.showToast("已复制 \(peer.name) 内网 IP", kind: .success)
                 } label: {
                     Label("复制内网 IP", systemImage: "doc.on.doc")
                 }
             }
             Button {
                 UIPasteboard.general.string = "\(peer.name).internal"
-                vpn.showToast("已复制 \(peer.name).internal")
+                vpn.showToast("已复制 \(peer.name).internal", kind: .success)
             } label: {
                 Label("复制内网域名", systemImage: "network")
             }
@@ -426,7 +426,7 @@ struct NodesView: View {
             }
             Button {
                 UIPasteboard.general.string = node.shareURI
-                vpn.showToast("已复制「\(node.name)」链接")
+                vpn.showToast("已复制「\(node.name)」链接", kind: .success)
             } label: {
                 Label("复制节点链接", systemImage: "doc.on.doc")
             }

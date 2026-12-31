@@ -227,14 +227,14 @@ struct MitmRewriteView: View {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
                         let parsed = RulePresetImporter.parseRewriteLines(text)
                         if parsed.isEmpty {
-                            vpn.showToast("剪贴板未解析出有效重写规则")
+                            vpn.showToast("剪贴板未解析出有效重写规则", kind: .warning)
                         } else {
                             vpn.config.mitm.rewrites.append(contentsOf: parsed)
                             vpn.saveConfigPublic()
-                            vpn.showToast("已导入 \(parsed.count) 条 URL 重写规则")
+                            vpn.showToast("已导入 \(parsed.count) 条 URL 重写规则", kind: .success)
                         }
                     } else {
-                        vpn.showToast("剪贴板为空")
+                        vpn.showToast("剪贴板为空", kind: .warning)
                     }
                 }
             } header: {

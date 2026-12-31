@@ -69,7 +69,7 @@ struct ModulesView: View {
                             installing = false
                         }
                     } else {
-                        vpn.showToast("剪贴板为空")
+                        vpn.showToast("剪贴板为空", kind: .warning)
                     }
                 }
                 .disabled(installing)

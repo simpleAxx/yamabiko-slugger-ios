@@ -299,7 +299,7 @@ struct RulesView: View {
         guard !clean.isEmpty else { return }
         vpn.config.customRules.insert(RoutingRule(kind: .suffix, value: clean, action: action), at: 0)
         vpn.saveConfigPublic()
-        vpn.showToast("已添加到顶部：\(clean) → \(ruleActionLabel(action))")
+        vpn.showToast("已添加到顶部：\(clean) → \(ruleActionLabel(action))", kind: .success)
     }
 }
 
@@ -348,11 +348,10 @@ private struct RuleSubscriptionView: View {
                         if let pack = RulePresetImporter.parse(text: text) {
                             vpn.applyRulePack(pack, replaceRules: true)
                         } else {
-                            vpn.problem = "剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则"
-                            vpn.showToast(vpn.problem ?? "")
+                            vpn.reportProblem("剪贴板内容无法识别为 JSON 规则集或 Clash YAML 规则")
                         }
                     } else {
-                        vpn.showToast("剪贴板为空")
+                        vpn.showToast("剪贴板为空", kind: .warning)
                     }
                 }
 
