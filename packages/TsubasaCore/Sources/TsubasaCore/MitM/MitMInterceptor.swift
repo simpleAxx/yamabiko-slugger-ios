@@ -68,6 +68,15 @@ public final class MitMEngine: @unchecked Sendable {
     public func shouldMitM(sni: String) -> Bool {
         mitmReady && !sni.isEmpty && matcher.match(sni)
     }
+
+    /// FakeIP eligibility is decoupled from the decryption switch: a host on
+    /// the `hostnames` list gets a FakeIP (so routing sees the domain) even
+    /// when HTTPS decryption is off or unavailable (`mitmReady == false`,
+    /// e.g. CA key missing). Only actual TLS interception (`shouldMitM`)
+    /// requires `mitmReady`.
+    public func shouldFakeIP(host: String) -> Bool {
+        !host.isEmpty && matcher.match(host)
+    }
 }
 
 /// Bridges `LocalTCPBridge` <-> `TsubasaStream` with lazy first-packet sniffing:

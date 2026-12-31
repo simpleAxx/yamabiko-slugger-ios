@@ -188,12 +188,17 @@ public final class DomainProbeStore: @unchecked Sendable {
     private struct Snapshot: Codable {
         var version: Int
         var entries: [DomainProbeEntry]
+        /// Probe endpoint identity (`DNSProbeEndpoint.probeKey`) that
+        /// produced these verdicts; absent in pre-settings snapshots,
+        /// which were all produced by the default AliDNS probe.
+        var probeKey: String?
     }
 
     private struct State {
         var entries: [String: DomainProbeEntry] = [:]
         var fileURL: URL?
         var saveScheduled = false
+        var probeKey: String?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -207,12 +212,24 @@ public final class DomainProbeStore: @unchecked Sendable {
     /// Points the store at its persistence file and merges any existing file
     /// contents plus an optional `providerConfiguration` seed snapshot.
     /// Newer `probedAt` wins per registrable domain; expired entries drop.
-    public func configure(fileURL: URL?, seedData: Data? = nil) {
+    ///
+    /// When `probeKey` is given, verdicts produced by a *different* probe
+    /// endpoint are discarded (in-memory, seed, and file): a verdict is
+    /// only meaningful for the resolver vantage point that produced it, so
+    /// switching DNS preset must not inherit the old preset's sorting.
+    /// Snapshots without a key predate DNS settings and count as the
+    /// default AliDNS probe.
+    public func configure(fileURL: URL?, seedData: Data? = nil, probeKey: String? = nil) {
+        func accepts(_ snapshotKey: String?) -> Bool {
+            guard let probeKey else { return true }
+            return (snapshotKey ?? DNSProbeEndpoint.aliyun.probeKey) == probeKey
+        }
         var merged: [String: DomainProbeEntry] = [:]
-        if let seedData {
+        if let seedData, accepts(Self.decodeSnapshot(seedData)?.probeKey) {
             for e in Self.decodeEntries(seedData) { merged[e.registrableDomain] = e }
         }
-        if let fileURL, let data = try? Data(contentsOf: fileURL) {
+        if let fileURL, let data = try? Data(contentsOf: fileURL),
+           accepts(Self.decodeSnapshot(data)?.probeKey) {
             for e in Self.decodeEntries(data) {
                 if let cur = merged[e.registrableDomain], cur.probedAt >= e.probedAt { continue }
                 merged[e.registrableDomain] = e
@@ -220,11 +237,20 @@ public final class DomainProbeStore: @unchecked Sendable {
         }
         let cutoff = now().timeIntervalSince1970
         lock.withLock { st in
+            if let probeKey, (st.probeKey ?? DNSProbeEndpoint.aliyun.probeKey) != probeKey {
+                // In-memory verdicts came from another probe endpoint.
+                // (Only clear when there is something to lose track of:
+                // a fresh store has no entries and no key yet.)
+                if st.probeKey != nil || !st.entries.isEmpty {
+                    st.entries.removeAll()
+                }
+            }
             for (k, e) in merged where e.expiresAt > cutoff {
                 if let cur = st.entries[k], cur.probedAt >= e.probedAt { continue }
                 st.entries[k] = e
             }
             st.fileURL = fileURL
+            if let probeKey { st.probeKey = probeKey }
             Self.pruneLocked(&st, now: cutoff)
         }
     }
@@ -234,7 +260,20 @@ public final class DomainProbeStore: @unchecked Sendable {
             st.entries.removeAll()
             st.fileURL = nil
             st.saveScheduled = false
+            st.probeKey = nil
         }
+    }
+
+    /// Drops every verdict (probe endpoint changed) but keeps the
+    /// persistence target, and persists the empty snapshot so a restart
+    /// cannot resurrect verdicts from the old endpoint.
+    public func clearAll() {
+        lock.withLock { st in
+            st.entries.removeAll()
+        }
+        // Synchronous: a debounced save would let a quick restart
+        // resurrect the old endpoint's verdicts from the file.
+        saveQueue.sync { [weak self] in self?.writeSnapshot() }
     }
 
     /// Fresh (unexpired) entry for the registrable domain of `host`, if any.
@@ -299,7 +338,8 @@ public final class DomainProbeStore: @unchecked Sendable {
                 .filter { $0.expiresAt > t && $0.expiresAt - $0.probedAt > Self.negativeTTL }
                 .sorted { $0.registrableDomain < $1.registrableDomain }
         }
-        return try? JSONEncoder().encode(Snapshot(version: 1, entries: entries))
+        let probeKey = lock.withLock { $0.probeKey }
+        return try? JSONEncoder().encode(Snapshot(version: 1, entries: entries, probeKey: probeKey))
     }
 
     /// Flushes pending persistence synchronously (tunnel stop / tests).
@@ -340,8 +380,12 @@ public final class DomainProbeStore: @unchecked Sendable {
         }
     }
 
+    private static func decodeSnapshot(_ data: Data) -> Snapshot? {
+        try? JSONDecoder().decode(Snapshot.self, from: data)
+    }
+
     private static func decodeEntries(_ data: Data) -> [DomainProbeEntry] {
-        if let snap = try? JSONDecoder().decode(Snapshot.self, from: data) {
+        if let snap = decodeSnapshot(data) {
             return snap.entries
         }
         // Tolerate a bare entry array as seed.
@@ -363,6 +407,10 @@ public final class DomainProber: @unchecked Sendable {
         var query: QueryFunction?
         var queryToken: UInt64 = 0
         var inFlight: Set<String> = []
+        /// Bumped when the probe endpoint changes; probes kicked under an
+        /// older generation must not record verdicts (or clear the
+        /// in-flight marker of a newer probe for the same domain).
+        var generation: UInt64 = 0
     }
 
     private let store: DomainProbeStore
@@ -398,6 +446,16 @@ public final class DomainProber: @unchecked Sendable {
         lock.withLock { $0.query != nil }
     }
 
+    /// Invalidates probes already in flight (probe endpoint changed /
+    /// tunnel restarted): their answers are dropped instead of recorded
+    /// into the freshly cleared verdict store.
+    public func invalidateInFlight() {
+        lock.withLock { st in
+            st.generation &+= 1
+            st.inFlight.removeAll()
+        }
+    }
+
     /// Kicks an async probe for `host`'s registrable domain when the domain is
     /// uncovered by rules, has no fresh verdict, and none is in flight.
     /// Returns true when a probe was started. Never blocks the caller.
@@ -409,17 +467,18 @@ public final class DomainProber: @unchecked Sendable {
         guard let reg = RegistrableDomain.of(host) else { return false }
         guard CustomRuleEngine.shared.isUncoveredForProbe(domain: host) else { return false }
         if store.freshEntry(forRegistrableDomain: reg) != nil { return false }
-        let query: QueryFunction? = lock.withLock { st in
+        let kicked: (query: QueryFunction, generation: UInt64)? = lock.withLock { st in
             guard let q = st.query, !st.inFlight.contains(reg) else { return nil }
             st.inFlight.insert(reg)
-            return q
+            return (q, st.generation)
         }
-        guard let query else { return false }
+        guard let (query, generation) = kicked else { return false }
         queue.async { [weak self] in
             guard let self else { return }
             self.maxConcurrent.wait()
             let answer = query(host)
             self.maxConcurrent.signal()
+            guard self.lock.withLock({ $0.generation }) == generation else { return }
             let (verdict, definitive) = DomainProbeClassifier.classify(answer: answer) {
                 CustomRuleEngine.shared.isGeoIPCNIPv4($0)
             }
@@ -438,7 +497,11 @@ public final class DomainProber: @unchecked Sendable {
                 ipv4s: answer?.ipv4s ?? [],
                 definitive: definitive
             )
-            self.lock.withLock { $0.inFlight.remove(reg) }
+            self.lock.withLock { st in
+                if st.generation == generation {
+                    st.inFlight.remove(reg)
+                }
+            }
         }
         return true
     }

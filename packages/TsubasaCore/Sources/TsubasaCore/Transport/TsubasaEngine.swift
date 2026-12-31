@@ -196,6 +196,10 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private struct MitMBox: Sendable {
         var engine: MitMEngine?
+        /// Hostname matcher retained even when `engine` is nil (decryption
+        /// inactive or engine init failed): FakeIP eligibility follows the
+        /// `hostnames` list alone, independent of the decryption switch.
+        var fakeIPMatcher: HostnameMatcher?
     }
 
     private struct DirectDialerBox: Sendable {
@@ -282,22 +286,44 @@ public final class TsubasaEngine: @unchecked Sendable {
         return try openStream(addr: addr)
     }
 
+    /// FakeIP eligibility for MitM-listed hostnames. Decoupled from the
+    /// decryption switch: matches the `hostnames` list only, without
+    /// requiring `mitmReady`, and keeps working when the MitM engine itself
+    /// is nil (inactive config or failed init) via the retained matcher.
     public func shouldFakeIPForMitM(host: String) -> Bool {
-        let eng = mitmLock.withLock { $0.engine }
-        guard let eng else { return false }
-        return eng.shouldMitM(sni: host)
+        let box = mitmLock.withLock { $0 }
+        if let eng = box.engine {
+            return eng.shouldFakeIP(host: host)
+        }
+        return box.fakeIPMatcher?.match(host) ?? false
     }
 
     public func setMitMConfig(_ config: MitMConfig?) {
-        guard let config, config.isActive else {
-            mitmLock.withLock { $0.engine = nil }
+        guard let config else {
+            mitmLock.withLock {
+                $0.engine = nil
+                $0.fakeIPMatcher = nil
+            }
+            return
+        }
+        // Retain the hostname matcher regardless of decryption state so
+        // FakeIP eligibility survives an inactive config / failed init.
+        let matcher = HostnameMatcher(patterns: config.hostnames)
+        guard config.isActive else {
+            mitmLock.withLock {
+                $0.engine = nil
+                $0.fakeIPMatcher = matcher
+            }
             return
         }
         do {
             let eng = try MitMEngine(config: config) { [weak self] msg in
                 self?.logger.log(msg)
             }
-            mitmLock.withLock { $0.engine = eng }
+            mitmLock.withLock {
+                $0.engine = eng
+                $0.fakeIPMatcher = matcher
+            }
             if eng.mitmReady, let ca = eng.ca {
                 do {
                     _ = try ca.identity(forHost: "mitm-selfcheck.local")
@@ -309,7 +335,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                 logger.log("mitm ready (tls=false, rewrites=\(!eng.rewriter.isEmpty))")
             }
         } catch {
-            mitmLock.withLock { $0.engine = nil }
+            mitmLock.withLock {
+                $0.engine = nil
+                $0.fakeIPMatcher = matcher
+            }
             logger.log("mitm init failed: \(error.localizedDescription)")
         }
     }

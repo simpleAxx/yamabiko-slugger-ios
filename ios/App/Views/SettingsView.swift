@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaCore
 import UIKit
 import YamabikoShared
 
@@ -66,6 +67,22 @@ struct SettingsView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                }
+
+                // Network / DNS
+                Section("网络") {
+                    NavigationLink {
+                        DNSSettingsView()
+                    } label: {
+                        HIGRow(
+                            icon: "network",
+                            iconColor: .blue,
+                            title: "DNS 设置",
+                            subtitle: vpn.config.strictPrivacyDNS
+                                ? "\(vpn.config.dnsSettings.preset.title) · 严格隐私 DNS"
+                                : vpn.config.dnsSettings.preset.title
+                        )
+                    }
                 }
 
                 // Logs & Diagnostics
@@ -198,5 +215,162 @@ private struct DiagnosticUploadConfigView: View {
         .yamabikoCompactList()
         .navigationTitle("诊断上传配置")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// DNS preset picker: probe DoH endpoint + domestic UDP resolver, plus the
+/// strict-privacy toggle. Non-custom presets apply immediately (hot switch
+/// inside the running tunnel); custom values apply only after validation.
+private struct DNSSettingsView: View {
+    @Environment(VPNManager.self) private var vpn
+    @State private var draftPreset: DNSPreset = .aliyun
+    @State private var draftCustomURL: String = ""
+    @State private var draftCustomBootstrap: String = ""
+    @State private var didSyncDraft = false
+
+    private var effective: ResolvedDNSConfig {
+        vpn.config.dnsSettings.effectiveResolved
+    }
+
+    private var draftSettings: DNSSettings {
+        DNSSettings(
+            preset: draftPreset,
+            customDoHURL: draftCustomURL,
+            customBootstrapIP: draftCustomBootstrap
+        )
+    }
+
+    var body: some View {
+        List {
+            // Currently effective endpoints (what the tunnel runs with).
+            Section("当前生效") {
+                effectiveRow("当前预设", vpn.config.dnsSettings.preset.title)
+                effectiveRow("探针 DoH", effective.probeEndpoint.urlString)
+                effectiveRow("Bootstrap IP", effective.probeEndpoint.bootstrapIPs.joined(separator: "、"))
+                effectiveRow("国内 UDP", effective.domesticUDPServers.joined(separator: "、"))
+            }
+
+            Section {
+                ForEach(DNSPreset.allCases, id: \.self) { preset in
+                    Button {
+                        select(preset)
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(preset.title)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                Text(preset.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                            if draftPreset == preset {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.blue)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if draftPreset == .cloudflare {
+                    Label {
+                        Text("Cloudflare 从海外视角应答，域名探针基本失效：国内站点也可能被判为代理而走隧道；直连 1.1.1.1 在国内还可能被干扰。仅在明确需要时使用。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("DNS 预设")
+            } footer: {
+                Text("探针用 DoH 判断未被规则覆盖的域名是否直连；国内 UDP 用于直连域名的明文解析。切换预设会清空旧探针判定缓存，连接中切换为热切换、不断开隧道。")
+            }
+
+            if draftPreset == .custom {
+                Section {
+                    HIGTextFieldRow(icon: "lock.shield", iconColor: .teal) {
+                        TextField("DoH 地址，如 https://dns.example.com/dns-query", text: $draftCustomURL)
+                            .font(.subheadline)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    HIGTextFieldRow(icon: "number", iconColor: .indigo) {
+                        TextField("Bootstrap IP，如 223.5.5.5", text: $draftCustomBootstrap)
+                            .font(.subheadline)
+                            .keyboardType(.numbersAndPunctuation)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    if let error = draftSettings.validationError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Button("应用自定义 DNS") {
+                        let settings = draftSettings
+                        Task { await vpn.setDNSSettings(settings) }
+                    }
+                    .disabled(draftSettings.validationError != nil || draftSettings == vpn.config.dnsSettings)
+                } header: {
+                    Text("自定义")
+                } footer: {
+                    Text("Bootstrap IP 是 DoH 服务器的 IPv4 地址（可填多个，逗号分隔），用于在不依赖 DNS 的情况下直连 DoH；国内 UDP 解析也使用该地址。探针判定是否可信取决于该解析器是否从国内视角应答。")
+                }
+            }
+
+            Section {
+                Toggle("严格隐私 DNS", isOn: Binding(
+                    get: { vpn.config.strictPrivacyDNS },
+                    set: { newValue in
+                        let settings = vpn.config.dnsSettings
+                        Task { await vpn.setDNSSettings(settings, strictPrivacyDNS: newValue) }
+                    }
+                ))
+            } footer: {
+                Text("开启后，未知域名只经隧道内 DNS 解析，不向国内 DNS 发出明文查询；域名探针同时停用，未被规则覆盖的域名默认走代理。")
+            }
+        }
+        .yamabikoCompactList()
+        .navigationTitle("DNS 设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            guard !didSyncDraft else { return }
+            didSyncDraft = true
+            draftPreset = vpn.config.dnsSettings.preset
+            draftCustomURL = vpn.config.dnsSettings.customDoHURL
+            draftCustomBootstrap = vpn.config.dnsSettings.customBootstrapIP
+        }
+    }
+
+    private func select(_ preset: DNSPreset) {
+        draftPreset = preset
+        // Custom values need explicit validation + apply; the rest apply now.
+        guard preset != .custom else { return }
+        let settings = DNSSettings(
+            preset: preset,
+            customDoHURL: draftCustomURL,
+            customBootstrapIP: draftCustomBootstrap
+        )
+        Task { await vpn.setDNSSettings(settings) }
+    }
+
+    private func effectiveRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Text(value)
+                .font(.caption.monospaced())
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
     }
 }

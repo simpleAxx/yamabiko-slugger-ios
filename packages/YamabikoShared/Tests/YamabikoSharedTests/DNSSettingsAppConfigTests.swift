@@ -1,0 +1,48 @@
+import Foundation
+import TsubasaCore
+import XCTest
+@testable import YamabikoShared
+
+final class DNSSettingsAppConfigTests: XCTestCase {
+
+    func testOldAppConfigJSONDefaultsToAliyun() throws {
+        // Pre-settings config.json: no dns_settings key.
+        let old = #"{"active_id":"n1","routing_policy":"rule","strict_privacy_dns":false}"#
+        let cfg = try JSONDecoder().decode(AppConfig.self, from: Data(old.utf8))
+        XCTAssertEqual(cfg.dnsSettings, .default)
+        XCTAssertEqual(cfg.dnsSettings.preset, .aliyun)
+    }
+
+    func testGarbageDNSSettingsDoesNotFailAppConfig() throws {
+        let garbage = #"{"dns_settings":{"preset":"nope","custom_doh_url":123}}"#
+        let cfg = try JSONDecoder().decode(AppConfig.self, from: Data(garbage.utf8))
+        XCTAssertEqual(cfg.dnsSettings.preset, .aliyun)
+        XCTAssertEqual(cfg.dnsSettings.customDoHURL, "")
+    }
+
+    func testAppConfigRoundTripsDNSSettings() throws {
+        var cfg = AppConfig()
+        cfg.dnsSettings = DNSSettings(preset: .tencent)
+        cfg.strictPrivacyDNS = true
+        let data = try JSONEncoder().encode(cfg)
+        let back = try JSONDecoder().decode(AppConfig.self, from: data)
+        XCTAssertEqual(back.dnsSettings, cfg.dnsSettings)
+        XCTAssertTrue(back.strictPrivacyDNS)
+    }
+
+    func testToTunnelConfigCarriesDNSSettings() {
+        let node = NodeConfig(id: "n1", name: "n", server: "198.51.100.1:443", password: "secret")
+        let tunnel = node.toTunnelConfig(
+            pskHex: "00",
+            deviceTunAddr: "10.9.0.42/24",
+            strictPrivacyDNS: true,
+            dnsSettings: DNSSettings(preset: .cloudflare)
+        )
+        XCTAssertEqual(tunnel.dnsSettings.preset, .cloudflare)
+        XCTAssertTrue(tunnel.strictPrivacyDNS)
+
+        // Default stays the historical Aliyun probe.
+        let plain = node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24")
+        XCTAssertEqual(plain.dnsSettings, .default)
+    }
+}

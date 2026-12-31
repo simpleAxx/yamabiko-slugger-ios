@@ -126,7 +126,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // `domain_probe_cache` seed from the app is merged when present).
         let probeSeed = (proto.providerConfiguration?["domain_probe_cache"] as? String)
             .flatMap { $0.data(using: .utf8) }
-        DomainProbeStore.shared.configure(fileURL: Self.domainProbeCacheFileURL(), seedData: probeSeed)
+        // Verdicts are keyed by probe endpoint: switching DNS preset while
+        // disconnected must not inherit the old preset's sorting.
+        DomainProbeStore.shared.configure(
+            fileURL: Self.domainProbeCacheFileURL(),
+            seedData: probeSeed,
+            probeKey: config.dnsSettings.effectiveResolved.probeKey
+        )
+        DomainProber.shared.invalidateInFlight()
         let isStandalone = (config.standaloneProxy != nil)
         let needsMeshExit = !config.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules
         let useFakeIP = isStandalone || needsMeshExit || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
@@ -242,14 +249,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             // domains receive real IPs and bypass utun via excludedRoutes (or native routes in Direct mode).
             // Standalone SOCKS5/HTTP & Mesh exit modes require full FakeIP so TCP flows carry target hostnames.
             let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
-            self.engine.logExternal("dns: fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone) meshExit=\(config.meshExitSpec)")
+            self.engine.logExternal("dns: preset=\(config.dnsSettings.preset.rawValue) probe=\(config.dnsSettings.effectiveResolved.probeEndpoint.urlString) domesticUDP=\(config.dnsSettings.effectiveResolved.domesticUDPServers.joined(separator: ",")) strict=\(config.strictPrivacyDNS) fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone) meshExit=\(config.meshExitSpec)")
             if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
+                let dnsResolved = config.dnsSettings.effectiveResolved
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    domesticDNS: CustomRuleEngine.shared.domesticDNS,
+                    domesticDNS: dnsResolved.domesticUDPServers,
+                    probeEndpoint: dnsResolved.probeEndpoint,
                     domainProbeEnabled: config.isRuleMode,
                     strictPrivacyDNS: (config.isDirectMode && !isStandalone && !needsMeshExit) ? false : config.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
@@ -444,6 +453,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if prevConfig?.routingPolicy != newConfig.routingPolicy || prevConfig?.tunAddr != newConfig.tunAddr {
                 needSettingsUpdate = true
             }
+            // DNS preset / strict-privacy changes rebuild the interceptor
+            // below; the settings update refreshes excludedRoutes for the
+            // new bootstrap + domestic UDP IPs.
+            if prevConfig?.dnsSettings != newConfig.dnsSettings
+                || prevConfig?.strictPrivacyDNS != newConfig.strictPrivacyDNS {
+                needSettingsUpdate = true
+            }
+            if prevConfig?.dnsSettings.effectiveResolved.probeKey
+                != newConfig.dnsSettings.effectiveResolved.probeKey {
+                // New probe vantage point: old verdicts (and probes still
+                // in flight against the old endpoint) are invalid.
+                DomainProbeStore.shared.clearAll()
+                DomainProber.shared.invalidateInFlight()
+                self.engine.logExternal("dns: probe endpoint changed -> \(newConfig.dnsSettings.effectiveResolved.probeEndpoint.urlString), verdict cache cleared")
+            }
             if !newHost.isEmpty && newHost != prevHost && !updatedPeers.contains(newHost) {
                 updatedPeers.append(newHost)
                 needSettingsUpdate = true
@@ -484,10 +508,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone || needsMeshExit {
                 let vdns = SplitRules.virtualDNSIP(for: newConfig.tunAddr)
                 let remoteDNS = newConfig.dns.first ?? "1.1.1.1"
+                let dnsResolved = newConfig.dnsSettings.effectiveResolved
                 let interceptor = PacketDNSInterceptor(
                     virtualDNS: vdns,
                     remoteDNS: remoteDNS,
-                    domesticDNS: CustomRuleEngine.shared.domesticDNS,
+                    domesticDNS: dnsResolved.domesticUDPServers,
+                    probeEndpoint: dnsResolved.probeEndpoint,
                     domainProbeEnabled: newConfig.isRuleMode,
                     strictPrivacyDNS: (newConfig.isDirectMode && !isStandalone && !needsMeshExit) ? false : newConfig.strictPrivacyDNS,
                     suppressHTTPSSVCB: true,
@@ -1290,8 +1316,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     appendExcluded(piece.addressString, piece.maskString)
                 }
             }
-            // Always keep domestic Smart-DNS servers outside utun so DNS queries never loop.
-            for dnsIP in SplitRules.domesticDNSServers {
+            // Always keep the preset's probe bootstrap IPs and domestic
+            // UDP servers outside utun so DNS queries never loop.
+            for dnsIP in config.dnsSettings.effectiveResolved.bypassIPv4s {
                 appendExcluded(dnsIP, "255.255.255.255")
             }
             if includeBypassCIDRs {

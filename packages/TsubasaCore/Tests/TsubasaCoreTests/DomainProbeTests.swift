@@ -176,7 +176,9 @@ final class DomainProbeTests: XCTestCase {
         XCTAssertFalse(engine.isUncoveredForProbe(domain: "www.example.com"))
         XCTAssertTrue(engine.isUncoveredForProbe(domain: "www.other.com"))
 
-        // Resolvable GEOIP rule covers (decided by real IP at connect time).
+        // Resolvable GEOIP rule does NOT globally veto probing: IP rules are
+        // re-checked against the real IP at connect time, so their mere
+        // presence must not disable probe sorting for every domain.
         engine.apply(payload: CustomRulePayload(
             rules: [
                 CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
@@ -184,7 +186,7 @@ final class DomainProbeTests: XCTestCase {
             ],
             geoipCNPackedBase64: cnPacked
         ))
-        XCTAssertFalse(engine.isUncoveredForProbe(domain: "unknown.example.com"))
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"))
 
         // no-resolve IP rule does not cover a FakeIP domain.
         engine.apply(payload: CustomRulePayload(
@@ -213,6 +215,77 @@ final class DomainProbeTests: XCTestCase {
         ))
         XCTAssertTrue(engine.isImportedDirectIPv4(ip("198.51.100.7")))
         XCTAssertFalse(engine.isGeoIPCNIPv4(ip("198.51.100.7")))
+    }
+
+    func testUncoveredForProbeIPRulesAndNegatedGeosite() {
+        let engine = CustomRuleEngine()
+        let geoCN = GeositeCategoryData(
+            name: "geolocation-cn", suffixes: ["baidu.com", "example.cn"]
+        ).minimized().packedBase64()!
+        let netflix = GeositeCategoryData(
+            name: "netflix", suffixes: ["netflix.com"]
+        ).minimized().packedBase64()!
+
+        // Any IP rule (resolvable CIDR / GEOIP, any action) leaves the
+        // domain probe-eligible; enforcement happens at connect time.
+        for rule in [
+            CustomRuleEntry(kind: "cidr", value: "203.0.113.0/24", action: "proxy"),
+            CustomRuleEntry(kind: "cidr", value: "203.0.113.0/24", action: "block"),
+            CustomRuleEntry(kind: "geoip", value: "GOOGLE", action: "proxy"),
+            CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
+        ] {
+            engine.apply(payload: CustomRulePayload(
+                rules: [rule, CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy")],
+                geoipCNPackedBase64: cnPacked
+            ))
+            XCTAssertTrue(
+                engine.isUncoveredForProbe(domain: "unknown.example.com"),
+                "\(rule.kind):\(rule.value),\(rule.action) must not veto probing"
+            )
+        }
+
+        // Negated geosite proxy (`geolocation-!cn,proxy`) is fallback-shaped:
+        // it does not veto probing for domains outside the category, while
+        // domains inside it fall through to MATCH,proxy — also eligible.
+        engine.apply(payload: CustomRulePayload(
+            rules: [
+                CustomRuleEntry(kind: "geosite", value: "geolocation-!cn", action: "proxy"),
+                CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+            ],
+            geoipCNPackedBase64: cnPacked,
+            geositePackedBase64: ["geolocation-cn": geoCN]
+        ))
+        XCTAssertEqual(engine.matchDomain("unknown.example.org")?.by, "geosite:geolocation-!cn")
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.org"))
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "www.baidu.com"))
+
+        // Negated geosite with a non-proxy action is real coverage: veto.
+        for action in ["direct", "block", "lane:osaka"] {
+            engine.apply(payload: CustomRulePayload(
+                rules: [
+                    CustomRuleEntry(kind: "geosite", value: "geolocation-!cn", action: action),
+                    CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+                ],
+                geoipCNPackedBase64: cnPacked,
+                geositePackedBase64: ["geolocation-cn": geoCN]
+            ))
+            XCTAssertFalse(
+                engine.isUncoveredForProbe(domain: "unknown.example.org"),
+                "negated geosite \(action) must veto probing"
+            )
+        }
+
+        // Positive geosite proxy is explicit category coverage: veto.
+        engine.apply(payload: CustomRulePayload(
+            rules: [
+                CustomRuleEntry(kind: "geosite", value: "netflix", action: "proxy"),
+                CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+            ],
+            geoipCNPackedBase64: cnPacked,
+            geositePackedBase64: ["netflix": netflix]
+        ))
+        XCTAssertFalse(engine.isUncoveredForProbe(domain: "www.netflix.com"))
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.org"))
     }
 
     // MARK: - Prober dedup + async verdict

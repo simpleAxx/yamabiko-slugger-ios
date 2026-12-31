@@ -311,10 +311,21 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     continue
                 }
                 let key = FlowKey(srcIP: hdr.srcIP, srcPort: hdr.srcPort, dstIP: hdr.dstIP, dstPort: hdr.dstPort)
-                if keys.contains(key) {
+                let isSYNOnly = (hdr.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN
+                // Unmapped FakeIP SYN: always capture (even when new streams
+                // are unavailable or the connection cap is full) so
+                // `handleSYN` can fail it closed with RST instead of the
+                // 198.18.x.x packet leaking toward the proxy/tunnel. No key
+                // is registered — there is no flow to track.
+                let isUnmappedFakeIPSYN = isSYNOnly && !keys.contains(key)
+                    && FakeIPPool.isFakeIP(hdr.dstIP)
+                    && FakeIPPool.shared.lookupDomain(forIPv4: hdr.dstIP) == nil
+                    && CustomRuleEngine.shared.lookupDomain(forIPv4: hdr.dstIP) == nil
+                if isUnmappedFakeIPSYN {
                     cap.append(pkt)
-                } else if allowNewStreams,
-                          (hdr.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN {
+                } else if keys.contains(key) {
+                    cap.append(pkt)
+                } else if allowNewStreams, isSYNOnly {
                     if hybridFastPath && !shouldInterceptNewFastPathSYN(dstIP: hdr.dstIP, dstPort: hdr.dstPort) {
                         pass.append(pkt)
                         continue
@@ -438,6 +449,25 @@ public final class LocalTCPBridge: @unchecked Sendable {
             ?? CustomRuleEngine.shared.lookupDomain(forIPv4: targetIP)
             ?? ""
         let effectiveAddr = resolvedHost.isEmpty ? targetAddr : "\(resolvedHost):\(key.dstPort)"
+
+        // FakeIP with a lost mapping (pool reset/eviction, stale system DNS
+        // cache): the domain is unknowable, so fail closed with RST. Never
+        // dial the raw 198.18.x.x address via proxy/direct/lane — it is not
+        // a real destination and would leak a bogus target upstream.
+        if isFake && resolvedHost.isEmpty {
+            let blockedID = FlowTracker.shared.open(addr: targetAddr, host: "", action: "block")
+            FlowTracker.shared.updateMeta(id: blockedID, host: "", action: "block", ruleTag: "fakeip-unmapped")
+            FlowTracker.shared.close(id: blockedID)
+            logger?("fakeip mapping missing \(targetAddr) — failing closed (RST)")
+            activeKeysLock.withLock { _ = $0.remove(key) }
+            out.append(buildRawRST(
+                srcIP: key.dstIP, srcPort: key.dstPort,
+                dstIP: key.srcIP, dstPort: key.srcPort,
+                seq: 0, ack: seg.seq &+ 1, ackFlag: true
+            ))
+            return
+        }
+
         let wantsMitM = !resolvedHost.isEmpty && (mitmEngine?.shouldMitM(sni: resolvedHost) == true)
 
         let customHit: (action: String, by: String)? = enforceCustomRules

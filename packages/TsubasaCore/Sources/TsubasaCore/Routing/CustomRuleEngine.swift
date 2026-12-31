@@ -412,6 +412,10 @@ public final class CustomRuleEngine: @unchecked Sendable {
         let priority: Int
         let action: String
         let by: String
+        /// True only for a negated geosite hit (`geolocation-!cn`, `!cn`):
+        /// "everything not in this category", i.e. a fallback-shaped rule
+        /// rather than coverage of this specific domain.
+        var isNegatedGeosite: Bool = false
     }
 
     private struct IPRule {
@@ -656,11 +660,18 @@ public final class CustomRuleEngine: @unchecked Sendable {
     }
 
     /// True when no imported rule covers `domain`, so domain-probe sorting may
-    /// decide it: no domain/suffix/keyword hit, no resolvable IP rule
-    /// (`IP-CIDR`/`GEOIP` without `no-resolve`) that would decide by real IP,
-    /// and no final `MATCH` forcing direct/block. A `MATCH,proxy` fallback is
-    /// not coverage — probing exists to sort exactly those domains, and only
-    /// an all-CN domestic answer may override it to direct. Requires a
+    /// decide it: no domain/suffix/keyword/geosite hit, and no final `MATCH`
+    /// forcing direct/block. Two fallback-shaped hits are not coverage —
+    /// probing exists to sort exactly those domains, and only an all-CN
+    /// domestic answer may override them to direct:
+    /// - a `MATCH,proxy` fallback, and
+    /// - a negated geosite proxy hit (`geosite:geolocation-!cn,proxy`:
+    ///   "not known-CN, so proxy for now" is the question the probe answers).
+    /// IP rules (`IP-CIDR`/`GEOIP`, with or without `no-resolve`) never veto
+    /// probing globally: they are still enforced against the real IP at
+    /// connect time (`GeoIPRoutingEndpoint` re-checks them before dialing
+    /// direct, and the non-probe path runs ordered matching), so their mere
+    /// presence must not disable probe sorting for every domain. Requires a
     /// non-empty GEOIP-CN table; without one nothing can ever sort direct.
     public func isUncoveredForProbe(domain rawDomain: String) -> Bool {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -669,8 +680,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
         guard !host.isEmpty else { return false }
         return lock.withLock { snap in
             guard !snap.geoipCNCIDRs.isEmpty else { return false }
-            if Self.bestDomainHit(host: host, snap: snap) != nil { return false }
-            for rule in snap.ipRules where !rule.noResolve {
+            if let hit = Self.bestDomainHit(host: host, snap: snap),
+               !(hit.isNegatedGeosite && hit.action == "proxy") {
                 return false
             }
             if let m = snap.matchRule, m.action != "proxy" {
@@ -1020,7 +1031,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
             if rule.ref.negated {
                 if matched == nil {
                     best = DomainRuleHit(priority: rule.priority, action: rule.action,
-                                         by: "geosite:\(rule.ref.value)")
+                                         by: "geosite:\(rule.ref.value)",
+                                         isNegatedGeosite: true)
                     break
                 }
             } else if let matched {

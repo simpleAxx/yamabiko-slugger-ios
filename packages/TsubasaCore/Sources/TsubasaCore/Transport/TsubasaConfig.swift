@@ -44,6 +44,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global" | "direct"
     public var strictPrivacyDNS: Bool
+    /// Probe DoH + domestic UDP preset (see `DNSSettings`); absent in old
+    /// payloads, which decode as the historical `aliyun` default.
+    public var dnsSettings: DNSSettings
     public var standaloneProxy: UpstreamProxyConfig?
     public var chainedProxy: UpstreamProxyConfig?
     public var meshExitSpec: String
@@ -96,6 +99,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case dnsSettings = "dns_settings"
         case standaloneProxy = "standalone_proxy"
         case chainedProxy = "chained_proxy"
         case meshExitSpec = "mesh_exit_spec"
@@ -132,6 +136,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
         strictPrivacyDNS: Bool = false,
+        dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
         meshExitSpec: String = "",
@@ -166,6 +171,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.dnsSettings = dnsSettings
         self.standaloneProxy = standaloneProxy
         self.chainedProxy = chainedProxy
         self.meshExitSpec = meshExitSpec
@@ -203,6 +209,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
         meshExitSpec = try c.decodeIfPresent(String.self, forKey: .meshExitSpec) ?? ""
@@ -215,7 +222,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), dnsPreset: \(dnsSettings.preset.rawValue))"
     }
 }
 

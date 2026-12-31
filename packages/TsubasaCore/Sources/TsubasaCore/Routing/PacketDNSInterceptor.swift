@@ -72,6 +72,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     /// `probeDomesticA`), but it still reveals the hostname to a domestic
     /// resolver, which strict-privacy mode forbids.
     public let domainProbeEnabled: Bool
+    /// DoH endpoint the domain probe asks (preset-resolved by the caller;
+    /// default is the historical AliDNS endpoint, unchanged).
+    public let probeEndpoint: DNSProbeEndpoint
     private let probeQueryOverride: (@Sendable (String) -> DomainProbeAnswer?)?
     private var probeToken: UInt64 = 0
     private let sendToTunnel: @Sendable (Data) -> Void
@@ -85,6 +88,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         virtualDNS: String,
         remoteDNS: String = "1.1.1.1",
         domesticDNS: [String] = SplitRules.domesticDNSServers,
+        probeEndpoint: DNSProbeEndpoint = .aliyun,
         domainProbeEnabled: Bool = true,
         strictPrivacyDNS: Bool = false,
         suppressHTTPSSVCB: Bool = true,
@@ -107,6 +111,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.selectiveFakeIPForFastPath = selectiveFakeIPForFastPath
         self.directModeOnly = directModeOnly
         self.domainProbeEnabled = domainProbeEnabled && fakeIPEnabled && !directModeOnly && !strictPrivacyDNS
+        self.probeEndpoint = probeEndpoint
         self.probeQueryOverride = probeQueryOverride
         self.shouldFakeIPForMitM = shouldFakeIPForMitM
         self.bindDomesticSocket = bindDomesticSocket
@@ -114,8 +119,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.deliverToTUN = deliverToTUN
         if self.domainProbeEnabled {
             // The prober queries through this interceptor, which owns the
-            // AliDNS DoH probe (fixed bootstrap IPs, direct `NWConnection`
-            // egress bypassing the tunnel — see `probeDomesticA`).
+            // DoH probe (preset endpoint, fixed bootstrap IPs, direct
+            // `NWConnection` egress bypassing the tunnel — see
+            // `probeDomesticA`).
             probeToken = DomainProber.shared.register { [weak self] host in
                 guard let self else { return nil }
                 if let override = self.probeQueryOverride {
@@ -138,15 +144,16 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
     }
 
-    /// Domestic-vantage A query for domain probing, over AliDNS DoH
-    /// (`https://dns.alidns.com/dns-query`) only. `nil` = failure/timeout,
+    /// Domestic-vantage A query for domain probing, over the configured
+    /// probe DoH endpoint (`probeEndpoint`, AliDNS by default) only.
+    /// `nil` = failure/timeout,
     /// which the classifier sorts `proxy`; there is deliberately no
     /// plaintext-UDP fallback, so a DoH outage can never downgrade the probe
     /// to a cleartext domestic query.
     private func probeDomesticA(host: String) -> DomainProbeAnswer? {
         guard !stateLock.withLock({ $0.stopped }),
               let query = Self.buildAQuery(domain: host),
-              let resp = Self.queryAliDoH(query: query),
+              let resp = Self.queryProbeDoH(query: query, endpoint: probeEndpoint),
               resp.count >= 12,
               resp[resp.startIndex] == query[query.startIndex],
               resp[resp.startIndex + 1] == query[query.startIndex + 1],
@@ -715,35 +722,39 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
     }
 
-    // MARK: - Domain-Probe AliDNS DoH Query
+    // MARK: - Domain-Probe DoH Query
 
-    /// AliDNS DoH endpoint for domain probing. Bootstrap IPs are dialed
-    /// directly (no DNS lookup for the resolver itself); the TLS SNI /
-    /// certificate hostname is `probeDoHHost` regardless of which bootstrap
-    /// IP answers.
-    static let probeDoHHost = "dns.alidns.com"
-    static let probeDoHBootstrapIPs = ["223.5.5.5", "223.6.6.6"]
+    /// Default (AliDNS) probe endpoint, kept for callers/tests that do not
+    /// pass a preset. Bootstrap IPs are dialed directly (no DNS lookup for
+    /// the resolver itself); the TLS SNI / certificate hostname is the
+    /// endpoint host regardless of which bootstrap IP answers.
+    static let probeDoHHost = DNSProbeEndpoint.aliyun.host
+    static let probeDoHBootstrapIPs = DNSProbeEndpoint.aliyun.bootstrapIPs
     /// Overall probe budget across both bootstrap IPs (~2 s). The first
     /// attempt is capped at half the remaining budget so a hung primary
     /// still leaves time for the backup; a fast failure hands the backup
     /// nearly the whole budget. Expiry sorts `proxy` (see classifier).
     static let probeDoHTimeout: TimeInterval = 2.0
 
-    /// Synchronous AliDNS DoH query for the probe. Extension-originated
+    /// Synchronous DoH query for the probe. Extension-originated
     /// `NWConnection` sockets bypass `utun` and egress via the physical
     /// interface (see `DirectTCPEndpoint`), so this is a local direct
     /// connection, never through the tunnel. Returns the raw DNS response
     /// message, or `nil` on any failure — callers must not fall back to
     /// plaintext UDP.
-    private static func queryAliDoH(query: Data, timeout: TimeInterval = probeDoHTimeout) -> Data? {
+    private static func queryProbeDoH(
+        query: Data,
+        endpoint: DNSProbeEndpoint,
+        timeout: TimeInterval = probeDoHTimeout
+    ) -> Data? {
         let deadline = DispatchTime.now() + timeout
-        for (index, bootstrapIP) in probeDoHBootstrapIPs.enumerated() {
+        for (index, bootstrapIP) in endpoint.bootstrapIPs.enumerated() {
             let remainingNs = Int64(bitPattern: deadline.uptimeNanoseconds)
                 - Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)
             let remaining = Double(remainingNs) / 1_000_000_000
             guard remaining > 0.05 else { break }
-            let attemptsLeft = Double(probeDoHBootstrapIPs.count - index)
-            let session = AliDoHSession(query: query, bootstrapIP: bootstrapIP)
+            let attemptsLeft = Double(endpoint.bootstrapIPs.count - index)
+            let session = DoHSession(query: query, endpoint: endpoint, bootstrapIP: bootstrapIP)
             if let resp = session?.run(timeout: remaining / attemptsLeft) {
                 return resp
             }
@@ -755,7 +766,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     /// POST. Certificate validation is the system default (chain + hostname
     /// against the SNI name); no verify block is installed, so an invalid
     /// certificate fails the probe instead of being accepted.
-    private final class AliDoHSession: @unchecked Sendable {
+    private final class DoHSession: @unchecked Sendable {
         private let conn: NWConnection
         private let request: Data
         private let queue = DispatchQueue(label: "com.yamabiko.domainprobe.doh", qos: .userInitiated)
@@ -767,12 +778,13 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
         private let lock = OSAllocatedUnfairLock(initialState: State())
 
-        init?(query: Data, bootstrapIP: String) {
-            guard let ipv4 = IPv4Address(bootstrapIP) else { return nil }
+        init?(query: Data, endpoint: DNSProbeEndpoint, bootstrapIP: String) {
+            guard let ipv4 = IPv4Address(bootstrapIP),
+                  let port = NWEndpoint.Port(rawValue: UInt16(clamping: endpoint.port)) else { return nil }
             let tlsOptions = NWProtocolTLS.Options()
             let secOptions = tlsOptions.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
-            PacketDNSInterceptor.probeDoHHost.withCString { cStr in
+            endpoint.host.withCString { cStr in
                 sec_protocol_options_set_tls_server_name(secOptions, cStr)
             }
             "http/1.1".withCString { cStr in
@@ -781,8 +793,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.noDelay = true
             let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-            self.conn = NWConnection(to: .hostPort(host: .ipv4(ipv4), port: .https), using: params)
-            self.request = PacketDNSInterceptor.buildDoHRequest(query: query)
+            self.conn = NWConnection(to: .hostPort(host: .ipv4(ipv4), port: port), using: params)
+            self.request = PacketDNSInterceptor.buildDoHRequest(query: query, endpoint: endpoint)
         }
 
         /// Blocks the calling (probe) thread until the response body is
@@ -847,13 +859,18 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
     /// HTTP/1.1 DoH request (RFC 8484 wire format). The body is the plain
     /// DNS message from `buildAQuery`, which carries no EDNS OPT record —
-    /// so no ECS (EDNS Client Subnet) is sent; AliDNS sees only the
+    /// so no ECS (EDNS Client Subnet) is sent; the resolver sees only the
     /// connection's own source address, which is the domestic vantage point
     /// the probe wants.
     static func buildDoHRequest(query: Data) -> Data {
+        buildDoHRequest(query: query, endpoint: .aliyun)
+    }
+
+    static func buildDoHRequest(query: Data, endpoint: DNSProbeEndpoint) -> Data {
+        let hostHeader = endpoint.port == 443 ? endpoint.host : "\(endpoint.host):\(endpoint.port)"
         var req = Data(
-            ("POST /dns-query HTTP/1.1\r\n"
-                + "Host: \(probeDoHHost)\r\n"
+            ("POST \(endpoint.path) HTTP/1.1\r\n"
+                + "Host: \(hostHeader)\r\n"
                 + "Content-Type: application/dns-message\r\n"
                 + "Accept: application/dns-message\r\n"
                 + "Content-Length: \(query.count)\r\n"

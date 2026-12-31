@@ -839,6 +839,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
         meshExitSpec: String = "",
@@ -880,6 +881,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
             strictPrivacyDNS: strictPrivacyDNS,
+            dnsSettings: dnsSettings,
             standaloneProxy: standaloneProxy,
             chainedProxy: chainedProxy,
             meshExitSpec: meshExitSpec,
@@ -963,6 +965,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
+    /// Probe DoH + domestic UDP preset; old config JSON without
+    /// `dns_settings` decodes as the `aliyun` default.
+    public var dnsSettings: DNSSettings = .default
     public var fakeIPEnabled: Bool = true
     public var fakeIPFilter: [String] = []
     public var subscriptionURL: String = ""
@@ -990,6 +995,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case dnsSettings = "dns_settings"
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
         case subscriptionURL = "subscription_url"
@@ -1016,6 +1022,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        dnsSettings: DNSSettings = .default,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
         subscriptionURL: String = "",
@@ -1040,6 +1047,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.dnsSettings = dnsSettings
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
         self.subscriptionURL = subscriptionURL
@@ -1067,6 +1075,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
         subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL) ?? ""

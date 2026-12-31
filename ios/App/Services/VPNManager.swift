@@ -492,6 +492,7 @@ final class VPNManager {
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: effectivePolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
+            dnsSettings: config.dnsSettings,
             standaloneProxy: resolved.standalone,
             chainedProxy: resolved.chained,
             meshExitSpec: resolved.meshExitSpec,
@@ -757,6 +758,36 @@ final class VPNManager {
             showToast("已切换为\(policy.title)（存在指定出口规则，隧道仍按规则模式运行）", kind: .warning)
         } else {
             showToast("已切换为\(policy.title)")
+        }
+
+        if vpnStatus == .connected, let node = activeNode {
+            if await tryHotSwitch(to: node) { return }
+            await connect(node: node)
+        } else if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    /// Applies a DNS preset / strict-privacy change: persisted immediately,
+    /// then hot-switched inside the running tunnel when connected (the
+    /// extension rebuilds its DNS interceptor, refreshes excludedRoutes,
+    /// and clears probe verdicts when the probe endpoint changed), falling
+    /// back to a full reconnect when the hot switch fails.
+    func setDNSSettings(_ settings: DNSSettings, strictPrivacyDNS: Bool? = nil) async {
+        if let error = settings.validationError {
+            showToast(error, kind: .error)
+            return
+        }
+        let newStrict = strictPrivacyDNS ?? config.strictPrivacyDNS
+        guard settings != config.dnsSettings || newStrict != config.strictPrivacyDNS else { return }
+        let presetChanged = settings != config.dnsSettings
+        config.dnsSettings = settings
+        config.strictPrivacyDNS = newStrict
+        saveConfig()
+        if presetChanged {
+            showToast("DNS 已切换为「\(settings.preset.title)」")
+        } else {
+            showToast(newStrict ? "严格隐私 DNS 已开启" : "严格隐私 DNS 已关闭")
         }
 
         if vpnStatus == .connected, let node = activeNode {
@@ -1264,7 +1295,8 @@ final class VPNManager {
 
     // MARK: - Custom Rule Pack & Remote Lists
 
-    func applyRulePack(_ pack: RulePack, replaceRules: Bool = true, sourceURL: String? = nil) {
+    func applyRulePack(_ pack: RulePack, replaceRules: Bool = true, sourceURL: String? = nil,
+                       silent: Bool = false, deferReconnect: Bool = false) {
         if let sourceURL, !sourceURL.isEmpty {
             config.rulePackURL = sourceURL
         }
@@ -1317,7 +1349,9 @@ final class VPNManager {
         }
         syncImportedRuleStatus()
         saveConfig()
-        showToast("已导入「\(pack.name ?? "规则集")」（\(config.customRules.count) 条规则）")
+        if !silent {
+            showToast("已导入「\(pack.name ?? "规则集")」（\(config.customRules.count) 条规则）")
+        }
 
         let cnURLString = pack.geoipCNURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         Task {
@@ -1332,17 +1366,19 @@ final class VPNManager {
                 }
             }
             await refreshCustomRuleLists(silent: true)
-            if isConnectedOrConnecting, let node = activeNode {
+            if !deferReconnect, isConnectedOrConnecting, let node = activeNode {
                 await connect(node: node)
             }
         }
     }
 
-    func importRulePackFromURL(_ rawURL: String) async {
+    @discardableResult
+    func importRulePackFromURL(_ rawURL: String, silent: Bool = false,
+                               deferReconnect: Bool = false) async -> Bool {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
-            reportProblem("规则 URL 无效")
-            return
+            if !silent { reportProblem("规则 URL 无效") }
+            return false
         }
         isUpdatingRules = true
         defer { isUpdatingRules = false }
@@ -1351,17 +1387,20 @@ final class VPNManager {
             req.cachePolicy = .reloadIgnoringLocalCacheData
             let (data, resp) = try await URLSession.shared.data(for: req)
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                recordError("导入规则失败：HTTP \(http.statusCode)")
-                return
+                if !silent { recordError("导入规则失败：HTTP \(http.statusCode)") }
+                return false
             }
             let text = String(decoding: data, as: UTF8.self)
             guard let pack = RulePresetImporter.parse(text: text) else {
-                reportProblem("未能识别该 URL 内容为 JSON 规则集或 Clash YAML")
-                return
+                if !silent { reportProblem("未能识别该 URL 内容为 JSON 规则集或 Clash YAML") }
+                return false
             }
-            applyRulePack(pack, replaceRules: true, sourceURL: trimmed)
+            applyRulePack(pack, replaceRules: true, sourceURL: trimmed,
+                          silent: silent, deferReconnect: deferReconnect)
+            return true
         } catch {
-            recordError("导入规则失败：\(error.localizedDescription)")
+            if !silent { recordError("导入规则失败：\(error.localizedDescription)") }
+            return false
         }
     }
 
@@ -1735,31 +1774,37 @@ final class VPNManager {
         )
     }
 
-    func importModuleFromURL(_ rawURL: String) async {
+    @discardableResult
+    func importModuleFromURL(_ rawURL: String, silent: Bool = false,
+                             deferReconnect: Bool = false) async -> Bool {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
-            showToast("模块 URL 无效", kind: .error)
-            return
+            if !silent { showToast("模块 URL 无效", kind: .error) }
+            return false
         }
         do {
             var req = URLRequest(url: url)
             req.cachePolicy = .reloadIgnoringLocalCacheData
             let (data, resp) = try await URLSession.shared.data(for: req)
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                recordError("下载模块失败：HTTP \(http.statusCode)")
-                return
+                if !silent { recordError("下载模块失败：HTTP \(http.statusCode)") }
+                return false
             }
             let text = String(decoding: data, as: UTF8.self)
-            await importModule(text: text, sourceURL: trimmed)
+            return await importModule(text: text, sourceURL: trimmed,
+                                      silent: silent, deferReconnect: deferReconnect)
         } catch {
-            recordError("下载模块失败：\(error.localizedDescription)")
+            if !silent { recordError("下载模块失败：\(error.localizedDescription)") }
+            return false
         }
     }
 
-    func importModule(text: String, sourceURL: String = "") async {
+    @discardableResult
+    func importModule(text: String, sourceURL: String = "", silent: Bool = false,
+                      deferReconnect: Bool = false) async -> Bool {
         guard var mod = ModuleParser.parse(text: text, sourceURL: sourceURL) else {
-            showToast("未能识别模块内容", kind: .error)
-            return
+            if !silent { showToast("未能识别模块内容", kind: .error) }
+            return false
         }
         var scriptLoaded = 0
         for i in mod.scripts.indices {
