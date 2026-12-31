@@ -334,7 +334,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             self.rebuildUDPDirectRelay(config: config)
-            self.rebuildUDPDirectRelay(config: newConfig)
             self.engine.setMeshExitOpener { [weak self] addr in
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
