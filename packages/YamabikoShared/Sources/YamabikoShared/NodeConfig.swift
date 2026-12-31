@@ -1006,6 +1006,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// Automatically upload (sanitized, throttled) error logs to the panel
     /// derived from the current subscription URL. Manual URL still wins.
     public var errorUploadAutoEnabled: Bool = true
+    /// Per-category log switches + retention days (see `LogSettings`).
+    public var logSettings: LogSettings = LogSettings()
     public var look: LookTheme = LookTheme()
 
     enum CodingKeys: String, CodingKey {
@@ -1035,6 +1037,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case errorUploadURL = "error_upload_url"
         case errorUploadAuth = "error_upload_auth"
         case errorUploadAutoEnabled = "error_upload_auto"
+        case logSettings = "log_settings"
         case look
     }
 
@@ -1065,6 +1068,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         errorUploadURL: String = "",
         errorUploadAuth: String = "",
         errorUploadAutoEnabled: Bool = true,
+        logSettings: LogSettings = LogSettings(),
         look: LookTheme = LookTheme()
     ) {
         self.activeID = activeID
@@ -1093,6 +1097,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.errorUploadURL = errorUploadURL
         self.errorUploadAuth = errorUploadAuth
         self.errorUploadAutoEnabled = errorUploadAutoEnabled
+        self.logSettings = logSettings
         self.look = look
     }
 
@@ -1124,6 +1129,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         errorUploadURL = try c.decodeIfPresent(String.self, forKey: .errorUploadURL) ?? ""
         errorUploadAuth = try c.decodeIfPresent(String.self, forKey: .errorUploadAuth) ?? ""
         errorUploadAutoEnabled = try c.decodeIfPresent(Bool.self, forKey: .errorUploadAutoEnabled) ?? true
+        logSettings = (try? c.decodeIfPresent(LogSettings.self, forKey: .logSettings)) ?? LogSettings()
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }
 

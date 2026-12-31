@@ -111,6 +111,13 @@ struct ActivityView: View {
                         Text(line)
                             .font(.caption2.monospaced())
                             .textSelection(.enabled)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    vpn.deleteLogLine(line, category: .connection)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
                     }
                 }
             } else if filteredFlows.isEmpty {
@@ -180,6 +187,13 @@ struct ActivityView: View {
                         Text(line)
                             .font(.caption2.monospaced())
                             .textSelection(.enabled)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    vpn.deleteLogLine(line, category: .error)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
                     }
                 }
             }

@@ -232,4 +232,64 @@ final class LogPersistenceTests: XCTestCase {
         XCTAssertEqual(state.coreLines, ["a"])
         XCTAssertTrue(state.connectionLines.isEmpty)
     }
+
+    func testLogSettingsDefaultsAndOldConfigDecode() throws {
+        let settings = LogSettings()
+        XCTAssertTrue(settings.systemEnabled && settings.connectionEnabled && settings.errorEnabled)
+        XCTAssertEqual(settings.retentionDays, 30)
+        // AppConfig JSON without log_settings decodes with defaults.
+        let config = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(config.logSettings, LogSettings())
+        let off = try JSONDecoder().decode(
+            LogSettings.self,
+            from: Data(#"{"system_enabled":false,"retention_days":7}"#.utf8))
+        XCTAssertFalse(off.systemEnabled)
+        XCTAssertTrue(off.connectionEnabled)
+        XCTAssertEqual(off.retentionDays, 7)
+    }
+
+    func testRetentionPrunesOldLinesPerCategory() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = now.addingTimeInterval(-10 * 86_400)
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        var state = PersistedLogState(
+            coreLines: ["old-core", "new-core"],
+            errorLines: ["[\(ISO8601DateFormatter().string(from: old))] old",
+                         "[\(ISO8601DateFormatter().string(from: now))] new",
+                         "no-timestamp kept"],
+            connectionLines: ["[flow-1@1] [\(fmt.string(from: old))] direct a",
+                              "[flow-2@2] [\(fmt.string(from: now))] direct b"],
+            coreLineTimestamps: [old.timeIntervalSince1970, now.timeIntervalSince1970])
+        state = LogHistory.pruned(state, settings: LogSettings(retentionDays: 7), now: now)
+        XCTAssertEqual(state.coreLines, ["new-core"])
+        XCTAssertEqual(state.coreLineTimestamps, [now.timeIntervalSince1970])
+        XCTAssertEqual(state.errorLines.count, 2)
+        XCTAssertEqual(state.connectionLines.count, 1)
+        // Permanent retention prunes nothing.
+        let kept = LogHistory.pruned(state, settings: LogSettings(retentionDays: 0), now: now)
+        XCTAssertEqual(kept, state)
+    }
+
+    func testClearedAllAndDeleteSingleLine() {
+        var state = PersistedLogState(coreLines: ["a", "b"], errorLines: ["e"],
+                                      connectionLines: ["c"],
+                                      lastFetchedCoreSeq: 9,
+                                      coreLineTimestamps: [1, 2])
+        state = LogHistory.deleting(line: "a", from: state, category: .system)
+        XCTAssertEqual(state.coreLines, ["b"])
+        XCTAssertEqual(state.coreLineTimestamps, [2])
+        let cleared = LogHistory.clearedAll(state)
+        XCTAssertTrue(cleared.coreLines.isEmpty && cleared.errorLines.isEmpty
+                      && cleared.connectionLines.isEmpty)
+        XCTAssertEqual(cleared.lastFetchedCoreSeq, 9)
+    }
+
+    func testMergeCoreStampsTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let state = LogHistory.mergeCoreSnapshot(
+            state: PersistedLogState(), snapshotLines: ["12:00:00 hi"],
+            snapshotSeq: 1, separator: "sep", now: now)
+        XCTAssertEqual(state.coreLineTimestamps, [now.timeIntervalSince1970])
+    }
 }

@@ -170,6 +170,17 @@ struct SettingsView: View {
                     }
 
                     NavigationLink {
+                        LogSettingsView()
+                    } label: {
+                        HIGRow(
+                            icon: "slider.horizontal.3",
+                            iconColor: .gray,
+                            title: "日志设置",
+                            subtitle: "三类日志开关、保存时间、清空"
+                        )
+                    }
+
+                    NavigationLink {
                         DiagnosticUploadConfigView()
                     } label: {
                         HIGRow(
@@ -415,6 +426,102 @@ private struct DNSSettingsView: View {
                 .font(.caption.monospaced())
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
+        }
+    }
+}
+
+
+/// Log recording switches, retention and clearing for the three
+/// separately-recorded categories (system / connection / error).
+private struct LogSettingsView: View {
+    @Environment(VPNManager.self) private var vpn
+    @State private var confirmClearAll = false
+
+    private var settings: LogSettings { vpn.config.logSettings }
+
+    private func binding(_ keyPath: WritableKeyPath<LogSettings, Bool>) -> Binding<Bool> {
+        Binding(get: { settings[keyPath: keyPath] },
+                set: { var next = settings; next[keyPath: keyPath] = $0; vpn.updateLogSettings(next) })
+    }
+
+    private func count(for category: LogCategory) -> Int {
+        switch category {
+        case .system: return vpn.logs.count
+        case .connection: return vpn.connectionLogs.count
+        case .error: return vpn.errorLogs.count
+        }
+    }
+
+    private func clear(_ category: LogCategory) {
+        switch category {
+        case .system: vpn.clearCoreLogs()
+        case .connection: vpn.clearConnectionLogs()
+        case .error: vpn.clearErrorLogs()
+        }
+        vpn.showToast("已清空\(category.title)", kind: .success)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("记录 VPN 系统日志", isOn: binding(\.systemEnabled))
+                Toggle("记录网络连接日志", isOn: binding(\.connectionEnabled))
+                Toggle("记录错误日志", isOn: binding(\.errorEnabled))
+            } header: {
+                Text("记录开关")
+            } footer: {
+                Text("关闭后停止记录新日志，已有历史保留，可在下方手动清空。统一上传只包含已记录的内容。")
+            }
+
+            Section {
+                Picker("保存时间", selection: Binding(
+                    get: { settings.retentionDays },
+                    set: { var next = settings; next.retentionDays = $0; vpn.updateLogSettings(next) }
+                )) {
+                    ForEach(LogSettings.retentionOptions, id: \.self) { days in
+                        Text(days == 0 ? "永久保存" : "\(days) 天").tag(days)
+                    }
+                }
+            } header: {
+                Text("保存时间")
+            } footer: {
+                Text("超过保存时间的日志自动删除（启动与每次记录时清理）。每类另有行数上限：系统 1000 行、连接 500 条、错误 250 条。")
+            }
+
+            Section("清空日志") {
+                ForEach(LogCategory.allCases, id: \.self) { category in
+                    Button(role: .destructive) {
+                        clear(category)
+                    } label: {
+                        HStack {
+                            Text("清空\(category.title)")
+                            Spacer()
+                            Text("\(count(for: category)) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(count(for: category) == 0)
+                }
+                Button(role: .destructive) {
+                    confirmClearAll = true
+                } label: {
+                    Text("清空全部日志")
+                }
+                .disabled(vpn.logs.isEmpty && vpn.connectionLogs.isEmpty && vpn.errorLogs.isEmpty)
+            }
+        }
+        .yamabikoCompactList()
+        .navigationTitle("日志设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清空全部日志？", isPresented: $confirmClearAll, titleVisibility: .visible) {
+            Button("清空全部", role: .destructive) {
+                vpn.clearAllLogs()
+                vpn.showToast("已清空全部日志", kind: .success)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("系统、网络连接、错误三类日志将全部删除，无法恢复。")
         }
     }
 }

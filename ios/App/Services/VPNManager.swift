@@ -207,6 +207,12 @@ final class VPNManager {
             config.geositeDownloadEnabled = true
             saveConfig()
         }
+        // Retention pruning at launch (config now loaded).
+        let prunedLogs = LogHistory.pruned(logState, settings: config.logSettings)
+        if prunedLogs != logState {
+            logState = prunedLogs
+            persistLogs()
+        }
         appliedRulesFingerprint = currentRulesFingerprint
         appliedModulesFingerprint = modulesFingerprint
         appliedMitMFingerprint = mitmFingerprint
@@ -1109,9 +1115,11 @@ final class VPNManager {
     func recordError(_ message: String, toastText: String? = nil) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let ts = ISO8601DateFormatter().string(from: Date())
-        logState = LogHistory.appendingError("[\(ts)] \(trimmed)", to: logState)
-        persistLogs()
+        if config.logSettings.errorEnabled {
+            let ts = ISO8601DateFormatter().string(from: Date())
+            logState = LogHistory.appendingError("[\(ts)] \(trimmed)", to: logState)
+            persistLogs()
+        }
         problem = trimmed
         showToast(toastText ?? trimmed, kind: .error)
         scheduleAutoErrorLogUpload()
@@ -2481,6 +2489,7 @@ final class VPNManager {
                 let line = "[\(key)] [\(ts)] \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive) dur=\(String(format: "%.1f", dur))s close=\(f.closeReason)"
                 return (key: key, line: line)
             }
+            guard config.logSettings.connectionEnabled else { return }
             let merged = LogHistory.mergeConnectionSnapshot(state: logState, entries: entries)
             if merged != logState {
                 logState = merged
@@ -2773,6 +2782,18 @@ final class VPNManager {
         }
         do {
             let snap = try JSONDecoder().decode(LogsSnapshot.self, from: data)
+            guard config.logSettings.systemEnabled else {
+                // Recording off: advance the sequence so re-enabling does
+                // not dump the whole ring buffer as "new" history.
+                if logState.lastFetchedCoreSeq != snap.logSeq {
+                    logState.lastFetchedCoreSeq = snap.logSeq
+                    persistLogs()
+                }
+                logSeq = snap.logSeq
+                logCap = snap.logCap
+                clearIPCError()
+                return
+            }
             var base = logState
             base.coreSessionClosed = closedAtFetchStart
             let separator = "—— 新会话 \(Self.logSeparatorFormatter.string(from: Date())) ——"
@@ -2803,7 +2824,29 @@ final class VPNManager {
     }()
 
     private func persistLogs() {
+        let pruned = LogHistory.pruned(logState, settings: config.logSettings)
+        if pruned != logState { logState = pruned }
         logStore.save(logState)
+    }
+
+    /// Applies new log settings (switches / retention), saves config and
+    /// immediately prunes history to the new retention window.
+    func updateLogSettings(_ settings: LogSettings) {
+        config.logSettings = settings
+        saveConfigPublic()
+        persistLogs()
+    }
+
+    func clearAllLogs() {
+        logState = LogHistory.clearedAll(logState)
+        logStateGeneration += 1
+        persistLogs()
+    }
+
+    func deleteLogLine(_ line: String, category: LogCategory) {
+        logState = LogHistory.deleting(line: line, from: logState, category: category)
+        logStateGeneration += 1
+        persistLogs()
     }
 
     /// Marks the current core-log session ended so the next session's logs
