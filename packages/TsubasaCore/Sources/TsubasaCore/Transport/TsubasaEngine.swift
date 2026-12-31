@@ -144,6 +144,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         var lastHS: ContinuousClock.Instant = .now
         var allDeadSince: ContinuousClock.Instant?
         var consecutiveDeadUDPs: Int = 0
+        /// Dynamic path sizing: frequent blackholes step effective paths
+        /// down below `cfg.paths`, sustained health steps them back up.
+        var adaptivePaths = AdaptivePathPolicy.State(configuredPaths: 4)
         var reconnecting: Bool = false
         var pendingPathChange: Bool = false
         var pathGeneration: UInt64 = 0
@@ -442,6 +445,14 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         deliverLock.withLock { $0.callback = deliverPackets }
         stateLock.withLock { st in
+            // Keep learned blackhole history across restarts of the same
+            // node (manual reconnect must not reset the reduction), but
+            // start fresh for a different node.
+            if st.config?.server == cfg.server {
+                st.adaptivePaths.updateConfiguredPaths(cfg.paths)
+            } else {
+                st.adaptivePaths = AdaptivePathPolicy.State(configuredPaths: cfg.paths)
+            }
             st.config = cfg
             st.endpoint = endpoint
             st.psk = psk
@@ -1512,11 +1523,21 @@ public final class TsubasaEngine: @unchecked Sendable {
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // Adaptive sizing: frequent blackholes may have stepped the
+        // effective count below the configured ceiling; the configured
+        // value (node editor / panel `paths=`) is never exceeded.
+        let effectivePaths = stateLock.withLock { st -> Int in
+            st.adaptivePaths.updateConfiguredPaths(cfg.paths)
+            return st.adaptivePaths.effectivePaths
+        }
+        if effectivePaths < cfg.paths {
+            logger.log("adaptive paths: opening \(effectivePaths) of \(cfg.paths) configured paths (frequent UDP blackholes; will step back up after a sustained healthy session)")
+        }
         let (link, wire, rttMs) = try UDPMultiPath.dialAndHandshake(
             endpoint: endpoint,
             serverPorts: cfg.serverPorts,
             psk: psk,
-            paths: cfg.paths,
+            paths: effectivePaths,
             shaper: shaper,
             look: lookLower,
             lookName: effectiveLookName,
@@ -1971,7 +1992,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let deadlineSec = max(3.5, min(5.0, (Double(rttMs) / 1000.0) * 8.0))
         controlQueue.asyncAfter(deadline: .now() + deadlineSec) { [weak self] in
             guard let self else { return }
-            let action: (escalate: Bool, deadCount: Int, sessionDown: UInt64, mode: String)? = self.stateLock.withLock { st in
+            let action: (escalate: Bool, deadCount: Int, sessionDown: UInt64, mode: String, adaptive: AdaptivePathPolicy.BlackholeDecision, configuredPaths: Int)? = self.stateLock.withLock { st in
                 guard st.running && !st.sleeping && !st.reconnecting else { return nil }
                 guard st.udpCanaryLinkID == linkID else { return nil }
                 guard !st.udpCanaryVerified else { return nil }
@@ -1990,9 +2011,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                 let escalate = UDPBlackholePolicy.shouldEscalateToStream(
                     mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
                 )
-                return (escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, mode)
+                let adaptive = AdaptivePathPolicy.recordBlackhole(
+                    state: &st.adaptivePaths, now: Date().timeIntervalSince1970
+                )
+                return (escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, mode, adaptive, st.adaptivePaths.configuredPaths)
             }
             if let action {
+                self.logAdaptiveBlackhole(action.adaptive, configuredPaths: action.configuredPaths)
                 if action.escalate {
                     self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> temporarily switching to TCP/TLS (UDP recovery probe will switch back)", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
                     self.triggerReconnect(reason: "UDP blackholed after handshake", preferStream: true)
@@ -3010,9 +3035,50 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    /// Logs the adaptive-path recommendation/reduction for one blackhole
+    /// event. The reduction itself is already recorded in state and takes
+    /// effect on the next UDP establishment (fresh-port retry, TCP/TLS
+    /// fallback failure, or UDP recovery return).
+    private func logAdaptiveBlackhole(
+        _ decision: AdaptivePathPolicy.BlackholeDecision,
+        configuredPaths: Int
+    ) {
+        if decision.reduced {
+            logger.log("adaptive paths: \(decision.frequentCount) UDP blackholes in \(Int(AdaptivePathPolicy.frequentWindowSeconds))s -> recommending fewer paths, auto-reducing \(decision.previousPaths) -> \(decision.effectivePaths) (configured \(configuredPaths)); will step back up after a sustained healthy session")
+        } else if decision.recommendFewerPaths && decision.effectivePaths < configuredPaths {
+            logger.log("adaptive paths: \(decision.frequentCount) UDP blackholes in \(Int(AdaptivePathPolicy.frequentWindowSeconds))s -> staying at \(decision.effectivePaths) of \(configuredPaths) configured paths")
+        } else if decision.frequentCount == 1 && configuredPaths > 2 {
+            logger.log("adaptive paths: first UDP blackhole in window, keeping \(decision.effectivePaths) paths (frequent blackholes will auto-reduce toward 2, then 1)")
+        }
+    }
+
+    /// Steps paths back up after a sustained healthy reduced session.
+    /// Returns true when a make-before-break reconnect was triggered to
+    /// apply the higher count, so the failover tick can skip this round.
+    private func checkAdaptivePathRecovery() -> Bool {
+        let decision: AdaptivePathPolicy.RaiseDecision? = stateLock.withLock { st in
+            guard st.running && !st.sleeping && !st.reconnecting else { return nil }
+            guard case .udp = st.transport, st.link != nil else { return nil }
+            guard st.adaptivePaths.effectivePaths < st.adaptivePaths.configuredPaths else { return nil }
+            let raised = AdaptivePathPolicy.recordHealthySession(
+                state: &st.adaptivePaths,
+                now: Date().timeIntervalSince1970,
+                sessionAgeSeconds: durationSeconds(ContinuousClock.Instant.now - st.lastHS),
+                sessionBytesDown: st.udpSessionBytesDown,
+                canaryVerified: st.udpCanaryVerified
+            )
+            return raised.raised ? raised : nil
+        }
+        guard let decision else { return false }
+        logger.log("adaptive paths: sustained healthy session -> stepping paths back up \(decision.previousPaths) -> \(decision.effectivePaths), make-before-break reconnect to apply")
+        triggerReconnect(reason: "adaptive paths recovery raise", preferStream: false)
+        return true
+    }
+
     private func onFailoverTick() {
+        if checkAdaptivePathRecovery() { return }
         let now: ContinuousClock.Instant = .now
-        let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool, deadCount: Int, sessionDown: UInt64, sessionAge: Double, mode: String)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
+        let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool, deadCount: Int, sessionDown: UInt64, sessionAge: Double, mode: String, adaptive: AdaptivePathPolicy.BlackholeDecision, configuredPaths: Int)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
             guard st.running && !st.sleeping && !st.reconnecting else { return (nil, nil) }
             guard case .udp(let wire) = st.transport, let link = st.link, let cfg = st.config else { return (nil, nil) }
             guard let tx = st.lastTX else { return (nil, nil) }
@@ -3077,13 +3143,29 @@ public final class TsubasaEngine: @unchecked Sendable {
             let escalate = UDPBlackholePolicy.shouldEscalateToStream(
                 mode: mode, consecutiveDeadUDPs: st.consecutiveDeadUDPs
             )
-            return ((reason, escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, hsAge, mode), nil)
+            // Only zero-progress deaths are blackhole evidence for path
+            // reduction; a substantial-traffic session dying (handoff,
+            // NAT rebinding) must not shrink paths by itself.
+            let adaptive: AdaptivePathPolicy.BlackholeDecision
+            if st.udpSessionBytesDown < UDPBlackholePolicy.substantialProgressBytes {
+                adaptive = AdaptivePathPolicy.recordBlackhole(
+                    state: &st.adaptivePaths, now: Date().timeIntervalSince1970
+                )
+            } else {
+                adaptive = AdaptivePathPolicy.BlackholeDecision(
+                    frequentCount: st.adaptivePaths.blackholeEvents.count,
+                    previousPaths: st.adaptivePaths.effectivePaths,
+                    effectivePaths: st.adaptivePaths.effectivePaths
+                )
+            }
+            return ((reason, escalate, st.consecutiveDeadUDPs, st.udpSessionBytesDown, hsAge, mode, adaptive, st.adaptivePaths.configuredPaths), nil)
         }
 
         if let (link, wire) = halfTimeoutKeepalive, action == nil {
             wire.send(link.keepalive())
         }
         if let action {
+            logAdaptiveBlackhole(action.adaptive, configuredPaths: action.configuredPaths)
             let detail = String(
                 format: "sessionAge=%.0fs sessionDown=%lluB deadUDP=%d/%d mode=%@",
                 action.sessionAge, action.sessionDown, action.deadCount,
