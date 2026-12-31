@@ -144,6 +144,11 @@ final class VPNManager {
 
     // Internal caches
     @ObservationIgnored private var manager: NETunnelProviderManager?
+    /// False until the first loadAllFromPreferences() completes. Before
+    /// that the system VPN status is unknown — never treat the initial
+    /// .disconnected placeholder as truth or auto-reconnect (Plan A:
+    /// reopening the app must not tear down a healthy tunnel).
+    @ObservationIgnored private var managerLoaded: Bool = false
     @ObservationIgnored private var pskCache: [String: String] = [:]
     @ObservationIgnored private var statusObserver: NSObjectProtocol?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
@@ -695,6 +700,13 @@ final class VPNManager {
 
     func connect(node: NodeConfig, automatic: Bool = false) async {
         guard !isBusy else { return }
+        // Claim busy BEFORE any await: previously isBusy was set only
+        // after geosite/build awaits, so two concurrent connect() calls
+        // (foreground resume + scheduled reconnect) both passed the guard
+        // and each tore the tunnel down (log id=48: two app-restart
+        // teardowns 3s apart interrupting a speed test).
+        isBusy = true
+        defer { isBusy = false }
         // A: background execution for the whole connect transaction
         // (geosite refresh, old-tunnel stop, save/load, startVPNTunnel).
         let bgGuard = BackgroundTaskGuard(name: "yamabiko.connect")
@@ -719,9 +731,6 @@ final class VPNManager {
             if let msg = built.error { showToast(msg, kind: .error) }
             return
         }
-
-        isBusy = true
-        defer { isBusy = false }
 
         // Select node as active
         if config.activeID != node.id {
@@ -3149,6 +3158,7 @@ final class VPNManager {
     }
 
     private func loadOrRefreshManager() async {
+        defer { managerLoaded = true }
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = managers.first(where: {
@@ -3171,6 +3181,7 @@ final class VPNManager {
     }
 
     private func ensureManager() async throws -> NETunnelProviderManager {
+        defer { managerLoaded = true }
         if let mgr = manager {
             try await mgr.loadFromPreferences()
             return mgr
@@ -3189,8 +3200,12 @@ final class VPNManager {
 
     private func syncStatusFromCachedManager() {
         guard let conn = manager?.connection else {
-            vpnStatus = .disconnected
-            connectedDate = nil
+            // Status unknown until first preferences load finishes;
+            // keep placeholder instead of asserting .disconnected.
+            if managerLoaded {
+                vpnStatus = .disconnected
+                connectedDate = nil
+            }
             return
         }
         vpnStatus = conn.status
@@ -3292,6 +3307,8 @@ final class VPNManager {
     }
 
     private func reconnectIfStillDesired() async {
+        if !managerLoaded { await loadOrRefreshManager() }
+        syncStatusFromCachedManager()
         guard desiredConnected, !userInitiatedDisconnect, !isBusy,
               vpnStatus == .disconnected || vpnStatus == .invalid,
               let node = activeNode else { return }
@@ -3299,7 +3316,19 @@ final class VPNManager {
     }
 
     private func resumeDesiredConnectionIfNeeded() async {
-        guard desiredConnected, vpnStatus == .disconnected || vpnStatus == .invalid else { return }
+        guard desiredConnected else { return }
+        // Plan A: read the real system VPN status first. On reopen the
+        // tunnel (separate extension process) is usually still connected;
+        // sync UI/telemetry and leave it alone instead of reconnecting.
+        if !managerLoaded {
+            await loadOrRefreshManager()
+        }
+        syncStatusFromCachedManager()
+        if vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting {
+            startTelemetryLoopIfNeeded()
+            return
+        }
+        guard vpnStatus == .disconnected || vpnStatus == .invalid else { return }
         // A fresh foreground session gets a fresh retry budget.
         reconnectTask?.cancel()
         reconnectTask = nil
