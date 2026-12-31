@@ -249,7 +249,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             // domains receive real IPs and bypass utun via excludedRoutes (or native routes in Direct mode).
             // Standalone SOCKS5/HTTP & Mesh exit modes require full FakeIP so TCP flows carry target hostnames.
             let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
-            self.engine.logExternal("dns: preset=\(config.dnsSettings.preset.rawValue) probe=\(config.dnsSettings.effectiveResolved.probeEndpoint.urlString) domesticUDP=\(config.dnsSettings.effectiveResolved.domesticUDPServers.joined(separator: ",")) strict=\(config.strictPrivacyDNS) fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone) meshExit=\(config.meshExitSpec)")
+            self.engine.logExternal("dns: preset=\(config.dnsSettings.preset.rawValue) probe=\(config.dnsSettings.effectiveResolved.probeEndpoint.urlString) domesticUDP=\(config.dnsSettings.effectiveResolved.domesticUDPServers.joined(separator: ",")) strict=\(config.strictPrivacyDNS) directIPv6=\(config.directIPv6BypassEnabled) fakeip=\(useFakeIP) selectiveMitMOnly=\(useSelectiveFastPath) directMode=\(config.isDirectMode) standalone=\(isStandalone) meshExit=\(config.meshExitSpec)")
             if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
                 let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                 let remoteDNS = config.dns.first ?? "1.1.1.1"
@@ -265,6 +265,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
                     directModeOnly: config.isDirectMode && !isStandalone && !needsMeshExit,
+                    directIPv6Enabled: config.directIPv6BypassEnabled,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -457,7 +458,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             // below; the settings update refreshes excludedRoutes for the
             // new bootstrap + domestic UDP IPs.
             if prevConfig?.dnsSettings != newConfig.dnsSettings
-                || prevConfig?.strictPrivacyDNS != newConfig.strictPrivacyDNS {
+                || prevConfig?.strictPrivacyDNS != newConfig.strictPrivacyDNS
+                || prevConfig?.directIPv6Enabled != newConfig.directIPv6Enabled {
                 needSettingsUpdate = true
             }
             if prevConfig?.dnsSettings.effectiveResolved.probeKey
@@ -520,6 +522,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     fakeIPEnabled: useFakeIP,
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
                     directModeOnly: newConfig.isDirectMode && !isStandalone && !needsMeshExit,
+                    directIPv6Enabled: newConfig.directIPv6BypassEnabled,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -1355,6 +1358,26 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let excludedMeshRange = excluded.filter { $0.destinationAddress.hasPrefix("10.") }.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }
         TunnelTraceLog.shared.record("route-config", "ipv4 excludedCount=\(excluded.count) tenDot=\(excludedMeshRange.isEmpty ? "none" : excludedMeshRange.joined(separator: ","))")
         settings.ipv4Settings = ipv4
+
+        // Direct-IPv6 opt-in (rule mode): do not claim the IPv6 default
+        // route at all — IPv6 stays on the native network (direct), and the
+        // DNS interceptor only hands real AAAA answers to direct-judged
+        // domains. Trade-off the user opted into: raw IPv6 literals / AAAA
+        // learned outside our DNS also go direct. Global mode never reaches
+        // this branch with the bypass on (`directIPv6BypassEnabled`).
+        if config.directIPv6BypassEnabled {
+            engine.logExternal("tunnel: direct IPv6 on -> IPv6 default route not claimed (native direct)")
+            let activeDNS = (config.isRuleMode || config.standaloneProxy != nil || !config.meshExitSpec.isEmpty)
+                ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
+                : dnsServers
+            let dns = NEDNSSettings(servers: activeDNS)
+            dns.matchDomains = [""]
+            if !meshRoutes.isEmpty {
+                dns.searchDomains = ["internal"]
+            }
+            settings.dnsSettings = dns
+            return settings
+        }
 
         // Claim IPv6 default route into utun and answer with instant ICMPv6 Unreachable (<1 ms)
         // so dual-stack Wi-Fi networks with blackholed/filtered IPv6 never leak or stall Happy Eyeballs.

@@ -440,7 +440,10 @@ private struct CustomRulesListView: View {
                 } else {
                     ForEach(filteredRules) { rule in
                         let fullIdx = vpn.config.customRules.firstIndex(where: { $0.id == rule.id })
-                        HStack(spacing: 12) {
+                        // Compact single-line row: mini enable switch, value,
+                        // then kind/action as trailing caption. Tap (or the
+                        // leading swipe / context menu) edits the rule.
+                        HStack(spacing: 8) {
                             if !isReordering {
                                 Toggle("", isOn: Binding(
                                     get: { rule.enabled },
@@ -452,6 +455,7 @@ private struct CustomRulesListView: View {
                                     }
                                 ))
                                 .labelsHidden()
+                                .controlSize(.mini)
                                 .fixedSize()
                             }
 
@@ -460,25 +464,31 @@ private struct CustomRulesListView: View {
                                     editingRule = rule
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
                                     Text(rule.value)
-                                        .font(.body)
+                                        .font(.subheadline.monospaced())
                                         .foregroundStyle(rule.enabled ? .primary : .secondary)
                                         .lineLimit(1)
-                                    HStack(spacing: 6) {
-                                        HIGPill(text: rule.kind.shortTitle, color: .secondary)
-                                        Text("→ \(ruleActionLabel(rule.action))")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(ruleActionColor(rule.action, accent: accent))
-                                        if rule.noResolve {
-                                            Text("no-resolve")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text(rule.kind.shortTitle + (rule.noResolve ? " · no-resolve" : ""))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                    Text(ruleActionLabel(rule.action))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(ruleActionColor(rule.action, accent: accent))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                    if !isReordering {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
                                     }
                                 }
+                                .contentShape(Rectangle())
                                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                                Spacer(minLength: 4)
                             }
                             .buttonStyle(.plain)
 
@@ -501,8 +511,12 @@ private struct CustomRulesListView: View {
                                 }
                             }
                         }
-                        .frame(minHeight: 30)
+                        .frame(minHeight: 26)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
                         .contextMenu {
+                            Button { editingRule = rule } label: {
+                                Label("编辑规则", systemImage: "pencil")
+                            }
                             if let idx = fullIdx {
                                 if idx > 0 {
                                     Button { moveRuleToTop(id: rule.id) } label: {
@@ -522,6 +536,14 @@ private struct CustomRulesListView: View {
                                 }
                             }
                         }
+                        .swipeActions(edge: .leading) {
+                            Button {
+                                editingRule = rule
+                            } label: {
+                                Label("编辑", systemImage: "pencil")
+                            }
+                            .tint(accent)
+                        }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 let tid = rule.id
@@ -540,9 +562,12 @@ private struct CustomRulesListView: View {
                 }
             } header: {
                 Text("共 \(filteredRules.count) / \(vpn.config.customRules.count) 条")
+            } footer: {
+                Text("点按规则行（或右滑、长按）可修改类型、内容与动作；修改保存后点「应用并重连」生效。")
             }
         }
         .yamabikoCompactList()
+        .environment(\.defaultMinListRowHeight, 32)
         .searchable(text: $searchText, prompt: "搜索域名、IP 或规则类型")
         .environment(\.editMode, .constant(isReordering && searchText.isEmpty && actionFilter == "all" ? .active : .inactive))
         .navigationTitle("自定义规则")
@@ -742,6 +767,7 @@ private struct RuleEditorSheet: View {
     @State private var action = "direct"
     @State private var laneNode = ""
     @State private var noResolve = false
+    @State private var enabled = true
     @State private var insertAtTop = true
 
     private var isLane: Bool { action == "lane" }
@@ -752,6 +778,26 @@ private struct RuleEditorSheet: View {
         }
         return names
     }
+    /// Inline validation for kinds with a strict syntax; nil = saveable.
+    private var valueError: String? {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return nil }
+        switch kind {
+        case .cidr:
+            return CustomRuleEngine.parseCIDR(clean) == nil ? "IPv4 网段格式无效，如 203.0.113.0/24" : nil
+        case .cidr6:
+            return IPv6CIDR.parse(clean) == nil ? "IPv6 网段格式无效，如 2001:db8::/32" : nil
+        case .list:
+            let url = URL(string: clean)
+            return (url?.scheme == "https" || url?.scheme == "http") && url?.host != nil
+                ? nil : "规则列表需要 http(s) URL"
+        case .suffix, .domain:
+            return clean.contains(" ") || clean.contains("/") ? "域名不能包含空格或 /" : nil
+        case .keyword, .geoip, .geosite, .match:
+            return nil
+        }
+    }
+
     private var effectiveAction: String {
         isLane ? "lane:\(laneNode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())" : action
     }
@@ -767,6 +813,11 @@ private struct RuleEditorSheet: View {
                 TextField(kind.placeholder, text: $value)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                if let valueError {
+                    Text(valueError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
                 Picker("动作", selection: $action) {
                     Text("直连 (direct)").tag("direct")
                     Text("代理 (proxy)").tag("proxy")
@@ -802,6 +853,7 @@ private struct RuleEditorSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Toggle("启用此规则", isOn: $enabled)
                 if existing == nil {
                     Toggle("添加到列表最顶部（优先匹配）", isOn: $insertAtTop)
                 }
@@ -818,7 +870,7 @@ private struct RuleEditorSheet: View {
                         guard !clean.isEmpty else { return }
                         onSave(RoutingRule(
                             id: existing?.id ?? UUID(),
-                            enabled: existing?.enabled ?? true,
+                            enabled: enabled,
                             kind: kind,
                             value: clean,
                             action: effectiveAction,
@@ -827,6 +879,7 @@ private struct RuleEditorSheet: View {
                         dismiss()
                     }
                     .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || valueError != nil
                               || (isLane && CustomRuleEngine.canonicalLaneSpec(laneNode) == nil))
                 }
             }
@@ -838,9 +891,19 @@ private struct RuleEditorSheet: View {
                         action = "lane"
                         laneNode = spec
                     } else {
-                        action = existing.action
+                        // Imported packs may carry alias actions the picker
+                        // has no tag for; normalise so editing never shows
+                        // a blank selection or rewrites the action silently
+                        // to something else on save.
+                        switch existing.action.lowercased() {
+                        case "direct", "domestic": action = "direct"
+                        case "proxy", "foreign": action = "proxy"
+                        case "block", "reject": action = "block"
+                        default: action = "direct"
+                        }
                     }
                     noResolve = existing.noResolve
+                    enabled = existing.enabled
                 }
                 if laneNode.isEmpty {
                     laneNode = laneExitCandidates(vpn: vpn).first ?? ""

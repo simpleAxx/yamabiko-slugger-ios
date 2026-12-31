@@ -44,6 +44,12 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global" | "direct"
     public var strictPrivacyDNS: Bool
+    /// "直连支持 IPv6" opt-in (default off): in rule/direct mode, domains
+    /// judged direct get real AAAA answers and IPv6 traffic bypasses utun
+    /// natively instead of being claimed + refused. Global mode and
+    /// standalone-proxy tunnels always keep the refuse behaviour so proxy
+    /// traffic can never leak over IPv6. Absent in old payloads = off.
+    public var directIPv6Enabled: Bool
     /// Probe DoH + domestic UDP preset (see `DNSSettings`); absent in old
     /// payloads, which decode as the historical `aliyun` default.
     public var dnsSettings: DNSSettings
@@ -62,6 +68,13 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
 
     public var isDirectMode: Bool {
         routingPolicy.lowercased() == "direct"
+    }
+
+    /// Effective IPv6-direct bypass for this tunnel (see
+    /// `directIPv6Enabled`): only rule/direct modes without a standalone
+    /// proxy may let IPv6 go native-direct.
+    public var directIPv6BypassEnabled: Bool {
+        directIPv6Enabled && !isGlobalMode && standaloneProxy == nil
     }
 
     public var isGlobalMode: Bool {
@@ -99,6 +112,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case directIPv6Enabled = "direct_ipv6_enabled"
         case dnsSettings = "dns_settings"
         case standaloneProxy = "standalone_proxy"
         case chainedProxy = "chained_proxy"
@@ -136,6 +150,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
         strictPrivacyDNS: Bool = false,
+        directIPv6Enabled: Bool = false,
         dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
@@ -171,6 +186,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.directIPv6Enabled = directIPv6Enabled
         self.dnsSettings = dnsSettings
         self.standaloneProxy = standaloneProxy
         self.chainedProxy = chainedProxy
@@ -209,6 +225,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
@@ -222,7 +239,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), dnsPreset: \(dnsSettings.preset.rawValue))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), directIPv6: \(directIPv6Enabled), dnsPreset: \(dnsSettings.preset.rawValue))"
     }
 }
 

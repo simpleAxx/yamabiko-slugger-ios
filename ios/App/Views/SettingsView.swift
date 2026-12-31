@@ -70,7 +70,7 @@ struct SettingsView: View {
                 }
 
                 // Network / DNS
-                Section("网络") {
+                Section {
                     NavigationLink {
                         DNSSettingsView()
                     } label: {
@@ -83,6 +83,30 @@ struct SettingsView: View {
                                 : vpn.config.dnsSettings.preset.title
                         )
                     }
+
+                    HStack(spacing: 12) {
+                        HIGIconBadge(systemName: "arrow.triangle.branch", color: .green)
+                        Toggle(isOn: Binding(
+                            get: { vpn.config.directIPv6Enabled },
+                            set: { newValue in
+                                Task { await vpn.setDirectIPv6Enabled(newValue) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("直连支持 IPv6")
+                                    .font(.body)
+                                Text(vpn.config.directIPv6Enabled ? "直连域名可走原生 IPv6" : "IPv6 一律拒绝（防泄漏）")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                    }
+                    .frame(minHeight: 30)
+                } header: {
+                    Text("网络")
+                } footer: {
+                    Text("默认关闭：IPv6 流量收进隧道后直接拒绝，AAAA 不应答，避免双栈网络泄漏或卡顿。开启后，规则/直连模式下判定为直连的域名会解析真实 AAAA 并走原生 IPv6 直连；代理、拦截、指定出口与未判定域名仍不应答 AAAA，全局模式仍拒绝全部 IPv6。注意：开启后，IPv6 字面量地址、或经应用自带 DNS 学到的 AAAA 也会直连。严格隐私 DNS 开启时本开关不生效。连接中切换为热切换、不断开隧道。")
                 }
 
                 // Logs & Diagnostics

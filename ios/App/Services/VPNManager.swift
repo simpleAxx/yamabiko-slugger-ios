@@ -492,6 +492,7 @@ final class VPNManager {
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: effectivePolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
+            directIPv6Enabled: config.directIPv6Enabled,
             dnsSettings: config.dnsSettings,
             standaloneProxy: resolved.standalone,
             chainedProxy: resolved.chained,
@@ -789,6 +790,25 @@ final class VPNManager {
         } else {
             showToast(newStrict ? "严格隐私 DNS 已开启" : "严格隐私 DNS 已关闭")
         }
+
+        if vpnStatus == .connected, let node = activeNode {
+            if await tryHotSwitch(to: node) { return }
+            await connect(node: node)
+        } else if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    /// Applies the "直连支持 IPv6" toggle: persisted immediately, then
+    /// hot-switched inside the running tunnel when connected (the extension
+    /// rebuilds its DNS interceptor and re-applies network settings so the
+    /// IPv6 default-route claim appears/disappears), falling back to a full
+    /// reconnect when the hot switch fails.
+    func setDirectIPv6Enabled(_ enabled: Bool) async {
+        guard config.directIPv6Enabled != enabled else { return }
+        config.directIPv6Enabled = enabled
+        saveConfig()
+        showToast(enabled ? "直连 IPv6 已开启" : "直连 IPv6 已关闭")
 
         if vpnStatus == .connected, let node = activeNode {
             if await tryHotSwitch(to: node) { return }

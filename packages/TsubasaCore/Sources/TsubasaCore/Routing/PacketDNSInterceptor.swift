@@ -17,6 +17,10 @@ import os
 ///     - Otherwise discard domestic reply (preventing DNS poisoning) and deliver clean tunnel DNS response.
 /// - `AAAA` (28), and `SVCB` (64) / `HTTPS` (65) when `suppressHTTPSSVCB == true` (default) -> instant empty `NOERROR` reply
 ///   to avoid dual-stack IPv6 leaks/stalls and keep HTTP traffic on BBR Streams.
+///   Exception: with `directIPv6Enabled` (opt-in, default off) a domain judged
+///   *direct* gets a real AAAA answer from domestic DNS so it can connect over
+///   native IPv6; proxy/block/lane/unknown domains stay suppressed, and
+///   SVCB/HTTPS stay suppressed either way (`ipv6hint` would bypass rules).
 public final class PacketDNSInterceptor: @unchecked Sendable {
     private struct CacheKey: Hashable {
         let qname: String
@@ -65,6 +69,10 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     public let fakeIPEnabled: Bool
     public let selectiveFakeIPForFastPath: Bool
     public let directModeOnly: Bool
+    /// Opt-in "直连支持 IPv6": direct-judged domains resolve real AAAA via
+    /// domestic DNS (see `isDirectIPv6Eligible`). Never effective under
+    /// strict-privacy DNS (a plaintext domestic query would break it).
+    public let directIPv6Enabled: Bool
     private let shouldFakeIPForMitM: (@Sendable (String) -> Bool)?
     /// Domain-probe sorting for rule-uncovered hostnames (see `DomainProbe.swift`).
     /// Effective only with FakeIP on, outside direct mode, and never under
@@ -95,6 +103,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         fakeIPEnabled: Bool = false,
         selectiveFakeIPForFastPath: Bool = false,
         directModeOnly: Bool = false,
+        directIPv6Enabled: Bool = false,
         probeQueryOverride: (@Sendable (String) -> DomainProbeAnswer?)? = nil,
         shouldFakeIPForMitM: (@Sendable (String) -> Bool)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
@@ -110,6 +119,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.fakeIPEnabled = fakeIPEnabled
         self.selectiveFakeIPForFastPath = selectiveFakeIPForFastPath
         self.directModeOnly = directModeOnly
+        self.directIPv6Enabled = directIPv6Enabled && !strictPrivacyDNS
         self.domainProbeEnabled = domainProbeEnabled && fakeIPEnabled && !directModeOnly && !strictPrivacyDNS
         self.probeEndpoint = probeEndpoint
         self.probeQueryOverride = probeQueryOverride
@@ -275,15 +285,20 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         // - Prevents iOS/macOS Safari & URLSession from following `ipv6hint` records onto blackholed
         //   dual-stack campus/CERNET IPv6 networks (`2001:da8:...`) outside our IPv4 tunnel;
         // - Prevents `alpn=h3` from pushing web traffic onto HTTP/3 UDP/FEC instead of our faster BBR Streams.
-        if question.qtype == 28 || (suppressHTTPSSVCB && (question.qtype == 64 || question.qtype == 65)) {
-            if let emptyResp = Self.buildEmptyNoErrorResponse(for: dns) {
-                let ipPkt = Self.buildIPv4UDP(
-                    srcIP: virtualDNSIP, srcPort: 53,
-                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                    payload: emptyResp
-                )
-                deliverToTUN([ipPkt])
+        // With direct-IPv6 opted in, a direct-judged domain instead resolves a
+        // real AAAA from domestic DNS (the provider stops claiming the IPv6
+        // default route, so the connection goes native-direct). Anything not
+        // positively judged direct keeps the empty reply — no leak by default.
+        if question.qtype == 28 {
+            if directIPv6Enabled, isDirectIPv6Eligible(qname: question.qname) {
+                answerDirectAAAA(parsed: parsed, dns: dns, qname: question.qname, txID: txID)
+            } else {
+                deliverEmptyNoError(parsed: parsed, dns: dns)
             }
+            return
+        }
+        if suppressHTTPSSVCB && (question.qtype == 64 || question.qtype == 65) {
+            deliverEmptyNoError(parsed: parsed, dns: dns)
             return
         }
 
@@ -600,6 +615,79 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             qname: question.qname, qtype: question.qtype, dnsPayload: dns,
             waitForDomestic: false
         )
+    }
+
+    private func deliverEmptyNoError(parsed: ParsedUDP, dns: Data) {
+        if let emptyResp = Self.buildEmptyNoErrorResponse(for: dns) {
+            let ipPkt = Self.buildIPv4UDP(
+                srcIP: virtualDNSIP, srcPort: 53,
+                dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                payload: emptyResp
+            )
+            deliverToTUN([ipPkt])
+        }
+    }
+
+    /// Whether `qname` may resolve a real AAAA for native IPv6 direct egress.
+    /// Only a positive direct judgement counts: a direct custom/geosite/MATCH
+    /// rule (via `evaluate`), a fresh domain-probe direct verdict, a
+    /// fake-ip-filter hit, or direct mode itself. Block/proxy/lane/unknown,
+    /// MitM hostnames (must stay on FakeIP so rewriting sees the flow), and
+    /// strict-privacy DNS (already folded into `directIPv6Enabled`) never do.
+    func isDirectIPv6Eligible(qname: String) -> Bool {
+        guard directIPv6Enabled else { return false }
+        if shouldFakeIPForMitM?(qname) == true { return false }
+        let verdict = CustomRuleEngine.shared.evaluate(domain: qname).verdict
+        if verdict == "block" || CustomRuleEngine.laneSpec(of: verdict) != nil {
+            return false
+        }
+        if directModeOnly { return true }
+        if verdict == "direct" { return true }
+        if FakeIPPool.shared.matchesFilter(qname) { return true }
+        if DomainProbeStore.shared.freshEntry(forHost: qname)?.verdict == .direct {
+            return true
+        }
+        return false
+    }
+
+    /// Real AAAA for a direct-judged domain via domestic DNS, cached like any
+    /// other answer. Domestic failure falls back to the empty NOERROR reply
+    /// (client uses IPv4) rather than tunnel DNS, whose overseas-vantage
+    /// AAAA could send a direct domain to a far-away IPv6 endpoint.
+    private func answerDirectAAAA(
+        parsed: ParsedUDP,
+        dns: Data,
+        qname: String,
+        txID: UInt16
+    ) {
+        let cKey = CacheKey(qname: qname, qtype: 28)
+        if let cached = stateLock.withLock({ $0.cache[cKey] }),
+           cached.expiresAt > ContinuousClock.Instant.now {
+            var resp = cached.dnsPayload
+            if resp.count >= 2 {
+                resp[resp.startIndex] = UInt8(txID >> 8)
+                resp[resp.startIndex + 1] = UInt8(txID & 0xFF)
+            }
+            deliverToTUN([Self.buildIPv4UDP(
+                srcIP: virtualDNSIP, srcPort: 53,
+                dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                payload: resp
+            )])
+            return
+        }
+        dnsQueue.async { [weak self] in
+            guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+            if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) {
+                self.cacheResponse(qname: qname, qtype: 28, resp: resp)
+                self.deliverToTUN([Self.buildIPv4UDP(
+                    srcIP: self.virtualDNSIP, srcPort: 53,
+                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                    payload: resp
+                )])
+            } else {
+                self.deliverEmptyNoError(parsed: parsed, dns: dns)
+            }
+        }
     }
 
     @discardableResult

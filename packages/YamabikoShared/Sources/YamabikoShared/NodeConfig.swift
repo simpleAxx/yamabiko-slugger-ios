@@ -839,6 +839,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        directIPv6Enabled: Bool = false,
         dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
@@ -881,6 +882,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
             strictPrivacyDNS: strictPrivacyDNS,
+            directIPv6Enabled: directIPv6Enabled,
             dnsSettings: dnsSettings,
             standaloneProxy: standaloneProxy,
             chainedProxy: chainedProxy,
@@ -965,6 +967,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
+    /// "直连支持 IPv6" opt-in, default off (historical behaviour: IPv6 is
+    /// claimed into utun and refused, AAAA suppressed). On: direct-judged
+    /// domains resolve real AAAA and IPv6 goes native-direct in rule/direct
+    /// mode; global mode still refuses. See `TunnelConfig.directIPv6Enabled`.
+    public var directIPv6Enabled: Bool = false
     /// Probe DoH + domestic UDP preset; old config JSON without
     /// `dns_settings` decodes as the `aliyun` default.
     public var dnsSettings: DNSSettings = .default
@@ -995,6 +1002,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case directIPv6Enabled = "direct_ipv6_enabled"
         case dnsSettings = "dns_settings"
         case fakeIPEnabled = "fake_ip_enabled"
         case fakeIPFilter = "fake_ip_filter"
@@ -1022,6 +1030,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        directIPv6Enabled: Bool = false,
         dnsSettings: DNSSettings = .default,
         fakeIPEnabled: Bool = true,
         fakeIPFilter: [String] = [],
@@ -1047,6 +1056,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.directIPv6Enabled = directIPv6Enabled
         self.dnsSettings = dnsSettings
         self.fakeIPEnabled = fakeIPEnabled
         self.fakeIPFilter = fakeIPFilter
@@ -1075,6 +1085,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []

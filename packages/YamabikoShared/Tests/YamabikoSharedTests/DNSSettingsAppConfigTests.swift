@@ -45,4 +45,30 @@ final class DNSSettingsAppConfigTests: XCTestCase {
         let plain = node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24")
         XCTAssertEqual(plain.dnsSettings, .default)
     }
+
+    func testDirectIPv6DefaultsOffAndRoundTrips() throws {
+        // Pre-toggle config.json: no direct_ipv6_enabled key.
+        let old = #"{"active_id":"n1","routing_policy":"rule"}"#
+        let cfg = try JSONDecoder().decode(AppConfig.self, from: Data(old.utf8))
+        XCTAssertFalse(cfg.directIPv6Enabled)
+
+        var on = AppConfig()
+        on.directIPv6Enabled = true
+        let back = try JSONDecoder().decode(
+            AppConfig.self,
+            from: JSONEncoder().encode(on)
+        )
+        XCTAssertTrue(back.directIPv6Enabled)
+
+        let node = NodeConfig(id: "n1", name: "n", server: "198.51.100.1:443", password: "secret")
+        let tunnel = node.toTunnelConfig(
+            pskHex: "00",
+            deviceTunAddr: "10.9.0.42/24",
+            directIPv6Enabled: true
+        )
+        XCTAssertTrue(tunnel.directIPv6Enabled)
+        XCTAssertFalse(
+            node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24").directIPv6Enabled
+        )
+    }
 }
