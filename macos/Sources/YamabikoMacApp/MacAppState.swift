@@ -740,6 +740,7 @@ final class MacAppState {
         node.tcpSNI = node.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
         node.look = node.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         node.lookName = node.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.hello = node.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard ServerEndpoint.parse(node.server) != nil else {
@@ -749,12 +750,13 @@ final class MacAppState {
             throw NSError(domain: "Yamabiko", code: 11, userInfo: [NSLocalizedDescriptionKey: "请填写连接密钥"])
         }
         if !node.look.isEmpty {
+            // Empty cover domain is valid: SiteChooser rotates the
+            // built-in Akamai site pool. Only sync when pinned.
             let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
-            guard !cover.isEmpty else {
-                throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
+            if !cover.isEmpty {
+                node.lookName = cover
+                node.tcpSNI = cover
             }
-            node.lookName = cover
-            node.tcpSNI = cover
             node.obfsEnabled = false
         }
         guard node.fakeTCPPort >= 0 && node.fakeTCPPort <= 65535 else {

@@ -332,6 +332,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var source: NodeSource
     public var name: String
     public var server: String
+    /// Explicit server UDP ports as written (`ports=443,8443`, max 8, v314.03); "" = unset.
+    public var serverPorts: String
     public var password: String
     public var tunAddr: String
     public var tunMTU: Int
@@ -345,6 +347,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var obfsPrefix: String
     public var look: String
     public var lookName: String
+    /// Browser-hello mode (`hello=browser` = CapTwoKeys independent X25519 share); "" = auto/legacy negotiation.
+    public var hello: String
     public var pqEnabled: Bool
     public var fakeTCPPort: Int
     public var fecEnabled: Bool
@@ -363,7 +367,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var localExitOverride: Bool // true when user explicitly picked exitSpec inside the app
 
     enum CodingKeys: String, CodingKey {
-        case id, source, name, server, password
+        case id, source, name, server
+        case serverPorts = "server_ports"
+        case password
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
         case transport
@@ -376,6 +382,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
@@ -407,10 +414,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             portHop: "",
             portHopInterval: "120s",
             paths: 4,
-            obfsEnabled: true,
-            obfsPrefix: "tls",
-            look: "",
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
             lookName: "",
+            hello: "browser",
             pqEnabled: true,
             fakeTCPPort: 0,
             fecEnabled: true,
@@ -429,6 +437,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         source: NodeSource = .manual,
         name: String,
         server: String,
+        serverPorts: String = "",
         password: String,
         tunAddr: String = "",
         tunMTU: Int = 1280,
@@ -438,10 +447,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         portHop: String = "",
         portHopInterval: String = "120s",
         paths: Int = 4,
-        obfsEnabled: Bool = true,
-        obfsPrefix: String = "tls",
-        look: String = "",
+        obfsEnabled: Bool = false,
+        obfsPrefix: String = "",
+        look: String = "quic",
         lookName: String = "",
+        hello: String = "browser",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
@@ -463,6 +473,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.source = source
         self.name = name
         self.server = server
+        self.serverPorts = serverPorts
         self.password = password
         self.tunAddr = tunAddr
         self.tunMTU = tunMTU
@@ -476,6 +487,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
@@ -500,6 +512,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         source = try c.decodeIfPresent(NodeSource.self, forKey: .source) ?? .manual
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
+        serverPorts = try c.decodeIfPresent(String.self, forKey: .serverPorts) ?? ""
         password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
         let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
@@ -515,6 +528,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "tls"
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
@@ -593,6 +607,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
         if !lookTrimmed.isEmpty {
             items.append(URLQueryItem(name: "look", value: lookTrimmed))
+            if hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "browser" {
+                items.append(URLQueryItem(name: "hello", value: "browser"))
+            }
         } else if obfsEnabled {
             let p = obfsPrefix.isEmpty ? "quic" : obfsPrefix.lowercased()
             items.append(URLQueryItem(name: "obfs", value: p))
@@ -610,6 +627,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let hopTrimmed = portHop.trimmingCharacters(in: .whitespacesAndNewlines)
         if !hopTrimmed.isEmpty {
             items.append(URLQueryItem(name: "hop", value: hopTrimmed))
+        }
+        if let parsedPorts = try? ConfigParsers.parsePorts(serverPorts), !parsedPorts.isEmpty {
+            items.append(URLQueryItem(name: "ports", value: parsedPorts.map(String.init).joined(separator: ",")))
         }
         let effectiveSNI = !lookNameTrimmed.isEmpty ? lookNameTrimmed : sniTrimmed
         if !effectiveSNI.isEmpty {
@@ -696,6 +716,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             n.password = comps.password ?? ""
             n.pqEnabled = false
             n.obfsEnabled = false
+            n.look = ""
+            n.hello = ""
             let fragName = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let custom = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             n.name = !custom.isEmpty ? custom : (!fragName.isEmpty ? fragName : "\(n.nodeType.title)-\(cleanHost)")
@@ -720,6 +742,13 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     n.password = user
                 }
             }
+            // Import semantics are NOT the new-node template: omitting `look=`
+            // means look/hello OFF, and omitting `obfs=` keeps the historical
+            // fork default (obfs tls on) so subscription nodes are unchanged.
+            n.obfsEnabled = true
+            n.obfsPrefix = "tls"
+            n.look = ""
+            n.hello = ""
             var sawLook = false
             if let q = comps.queryItems {
                 for item in q {
@@ -734,6 +763,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                             sawLook = true
                         } else if !lv.isEmpty {
                             throw NSError(domain: "Yamabiko", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持的拟态协议 look=\(v)（仅支持 quic 或 tls）"])
+                        }
+                    case "hello":
+                        let hv = v.lowercased()
+                        if hv == "browser" || hv == "legacy" || hv == "onekey" {
+                            n.hello = hv
                         }
                     case "obfs":
                         if !v.isEmpty && !sawLook {
@@ -778,6 +812,15 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         } else {
                             n.portHop = v
                         }
+                    case "ports":
+                        if !v.isEmpty {
+                            do {
+                                let parsed = try ConfigParsers.parsePorts(v)
+                                n.serverPorts = parsed.map(String.init).joined(separator: ",")
+                            } catch {
+                                throw NSError(domain: "Yamabiko", code: 6, userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+                            }
+                        }
                     case "tun", "ip":
                         if !v.isEmpty { n.tunAddr = v }
                     case "paths":
@@ -800,13 +843,17 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     }
                 }
             }
+            if !n.serverPorts.isEmpty && (n.transport == "tcp" || n.transport == "faketcp") {
+                throw NSError(domain: "Yamabiko", code: 7, userInfo: [NSLocalizedDescriptionKey: "ports= 仅支持 UDP / auto / faketcp-auto 传输"])
+            }
             if !n.look.isEmpty {
+                // Empty lookName/tcpSNI is valid: SiteChooser rotates the
+                // built-in Akamai site pool. Never substitute the server host.
                 let cover = !n.lookName.isEmpty ? n.lookName : n.tcpSNI
-                guard !cover.isEmpty else {
-                    throw NSError(domain: "Yamabiko", code: 5, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态（look=\(n.look)）必须提供伪装域名（sni=）"])
+                if !cover.isEmpty {
+                    n.lookName = cover
+                    n.tcpSNI = cover
                 }
-                n.lookName = cover
-                n.tcpSNI = cover
                 n.obfsEnabled = false
             }
             let preferredName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -820,6 +867,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             return n
         }
 
+        // `Name=host:port` / `host:port` shorthand is an import, not the
+        // new-node template: keep historical obfs-tls semantics.
+        n.obfsEnabled = true
+        n.obfsPrefix = "tls"
+        n.look = ""
+        n.hello = ""
         if let eq = s.firstIndex(of: "=") {
             n.name = String(s[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
             n.server = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -856,6 +909,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         return TunnelConfig(
             name: name.isEmpty ? server : name,
             server: server,
+            serverPorts: (try? ConfigParsers.parsePorts(serverPorts)) ?? [],
             pskHex: pskHex,
             tunAddr: effectiveTun.isEmpty ? "10.9.0.42/24" : effectiveTun,
             tunMTU: tunMTU,
@@ -869,6 +923,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             obfsPrefix: obfsPrefix,
             look: look,
             lookName: effectiveLookName,
+            hello: hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             pqEnabled: pqEnabled,
             fakeTCPPort: fakeTCPPort,
             fecEnabled: fecEnabled,

@@ -594,6 +594,13 @@ public final class TsubasaStream: @unchecked Sendable {
         return readQ.count
     }
 
+    /// Buffered unsent bytes (internal, for testing/telemetry).
+    var bufferedSendBytes: Int {
+        cond.lock()
+        defer { cond.unlock() }
+        return sendQ.count
+    }
+
     /// Buffered out-of-order segment count/bytes (for testing/telemetry).
     public var bufferedOutOfOrder: (segments: Int, bytes: Int) {
         cond.lock()
@@ -721,7 +728,7 @@ public final class TsubasaStream: @unchecked Sendable {
         readClosed = true
         writeOffLocked()
         readQ.reset()
-        sendQ.reset()
+        resetSendQLocked()
         datagramsIn.removeAll(keepingCapacity: false)
         datagramsInBytes = 0
         if !resetSent && !resetRecv {
@@ -895,14 +902,27 @@ public final class TsubasaStream: @unchecked Sendable {
         return consumed &+ aheadOfHole
     }
 
+    /// Upstream v314.03 (PR #97): a reset stream sends nothing more, so its buffered
+    /// send bytes are released at once instead of lingering until reap.
+    func resetSendQLocked() {
+        sendQ.reset()
+    }
+
     func recvLimitLocked(maxPacket: Int) -> UInt64 {
         keptLocked() &+ windowLocked(maxPacket: maxPacket)
     }
 
+    /// Upstream v314.03 (PR #90): check the cheap `kept >= said + step` leg first and
+    /// only compute the reader-paced window when it does not already settle the answer.
+    /// `keptLocked`/`windowLocked` are pure, so this is behaviour-identical to the old
+    /// order (which also computed `keptLocked` twice via `recvLimitLocked`).
     func tellDueLocked(maxPacket: Int) -> Bool {
+        let kept = keptLocked()
+        if kept >= said &+ step {
+            return true
+        }
         let win = windowLocked(maxPacket: maxPacket)
-        return recvLimitLocked(maxPacket: maxPacket) >= recvMax &+ win / StreamConn.windowStep
-            || keptLocked() >= said &+ step
+        return kept &+ win >= recvMax &+ win / StreamConn.windowStep
     }
 
     func readerPaceLocked(now: ContinuousClock.Instant, rttSeconds: Double) {
@@ -2108,6 +2128,38 @@ public final class StreamConn: @unchecked Sendable {
         return created
     }
 
+    /// Upstream v314.03 (`stripe.go:setBegun`, PR #92): a stripe has begun, so the previous
+    /// stripe of the same kind (same path, same brief-ness) has all its numbers below this
+    /// one's `first`; record that as its `end` and try to bare it. Stripes on other paths
+    /// interleave freely and are not touched.
+    private func setBegun(_ idx: Int) {
+        let set = sets[idx]
+        guard idx > 0 else { return }
+        for j in stride(from: idx - 1, through: 0, by: -1) {
+            let s = sets[j]
+            if s.path == set.path && s.brief == set.brief && s.next > 0 {
+                s.end = set.first
+                setBare(s)
+                return
+            }
+        }
+    }
+
+    /// Upstream v314.03 (`stripe.go:setBare`, PR #91): let go of a stripe's kept bytes once
+    /// none of it is missing, even though an earlier stripe may still be (which `setsBelow`
+    /// waits for): every place up to the last taken is here (`got >= next`), and every number
+    /// from there to the next stripe is here and none of them its own -- an own packet in
+    /// that range came as a duplicate copy on another path and says nothing about the places
+    /// before it, so it must not close the gap early. Without this, everything that arrived
+    /// in a round trip behind a lost packet was kept, duplicating unread reader data.
+    /// Freed bytes make a later `setTry`/`gather` bail on the nil bytes, which is fine:
+    /// nothing of this stripe is missing, so there is nothing left to rebuild.
+    private func setBare(_ set: StreamRecvSet) {
+        guard set.bareReady(in: store) else { return }
+        set.bare = true
+        setFree(set, last: set.last)
+    }
+
     private static func memberOf(pn: UInt64, frames: ArraySlice<StreamWireFrame>) -> (first: UInt64, index: Int, brief: Bool) {
         for f in frames where f.type == .member && f.off < pn && f.id < UInt64(StreamStripeConstants.stripeMax) {
             return (pn - f.off, Int(f.id), f.brief)
@@ -2220,6 +2272,7 @@ public final class StreamConn: @unchecked Sendable {
                 if isBriefMember { st.brief = true }
             }
         }
+        var begun = false
         if isMember && !isCopy {
             let (sIdx, sFound) = findSet(of)
             if sFound {
@@ -2228,6 +2281,13 @@ public final class StreamConn: @unchecked Sendable {
                     st.path = inboundPath
                 }
                 gap = memberIndex > st.next
+                begun = (st.next == 0)
+                // Go `conn.go` frontier rule: `last` moves only when this member extends
+                // the stripe's taken frontier (a re-sent member below `next` must not
+                // push it); kept monotonic where Go assigns unconditionally.
+                if memberIndex >= st.next {
+                    st.last = max(st.last, rxPN)
+                }
                 st.next = max(st.next, memberIndex + 1)
             }
         }
@@ -2261,7 +2321,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         onFrames(body, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         if isMember && !sets.isEmpty {
-            setsOnData(first: of, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
+            setsOnData(first: of, begun: begun, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         }
     }
 
@@ -2420,6 +2480,7 @@ public final class StreamConn: @unchecked Sendable {
                     s.withLock {
                         s.resetRecv = true
                         s.writeOffLocked()
+                        s.resetSendQLocked()
                     }
                     needReap = true
                     s.fail(.reset(code: f.code))
@@ -2574,12 +2635,17 @@ public final class StreamConn: @unchecked Sendable {
 
     private func setsOnData(
         first: UInt64,
+        begun: Bool,
         now: ContinuousClock.Instant,
         notifyByStream: inout [UInt64: @Sendable () -> Void],
         wakeStreams: inout [UInt64: TsubasaStream]
     ) {
         let (idx, found) = findSet(first)
         if found {
+            if begun {
+                setBegun(idx)
+            }
+            setBare(sets[idx])
             setTry(sets[idx], now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         }
     }
@@ -4025,6 +4091,7 @@ public final class StreamConn: @unchecked Sendable {
             let prev = s.resetSent
             s.resetSent = true
             s.writeOffLocked()
+            s.resetSendQLocked()
             return prev
         }
         needReap = true

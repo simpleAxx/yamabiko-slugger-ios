@@ -1217,6 +1217,25 @@ public final class TsubasaEngine: @unchecked Sendable {
         header[11] = UInt8(csum & 0xFF)
     }
 
+    /// Updates the resolved server endpoint in place before a path-change
+    /// reconnect (upstream v3.5.8 `updateResolvedEndpoints`; this fork has no
+    /// `also=` list). Domain-name servers normally stay as-is and re-resolve
+    /// via `handleNetworkPathChange()`'s cache clear; this covers the NAT64
+    /// case where `PacketTunnelProvider` rewrote `server` to a synthesized
+    /// IPv6 literal that goes stale when the path changes.
+    public func updateResolvedEndpoints(server: String) {
+        guard let newEP = ServerEndpoint.parse(server) else { return }
+        stateLock.withLock { st in
+            guard st.running else { return }
+            st.endpoint = newEP
+            if var cfg = st.config {
+                cfg.server = server
+                st.config = cfg
+            }
+        }
+        ResolvedAddress.clearCache()
+    }
+
     public func handleNetworkPathChange() {
         ResolvedAddress.clearCache()
         let shouldStart = stateLock.withLock { st -> Bool in
@@ -1495,11 +1514,13 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let (link, wire, rttMs) = try UDPMultiPath.dialAndHandshake(
             endpoint: endpoint,
+            serverPorts: cfg.serverPorts,
             psk: psk,
             paths: cfg.paths,
             shaper: shaper,
             look: lookLower,
             lookName: effectiveLookName,
+            hello: cfg.hello,
             pqEnabled: cfg.pqEnabled,
             hopRange: hopRange,
             hopIntervalSeconds: hopInterval,
@@ -2020,6 +2041,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             insecure: cfg.tcpInsecure,
             look: lookLower,
             lookName: effectiveLookName,
+            hello: cfg.hello,
             pqEnabled: cfg.pqEnabled,
             queue: ioQueue,
             makeLink: { session, hsRttMs in
@@ -2867,7 +2889,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         enum KeepaliveAction {
             case none
             case sendDatagramKeepalive(TsubasaLink, ActiveTransport)
-            case probeUDPRecovery(endpoint: ServerEndpoint, psk: Data, shaper: (any WireShaper)?, look: String, lookName: String, hopRange: (UInt16, UInt16)?, pathGen: UInt64)
+            case probeUDPRecovery(endpoint: ServerEndpoint, serverPorts: [UInt16], psk: Data, shaper: (any WireShaper)?, look: String, lookName: String, hello: String, hopRange: (UInt16, UInt16)?, pathGen: UInt64)
         }
 
         let action: KeepaliveAction = stateLock.withLock { st in
@@ -2931,10 +2953,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                 let lookName = cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName
                 return .probeUDPRecovery(
                     endpoint: ep,
+                    serverPorts: cfg.serverPorts,
                     psk: psk,
                     shaper: st.shaper,
                     look: cfg.look,
                     lookName: lookName,
+                    hello: cfg.hello,
                     hopRange: st.hopRange,
                     pathGen: st.pathGeneration
                 )
@@ -2949,7 +2973,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             break
         case .sendDatagramKeepalive(let link, let transport):
             sendWire(link.keepalive(), over: transport)
-        case .probeUDPRecovery(let endpoint, let psk, let shaper, let look, let lookName, let hopRange, let pathGen):
+        case .probeUDPRecovery(let endpoint, let serverPorts, let psk, let shaper, let look, let lookName, let hello, let hopRange, let pathGen):
             reconnectQueue.async { [weak self] in
                 guard let self else { return }
                 let stillEligible: @Sendable () -> Bool = { [weak self] in
@@ -2966,10 +2990,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                 guard stillEligible() else { return }
                 let ok = UDPMultiPath.probeUDPConnectivity(
                     endpoint: endpoint,
+                    serverPorts: serverPorts,
                     psk: psk,
                     shaper: shaper,
                     look: look,
                     lookName: lookName,
+                    hello: hello,
                     hopRange: hopRange,
                     timeoutSeconds: 3.5,
                     isCancelled: { !stillEligible() }
@@ -3314,6 +3340,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         obfsPrefix: String,
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         portHop: String = "",
         timeoutSeconds: Double = 2.5
     ) -> ServerProbeResult {
@@ -3333,7 +3360,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             look: lookLower,
             lookName: lookName,
             obfsEnabled: obfsEnabled,
-            obfsPrefix: obfsPrefix
+            obfsPrefix: obfsPrefix,
+            hello: hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         )
         let res = TsubasaNodeProbe.probe(target, timeoutSeconds: timeoutSeconds)
         if res.status == .reachable, let rtt = res.rttMs {
@@ -3356,6 +3384,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         if c.fecTarget <= 0 { c.fecTarget = 0.001 }
         if c.obfsPrefix.isEmpty { c.obfsPrefix = "quic" }
         if c.transport.isEmpty { c.transport = "auto" }
+        c.hello = c.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if c.maxWire <= 0 { c.maxWire = 1360 }
         return c
     }

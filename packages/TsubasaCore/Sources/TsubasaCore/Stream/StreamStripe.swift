@@ -183,6 +183,10 @@ struct StreamRecvSlot {
     var index: Int = 0
 }
 
+/// Flat-slot receiver store. Unlike upstream's block table there is no signed block
+/// index to overflow (v314.03 `stripe.go:block` unsigned-offset fix): every offset is
+/// `pn - base` in `UInt64`, range-checked against `maxSpan`/the live slot count before
+/// any `Int` conversion, so extreme packet numbers up to `lastNumber` are safe.
 struct StreamRecvStore {
     private(set) var base: UInt64 = 0
     let maxSpan: UInt64
@@ -282,18 +286,42 @@ struct StreamRecvRepair {
 final class StreamRecvSet {
     let first: UInt64
     var span: UInt64 = 0
+    /// Upstream v314.03 (PR #91/#92): packet number of the last member taken at the
+    /// frontier, and `first` of the next stripe of the same kind once it has begun
+    /// (`0` while unknown). Together they bound the range `setBare` may release.
+    var last: UInt64 = 0
+    var end: UInt64 = 0
     var k: Int = 0
     var e: Int = 0
     var got: Int = 0
     var next: Int = 0
     var path: UInt8 = 0
     var whole: Bool = false
+    /// Kept bytes already released by `setBare`; never re-checked or re-freed.
+    var bare: Bool = false
     var brief: Bool = false
     var uncut: Bool = false
     var repairs: [StreamRecvRepair] = []
 
     init(first: UInt64) {
         self.first = first
+    }
+
+    /// Whether `setBare` may release this stripe's kept bytes (see `StreamConn.setBare`).
+    /// The `sl.first != first` leg is the PR #91 duplicate-copy guard: an own packet in
+    /// `last+1..<end` arrived as a copy and proves nothing about the places before it.
+    func bareReady(in store: StreamRecvStore) -> Bool {
+        guard end > 0, !bare, !whole, got >= next else { return false }
+        if last &+ 1 < end {
+            var pn = last &+ 1
+            while pn < end {
+                guard let sl = store.slot(pn), sl.got, sl.first != first else {
+                    return false
+                }
+                pn &+= 1
+            }
+        }
+        return true
     }
 }
 

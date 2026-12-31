@@ -9,6 +9,9 @@ import os
 public struct TunnelConfig: Codable, Equatable, Sendable {
     public var name: String
     public var server: String
+    /// Optional explicit server UDP ports (`ports=443,8443`, max 8, v314.03):
+    /// when set, UDP dialing is restricted to these ports (no random port-hop).
+    public var serverPorts: [UInt16]
     public var pskHex: String
     public var tunAddr: String
     public var tunMTU: Int
@@ -21,7 +24,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var obfsEnabled: Bool
     public var obfsPrefix: String       // "quic" | "dtls" | "tls" | "none"
     public var look: String             // "" | "quic" | "tls"
-    public var lookName: String         // cover domain for -look (e.g. "www.cloudflare.com")
+    public var lookName: String         // cover domain for -look (e.g. "www.cloudflare.com"); "" = SiteChooser rotates the built-in pool
+    public var hello: String            // "" (auto/legacy negotiation) | "browser" (CapTwoKeys two-key hello) | "legacy"
     public var pqEnabled: Bool          // post-quantum ML-KEM-768 (CapPQ), default true
     public var fakeTCPPort: Int         // optional separate Fake-TCP server port (0 = reuse server port)
     public var fecEnabled: Bool
@@ -91,6 +95,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case name
         case server
+        case serverPorts = "server_ports"
         case pskHex = "psk_hex"
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
@@ -104,6 +109,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
@@ -130,6 +136,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public init(
         name: String = "",
         server: String,
+        serverPorts: [UInt16] = [],
         pskHex: String,
         tunAddr: String = "10.9.0.42/24",
         tunMTU: Int = 1280,
@@ -143,6 +150,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         obfsPrefix: String = "quic",
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
@@ -167,6 +175,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     ) {
         self.name = name
         self.server = server
+        self.serverPorts = serverPorts
         self.pskHex = pskHex
         self.tunAddr = tunAddr
         self.tunMTU = tunMTU
@@ -180,6 +189,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
@@ -207,6 +217,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decode(String.self, forKey: .server)
+        serverPorts = try c.decodeIfPresent([UInt16].self, forKey: .serverPorts) ?? []
         pskHex = try c.decode(String.self, forKey: .pskHex)
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? "10.9.0.42/24"
         tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
@@ -220,6 +231,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        // Absent in old payloads = auto/legacy negotiation (pre-hello behaviour).
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
@@ -249,7 +262,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), directIPv6: \(directIPv6Enabled), udpUnknownDirect: \(udpUnknownDirectPreferred), dnsPreset: \(dnsSettings.preset.rawValue))"
+        return "TunnelConfig(name: \(name), server: \(server), serverPorts: \(serverPorts), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), hello: \(hello.isEmpty ? "auto" : hello), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), directIPv6: \(directIPv6Enabled), udpUnknownDirect: \(udpUnknownDirectPreferred), dnsPreset: \(dnsSettings.preset.rawValue))"
     }
 }
 
@@ -289,6 +302,28 @@ public enum ConfigParsers {
             idx = next
         }
         return out
+    }
+
+    /// Upstream `v314.03` (`subscribe/subscribe.go:ParsePorts`): comma-separated
+    /// unique UDP ports (`1...65535`, at most `portsMost`). Empty input = unset.
+    public static let portsMost = 8
+
+    public static func parsePorts(_ raw: String) throws -> [UInt16] {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return [] }
+        var ports: [UInt16] = []
+        var seen = Set<UInt16>()
+        for part in s.split(separator: ",", omittingEmptySubsequences: false) {
+            let tok = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let p = UInt16(tok), p > 0, seen.insert(p).inserted else {
+                throw TsubasaEngineError.invalidConfig("ports 必须是 1-65535 的不重复端口（如 ports=443,8443）")
+            }
+            ports.append(p)
+        }
+        guard ports.count <= portsMost else {
+            throw TsubasaEngineError.invalidConfig("ports 最多接受 \(portsMost) 个端口")
+        }
+        return ports
     }
 
     public static func parsePortRange(_ raw: String) throws -> (lo: UInt16, hi: UInt16)? {

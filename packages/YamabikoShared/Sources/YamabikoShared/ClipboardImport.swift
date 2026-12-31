@@ -705,6 +705,10 @@ public enum ClipboardImporter {
             node.password = password
             node.pqEnabled = false
             node.obfsEnabled = false
+            // emptyTemplate defaults to look=quic/hello=browser for tsubasa
+            // nodes; standalone proxies must not carry that residue.
+            node.look = ""
+            node.hello = ""
             node.name = name.isEmpty ? "\(node.nodeType.title)-\(cleanHost)" : name
             nodes.append(node)
         } else {

@@ -899,7 +899,7 @@ public final class MeshRuntime: @unchecked Sendable {
     public init(
         dir: MeshDir,
         map: MeshMap,
-        runsName: String = "yamabiko 313.91",
+        runsName: String = "yamabiko 314.03",
         findEnabled: Bool = true,
         advertiseSeen: Bool = true,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
@@ -3663,7 +3663,7 @@ public final class MeshManager: @unchecked Sendable {
 
     public init(
         rootURL: URL,
-        runsName: String = "yamabiko 313.91",
+        runsName: String = "yamabiko 314.03",
         findEnabled: Bool = true,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,

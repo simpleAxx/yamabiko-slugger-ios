@@ -1106,8 +1106,28 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // IPv4-literal servers keep the NAT64-synthesized exclusion refresh.
                 if let cfg = self.activeSettingsConfig,
                    let ep = ServerEndpoint.parse(cfg.server) {
+                    // NAT64 rewrite refresh: `cfg.server` may hold a synthesized
+                    // IPv6 literal from the old path while the original IPv4
+                    // literal lives in `activeSettingsServerHost`. Re-derive the
+                    // engine endpoint on the new path (back to plain IPv4 on
+                    // Wi-Fi, or the new carrier's NAT64 synth on 5G) and push it
+                    // into the engine before the reconnect below. Domain-name
+                    // servers need no push: the engine re-resolves after
+                    // `handleNetworkPathChange()` clears its address cache.
+                    let originalHost = self.activeSettingsServerHost
+                    if self.isIPv4Literal(originalHost) {
+                        let (v4s, nat64V6s) = self.resolveEndpointLiterals(originalHost)
+                        let desiredServer = (v4s.isEmpty ? nat64V6s.first : nil)
+                            .map { self.formatHostPort($0, port: ep.port) }
+                            ?? self.formatHostPort(originalHost, port: ep.port)
+                        if desiredServer != cfg.server {
+                            self.engine.updateResolvedEndpoints(server: desiredServer)
+                            self.activeSettingsConfig?.server = desiredServer
+                            self.engine.logExternal("tunnel: NWPath endpoint refresh -> engine server=\(desiredServer)")
+                        }
+                    }
                     var added = false
-                    var hostsToRefresh: [String] = [ep.host]
+                    var hostsToRefresh: [String] = [originalHost.isEmpty ? ep.host : originalHost]
                     for host in self.activeSettingsPeerHosts
                     where !self.isIPv4Literal(host) && !self.isIPv6Literal(host)
                         && !hostsToRefresh.contains(host) {

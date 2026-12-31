@@ -722,6 +722,7 @@ private struct ProxyEditorSheet: View {
                         draft.pqEnabled = false
                         draft.obfsEnabled = false
                         draft.look = ""
+                        draft.hello = ""
                         draft.exitSpec = ""
                         do {
                             try vpn.saveNode(draft)
