@@ -119,11 +119,15 @@ func (c *Client) planLocked(server *net.UDPAddr, ports []uint16, spare ...uint16
 	return p
 }
 
-// goesTo is where the server is asked for a session: at one place, or at each of the ports that the client is to go to, that one first.
-func (c *Client) goesTo(server, at *net.UDPAddr) []*net.UDPAddr {
+// goesTo is where the server is asked for a session, and where the flows of a path go in turn: one place, or each of the ports that the
+// client is to go to, that one first.
+func (c Config) goesTo(at *net.UDPAddr) []*net.UDPAddr {
 	ats := []*net.UDPAddr{at}
-	for _, port := range c.cfg().ports() {
-		if a := netip.AddrPortFrom(placeAt(server).Addr(), port); a != placeAt(at) {
+	if c.Transport == "faketcp" {
+		return ats
+	}
+	for _, port := range c.ports() {
+		if a := netip.AddrPortFrom(c.server.Addr(), port); a != placeAt(at) {
 			ats = append(ats, net.UDPAddrFromAddrPort(a))
 		}
 	}

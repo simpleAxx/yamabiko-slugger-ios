@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,10 +77,11 @@ func (x *Mesh) asked(from mesh.ID, c *rstream.Stream) {
 		x.keeps(from, c, h)
 		return
 	case what == itsThings:
-		l, _ := x.Things.On(x.ctx, x.Adapter.Addr) // none, where the system does not say
-		x.mu.Lock()
-		l = slices.DeleteFunc(l, func(t things.Thing) bool { return !x.m.May(from, mesh.ItsOwn, ":"+strconv.Itoa(int(t.Port))) })
-		x.mu.Unlock()
+		l, _ := x.Things.On(x.ctx, x.Adapter.Addr, func(port uint16) bool { // none, where the system does not say
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			return x.m.May(from, mesh.ItsOwn, ":"+strconv.Itoa(int(port)))
+		})
 		_ = json.NewEncoder(c).Encode(l)
 		_ = c.Close()
 		return
@@ -227,7 +227,7 @@ func (x *Mesh) HTTP(to mesh.ID) *http.Transport {
 // ThingsOf is what a node has that this one may open there, by its ports.
 func (x *Mesh) ThingsOf(ctx context.Context, of mesh.ID) (l []things.Thing, err error) {
 	if of == x.m.Self() {
-		return x.Things.On(ctx, x.Adapter.Addr)
+		return x.Things.On(ctx, x.Adapter.Addr, nil)
 	}
 	ctx, cancel := context.WithTimeout(ctx, streamDialTimeout)
 	defer cancel()

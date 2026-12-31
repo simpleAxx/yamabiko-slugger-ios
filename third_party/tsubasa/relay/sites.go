@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/AFK-in-RL/tsubasa/link"
 )
 
 // Under a look a flow begins by asking for a site by its name, for anyone on the way to read.
@@ -65,9 +67,10 @@ type Sites struct {
 	doubt  string               // a name that may be cut off: not asked for meanwhile
 	once   map[string]time.Time // names that were in doubt before, with no more to be said against them (again)
 	tries  map[string]time.Time // and those that a flow is finding out about (try)
+	odd    map[string]time.Time // by kind and atPort: since when flows that ask for one fall silent as no others do (cut)
 	drawn  map[string][]string  // the order of siteNames for a password and a server
 	hellos []siteHello
-	pairs  map[string]time.Time // from where to where flows went, and when each began (freshPort)
+	turn   int64 // how far the ring of this machine's ports has been gone round (port)
 	save   sync.Mutex
 }
 
@@ -77,7 +80,8 @@ type SitesKnown struct {
 	// Thirds is, by the address of a server that reads a handshake in thirds (crypto.CapThirds), the one
 	// that this machine sent from when datagrams as long as those last passed both ways.
 	Thirds map[string]string `json:"thirds,omitempty"`
-	Far    map[string]Far    `json:"far,omitempty"` // how far flows get, by what kind they are (Config.kindTo)
+	Far    map[string]Far    `json:"far,omitempty"`  // how far flows get, by what kind they are (Config.kindTo)
+	Turn   int64             `json:"turn,omitempty"` // how far that ring may have been gone round, where that is ahead of the clock
 }
 
 // Far is how far flows of one kind get.
@@ -96,7 +100,7 @@ func (k SitesKnown) clone() SitesKnown {
 	for kind, f := range k.Far {
 		far[kind] = f.clone()
 	}
-	return SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports), Thirds: maps.Clone(k.Thirds), Far: far}
+	return SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports), Thirds: maps.Clone(k.Thirds), Far: far, Turn: k.Turn}
 }
 
 func (f Far) clone() Far {
@@ -131,7 +135,7 @@ type siteHello struct {
 func (s *Sites) Know(k SitesKnown) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.known = k.clone()
+	s.known, s.turn = k.clone(), max(s.turn, k.Turn)
 }
 
 // far is how far flows of a kind get, for all that is known.
@@ -163,24 +167,44 @@ func (s *Sites) keepFar(kind string, f Far) {
 
 // cut notes that a flow was, after n datagrams, that was begun at one time and fell silent at another. Of those that were there
 // already when the last one did nothing is noted: what ended that may have ended them. No name: one that was held to so few says
-// nothing of the one that it asked for.
+// nothing of the one that it asked for, and of the count all the same.
+//
+// One that is cut long before the others had the port of another before it, or its way to the server was shut; and one that got past there
+// met with something else. Both are outside the guard band, and say nothing of its site, nor of the count.
 func (s *Sites) cut(kind, name string, port uint16, n int, begun, fell time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := s.farLocked(kind)
+	f, at := s.farLocked(kind), atPort(name, port)
 	if f.At.After(begun) {
 		return
 	}
-	if f.At = fell; n > 0 {
+	f.At = fell
+	usual, rule := f.count()
+	early, past := rule && n < 2*link.Spends(usual), rule && n >= 2*usual
+	if n > 0 && !past && (!early || name == "") {
 		f.Cuts = append(f.Cuts, n)
 		f.Cuts = f.Cuts[max(len(f.Cuts)-cutsKept, 0):]
 	}
-	if delete(s.tries, name); n < flowGoesOn && name != "" {
-		delete(f.On, atPort(name, port))
+	since, again := s.odd[kind+at]
+	_, on := f.On[at]
+	switch {
+	case name == "" || n >= flowGoesOn || past:
+	case !again && (early || on): // once it may be so with any: it is asked for again
+		if s.odd == nil {
+			s.odd = make(map[string]time.Time)
+		}
+		s.odd[kind+at] = fell
+	default:
+		delete(f.On, at)
 		if f.Off == nil {
 			f.Off = make(map[string]time.Time)
 		}
-		f.Off[atPort(name, port)] = fell
+		if f.Off[at] = fell; early {
+			f.Off[at] = fell.Add(fell.Sub(since) - siteCutFor) // and then after as long as it has been so
+		} else {
+			delete(s.odd, kind+at)
+			delete(s.tries, name)
+		}
 	}
 	s.keepFar(kind, f)
 }
@@ -198,6 +222,7 @@ func (s *Sites) goesOn(kind, name string, port uint16) (rule bool) {
 	}
 	f.On[atPort(name, port)] = time.Now()
 	delete(f.Off, atPort(name, port))
+	delete(s.odd, kind+atPort(name, port))
 	delete(s.tries, name)
 	s.keepFar(kind, f)
 	return rule

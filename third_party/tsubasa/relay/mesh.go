@@ -96,7 +96,7 @@ type Mesh struct {
 	over    map[mesh.ID]uint32    // the other's half of a name that it has done with
 	leaving bool                  // no talk begins any more
 	beside  map[talkKey]*talk
-	whole   map[mesh.ID]chan []byte // packets of no connection for a node (adapter.go)
+	whole   map[mesh.ID]*wholes // packets of no connection for a node (adapter.go)
 	dials   map[mesh.ID]*dialing
 	moved   time.Time                  // when its door was last opened where it goes out from now (places)
 	out     bool                       // this node was put out
@@ -135,7 +135,7 @@ const (
 // its Users take the nodes' keys, and its Mesh is to be this one.
 func NewMesh(m *mesh.Map, keep func(*mesh.Map) error, cfg Config) *Mesh {
 	x := &Mesh{m: m, keep: keep, cfg: cfg, near: map[mesh.ID]*neighbour{}, dials: map[mesh.ID]*dialing{}, wires: map[wayTo][]*wayConn{}, onward: map[uint32]*onward{},
-		talks: map[mesh.ID]*talk{}, halves: map[mesh.ID]uint32{}, may: map[mesh.ID]mesh.Cert{}, missed: map[mesh.ID]*missed{}, over: map[mesh.ID]uint32{}, beside: map[talkKey]*talk{}, whole: map[mesh.ID]chan []byte{}}
+		talks: map[mesh.ID]*talk{}, halves: map[mesh.ID]uint32{}, may: map[mesh.ID]mesh.Cert{}, missed: map[mesh.ID]*missed{}, over: map[mesh.ID]uint32{}, beside: map[talkKey]*talk{}, whole: map[mesh.ID]*wholes{}}
 	x.GoBy(cfg)
 	x.direct.Store(&map[mesh.ID]*nodeSession{})
 	x.heardOn.Store(&map[talkKey]*talk{})
@@ -963,11 +963,11 @@ func (x *Mesh) plan() {
 }
 
 // reachedAt is where a node is reached from outside, as the owner says and as it
-// does itself.
+// does itself: the one says what he will, and the other what is on the internet.
 func reachedAt(n mesh.Node) []netip.AddrPort {
 	to := slices.Clone(n.Cert.At)
 	for _, p := range n.Said.At {
-		if !p.Seen && !p.Near && !slices.Contains(to, p.Addr) {
+		if !p.Seen && !p.Near && open(p.Addr.Addr()) && !slices.Contains(to, p.Addr) {
 			to = append(to, p.Addr)
 		}
 	}
@@ -1102,5 +1102,5 @@ func (x *Mesh) atHome(six bool) (at netip.AddrPort, ok bool) {
 // open reports whether anyone on the internet can send to a.
 func open(a netip.Addr) bool {
 	a = a.Unmap()
-	return a.IsGlobalUnicast() && !a.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !sharedNet.Contains(a) && !hostsOwn(a)
 }

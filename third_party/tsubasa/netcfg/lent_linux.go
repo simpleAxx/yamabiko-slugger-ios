@@ -18,7 +18,7 @@ func systemPorts() (first, last int) {
 	first, last = 32768, 60999
 	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
 		var a, z int
-		if n, _ := fmt.Sscan(string(b), &a, &z); n == 2 && 0 < a && a < z && z < 65535 {
+		if n, _ := fmt.Sscan(string(b), &a, &z); n == 2 && 0 < a && a < z && z <= 65535 {
 			first, last = a, z
 		}
 	}

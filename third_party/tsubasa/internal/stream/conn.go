@@ -1408,6 +1408,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				s.mu.Lock()
 				s.resetRecv = true
 				s.writeOffLocked()
+				s.sendQ.reset()
 				s.mu.Unlock()
 				s.fail(&ResetError{f.code})
 			} else {
@@ -2727,6 +2728,7 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	already := s.resetSent
 	s.resetSent = true
 	s.writeOffLocked()
+	s.sendQ.reset() // nothing more of it goes
 	s.mu.Unlock()
 	if !already {
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: s.id, code: code})

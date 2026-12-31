@@ -724,6 +724,11 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	room := 0
 	if l.along != nil {
 		room = frame.SourceHdr
+	} else if !fecOn && short && !chunks[0].Frag { // made where it is sealed, as AppendStream does it
+		at := l.sess.HeaderSize()
+		dst := make([]byte, 0, l.sess.Overhead()+frame.DataShort+len(app))
+		out, _ := l.sealAs(dst, l.ps.pick(), frame.AppendDataShort(dst[:at], app, l.sendSeq.Add(1)-1)[at:], 0, true, false, now)
+		return [][]byte{out}, nil
 	}
 	inners, err := l.buildInners(app, chunks, short, room)
 	if err != nil {

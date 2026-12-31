@@ -120,8 +120,9 @@ func (r *reader) places() (at []Place) {
 	for range r.count(maxPlaces) {
 		a := r.addr()
 		p := netip.AddrPortFrom(a, r.u16())
-		how := r.u8()
-		at = append(at, Place{Addr: p, Seen: how&1 != 0, Near: how&2 != 0, Moves: how&4 != 0})
+		if how := r.u8(); p.Port() != 0 && (a.IsGlobalUnicast() || a.IsLoopback()) { // else nobody can be there, and nothing goes there for being told so
+			at = append(at, Place{Addr: p, Seen: how&1 != 0, Near: how&2 != 0, Moves: how&4 != 0})
+		}
 	}
 	return at
 }

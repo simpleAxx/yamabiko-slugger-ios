@@ -706,7 +706,8 @@ func (s *Server) ferries(str someDatagrams, f *flow) {
 
 // dialTarget connects where a stream asks to go, resolving names here at the
 // server. It will not connect to the server's own loopback, link-local or
-// unspecified addresses: a stream is someone else's request, and those are the
+// unspecified addresses, or to where a cloud tells the host what is for that alone
+// (hostsOwn): a stream is someone else's request, and those are the
 // server's private business. Nor, unless clients are to reach each other, to
 // an inner address a client holds.
 func (s *Server) dialTarget(network string) func(context.Context, string) (net.Conn, error) {
@@ -734,7 +735,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 		return err
 	}
 	a := ap.Addr().Unmap()
-	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() {
+	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() || hostsOwn(a) {
 		return fmt.Errorf("refusing a stream to %v", a)
 	}
 	return nil

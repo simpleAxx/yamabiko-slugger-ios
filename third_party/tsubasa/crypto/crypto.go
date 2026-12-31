@@ -917,15 +917,37 @@ type Responder struct {
 	// Spare, likewise, is the ports to tell a new session of (CapElsewhere). nil: none.
 	Spare func() []uint16
 
-	mu   sync.Mutex
-	seen map[[pubSize]byte]taken // by ephC, for handshake replay rejection
+	mu    sync.Mutex
+	seen  banks[struct{}] // the ephC of each init that was, for handshake replay rejection
+	parts banks[*began]   // and what goes on of those in pieces
 }
 
-// taken is a handshake-init that was: when, in unix seconds, and what goes on if it is in
-// pieces.
-type taken struct {
-	at int64
-	*began
+// banks are a map that forgets, by ephC: a ping-pong buffer. What comes goes into one bank until that is old, or
+// full; then another begins, and the one before it is let go of whole. So nothing is looked through for what is to be
+// forgotten, however much there is, and two full banks are the most that whoever has a key can have kept.
+type banks[V any] struct {
+	now, before map[[pubSize]byte]V
+	since       int64 // when now began, in unix seconds
+}
+
+const (
+	seenMost  = 1 << 17 // in a bank: some 10 MB, and 500 handshakes a second
+	partsMost = 1 << 12 // some 10 MB as well
+)
+
+func (b *banks[V]) get(k [pubSize]byte) (v V, ok bool) {
+	if v, ok = b.now[k]; !ok {
+		v, ok = b.before[k]
+	}
+	return v, ok
+}
+
+// put has v kept for as many seconds as keep, and up to twice as long, if there are no more than most in that time.
+func (b *banks[V]) put(k [pubSize]byte, v V, at, keep int64, most int) {
+	if at-b.since >= keep || len(b.now) >= most {
+		b.now, b.before, b.since = map[[pubSize]byte]V{}, b.now, at
+	}
+	b.now[k] = v
 }
 
 func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk}) }
@@ -934,7 +956,7 @@ func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk
 // (see AcceptKey): a server that gives each client its own key learns from the
 // handshake which client it is talking to.
 func NewMultiResponder(psks [][]byte) *Responder {
-	r := &Responder{min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]taken)}
+	r := &Responder{min: MinVersion, max: Version, caps: Capabilities}
 	r.SetKeys(psks)
 	return r
 }
@@ -992,7 +1014,7 @@ func (r *Responder) AcceptKey(pkt []byte, only int, from netip.Addr) (resp [][]b
 
 	if only < 0 { // it need not be found out again
 		r.mu.Lock()
-		if b := r.seen[[pubSize]byte(ephC)].began; b != nil {
+		if b, on := r.parts.get([pubSize]byte(ephC)); on {
 			only = b.key
 		}
 		r.mu.Unlock()
@@ -1070,22 +1092,19 @@ func readInit(pt []byte) (init initSaid, err error) {
 // that was already is refused, but if it is in pieces, as b is, and may go on: that is
 // returned then, and else b.
 func (r *Responder) once(ephC []byte, now int64, b *began) (*began, error) {
+	k := [pubSize]byte(ephC)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if t, dup := r.seen[[pubSize]byte(ephC)]; dup {
-		if b == nil || t.began == nil {
-			return nil, ErrReplay
+	if _, dup := r.seen.get(k); dup {
+		if was, on := r.parts.get(k); on && b != nil {
+			return was, nil
 		}
-		return t.began, nil
+		return nil, ErrReplay
 	}
-	for k, t := range r.seen { // opportunistic prune
-		if now-t.at > 2*maxSkewS {
-			delete(r.seen, k)
-		} else if t.began != nil && now-t.at > answeredFor {
-			r.seen[k] = taken{at: t.at}
-		}
+	r.seen.put(k, struct{}{}, now, 2*maxSkewS, seenMost)
+	if b != nil {
+		r.parts.put(k, b, now, answeredFor, partsMost)
 	}
-	r.seen[[pubSize]byte(ephC)] = taken{now, b}
 	return b, nil
 }
 

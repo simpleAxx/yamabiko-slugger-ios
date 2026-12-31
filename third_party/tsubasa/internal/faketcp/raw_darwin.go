@@ -99,11 +99,20 @@ func at(a netip.Addr, port uint16) unix.Sockaddr {
 	return &unix.SockaddrInet6{Port: int(port), Addr: a.As16()}
 }
 
-// capture has what comes from peer to port read off the interface that has the address local.
+// capture has what comes from peer to port read off the interface that has the address local, and what is sent leave by that
+// one: a raw socket goes by the default route else, and where that is another VPN's the system drops it without a word.
 func (s *rawSock) capture(local netip.Addr, port uint16, peer netip.AddrPort) error {
-	iface, err := interfaceOf(local)
+	iface, index, err := interfaceOf(local)
 	if err != nil {
 		return err
+	}
+	if s.six {
+		err = unix.SetsockoptInt(s.out, unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, index)
+	} else {
+		err = unix.SetsockoptInt(s.out, unix.IPPROTO_IP, unix.IP_BOUND_IF, index)
+	}
+	if err != nil {
+		return fmt.Errorf("raw socket on %s: %w", iface, err)
 	}
 	for i := 0; ; i++ { // each is one program's
 		if s.in, err = unix.Open(fmt.Sprintf("/dev/bpf%d", i), unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); err != unix.EBUSY {
@@ -151,20 +160,20 @@ func (s *rawSock) capture(local netip.Addr, port uint16, peer netip.AddrPort) er
 	return nil
 }
 
-func interfaceOf(a netip.Addr) (string, error) {
+func interfaceOf(a netip.Addr) (name string, index int, err error) {
 	all, err := net.Interfaces()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	for _, i := range all {
 		on, _ := i.Addrs()
 		for _, has := range on {
 			if p, err := netip.ParsePrefix(has.String()); err == nil && p.Addr() == a.WithZone("") {
-				return i.Name, nil
+				return i.Name, i.Index, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("no interface has the address %v", a)
+	return "", 0, fmt.Errorf("no interface has the address %v", a)
 }
 
 // aheadOf is what is ahead of the IP header on a link of this kind.

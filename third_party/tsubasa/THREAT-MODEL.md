@@ -152,6 +152,12 @@ that they matter.
   a connection (`let-in = true` lets that in too, for a server with
   `-client-to-client`). `tsubasa-tun -mode client`, which may join two networks, lets
   all of it in.
+- **A client reaches what the server's host does.** It goes out under the host's
+  address, to the internet and to the networks the host is on, private ones too: for
+  some that is what the server is for. What listens on the host's loopback alone it
+  does not reach, nor the few addresses at which a cloud tells a machine who it is and
+  gives it the passwords of what it may do there. Who serves others from inside a
+  network of their own keeps them out of that by the host's firewall.
 - **The nodes of a network trust those that may bring machines in, and all see its
   map.** Whoever gets into a machine that may (`admit`: by default those you sit at)
   can bring in others, and put out all that came after it, until one that came
@@ -165,9 +171,10 @@ that they matter.
   it comes from, under which password, when, and how much; its own server sees what it does,
   and not where from. A node that is taken out is refused by each of the others once that one
   has heard of it, and not before. One that may see to the others (`manage`, the same
-  ones by default) changes their settings, reads their logs and sends their traffic out
+  ones by default) changes their settings, reads their logs, has the passwords that a
+  server's link and a yamabiko's configuration hold, and sends their traffic out
   elsewhere; what it has them run is their own program, and a release that the author has
-  signed.
+  signed. Who is in the network, and as what, they do not sign for it.
 
 ## Operational guidance
 

@@ -38,7 +38,7 @@ const (
 	ThirdMost   = 600 // and is less than this, the outer obfuscation with it
 
 	pieceHead   = 4  // type and length of the field, n, which of them
-	answeredFor = 30 // seconds that a responder keeps what it takes to answer once more
+	answeredFor = 30 // seconds that a responder keeps, at the least, what it takes to answer once more
 )
 
 // ErrMore is a piece that was taken, of a handshake that is not whole yet or has been already.

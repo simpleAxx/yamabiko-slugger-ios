@@ -1248,10 +1248,12 @@ passed on like the rest.
   where that is only how others see it come, so that it hears what is sent there
   once it has itself sent to who sends it, bit 1 where it is an address on the
   network behind its router, and bit 2 where its router shows it at another port to
-  each, of which this is one; the second the nodes it has a
+  each, of which this is one. What is no machine's, an address of a group or of the link
+  alone or port 0, is passed over, and so is one with neither of the first two bits
+  that is not on the internet. The second is the nodes it has a
   session with now, the round trip in tenths of a millisecond, the loss in
   255ths, the rate as 8 × log2 of kbit/s, 0 for what is not known, bit 0 of
-  `via` set where the only way there is by another node; the third the nodes
+  `via` set where the only way there is by another node; the third is the nodes
   it wants a way to with none between. `runs` is its program, and its version.
 - *List*: `3 u8 | first[16] | last[16] | n × (node[8] | by[8] | number u32 |
   check u32)`, in the order of the 16 bytes: all the sender holds from `first` to

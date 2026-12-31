@@ -16,8 +16,8 @@ import (
 // A processor's branch predictor had the same hole, a table that all write to and all are led by,
 // and was mended by writing down whose an entry is. lendRules does that for ports. Those of own are
 // the host's from the start, and any other is from the first packet on that somebody sends to a program
-// there; a client that takes one of them goes out by one from first to last. Only the first
-// packet of a flow sees any of this.
+// there, until nobody has begun with it for a day; a client that takes one of them goes out by one from first
+// to last. Only the first packet of a flow sees any of this.
 func lendRules(name string, nets []backNet, own []uint16, first, last int) string {
 	var hosts []string
 	for _, p := range own {
@@ -43,17 +43,18 @@ func lendRules(name string, nets []backNet, own []uint16, first, last int) strin
 	return strings.NewReplacer("TABLE", name, "ELEMENTS", elements, "LENDS", lends.String()).Replace(`table inet TABLE
 delete table inet TABLE
 table inet TABLE {
-	set hosts { type inet_proto . inet_service; flags dynamic; size 65535;ELEMENTS }
+	set own { type inet_proto . inet_service;ELEMENTS }
+	set hosts { type inet_proto . inet_service; flags dynamic,timeout; timeout 1d; size 65535; }
 	chain asked {
 		type nat hook prerouting priority -94; policy accept;
 		meta l4proto != { tcp, udp } return
 		fib daddr type != local return
-		socket transparent { 0, 1 } add @hosts { meta l4proto . th dport }
+		socket transparent { 0, 1 } update @hosts { meta l4proto . th dport }
 	}
 	chain lends {
 		type nat hook postrouting priority 99; policy accept;
 		meta l4proto != { tcp, udp } return
-		meta l4proto . th sport != @hosts return
+		meta l4proto . th sport != @own meta l4proto . th sport != @hosts return
 LENDS	}
 }
 `)
@@ -62,10 +63,15 @@ LENDS	}
 // lentPorts is where a client is given another port from: the widest run without one of own in
 // first to last, which the system has for the flows of its own programs.
 func lentPorts(first, last int, own []uint16) (from, to int) {
+	taken := []int{last + 1}
+	for _, p := range own {
+		taken = append(taken, min(int(p), last+1))
+	}
+	slices.Sort(taken)
 	from, to = first, first-1
 	at := first
-	for _, p := range append(slices.Sorted(slices.Values(own)), uint16(last+1)) {
-		if p := min(int(p), last+1); p >= first {
+	for _, p := range taken {
+		if p >= first {
 			if p-at > to-from+1 {
 				from, to = at, p-1
 			}

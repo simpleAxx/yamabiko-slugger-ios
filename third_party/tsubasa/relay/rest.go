@@ -13,6 +13,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 // Under the QUIC look a flow is a browser's connection, and lives as one does (Chrome 159's, 158
@@ -137,6 +138,54 @@ func (s *Server) tooMany(asleep []*serverSession) []*serverSession {
 		}
 	}
 	return nil
+}
+
+// sessionTakes is what a session takes of memory before anything has gone on it, about.
+const sessionTakes = 100 << 10
+
+// mostSessions is how many there is room for: those that take half of the memory there is for this program.
+func mostSessions() int {
+	if most := memory.Limit(); most < math.MaxInt64 {
+		return int(most / 2 / sessionTakes)
+	}
+	return 10000 // a gigabyte of them, where nobody says how much there is
+}
+
+// evict gives up sessions for one that comes, where there are as many as there is room for: the victims are a sixteenth of all, of
+// the client that has the most of them. First go those that it asked for and never came on, and then those silent for
+// the longest. Who has a key can ask for one after another as fast as they are answered, and so it is his own that go.
+func (s *Server) evict() {
+	most := mostSessions()
+	s.mu.Lock()
+	if len(s.sessions) < most {
+		s.mu.Unlock()
+		return
+	}
+	var has []*serverSession
+	of := map[*serverKey][]*serverSession{}
+	for _, ss := range s.sessions {
+		if of[ss.key] = append(of[ss.key], ss); len(of[ss.key]) > len(has) {
+			has = of[ss.key]
+		}
+	}
+	s.mu.Unlock()
+	heard := func(ss *serverSession) time.Time {
+		ss.mu.Lock()
+		defer ss.mu.Unlock()
+		if !ss.came {
+			return ss.last.Add(-keptFor)
+		}
+		return ss.last
+	}
+	slices.SortFunc(has, func(a, b *serverSession) int { return heard(a).Compare(heard(b)) })
+	has = slices.DeleteFunc(has[:min(len(has), most/16+1)], func(ss *serverSession) bool { return !s.takeOut(ss) })
+	for _, ss := range has {
+		if st := s.streamsOf(ss); st != nil {
+			st.conn.Drop()
+		}
+	}
+	s.closeSession(has...)
+	s.cfg.logf("there are %d sessions, as many as there is room for: %d are given up, of the client that has the most", most, len(has))
 }
 
 // forgetResting ends the half of the sessions at rest that have been for the longest, and says how

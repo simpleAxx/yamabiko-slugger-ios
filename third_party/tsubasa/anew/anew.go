@@ -171,6 +171,9 @@ func (r *Run) Path() string   { return r.path }
 func (r *Run) Self() string   { return r.self }
 func (r *Run) Args() []string { return r.args }
 
+// Age is how long ago it began.
+func (r *Run) Age() time.Duration { return time.Since(r.began).Round(10 * time.Millisecond) }
+
 // Trial is how long it is still on trial, if it is.
 func (r *Run) Trial() (left time.Duration, on bool) {
 	r.mu.Lock()

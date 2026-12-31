@@ -198,7 +198,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			for _, st := range l.Paths() {
 				if st.Dead && mw.stateOf(st.ID) == nil { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
 					l.PathAnew(st.ID)
-					_ = c.drawFlow(l, mw, st.ID, places[0], true)
+					_ = c.drawFlow(l, mw, st.ID, places[0], c.cfg().on(true))
 				}
 			}
 		}
@@ -392,11 +392,13 @@ func (c *Client) goStraight(l *link.Link, mw *multiWire, now time.Time) (again t
 	return again
 }
 
-// tryFlow gives path a flow to to. An address this host has no way to takes no
-// trial again.
+// tryFlow gives path a flow to to, and those after it go there as well. An address this
+// host has no way to takes no trial again.
 func (c *Client) tryFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, places []netip.AddrPort) bool {
 	e := &c.exp
-	if err := c.drawFlow(l, mw, path, to, false); err != nil {
+	cfg := c.cfg().on(false)
+	cfg.Ports = nil
+	if err := c.drawFlow(l, mw, path, to, cfg); err != nil {
 		c.cfg().logf("path %d: a flow to %v: %v", path, to, err)
 		for _, p := range places {
 			e.dead[p] = e.dead[p] || p.Addr() == to.Addr()
@@ -575,14 +577,13 @@ func pct(loss float64, known bool) string {
 	return fmt.Sprintf("%.1f %%", 100*loss)
 }
 
-// drawFlow gives a path a new flow to one of the server's places, under TCP
-// headers or, where the transport is auto, not. The server learns it from the
-// first packet that authenticates on it.
-func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, underTCP bool) error {
-	cfg := c.cfg().on(underTCP)
+// drawFlow gives a path a new flow to one of the server's places, by cfg. The server
+// learns it from the first packet that authenticates on it.
+func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, cfg Config) error {
 	c.mu.Lock()
-	cfg.server, cfg.nth = placeAt(c.servers[c.serverIdx]), c.nth
+	cfg.server, cfg.nth, cfg.from = placeAt(c.servers[c.serverIdx]), c.nth, c.wayOut
 	c.mu.Unlock()
+	cfg.kind = cfg.kindTo(to.Addr(), cfg.from)
 	w, err := cfg.openFlow(net.UDPAddrFromAddrPort(to), l, path, c.cfg().obf)
 	if err != nil {
 		l.FreePath(path)

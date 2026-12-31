@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/cpu"
+
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 //go:noescape
@@ -104,6 +106,7 @@ func settle(from *int, few, many, repairs int) {
 		}
 	}
 	*from = meet(few, many, least[0], least[1], least[2], least[3])
+	short = sync.OnceValue(memory.Short) // main has not said yet how much there may be
 }
 
 // meet is from where on b is less than a, of which each is a line: at few and

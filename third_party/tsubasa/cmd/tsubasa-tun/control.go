@@ -107,6 +107,10 @@ func (c control) handler() http.Handler {
 		writeJSON(w, http.StatusOK, c.mesh.State().View())
 	})
 	mux.HandleFunc("POST /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		if _, afar := relay.AskedBy(r.Context()); afar {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": errNotByWay.Error()})
+			return
+		}
 		var a mesh.Ask
 		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&a)
 		var out mesh.Answer
