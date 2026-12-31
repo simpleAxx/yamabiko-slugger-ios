@@ -1839,6 +1839,7 @@ final class VPNManager {
         if isConnectedOrConnecting {
             await reconnect()
         }
+        return true
     }
 
     func refreshAllModules() async {
