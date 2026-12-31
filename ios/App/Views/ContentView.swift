@@ -51,6 +51,9 @@ struct ContentView: View {
                 .tag(AppTab.settings)
         }
         .tint(accent)
+        // Tapping outside an input (or dragging a list) closes the keyboard,
+        // including inputs inside sheets. See KeyboardDismiss.swift.
+        .dismissKeyboardOnTapOutside()
         // Interaction results (success / warning / error) float in from the
         // top over whichever tab is showing — no fixed dashboard card, no
         // modal alert. See ToastView.swift.

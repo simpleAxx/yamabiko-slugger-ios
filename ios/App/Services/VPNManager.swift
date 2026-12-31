@@ -1119,10 +1119,15 @@ final class VPNManager {
 
             saveConfig()
             problem = nil
+            // Unified entry: the same subscription refresh also loads the
+            // rule pack and remote modules (panel-derived addresses, stale
+            // tokens rewritten). Failures stay silent and keep local rules.
+            let resourcesChanged = await syncSubscriptionResources(silent: true)
             if !silent {
                 showToast("已更新 \(parsed.nodes.count) 个订阅节点")
             }
-            if needReconnect, let nextNode = activeNode {
+            if needReconnect || resourcesChanged, let nextNode = activeNode,
+               isConnectedOrConnecting {
                 showToast("检测到订阅配置变更，正在无缝重连…")
                 await connect(node: nextNode)
             }
@@ -1131,6 +1136,71 @@ final class VPNManager {
                 recordError("更新订阅失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    /// Loads rule pack + remote modules together with a subscription
+    /// refresh. The rule address is derived from the subscription URL
+    /// (`<panel>/sub/<token>/rules.json`) when empty or stale; an external
+    /// manual rule URL still wins. Same-panel module source URLs get their
+    /// token rewritten to the current subscription token before refresh.
+    /// Returns true when rule/module content actually changed, so the
+    /// caller reconnects once instead of per resource.
+    @discardableResult
+    func syncSubscriptionResources(silent: Bool = false) async -> Bool {
+        let before = subscriptionResourcesFingerprint
+        var loaded: [String] = []
+
+        if let ruleURL = SubscriptionResources.resolveRulePackURL(
+            manualURL: config.rulePackURL, subscriptionURL: config.subscriptionURL) {
+            if config.rulePackURL != ruleURL.absoluteString {
+                config.rulePackURL = ruleURL.absoluteString
+                saveConfig()
+            }
+            if await importRulePackFromURL(ruleURL.absoluteString,
+                                           silent: true, deferReconnect: true) {
+                loaded.append("规则 \(config.customRules.count) 条")
+            }
+        }
+
+        var rewroteModuleURL = false
+        for i in config.modules.indices {
+            let src = config.modules[i].sourceURL
+            guard !src.isEmpty, let url = URL(string: src),
+                  let rewritten = SubscriptionResources.rewrittenPanelResourceURL(
+                    url, subscriptionURL: config.subscriptionURL) else { continue }
+            config.modules[i].sourceURL = rewritten.absoluteString
+            rewroteModuleURL = true
+        }
+        if rewroteModuleURL { saveConfig() }
+        let refreshedModules = await refreshAllModules(silent: true, deferReconnect: true)
+        if refreshedModules > 0 {
+            loaded.append("模块 \(refreshedModules) 个")
+        }
+
+        if !silent {
+            if loaded.isEmpty {
+                showToast("未同步到规则/模块，请检查订阅地址", kind: .warning)
+            } else {
+                showToast("订阅已同步载入：" + loaded.joined(separator: " · "))
+            }
+        }
+        return subscriptionResourcesFingerprint != before
+    }
+
+    /// Content fingerprint of rules + modules, excluding module
+    /// `updatedAt` (re-stamped on every download) so an unchanged sync
+    /// does not trigger a reconnect.
+    private var subscriptionResourcesFingerprint: String {
+        var modules = config.modules
+        for i in modules.indices { modules[i].updatedAt = "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let rulesData = (try? encoder.encode(config.customRules)) ?? Data()
+        let modulesData = (try? encoder.encode(modules)) ?? Data()
+        return ErrorLogUploadThrottle.fingerprint(
+            String(decoding: rulesData, as: UTF8.self) + String(decoding: modulesData, as: UTF8.self)
+                + config.directCIDRs.joined(separator: ",")
+                + "\(config.fakeIPEnabled)|\(config.geoipCNCount)")
     }
 
     func importLinks(from text: String) {
@@ -1834,20 +1904,27 @@ final class VPNManager {
             config.modules.append(mod)
         }
         saveConfig()
-        let scNote = mod.scripts.isEmpty ? "" : " · 脚本 \(scriptLoaded)/\(mod.scripts.count)"
-        showToast("已安装模块「\(mod.name)」\(scNote)")
-        if isConnectedOrConnecting {
+        if !silent {
+            let scNote = mod.scripts.isEmpty ? "" : " · 脚本 \(scriptLoaded)/\(mod.scripts.count)"
+            showToast("已安装模块「\(mod.name)」\(scNote)")
+        }
+        if !deferReconnect, isConnectedOrConnecting {
             await reconnect()
         }
         return true
     }
 
-    func refreshAllModules() async {
+    @discardableResult
+    func refreshAllModules(silent: Bool = false, deferReconnect: Bool = false) async -> Int {
         let remotes = config.modules.filter { !$0.sourceURL.isEmpty }
-        guard !remotes.isEmpty else { return }
+        var refreshed = 0
         for mod in remotes {
-            await importModuleFromURL(mod.sourceURL)
+            if await importModuleFromURL(mod.sourceURL, silent: silent,
+                                         deferReconnect: deferReconnect) {
+                refreshed += 1
+            }
         }
+        return refreshed
     }
 
     func toggleModule(id: String, enabled: Bool) {

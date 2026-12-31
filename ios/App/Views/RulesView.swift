@@ -334,10 +334,11 @@ private struct RuleSubscriptionView: View {
                     isLoading: vpn.isUpdatingRules
                 ) {
                     vpn.saveConfigPublic()
-                    let target = vpn.config.rulePackURL
-                    Task { await vpn.importRulePackFromURL(target) }
+                    Task { await vpn.syncSubscriptionResources() }
                 }
-                .disabled(vpn.isUpdatingRules || vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(vpn.isUpdatingRules
+                          || (vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              && vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                 HIGActionRow(
                     title: "从剪贴板导入",
@@ -372,7 +373,7 @@ private struct RuleSubscriptionView: View {
                     vpn.clearAllImportedRules()
                 }
             } footer: {
-                Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
+                Text("规则地址留空时自动跟随订阅地址（同面板 rules.json），订阅刷新时与节点、远程模块一起载入；填写外部地址则以外部为准。\n当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
                      + (vpn.geositeStatusSummary.isEmpty ? "" : "\n" + vpn.geositeStatusSummary))
             }
         }
