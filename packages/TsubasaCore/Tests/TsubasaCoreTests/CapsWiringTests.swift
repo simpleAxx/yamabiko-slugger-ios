@@ -23,7 +23,7 @@ final class CapsWiringTests: XCTestCase {
         XCTAssertEqual(TsubasaCrypto.capCredit, 1 << 28)
         XCTAssertEqual(TsubasaCrypto.officialCapabilities31391, 0x1FFD_9199)
         XCTAssertEqual((all & ~TsubasaCrypto.capKnock) | newer, TsubasaCrypto.officialCapabilities31391)
-        XCTAssertEqual(all, 0x8000_007D_9199)
+        XCTAssertEqual(all, 0x807D_9199)
         XCTAssertEqual(TsubasaCrypto.capKnock, 1 << 31)
         XCTAssertEqual(all & TsubasaCrypto.capKnock, TsubasaCrypto.capKnock)
         // Mesh advertises only what its talk path implements: no TwoKeys/Elsewhere.

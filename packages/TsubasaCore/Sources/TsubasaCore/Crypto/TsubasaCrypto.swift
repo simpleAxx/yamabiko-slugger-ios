@@ -86,7 +86,7 @@ public enum TsubasaCrypto {
     public static let capKnock: UInt64 = 1 << 31
     /// Go v313.91 `crypto.Capabilities` (`0x1FFD_9199`), for reference only.
     public static let officialCapabilities31391: UInt64 = 0x1FFD_9199
-    /// Advertised tunnel capabilities (`0x8000_007D_9199`); add `capAlong` when FEC is enabled.
+    /// Advertised tunnel capabilities (`0x807D_9199`); add `capAlong` when FEC is enabled.
     /// This is the implemented subset of Go v313.91 `crypto.Capabilities`
     /// (`0x1FFD_9199`): bits 23...28 are not implemented here and are
     /// deliberately not advertised.
