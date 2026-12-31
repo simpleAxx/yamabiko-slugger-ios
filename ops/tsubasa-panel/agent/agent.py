@@ -50,7 +50,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.6"
+AGENT_VERSION = "2.7"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -304,6 +304,14 @@ def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls
     ln = (look_name or "").strip() or "www.cloudflare.com"
     obfs = obfs if obfs in ("tls", "none", "off") else "tls"
     parts = [f"-mode server -listen :{port}"]
+    # True TCP fallback (314.03): -transport auto listens on UDP and
+    # fake-TCP (TCP headers) on the same port. Without it a client
+    # whose UDP data plane is carrier-blackholed escalates to TCP/TLS
+    # and gets connection refused / handshake timeout forever
+    # (field log id=47). The pre-312 -tcp-listen channel is retired;
+    # this is its replacement. Only when the binary supports it.
+    if bin_supports_flag(bin_path, "-transport"):
+        parts.append("-transport auto")
     if tun_iface:
         parts.append(f"-tun {tun_iface}")
     parts.append(f"-tun-addr {tun_addr} -gateway -multi -peers {peers_path} -streams -fec")

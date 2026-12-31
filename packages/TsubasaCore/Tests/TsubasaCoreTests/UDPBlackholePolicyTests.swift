@@ -138,4 +138,45 @@ final class UDPBlackholePolicyTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Node switch + reconnect backoff (log id=47)
+
+    func testNodeSwitchRequiresStreakFallbackAndCooldown() {
+        XCTAssertFalse(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "udp", consecutiveDeadUDPs: 3, hasFallback: true, secondsSinceLastSwitch: .infinity))
+        XCTAssertTrue(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "udp", consecutiveDeadUDPs: 4, hasFallback: true, secondsSinceLastSwitch: .infinity))
+        XCTAssertFalse(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "udp", consecutiveDeadUDPs: 9, hasFallback: false, secondsSinceLastSwitch: .infinity))
+        XCTAssertFalse(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "udp", consecutiveDeadUDPs: 9, hasFallback: true, secondsSinceLastSwitch: 60))
+        XCTAssertTrue(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "auto", consecutiveDeadUDPs: 9, hasFallback: true,
+            secondsSinceLastSwitch: UDPBlackholePolicy.nodeSwitchCooldownSeconds))
+        XCTAssertFalse(UDPBlackholePolicy.shouldSwitchNode(
+            mode: "tcp", consecutiveDeadUDPs: 9, hasFallback: true, secondsSinceLastSwitch: .infinity))
+    }
+
+    func testReconnectBackoffLadderCapsAt30s() {
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 0), 0)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 2), 0)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 3), 2)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 4), 5)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 5), 10)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 6), 20)
+        XCTAssertEqual(UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: 26), 30)
+    }
+
+    func testTunnelConfigFallbacksRoundTripAndOldPayload() throws {
+        var cfg = TunnelConfig(name: "jp-aliyun", server: "8.209.253.31:16100", pskHex: String(repeating: "ab", count: 32))
+        cfg.fallbacks = [TunnelConfig(name: "jp-cloud-v6", server: "[2001:db8::1]:16100", pskHex: String(repeating: "cd", count: 32))]
+        let data = try JSONEncoder().encode(cfg)
+        let back = try JSONDecoder().decode(TunnelConfig.self, from: data)
+        XCTAssertEqual(back.fallbacks.count, 1)
+        XCTAssertEqual(back.fallbacks.first?.name, "jp-cloud-v6")
+        // Old payload without fallback_nodes decodes as none.
+        let old = #"{"name":"a","server":"1.2.3.4:16100","psk_hex":""# + String(repeating: "ab", count: 32) + #"}"#
+        let decoded = try JSONDecoder().decode(TunnelConfig.self, from: Data(old.utf8))
+        XCTAssertTrue(decoded.fallbacks.isEmpty)
+    }
 }

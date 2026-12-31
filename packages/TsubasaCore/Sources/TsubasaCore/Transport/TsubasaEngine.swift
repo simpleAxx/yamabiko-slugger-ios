@@ -174,6 +174,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         var lastHS: ContinuousClock.Instant = .now
         var allDeadSince: ContinuousClock.Instant?
         var consecutiveDeadUDPs: Int = 0
+        /// Last automatic fallback-node switch (anti-flap cooldown).
+        var lastNodeSwitchAt: Date?
         /// Dynamic path sizing: frequent blackholes step effective paths
         /// down below `cfg.paths`, sustained health steps them back up.
         var adaptivePaths = AdaptivePathPolicy.State(configuredPaths: 4)
@@ -2107,10 +2109,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                 self.logAdaptiveBlackhole(action.adaptive, configuredPaths: action.configuredPaths)
                 if action.escalate {
                     self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> temporarily switching to TCP/TLS (UDP recovery probe will switch back)", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
-                    self.triggerReconnect(reason: "UDP blackholed after handshake", preferStream: true)
+                    self.handleBlackholeReconnect(reason: "UDP blackholed after handshake", preferStream: true, deadCount: action.deadCount, mode: action.mode)
                 } else {
                     self.logger.log(String(format: "UDP canary unacked after %.1fs (sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> retrying UDP on fresh port before TCP/TLS", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
-                    self.triggerReconnect(reason: "UDP canary unacked (retry UDP)", preferStream: false)
+                    self.handleBlackholeReconnect(reason: "UDP canary unacked (retry UDP)", preferStream: false, deadCount: action.deadCount, mode: action.mode)
                 }
             }
         }
@@ -3303,10 +3305,71 @@ public final class TsubasaEngine: @unchecked Sendable {
             )
             if action.escalateStream {
                 logger.log("\(action.reason) (\(detail)) -> temporarily escalating to TCP/TLS (UDP recovery probe will switch back)")
-                triggerReconnect(reason: action.reason, preferStream: true)
+                handleBlackholeReconnect(reason: action.reason, preferStream: true, deadCount: action.deadCount, mode: action.mode)
             } else {
                 logger.log("\(action.reason) (\(detail)) -> make-before-break UDP reconnect")
-                triggerReconnect(reason: action.reason, preferStream: false)
+                handleBlackholeReconnect(reason: action.reason, preferStream: false, deadCount: action.deadCount, mode: action.mode)
+            }
+        }
+    }
+
+    /// Blackhole reconnect entry point (canary + failover): once the
+    /// dead streak proves the whole IP's UDP path is filtered and the
+    /// TCP/TLS escalation has already failed, abandon this node for a
+    /// fallback (IPv6) node instead of cycling forever; otherwise
+    /// redial with the policy backoff so a persistently filtered path
+    /// stops hammering every ~14 s.
+    private func handleBlackholeReconnect(reason: String, preferStream: Bool, deadCount: Int, mode: String) {
+        let now = Date()
+        let plan: (current: TunnelConfig, fallback: TunnelConfig)? = stateLock.withLock { st in
+            guard st.running, !st.reconnecting, let cfg = st.config else { return nil }
+            let sinceSwitch = st.lastNodeSwitchAt.map { now.timeIntervalSince($0) } ?? .infinity
+            guard UDPBlackholePolicy.shouldSwitchNode(
+                mode: mode,
+                consecutiveDeadUDPs: deadCount,
+                hasFallback: cfg.fallbacks.contains { $0.server != cfg.server },
+                secondsSinceLastSwitch: sinceSwitch
+            ), let fb = cfg.fallbacks.first(where: { $0.server != cfg.server }) else { return nil }
+            st.lastNodeSwitchAt = now
+            // Block canary/failover re-entry while the switch dials;
+            // start()->stop() clears it for the new session.
+            st.reconnecting = true
+            return (cfg, fb)
+        }
+        guard let (current, fallback) = plan else {
+            let backoff = UDPBlackholePolicy.reconnectBackoffSeconds(consecutiveDeadUDPs: deadCount)
+            if backoff > 0 {
+                logger.log("reconnect backoff: deadUDP=\(deadCount) -> waiting \(Int(backoff))s before redial (persistent UDP blackhole)")
+            }
+            triggerReconnect(reason: reason, preferStream: preferStream, settleMs: Int(backoff * 1000))
+            return
+        }
+        // Re-attach the abandoned node (stripped of its own fallbacks)
+        // plus the remaining fallbacks, so if the fallback also stays
+        // blackholed past the cooldown the engine can switch back.
+        var next = fallback
+        var previous = current
+        previous.fallbacks = []
+        next.fallbacks = [previous] + current.fallbacks.filter { $0.server != fallback.server && $0.server != current.server }
+        let deliver = deliverLock.withLock { $0.callback }
+        guard let deliver else {
+            stateLock.withLock { $0.reconnecting = false }
+            triggerReconnect(reason: reason, preferStream: preferStream)
+            return
+        }
+        logger.log("UDP blackhole persists (deadUDP=\(deadCount), TCP/TLS escalation already failed) -> switching node \(current.name) (\(current.server)) -> fallback \(next.name) (\(next.server)); exit IP will change")
+        reconnectQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.start(config: next, deliverPackets: deliver)
+                self.logger.log("fallback node connected: \(next.name) (\(next.server))")
+            } catch {
+                self.logger.log("fallback node \(next.name) failed to start (\(error.localizedDescription)); restoring \(current.name)")
+                do {
+                    try self.start(config: current, deliverPackets: deliver)
+                } catch {
+                    self.logger.log("restore of \(current.name) also failed (\(error.localizedDescription)); tunnel engine stopped, App reconnect will recover")
+                }
             }
         }
     }
@@ -3540,7 +3603,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         Thread.sleep(forTimeInterval: Double(step) / 1000.0)
                         remaining -= step
                     }
-                    backoffMs = min(backoffMs * 2, 2000)
+                    backoffMs = min(backoffMs * 2, UDPBlackholePolicy.handshakeBackoffCapMs)
                 } catch {
                     if !self.isCurrentSession(sessionGen) { return }
                     if cancelledForAttempt() {
@@ -3554,7 +3617,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         Thread.sleep(forTimeInterval: Double(step) / 1000.0)
                         remaining -= step
                     }
-                    backoffMs = min(backoffMs * 2, 2000)
+                    backoffMs = min(backoffMs * 2, UDPBlackholePolicy.handshakeBackoffCapMs)
                 }
             }
             self.logger.log("reconnect: session superseded by hotSwitch/stop, discarding stale reconnect (\(reason))")

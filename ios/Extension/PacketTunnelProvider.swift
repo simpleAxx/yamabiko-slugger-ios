@@ -1355,6 +1355,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         includeBypassCIDRs: Bool = true,
         remoteOverride: String? = nil
     ) -> NEPacketTunnelNetworkSettings {
+        // Fallback (IPv6) node hosts must stay outside utun from the
+        // start: the engine may switch to one mid-tunnel on a UDP
+        // blackhole without a settings rebuild, and its traffic must
+        // never loop back into the tunnel it is carrying.
+        let peerHosts = peerHosts + config.fallbacks.compactMap {
+            ServerEndpoint.parse($0.server)?.host
+        }
         let parts = config.tunAddr.split(separator: "/")
         let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24

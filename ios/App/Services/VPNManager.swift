@@ -594,7 +594,7 @@ final class VPNManager {
         let hasLanes = !configuredLaneSpecs.isEmpty && resolved.standalone == nil
         let effectivePolicy: RoutingPolicy = ((config.routingPolicy == .direct && hasExit) || (config.routingPolicy != .rule && hasLanes))
             ? .rule : config.routingPolicy
-        let cfg = node.toTunnelConfig(
+        var cfg = node.toTunnelConfig(
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: effectivePolicy,
@@ -607,6 +607,35 @@ final class VPNManager {
             meshExitSpec: resolved.meshExitSpec,
             meshEntryName: configuredLaneSpecs.isEmpty ? "" : meshEntryName(for: node)
         )
+        // Blackhole fallback nodes: IPv6-literal tsubasa nodes survive
+        // the cellular IPv4 UDP filtering that blackholes IPv4 nodes
+        // (field logs id=41/47). The engine switches to one only after
+        // the dead streak proves TCP/TLS escalation also failed.
+        // Skipped when an exit/chain is configured (switching entry
+        // would silently change exit semantics) and in direct mode.
+        if !isStandaloneProxy, !hasExit, effectivePolicy != .direct {
+            var fallbacks: [TunnelConfig] = []
+            for cand in config.nodes where cand.id != node.id
+                && cand.nodeType == .tsubasa
+                && cand.exitSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !cand.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let ep = ServerEndpoint.parse(cand.server.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      ep.host.contains(":") else { continue }
+                let candPSK = await derivePSKHexCached(
+                    password: cand.password.trimmingCharacters(in: .whitespacesAndNewlines))
+                fallbacks.append(cand.toTunnelConfig(
+                    pskHex: candPSK,
+                    deviceTunAddr: config.deviceTunAddr,
+                    routingPolicy: effectivePolicy,
+                    strictPrivacyDNS: config.strictPrivacyDNS,
+                    directIPv6Enabled: config.directIPv6Enabled,
+                    udpUnknownDirectPreferred: false,
+                    dnsSettings: config.dnsSettings
+                ))
+                if fallbacks.count >= 2 { break }
+            }
+            cfg.fallbacks = fallbacks
+        }
         return (cfg, nil)
     }
 

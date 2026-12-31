@@ -71,6 +71,13 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     /// the default exit's ENTRY>EXIT relay construction; empty = dial the
     /// lane exit directly.
     public var meshEntryName: String
+    /// Fallback node configs (IPv6 nodes first, built by the App) the
+    /// engine switches to when this node's UDP data plane stays
+    /// blackholed through TCP/TLS escalation (see UDPBlackholePolicy
+    /// node-switch threshold). Their own `fallbacks` are stripped by
+    /// the App; the engine re-attaches the previous node so a later
+    /// blackhole can switch back. Absent in old payloads = none.
+    public var fallbacks: [TunnelConfig]
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() == "rule"
@@ -131,6 +138,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case chainedProxy = "chained_proxy"
         case meshExitSpec = "mesh_exit_spec"
         case meshEntryName = "mesh_entry_name"
+        case fallbacks = "fallback_nodes"
     }
 
     public init(
@@ -171,7 +179,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
         meshExitSpec: String = "",
-        meshEntryName: String = ""
+        meshEntryName: String = "",
+        fallbacks: [TunnelConfig] = []
     ) {
         self.name = name
         self.server = server
@@ -211,6 +220,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.chainedProxy = chainedProxy
         self.meshExitSpec = meshExitSpec
         self.meshEntryName = meshEntryName
+        self.fallbacks = fallbacks
     }
 
     public init(from decoder: Decoder) throws {
@@ -254,6 +264,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
         meshExitSpec = try c.decodeIfPresent(String.self, forKey: .meshExitSpec) ?? ""
         meshEntryName = try c.decodeIfPresent(String.self, forKey: .meshEntryName) ?? ""
+        fallbacks = try c.decodeIfPresent([TunnelConfig].self, forKey: .fallbacks) ?? []
     }
 }
 

@@ -154,6 +154,11 @@ else
     LOOK_MODE="${LOOK_MODE:-}"
     LOOK_NAME="${LOOK_NAME:-www.cloudflare.com}"
     FLAGS="-mode server -listen :${PORT} -tun-addr ${TUN_ADDR} -gateway -multi -peers ${PEERS_PATH} -streams -fec"
+    # True TCP fallback: UDP + fake-TCP on the same port (314.03
+    # -transport auto replaces the retired pre-312 -tcp-listen).
+    if "$INSTALL_BIN" -h 2>&1 | grep -q -- "-transport"; then
+        FLAGS="${FLAGS} -transport auto"
+    fi
     if [[ "$LOOK_MODE" == "quic" ]]; then
         SITE="$LOOK_NAME"; [[ "$SITE" == *:* ]] || SITE="${SITE}:443"
         FLAGS="${FLAGS} -look quic -look-site ${SITE}"

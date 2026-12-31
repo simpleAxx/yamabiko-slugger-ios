@@ -90,6 +90,54 @@ public enum UDPBlackholePolicy {
         return max(previousCount, 0) + 1
     }
 
+    /// Consecutive dead UDP sessions required before abandoning this
+    /// node for a fallback (IPv6) node: escalation to TCP/TLS happens
+    /// at 2, so 4 means the stream fallback also failed (or the node
+    /// has no TCP listener) and two more UDP sessions died zero-progress
+    /// — the whole IP's UDP path is filtered, not just the hop range.
+    public static let nodeSwitchThreshold = 4
+
+    /// Minimum seconds between automatic node switches (anti-flap: a
+    /// fallback that also blackholes must not ping-pong every cycle;
+    /// exit-IP churn drops logged-in sessions).
+    public static let nodeSwitchCooldownSeconds: Double = 600.0
+
+    /// Whether the streak should abandon this node for a fallback.
+    public static func shouldSwitchNode(
+        mode rawMode: String,
+        consecutiveDeadUDPs: Int,
+        hasFallback: Bool,
+        secondsSinceLastSwitch: Double
+    ) -> Bool {
+        isUDPFirstMode(rawMode)
+            && hasFallback
+            && consecutiveDeadUDPs >= nodeSwitchThreshold
+            && secondsSinceLastSwitch >= nodeSwitchCooldownSeconds
+    }
+
+    /// Extra settle delay before redialing after a blackhole death, so
+    /// a persistently filtered path stops cycling every ~14 s
+    /// (canary 3.5 s + stream timeout + UDP retry) burning battery and
+    /// piling up dead flows. First deaths retry immediately (fresh
+    /// port usually heals); the ladder caps at 30 s so recovery after
+    /// the filter lifts is still prompt. Path changes cancel the wait.
+    public static func reconnectBackoffSeconds(consecutiveDeadUDPs: Int) -> Double {
+        switch consecutiveDeadUDPs {
+        case ..<3: return 0
+        case 3: return 2
+        case 4: return 5
+        case 5: return 10
+        case 6: return 20
+        default: return 30
+        }
+    }
+
+    /// Cap for the in-loop handshake-failure backoff inside one
+    /// reconnect (was 2 s: a rejecting/blackholed server got hammered
+    /// indefinitely). Path changes interrupt the sleep, so a network
+    /// switch still recovers immediately.
+    public static let handshakeBackoffCapMs = 10_000
+
     /// Whether downstream progress in the current session is substantial
     /// enough to clear the dead-session streak entirely.
     public static func shouldResetDeadCount(sessionBytesDown: UInt64) -> Bool {
