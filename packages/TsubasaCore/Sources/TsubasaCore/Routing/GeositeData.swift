@@ -418,7 +418,7 @@ public enum GeositeData {
     /// callers keep the previous cache instead of wiping a working category.
     public static func resolve(
         ref: GeositeRuleRef,
-        fetch: @Sendable (String) async -> String?
+        fetch: @escaping @Sendable (String) async -> String?
     ) async -> GeositeCategoryData? {
         var suffixes: [String] = []
         var fulls: [String] = []
