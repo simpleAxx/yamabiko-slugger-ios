@@ -701,7 +701,24 @@ public final class MeshRuntime: @unchecked Sendable {
         var peerHasSaidHave: Bool = false
         var lastKnockAt: Date = Date(timeIntervalSince1970: 0)
         private let livenessLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
+        private let decodeFailureLock = OSAllocatedUnfairLock<Int>(initialState: 0)
         var isDirect: Bool { relayBy == nil }
+
+        /// Consecutive decode/auth failures on this session. A session whose
+        /// keys have diverged from the peer's (e.g. after an identity re-sign)
+        /// fails authentication on every packet yet looks alive to the peer,
+        /// which keeps sending on it forever. Counting lets the runtime retire
+        /// such a session so maintenance re-handshakes from scratch.
+        func noteDecodeFailure() -> Int {
+            decodeFailureLock.withLock { count in
+                count += 1
+                return count
+            }
+        }
+
+        func noteDecodeSuccess() {
+            decodeFailureLock.withLock { $0 = 0 }
+        }
 
         func markTX(now: Date = Date()) {
             livenessLock.withLock { st in
@@ -2759,8 +2776,35 @@ public final class MeshRuntime: @unchecked Sendable {
             if shouldLog {
                 logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id): \(error.localizedDescription)")
             }
+            // A few auth failures can be stray/corrupt packets, but a run of
+            // them means this session's keys no longer match the peer's: it
+            // will never decode again, and keeping it blocks re-handshake
+            // (the peer sees a live session and keeps using it). Retire it
+            // the same way keepOver does; maintenance then re-dials the peer.
+            if ps.noteDecodeFailure() >= 6 {
+                let retired = stateLock.withLock { st -> Bool in
+                    guard st.sessionsBySID[ps.link.id] === ps else { return false }
+                    st.sessionsBySID.removeValue(forKey: ps.link.id)
+                    if var list = st.peerSessions[ps.peerID] {
+                        list.removeAll { $0 === ps }
+                        if list.isEmpty {
+                            st.peerSessions.removeValue(forKey: ps.peerID)
+                            st.peerLastDeadAt[ps.peerID] = Date()
+                            st.map.down(ps.peerID, now: Date())
+                        } else {
+                            st.peerSessions[ps.peerID] = list
+                        }
+                    }
+                    return true
+                }
+                if retired {
+                    logger?("mesh-link: retired undecodable session peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) after repeated decode failures, will re-handshake")
+                    ioQueue.async { [weak self] in self?.maintenanceTick() }
+                }
+            }
             return
         }
+        ps.noteDecodeSuccess()
         let now = Date()
         ps.lastRX = now
         ps.markRX()
