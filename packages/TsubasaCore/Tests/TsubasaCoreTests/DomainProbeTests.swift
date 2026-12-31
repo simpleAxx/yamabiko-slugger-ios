@@ -38,6 +38,93 @@ final class DomainProbeTests: XCTestCase {
         XCTAssertNil(RegistrableDomain.of("bad..example.com"))
     }
 
+    // MARK: - CDN / scheduling cache-key normalization
+
+    func testCDNCacheKeyNormalization() {
+        // Plain subdomains keep the whole-site key.
+        XCTAssertEqual(DomainProbeCacheKey.of("www.example.com"), "example.com")
+        XCTAssertEqual(DomainProbeCacheKey.of("api.example.com"), "example.com")
+        XCTAssertEqual(DomainProbeCacheKey.of("deep.sub.example.com"), "example.com")
+        XCTAssertEqual(DomainProbeCacheKey.of("my-account.example.com"), "example.com")
+        XCTAssertEqual(DomainProbeCacheKey.of("example.com"), "example.com")
+
+        // CDN marker: rotating node labels left of the marker drop out.
+        XCTAssertEqual(DomainProbeCacheKey.of("node1.cdn.example.com"), "example.com#cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("node99.cdn.example.com"), "example.com#cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("cdn.example.com"), "example.com#cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("cdn123.example.com"), "example.com#cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("x.cdn.sz.example.com"), "example.com#cdn.sz")
+        XCTAssertEqual(DomainProbeCacheKey.of("vod.example.com"), "example.com#vod")
+        XCTAssertEqual(DomainProbeCacheKey.of("edge01.example.com"), "example.com#edge")
+        XCTAssertEqual(DomainProbeCacheKey.of("static.example.com"), "example.com#static")
+
+        // Region pools stay apart; node numbers normalize away.
+        XCTAssertEqual(DomainProbeCacheKey.of("sz-cdn-01.example.com"), "example.com#sz-cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("sz-cdn-02.example.com"), "example.com#sz-cdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("bj-cdn-01.example.com"), "example.com#bj-cdn")
+
+        // Distinct CDN services under one registrable domain stay apart.
+        XCTAssertEqual(DomainProbeCacheKey.of("tcdn.qq.com"), "qq.com#tcdn")
+        XCTAssertEqual(DomainProbeCacheKey.of("a.cdn.qq.com"), "qq.com#cdn")
+
+        // Scheduling labels: digit runs strip, region / pool tokens remain.
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("upos-sz-mirror08c.bilivideo.com"),
+            "bilivideo.com#upos-sz-mirrorc"
+        )
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("upos-sz-mirror09c.bilivideo.com"),
+            "bilivideo.com#upos-sz-mirrorc"
+        )
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("upos-hk-mirrorcos.bilivideo.com"),
+            "bilivideo.com#upos-hk-mirrorcos"
+        )
+        XCTAssertEqual(DomainProbeCacheKey.of("v3-web.douyinvod.com"), "douyinvod.com#v-web")
+        XCTAssertEqual(DomainProbeCacheKey.of("v26-web.douyinvod.com"), "douyinvod.com#v-web")
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("cn-gdfs-ct-01-01.bilivideo.com"),
+            "bilivideo.com#cn-gdfs-ct"
+        )
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("cn-gdfs-ct-02-03.bilivideo.com"),
+            "bilivideo.com#cn-gdfs-ct"
+        )
+
+        // Hash-like rotating labels share one node bucket per site.
+        XCTAssertEqual(DomainProbeCacheKey.of("a7f3c9e1b2d4.example.com"), "example.com#node")
+        XCTAssertEqual(DomainProbeCacheKey.of("f00dbabe1234.example.com"), "example.com#node")
+
+        // Registrable domain stays pure; the key adds the CDN identifier.
+        XCTAssertEqual(RegistrableDomain.of("node1.cdn.example.com"), "example.com")
+        XCTAssertEqual(
+            DomainProbeCacheKey.registrableDomain(ofKey: "example.com#cdn"), "example.com"
+        )
+        XCTAssertEqual(DomainProbeCacheKey.registrableDomain(ofKey: "example.com"), "example.com")
+    }
+
+    func testSharedCDNSuffixRegistrableDomain() {
+        // Customer label left of a shared CDN suffix is the registrable
+        // domain; unrelated customers must not merge into one verdict.
+        XCTAssertEqual(RegistrableDomain.of("cust-a.akamaized.net"), "cust-a.akamaized.net")
+        XCTAssertEqual(RegistrableDomain.of("node.cust-a.akamaized.net"), "cust-a.akamaized.net")
+        XCTAssertEqual(RegistrableDomain.of("cust-b.fastly.net"), "cust-b.fastly.net")
+        XCTAssertNil(RegistrableDomain.of("akamaized.net"))
+
+        // Longest suffix match: `cdn.dnsv1.com` / `global.fastly.net` win
+        // over the two-label suffix.
+        XCTAssertEqual(RegistrableDomain.of("cust.cdn.dnsv1.com"), "cust.cdn.dnsv1.com")
+        XCTAssertEqual(RegistrableDomain.of("other.dnsv1.com"), "other.dnsv1.com")
+        XCTAssertNil(RegistrableDomain.of("cdn.dnsv1.com"))
+        XCTAssertEqual(RegistrableDomain.of("cust.global.fastly.net"), "cust.global.fastly.net")
+        XCTAssertNil(RegistrableDomain.of("global.fastly.net"))
+
+        // Subdomains of one customer still share its key.
+        XCTAssertEqual(
+            DomainProbeCacheKey.of("node1.cust-a.akamaized.net"), "cust-a.akamaized.net"
+        )
+    }
+
     // MARK: - Classifier: only all-CN complete answers sort direct
 
     func testClassifier() {
@@ -145,21 +232,100 @@ final class DomainProbeTests: XCTestCase {
         XCTAssertNil(restored.freshVerdict(forHost: "www.flaky.example.com"))
     }
 
+    func testStoreCDNVerdictIsolatedSiteReusedAsFallback() throws {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = DomainProbeStore(now: { clock.now })
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("domain-probe-test-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("cache.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        store.configure(fileURL: file)
+
+        // Site verdict is reused as fallback for CDN scheduling hostnames
+        // of the same registrable domain until the pool itself is probed.
+        store.record(
+            registrableDomain: "example.com", probedHost: "www.example.com",
+            verdict: .direct, ipv4s: [ip("223.5.5.5")], definitive: true
+        )
+        XCTAssertEqual(store.freshVerdict(forHost: "node1.cdn.example.com"), .direct)
+        XCTAssertEqual(store.freshVerdict(forHost: "upos-sz-mirror08c.example.com"), .direct)
+
+        // The CDN pool's own verdict overrides the fallback for every
+        // rotating scheduling label, without touching the site verdict.
+        store.record(
+            registrableDomain: "example.com#cdn", probedHost: "node1.cdn.example.com",
+            verdict: .proxy, ipv4s: [ip("1.1.1.1")], definitive: true
+        )
+        XCTAssertEqual(store.freshVerdict(forHost: "node99.cdn.example.com"), .proxy)
+        XCTAssertEqual(store.freshVerdict(forHost: "www.example.com"), .direct)
+        XCTAssertEqual(store.freshVerdict(forHost: "api.example.com"), .direct)
+
+        // CDN keys persist like site keys.
+        store.flush()
+        let restored = DomainProbeStore(now: { clock.now })
+        restored.configure(fileURL: file)
+        XCTAssertEqual(restored.freshVerdict(forHost: "node7.cdn.example.com"), .proxy)
+        XCTAssertEqual(restored.freshVerdict(forHost: "www.example.com"), .direct)
+
+        // No reverse leak: a CDN-only verdict does not sort the site.
+        let cdnOnly = DomainProbeStore(now: { clock.now })
+        cdnOnly.record(
+            registrableDomain: "example.org#cdn", probedHost: "node1.cdn.example.org",
+            verdict: .direct, ipv4s: [ip("223.5.5.5")], definitive: true
+        )
+        XCTAssertEqual(cdnOnly.freshVerdict(forHost: "node2.cdn.example.org"), .direct)
+        XCTAssertNil(cdnOnly.freshVerdict(forHost: "www.example.org"))
+
+        // Shared-CDN customers are isolated; subdomains of one customer
+        // reuse its verdict.
+        let shared = DomainProbeStore(now: { clock.now })
+        shared.record(
+            registrableDomain: "cust-a.akamaized.net", probedHost: "cust-a.akamaized.net",
+            verdict: .direct, ipv4s: [ip("223.5.5.5")], definitive: true
+        )
+        XCTAssertEqual(shared.freshVerdict(forHost: "node.cust-a.akamaized.net"), .direct)
+        XCTAssertNil(shared.freshVerdict(forHost: "cust-b.akamaized.net"))
+        XCTAssertNil(shared.freshVerdict(forHost: "node.cust-b.akamaized.net"))
+    }
+
+    func testStoreFailureShortCacheScopedToKey() {
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = DomainProbeStore(now: { clock.now })
+
+        store.record(
+            registrableDomain: "example.com#cdn", probedHost: "node1.cdn.example.com",
+            verdict: .proxy, ipv4s: [], definitive: false
+        )
+        // Failure pins only its own pool, briefly; the site is untouched.
+        XCTAssertEqual(store.freshVerdict(forHost: "node2.cdn.example.com"), .proxy)
+        XCTAssertNil(store.freshVerdict(forHost: "www.example.com"))
+        clock.advance(119)
+        XCTAssertEqual(store.freshVerdict(forHost: "node2.cdn.example.com"), .proxy)
+        clock.advance(2)
+        XCTAssertNil(store.freshVerdict(forHost: "node2.cdn.example.com"))
+    }
+
     // MARK: - Rule coverage
 
     func testUncoveredForProbe() {
         let engine = CustomRuleEngine()
-        // No GEOIP-CN table -> never probe.
+        // Empty imported GEOIP-CN table -> built-in fallback table, so
+        // probing still works instead of being silently disabled.
         engine.apply(payload: CustomRulePayload(rules: [
             CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
         ]))
-        XCTAssertFalse(engine.isUncoveredForProbe(domain: "unknown.example.com"))
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount)
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"))
+        XCTAssertTrue(engine.isGeoIPCNIPv4(ip("223.5.5.5")))
+        XCTAssertFalse(engine.isGeoIPCNIPv4(ip("1.1.1.1")))
 
         // MATCH,proxy fallback only -> uncovered.
         engine.apply(payload: CustomRulePayload(
             rules: [CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy")],
             geoipCNPackedBase64: cnPacked
         ))
+        XCTAssertFalse(engine.geoipCNIsBuiltinFallback)
         XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"))
         XCTAssertTrue(engine.isGeoIPCNIPv4(ip("223.5.5.5")))
         XCTAssertFalse(engine.isGeoIPCNIPv4(ip("1.1.1.1")))
@@ -342,6 +508,86 @@ final class DomainProbeTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.01)
         }
         XCTAssertEqual(store.freshVerdict(forHost: "www.example.org"), .proxy)
+    }
+
+    func testProberCDNSchedulingHostsShareOneProbeAndOverrideFallback() {
+        CustomRuleEngine.shared.apply(payload: CustomRulePayload(
+            rules: [CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy")],
+            geoipCNPackedBase64: cnPacked
+        ))
+        defer { CustomRuleEngine.shared.reset() }
+
+        let store = DomainProbeStore()
+        // Site already sorted direct; the CDN pool must still be probed on
+        // its own (it may sort differently) instead of inheriting forever.
+        store.record(
+            registrableDomain: "example.com", probedHost: "www.example.com",
+            verdict: .direct, ipv4s: [ip("223.5.5.5")], definitive: true
+        )
+        let prober = DomainProber(store: store)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let token = prober.register { _ in
+            calls.withLock { $0 += 1 }
+            _ = gate.wait(timeout: .now() + 5)
+            return DomainProbeAnswer(rcode: 0, ipv4s: [self.ip("1.1.1.1")])
+        }
+        defer { prober.unregister(token: token) }
+
+        XCTAssertTrue(prober.kickIfNeeded(host: "node1.cdn.example.com"))
+        // Rotating scheduling labels of the same pool deduplicate.
+        XCTAssertFalse(prober.kickIfNeeded(host: "node99.cdn.example.com"))
+        // Fresh site verdict suppresses re-probing the site itself.
+        XCTAssertFalse(prober.kickIfNeeded(host: "www.example.com"))
+        gate.signal()
+
+        let deadline = Date().addingTimeInterval(5)
+        while store.freshEntry(forCacheKey: "example.com#cdn") == nil, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(store.freshVerdict(forHost: "node2.cdn.example.com"), .proxy)
+        XCTAssertEqual(store.freshVerdict(forHost: "www.example.com"), .direct)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        XCTAssertFalse(prober.kickIfNeeded(host: "node3.cdn.example.com"))
+    }
+
+    func testProberFailureShortCacheThenReprobe() {
+        CustomRuleEngine.shared.apply(payload: CustomRulePayload(
+            rules: [CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy")],
+            geoipCNPackedBase64: cnPacked
+        ))
+        defer { CustomRuleEngine.shared.reset() }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let store = DomainProbeStore(now: { clock.now })
+        let prober = DomainProber(store: store)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let token = prober.register { _ in
+            calls.withLock { $0 += 1 }
+            return nil // timeout / failure
+        }
+        defer { prober.unregister(token: token) }
+
+        XCTAssertTrue(prober.kickIfNeeded(host: "node1.cdn.example.org"))
+        var deadline = Date().addingTimeInterval(5)
+        while store.freshVerdict(forHost: "node1.cdn.example.org") == nil, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(store.freshVerdict(forHost: "node2.cdn.example.org"), .proxy)
+        XCTAssertNil(store.freshVerdict(forHost: "www.example.org"))
+        // Short negative cache suppresses hammering the same pool…
+        XCTAssertFalse(prober.kickIfNeeded(host: "node2.cdn.example.org"))
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+
+        // …but only briefly: after expiry the next connection re-probes.
+        clock.advance(DomainProbeStore.negativeTTL + 1)
+        XCTAssertNil(store.freshVerdict(forHost: "node2.cdn.example.org"))
+        XCTAssertTrue(prober.kickIfNeeded(host: "node2.cdn.example.org"))
+        deadline = Date().addingTimeInterval(5)
+        while calls.withLock({ $0 }) < 2, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(calls.withLock { $0 }, 2)
     }
 
     // MARK: - Interceptor: FakeIP answers immediately, probe runs async

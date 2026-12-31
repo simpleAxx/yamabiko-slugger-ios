@@ -677,15 +677,22 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertEqual(engine.evaluate(domain: "completely-unlisted.example.org").verdict, "proxy")
     }
 
-    func testExternalOnlyRulesWithoutBuiltins() {
+    func testExternalOnlyDomainRulesWithBuiltinGeoIPCNFallback() {
         let engine = CustomRuleEngine()
-        // Without imported rules, built-in domains/CN IPs must NOT auto-match.
+        // Without imported rules, built-in *domain* lists must NOT auto-match.
         XCTAssertEqual(engine.evaluate(domain: "taobao.com").verdict, "proxy")
         XCTAssertEqual(engine.evaluate(domain: "taobao.com").matchedBy, "未导入规则（默认走代理）")
         XCTAssertEqual(engine.evaluate(domain: "openai.com").verdict, "proxy")
         XCTAssertEqual(engine.evaluate(domain: "openai.com").matchedBy, "未导入规则（默认走代理）")
-        XCTAssertFalse(engine.isImportedDirectIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
-        XCTAssertEqual(engine.geoipCNCount, 0)
+        // The China IP table is the one exception: a fresh engine already
+        // carries the built-in table so domestic direct/probe sorting is
+        // never silently dead for lack of an imported table.
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount)
+        XCTAssertGreaterThan(engine.geoipCNCount, 2000)
+        XCTAssertTrue(engine.isGeoIPCNIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
+        XCTAssertTrue(engine.isImportedDirectIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
+        XCTAssertFalse(engine.isGeoIPCNIPv4(SplitRules.parseIPv4HostOrder("1.1.1.1")!))
 
         let packed = SplitRules.parseAndPackImportedCIDRs("# test\n223.5.5.0/24\n10.0.0.0/8\n")!
         XCTAssertEqual(packed.count, 1) // private 10.0.0.0/8 filtered out
@@ -693,10 +700,81 @@ final class CustomFeaturesTests: XCTestCase {
             rules: [CustomRuleEntry(kind: "geoip", value: "CN", action: "direct")],
             geoipCNPackedBase64: packed.packedBase64
         ))
+        XCTAssertFalse(engine.geoipCNIsBuiltinFallback)
         XCTAssertEqual(engine.geoipCNCount, 1)
         XCTAssertTrue(engine.isImportedDirectIPv4(SplitRules.parseIPv4HostOrder("223.5.5.5")!))
         XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("223.5.5.5")!)?.by, "geoip:cn")
         XCTAssertNil(engine.matchOrdered(domain: nil, realIP: SplitRules.parseIPv4HostOrder("1.1.1.1")!))
+        // A usable import replaces the fallback, it does not merge with it:
+        // 114.114.114.114 is in the built-in table but not in this import.
+        XCTAssertFalse(engine.isGeoIPCNIPv4(SplitRules.parseIPv4HostOrder("114.114.114.114")!))
+    }
+
+    func testGeoIPCNBuiltinFallbackOnEmptyOrInvalidImport() {
+        let engine = CustomRuleEngine()
+        let cnIP = SplitRules.parseIPv4HostOrder("223.5.5.5")!
+        let foreignIP = SplitRules.parseIPv4HostOrder("1.1.1.1")!
+        let matchProxy = [CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy")]
+
+        // Empty imported table: built-in fallback keeps probe sorting and
+        // GEOIP-CN matching alive (regression: this used to disable both).
+        engine.apply(payload: CustomRulePayload(rules: matchProxy))
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount)
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"))
+        XCTAssertTrue(engine.isGeoIPCNIPv4(cnIP))
+        XCTAssertFalse(engine.isGeoIPCNIPv4(foreignIP))
+        XCTAssertFalse(engine.isGeoIPCNIPv4(SplitRules.parseIPv4HostOrder("192.168.1.1")!))
+
+        // A GEOIP,CN rule resolves against the fallback table.
+        engine.apply(payload: CustomRulePayload(rules: [
+            CustomRuleEntry(kind: "geoip", value: "CN", action: "direct"),
+            CustomRuleEntry(kind: "match", value: "MATCH", action: "proxy"),
+        ]))
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: cnIP)?.by, "geoip:cn")
+        XCTAssertEqual(engine.matchOrdered(domain: nil, realIP: foreignIP)?.action, "proxy")
+
+        // Undecodable, or decodable but entirely filtered out (10.0.0.0/8
+        // is not a valid public bypass CIDR): still the fallback, never an
+        // empty table.
+        for bad in ["!!!not-base64!!!", Data([10, 0, 0, 0, 8]).base64EncodedString()] {
+            engine.apply(payload: CustomRulePayload(
+                rules: matchProxy,
+                geoipCNPackedBase64: bad
+            ))
+            XCTAssertTrue(engine.geoipCNIsBuiltinFallback, bad)
+            XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount, bad)
+            XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"), bad)
+            XCTAssertTrue(engine.isGeoIPCNIPv4(cnIP), bad)
+        }
+
+        // Valid import clears the flag; re-applying an empty import restores
+        // the fallback instead of keeping the stale imported table.
+        let packed = SplitRules.parseAndPackImportedCIDRs("223.5.5.0/24\n")!
+        engine.apply(payload: CustomRulePayload(
+            rules: matchProxy,
+            geoipCNPackedBase64: packed.packedBase64
+        ))
+        XCTAssertFalse(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, 1)
+        engine.apply(payload: CustomRulePayload(rules: matchProxy))
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount)
+        XCTAssertTrue(engine.isGeoIPCNIPv4(SplitRules.parseIPv4HostOrder("114.114.114.114")!))
+
+        // reset() (e.g. tunnel started with no rules payload at all) also
+        // lands on the fallback, not on an empty table.
+        engine.apply(payload: CustomRulePayload(
+            rules: matchProxy,
+            geoipCNPackedBase64: packed.packedBase64
+        ))
+        XCTAssertFalse(engine.geoipCNIsBuiltinFallback)
+        engine.reset()
+        XCTAssertTrue(engine.geoipCNIsBuiltinFallback)
+        XCTAssertEqual(engine.geoipCNCount, SplitRules.shared.cidrCount)
+        XCTAssertTrue(engine.isUncoveredForProbe(domain: "unknown.example.com"))
+        XCTAssertTrue(engine.isGeoIPCNIPv4(cnIP))
     }
 
     func testCustomRulePayloadZlibCompressionAndSizeBudget() {

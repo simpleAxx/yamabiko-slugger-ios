@@ -12,11 +12,18 @@ import os
 /// the imported GEOIP-CN table is the site sorted `direct`; mixed / non-CN /
 /// empty / truncated / NXDOMAIN / timeout / any failure all sort `proxy`
 /// (fail-closed to the tunnel).
-/// The verdict is cached per registrable domain (whole site) for 6 hours and
-/// persisted, so subsequent connections (and later tunnel sessions) reuse it
-/// without re-probing. Definitive answers persist; probe failures only get a
-/// short in-memory negative cache so a transient outage cannot pin a site to
-/// the proxy for 6 hours or across restarts.
+/// The verdict is cached per probe cache key (see `DomainProbeCacheKey`:
+/// registrable domain, plus a CDN identifier for CDN / scheduling
+/// hostnames) for 6 hours and persisted, so subsequent connections (and
+/// later tunnel sessions) reuse it without re-probing. Rotating scheduling
+/// labels (`node1.cdn.…`, `node2.cdn.…`, `upos-sz-mirror08c.…`) normalize
+/// to one key and share one probe, while a CDN pool's verdict never
+/// overwrites the main site's (or vice versa): a CDN hostname reuses the
+/// site verdict only as a fallback until its own pool has been probed.
+/// Definitive answers persist; probe failures only get a short (2 minute)
+/// in-memory negative cache, scoped to the same key, so a transient outage
+/// or an expired scheduling name cannot pin a site — or a whole CDN pool —
+/// to the proxy for long or across restarts.
 public enum DomainProbeVerdict: String, Codable, Sendable {
     case direct
     case proxy
@@ -57,12 +64,13 @@ public enum DomainProbeClassifier {
 }
 
 /// Registrable-domain (eTLD+1) extraction with a small built-in list of common
-/// two-level public suffixes. This is a heuristic, not the full Public Suffix
-/// List: unknown two-level suffixes fall back to last-two-labels, which can
-/// merge sibling sites under one cache key (verdict still requires an all-CN
-/// answer, and any mixed answer sorts the merged key to proxy).
+/// two-level public suffixes plus shared CDN suffixes (below). This is a
+/// heuristic, not the full Public Suffix List: unknown two-level suffixes
+/// fall back to last-two-labels, which can merge sibling sites under one
+/// cache key (verdict still requires an all-CN answer, and any mixed answer
+/// sorts the merged key to proxy).
 public enum RegistrableDomain {
-    private static let twoLevelSuffixes: Set<String> = [
+    private static let sharedSuffixes: Set<String> = [
         // China
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "mil.cn",
         "ah.cn", "bj.cn", "cq.cn", "fj.cn", "gd.cn", "gs.cn", "gx.cn", "gz.cn",
@@ -102,12 +110,28 @@ public enum RegistrableDomain {
         "github.io", "gitlab.io", "appspot.com", "herokuapp.com",
         "netlify.app", "vercel.app", "pages.dev", "workers.dev",
         "s3.amazonaws.com", "cloudfront.net",
+        // Shared CDN / cloud suffixes: the label left of the suffix is a
+        // customer (or bucket / distribution), not a subdomain of one site.
+        // Without these, every customer of the CDN merged into a single
+        // verdict — one customer's all-CN answer sorted unrelated customers
+        // direct, one mixed answer pinned them all to the proxy for 6h.
+        // Three-label entries win over two-label ones (longest match).
+        "akamaized.net", "akamai.net", "edgekey.net", "edgesuite.net",
+        "akamaiedge.net", "fastly.net", "global.fastly.net",
+        "azureedge.net", "azurefd.net", "trafficmanager.net",
+        "storage.googleapis.com",
+        "b-cdn.net", "cdn77.org", "kxcdn.com", "stackpathcdn.com",
+        "hwcdn.net", "llnwd.net", "cdngc.net",
+        // Tencent Cloud CDN scheduling (`<customer>.cdn.dnsv1.com`) and
+        // other domestic CDN / object-storage customer suffixes.
+        "dnsv1.com", "cdn.dnsv1.com", "myqcloud.com", "qcloudcdn.com",
+        "qiniucdn.com", "clouddn.com", "wscdns.com", "wscloudcdn.com",
+        "cdntip.com", "ufileos.com", "upaiyun.com",
     ]
 
-    /// Returns the registrable domain for `host`, or `nil` when the host must
-    /// never be probed (IP literal, single label, local suffix, public suffix
-    /// itself, malformed labels).
-    public static func of(_ rawHost: String) -> String? {
+    /// Validated labels plus how many trailing labels form the registrable
+    /// domain, or `nil` when the host must never be probed.
+    static func parse(_ rawHost: String) -> (labels: [String], registrableLabelCount: Int)? {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -127,16 +151,150 @@ public enum RegistrableDomain {
         if ["local", "lan", "arpa", "internal", "home", "corp", "onion"].contains(last) {
             return nil
         }
-        let lastTwo = labels.suffix(2).joined(separator: ".")
-        if twoLevelSuffixes.contains(lastTwo) {
-            guard labels.count >= 3 else { return nil }
-            return labels.suffix(3).joined(separator: ".")
+        // The shared suffix itself is not a site.
+        if sharedSuffixes.contains(labels.joined(separator: ".")) { return nil }
+        // Longest shared-suffix match wins (`cdn.dnsv1.com` over `dnsv1.com`,
+        // `global.fastly.net` over `fastly.net`); the registrable domain is
+        // the suffix plus one customer / site label.
+        for suffixCount in [3, 2] where labels.count > suffixCount {
+            if sharedSuffixes.contains(labels.suffix(suffixCount).joined(separator: ".")) {
+                return (labels, suffixCount + 1)
+            }
         }
-        return lastTwo
+        return (labels, 2)
+    }
+
+    /// Returns the registrable domain for `host`, or `nil` when the host must
+    /// never be probed (IP literal, single label, local suffix, public suffix
+    /// itself, malformed labels).
+    public static func of(_ rawHost: String) -> String? {
+        guard let parsed = parse(rawHost) else { return nil }
+        return parsed.labels.suffix(parsed.registrableLabelCount).joined(separator: ".")
+    }
+}
+
+/// Normalized probe cache key: registrable domain, plus a CDN identifier
+/// (`example.com#cdn`) for CDN / scheduling hostnames.
+///
+/// Plain subdomains (`www`, `api`, `deep.sub`) keep the whole-site key, so
+/// one probe sorts the site. CDN hostnames get their own key so a CDN
+/// pool's verdict cannot overwrite the site's, while the rotating parts of
+/// scheduling names normalize away so every node of the pool reuses the
+/// pool's single probe instead of re-probing (or inheriting a verdict
+/// probed from a different pool / region):
+///
+/// - CDN marker label in the subdomain chain (`node1.cdn.example.com`,
+///   `cdn123.example.com`, `tcdn.qq.com`, `sz-cdn-01.example.com`,
+///   `vod.example.com`): labels left of the marker are rotating node names
+///   and drop out; the marker (digits stripped) and any labels between it
+///   and the registrable domain form the identifier.
+/// - Scheduling label directly under the registrable domain (hyphenated,
+///   with digits or a mirror/node token: `upos-sz-mirror08c.…`,
+///   `v3-web.…`, `cn-gdfs-ct-01.…`): digit runs strip out, so
+///   `v3-web` / `v26-web` and `…mirror08c` / `…mirror09c` share a key
+///   while different regions (`upos-sz-…` vs `upos-hk-…`) stay apart.
+/// - Hash-like label (long letter+digit token, each scheduling name
+///   different): one `node` bucket per registrable domain.
+///
+/// Lookup is asymmetric (see `DomainProbeStore.freshEntry(forHost:)`): a
+/// CDN hostname falls back to the site verdict until its pool is probed,
+/// but a CDN verdict never leaks back to plain subdomains.
+public enum DomainProbeCacheKey {
+    private static let markerLabels: Set<String> = [
+        "cdn", "cdns", "cache", "edge", "vod", "stream", "video",
+        "static", "assets", "media", "download", "img", "image",
+    ]
+    private static let markerTokens: Set<String> = ["cdn", "cdns", "cache", "edge"]
+    private static let schedulingTokens: Set<String> = [
+        "mirror", "node", "upos", "vod", "stream",
+    ]
+
+    public static func of(_ rawHost: String) -> String? {
+        guard let parsed = RegistrableDomain.parse(rawHost) else { return nil }
+        let registrable = parsed.labels
+            .suffix(parsed.registrableLabelCount)
+            .joined(separator: ".")
+        let chain = Array(parsed.labels.dropLast(parsed.registrableLabelCount))
+        guard !chain.isEmpty else { return registrable }
+
+        if let marker = chain.firstIndex(where: isCDNMarkerLabel) {
+            let identifier = chain[marker...]
+                .map(normalizedLabel)
+                .filter { !$0.isEmpty }
+                .joined(separator: ".")
+            return identifier.isEmpty ? registrable : "\(registrable)#\(identifier)"
+        }
+        let nearest = chain[chain.count - 1]
+        if isSchedulingLabel(nearest) {
+            let identifier = normalizedLabel(nearest)
+            return identifier.isEmpty ? registrable : "\(registrable)#\(identifier)"
+        }
+        if isHashLikeLabel(nearest) {
+            return "\(registrable)#node"
+        }
+        return registrable
+    }
+
+    /// Registrable-domain part of a cache key (the key itself when plain).
+    public static func registrableDomain(ofKey key: String) -> String {
+        key.split(separator: "#", maxSplits: 1).first.map(String.init) ?? key
+    }
+
+    /// Drops digit runs and collapses separators: `cdn123` -> `cdn`,
+    /// `sz-cdn-01` -> `sz-cdn`, `upos-sz-mirror08c` -> `upos-sz-mirrorc`.
+    private static func normalizedLabel(_ label: String) -> String {
+        var out = ""
+        var lastWasSeparator = true // also trims a leading separator
+        for ch in label where !ch.isNumber {
+            if ch == "-" || ch == "_" {
+                if !lastWasSeparator {
+                    out.append("-")
+                    lastWasSeparator = true
+                }
+            } else {
+                out.append(ch)
+                lastWasSeparator = false
+            }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out
+    }
+
+    private static func tokens(of label: String) -> [String] {
+        label.split(whereSeparator: { $0 == "-" || $0 == "_" })
+            .map { normalizedLabel(String($0)) }
+    }
+
+    private static func isCDNMarkerLabel(_ label: String) -> Bool {
+        let stripped = normalizedLabel(label)
+        if markerLabels.contains(stripped) { return true }
+        // `tcdn` / `xcdn` / `kcdn`: a short service label ending in `cdn`.
+        if stripped.hasSuffix("cdn"), stripped.count <= 6,
+           stripped.allSatisfy({ $0.isLetter }) {
+            return true
+        }
+        return tokens(of: label).contains(where: markerTokens.contains)
+    }
+
+    private static func isSchedulingLabel(_ label: String) -> Bool {
+        guard label.contains("-") else { return false }
+        if label.contains(where: { $0.isNumber }) { return true }
+        return tokens(of: label).contains(where: schedulingTokens.contains)
+    }
+
+    private static func isHashLikeLabel(_ label: String) -> Bool {
+        label.count >= 12
+            && !label.hasPrefix("www")
+            && label.allSatisfy({ $0.isLetter || $0.isNumber })
+            && label.contains(where: { $0.isNumber })
+            && label.contains(where: { $0.isLetter })
     }
 }
 
 public struct DomainProbeEntry: Codable, Equatable, Sendable {
+    /// Probe cache key (`DomainProbeCacheKey`): plain registrable domain,
+    /// or registrable domain + `#` + CDN identifier. Field name kept for
+    /// source / snapshot compatibility.
     public var registrableDomain: String
     public var verdict: DomainProbeVerdict
     /// Hostname that was actually probed (its A records are `ipv4s`).
@@ -171,7 +329,11 @@ public struct DomainProbeEntry: Codable, Equatable, Sendable {
     }
 }
 
-/// Thread-safe whole-site probe-verdict cache with file persistence.
+/// Thread-safe probe-verdict cache (keyed by `DomainProbeCacheKey`) with
+/// file persistence. Entries persisted by older builds under a plain
+/// registrable domain stay valid as the whole-site / fallback entry;
+/// merged shared-CDN entries (e.g. a bare `akamaized.net`) simply never
+/// match a customer key again and expire on their own.
 ///
 /// Persistence target is chosen by the caller: an App Group container file
 /// when available, otherwise the extension's private container file; a seed
@@ -182,7 +344,12 @@ public final class DomainProbeStore: @unchecked Sendable {
     public static let shared = DomainProbeStore()
 
     public static let definitiveTTL: TimeInterval = 6 * 3600
-    public static let negativeTTL: TimeInterval = 10 * 60
+    /// Failure verdicts are only a short anti-hammering cache: 2 minutes,
+    /// in memory, scoped to the exact cache key that failed. A transient
+    /// DoH outage or an expired scheduling name must not pin a site (or a
+    /// CDN pool) to the proxy while streaming, and the next connection
+    /// after expiry re-probes.
+    public static let negativeTTL: TimeInterval = 2 * 60
     public static let maxEntries = 2048
 
     private struct Snapshot: Codable {
@@ -276,10 +443,25 @@ public final class DomainProbeStore: @unchecked Sendable {
         saveQueue.sync { [weak self] in self?.writeSnapshot() }
     }
 
-    /// Fresh (unexpired) entry for the registrable domain of `host`, if any.
+    /// Fresh (unexpired) entry for `host`, if any: its exact cache key
+    /// first, then — for CDN / scheduling hostnames only — the plain
+    /// registrable-domain (whole-site) entry as a fallback, so a CDN pool
+    /// reuses the site verdict until the pool itself has been probed. The
+    /// fallback never runs in reverse: a CDN verdict does not sort plain
+    /// subdomains. An exact-key failure entry wins over the fallback
+    /// (fail-closed to the proxy for its short negative TTL).
     public func freshEntry(forHost host: String) -> DomainProbeEntry? {
-        guard let reg = RegistrableDomain.of(host) else { return nil }
-        return freshEntry(forRegistrableDomain: reg)
+        guard let key = DomainProbeCacheKey.of(host) else { return nil }
+        if let entry = freshEntry(forCacheKey: key) { return entry }
+        let registrable = DomainProbeCacheKey.registrableDomain(ofKey: key)
+        guard registrable != key else { return nil }
+        return freshEntry(forCacheKey: registrable)
+    }
+
+    /// Fresh entry stored under exactly `key` (a cache key, which for plain
+    /// hostnames is the registrable domain), with no site fallback.
+    public func freshEntry(forCacheKey key: String) -> DomainProbeEntry? {
+        freshEntry(forRegistrableDomain: key)
     }
 
     public func freshEntry(forRegistrableDomain reg: String) -> DomainProbeEntry? {
@@ -298,8 +480,10 @@ public final class DomainProbeStore: @unchecked Sendable {
         freshEntry(forHost: host)?.verdict
     }
 
-    /// Records a probe outcome. Definitive verdicts live 6h and persist;
-    /// failures live `negativeTTL` in memory only.
+    /// Records a probe outcome under `reg`, which is a probe cache key
+    /// (plain registrable domain, or registrable domain + CDN identifier).
+    /// Definitive verdicts live 6h and persist; failures live
+    /// `negativeTTL` in memory only, scoped to that exact key.
     @discardableResult
     public func record(
         registrableDomain reg: String,
@@ -456,20 +640,25 @@ public final class DomainProber: @unchecked Sendable {
         }
     }
 
-    /// Kicks an async probe for `host`'s registrable domain when the domain is
-    /// uncovered by rules, has no fresh verdict, and none is in flight.
+    /// Kicks an async probe for `host`'s cache key when the domain is
+    /// uncovered by rules, that exact key has no fresh verdict (a fresh
+    /// whole-site fallback does not suppress probing a CDN pool itself —
+    /// the pool may sort differently from the site), and no probe for the
+    /// key is in flight. Rotating scheduling labels of one pool share the
+    /// key, so they deduplicate to a single probe. A fresh failure entry
+    /// suppresses re-probing only until its short negative TTL expires.
     /// Returns true when a probe was started. Never blocks the caller.
     @discardableResult
     public func kickIfNeeded(host rawHost: String) -> Bool {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard let reg = RegistrableDomain.of(host) else { return false }
+        guard let key = DomainProbeCacheKey.of(host) else { return false }
         guard CustomRuleEngine.shared.isUncoveredForProbe(domain: host) else { return false }
-        if store.freshEntry(forRegistrableDomain: reg) != nil { return false }
+        if store.freshEntry(forCacheKey: key) != nil { return false }
         let kicked: (query: QueryFunction, generation: UInt64)? = lock.withLock { st in
-            guard let q = st.query, !st.inFlight.contains(reg) else { return nil }
-            st.inFlight.insert(reg)
+            guard let q = st.query, !st.inFlight.contains(key) else { return nil }
+            st.inFlight.insert(key)
             return (q, st.generation)
         }
         guard let (query, generation) = kicked else { return false }
@@ -491,7 +680,7 @@ public final class DomainProber: @unchecked Sendable {
                 ipv4s: answer?.ipv4s ?? []
             )
             self.store.record(
-                registrableDomain: reg,
+                registrableDomain: key,
                 probedHost: host,
                 verdict: verdict,
                 ipv4s: answer?.ipv4s ?? [],
@@ -499,7 +688,7 @@ public final class DomainProber: @unchecked Sendable {
             )
             self.lock.withLock { st in
                 if st.generation == generation {
-                    st.inFlight.remove(reg)
+                    st.inFlight.remove(key)
                 }
             }
         }

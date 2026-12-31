@@ -84,3 +84,21 @@ extension DNSSettingsAppConfigTests {
         XCTAssertTrue(back.geositeDownloadEnabled)
     }
 }
+
+extension DNSSettingsAppConfigTests {
+    func testUDPUnknownDirectPreferredDefaultsOnAndRoundTrips() throws {
+        XCTAssertTrue(AppConfig().udpUnknownDirectPreferred)
+        let legacy = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.udpUnknownDirectPreferred)
+        var cfg = AppConfig()
+        cfg.udpUnknownDirectPreferred = false
+        let back = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(cfg))
+        XCTAssertFalse(back.udpUnknownDirectPreferred)
+
+        let node = NodeConfig(id: "n1", name: "n", server: "198.51.100.1:443", password: "secret")
+        XCTAssertTrue(node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24").udpUnknownDirectPreferred)
+        XCTAssertFalse(node.toTunnelConfig(
+            pskHex: "00", deviceTunAddr: "10.9.0.42/24", udpUnknownDirectPreferred: false
+        ).udpUnknownDirectPreferred)
+    }
+}

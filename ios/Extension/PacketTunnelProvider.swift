@@ -64,6 +64,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let latestNWPathLock = OSAllocatedUnfairLock<Network.NWPath?>(initialState: nil)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
+    private let udpRelayLock = OSAllocatedUnfairLock<DirectUDPRelay?>(initialState: nil)
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -79,6 +80,42 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastMeshInviteURL = ""
     private var lastMeshDeviceName = "iphone"
     private var meshSettingsRefreshItem: DispatchWorkItem?
+
+    /// (Re)builds the rule-mode UDP direct relay for `config`. Domestic
+    /// (GEOIP-CN) UDP that reaches utun — segments outside the bounded
+    /// excludedRoutes subset — is relayed over the physical interface
+    /// instead of riding the proxy tunnel; unknown UDP follows the
+    /// `udpUnknownDirectPreferred` toggle. Global/direct/standalone/mesh-
+    /// exit tunnels keep their existing UDP paths untouched.
+    private func rebuildUDPDirectRelay(config: TunnelConfig) {
+        let old = udpRelayLock.withLock { cur -> DirectUDPRelay? in
+            let prev = cur
+            cur = nil
+            return prev
+        }
+        old?.stop()
+        guard config.isRuleMode, config.standaloneProxy == nil, config.meshExitSpec.isEmpty else {
+            return
+        }
+        let relay = DirectUDPRelay(
+            classifier: .live(unknownDirectPreferred: config.udpUnknownDirectPreferred),
+            bindSocket: { [weak self] fd in
+                guard let self else { return }
+                let livePath = self.latestNWPathLock.withLock { $0 }
+                guard let ifIndex = self.detectPhysicalInterface(from: livePath)?.index else { return }
+                var idx = ifIndex
+                _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+            },
+            deliverToTUN: { [weak self] pkts in
+                self?.writePacketsToFlow(pkts)
+            },
+            logger: { [weak self] msg in
+                self?.engine.logExternal(msg)
+            }
+        )
+        udpRelayLock.withLock { $0 = relay }
+        engine.logExternal("udp-flow: direct relay on (unknownDirectPreferred=\(config.udpUnknownDirectPreferred) geoipCN=\(CustomRuleEngine.shared.geoipCNCount))")
+    }
 
     public override func startTunnel(
         options: [String: NSObject]?,
@@ -104,7 +141,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let resolvedServerHost = endpoint?.host ?? config.standaloneProxy?.host ?? "10.9.0.1"
 
-        // Load externally imported rules strictly (no built-in domain or China IP rule lists).
+        // Load externally imported rules strictly (no built-in domain lists;
+        // the China IP table alone falls back to the built-in table when the
+        // imported one is empty — see the WARNING below).
         // Prefer zlib-compressed `custom_rules_z` (stays well below Apple's 512 KiB providerConfiguration limit).
         var customPayload = CustomRulePayload()
         if let customZ = proto.providerConfiguration?["custom_rules_z"] as? String,
@@ -140,6 +179,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         FakeIPPool.shared.reset()
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
         engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) geosite=\(CustomRuleEngine.shared.geositeCategoryCount)cat/\(CustomRuleEngine.shared.geositeEntryCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
+        if CustomRuleEngine.shared.geoipCNIsBuiltinFallback {
+            engine.logExternal("WARNING rules: imported geoipCN table empty/invalid, using built-in China CIDR fallback geoipCN=\(CustomRuleEngine.shared.geoipCNCount) (domestic direct/probe still active; re-import rules to refresh the table)")
+        }
         if config.isRuleMode || config.isDirectMode || isStandalone || needsMeshExit {
             let directDialer: DirectTCPDialer = { (addr: String) -> any TCPStreamEndpoint in
                 DirectTCPEndpoint(addr: addr)
@@ -291,6 +333,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.engine.setDomesticDNSResolver(nil)
             }
 
+            self.rebuildUDPDirectRelay(config: config)
+            self.rebuildUDPDirectRelay(config: newConfig)
             self.engine.setMeshExitOpener { [weak self] addr in
                 guard let self else { throw StreamError.closed }
                 return try self.goMeshBackend.openExitStream(addr: addr)
@@ -751,6 +795,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return old
         }
         oldInt?.stop()
+        udpRelayLock.withLock { cur -> DirectUDPRelay? in let old = cur; cur = nil; return old }?.stop()
         DomainProbeStore.shared.flush()
         goMeshBackend.stop()
         engine.setDomesticDNSResolver(nil)
@@ -899,7 +944,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let nonMesh = self.goMeshBackend.interceptOutbound(ipv4)
                     if !nonMesh.isEmpty {
                         let interceptor = self.dnsInterceptorLock.withLock { $0 }
-                        let forward = interceptor?.interceptOutbound(nonMesh) ?? nonMesh
+                        var forward = interceptor?.interceptOutbound(nonMesh) ?? nonMesh
+                        if !forward.isEmpty, let relay = self.udpRelayLock.withLock({ $0 }) {
+                            forward = relay.intercept(forward)
+                        }
                         if !forward.isEmpty {
                             self.engine.pushPackets(forward)
                         }
@@ -1335,23 +1383,31 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard item.cidr.prefixLen >= 8 else { continue }
                     appendCarvedExcluded(item.cidr)
                 }
-                // Exclude externally imported CN CIDRs (largest prefixes first, including /19-/22)
-                // up to a safe iOS route budget so raw-IP domestic UDP VoIP/RTC media (e.g. DingTalk,
-                // WeChat calls, Tencent Meeting) bypass the tunnel natively without hitting OS limits.
+                // Exclude externally imported CN CIDRs up to a safe iOS route
+                // budget so raw-IP domestic UDP VoIP/RTC media (e.g. DingTalk,
+                // WeChat calls, Tencent Meeting) bypass the tunnel natively.
+                // Exact sibling merging + largest-block-first selection
+                // maximises covered addresses within the budget; segments
+                // that do not fit (incl. fine prefixes) are still kept out
+                // of the tunnel by DirectUDPRelay's full-table classifier.
                 let maxGeoIPExcluded = 2600
+                let selection = GeoIPExcludedRoutePlanner.select(
+                    cidrs: CustomRuleEngine.shared.geoipCNCIDRs,
+                    budget: maxGeoIPExcluded
+                )
                 var geoAdded = 0
-                let sortedCN = CustomRuleEngine.shared.geoipCNCIDRs
-                    .filter { $0.prefixLen >= 8 && $0.prefixLen <= 22 }
-                    .sorted { $0.prefixLen < $1.prefixLen }
-                for cidr in sortedCN {
+                for cidr in selection.routes {
                     if geoAdded >= maxGeoIPExcluded { break }
                     let prevCount = excluded.count
                     appendCarvedExcluded(cidr)
-                    if excluded.count > prevCount {
-                        geoAdded += 1
-                    }
+                    // Count actual routes added (carving can split a block)
+                    // so the budget bounds real excludedRoutes entries.
+                    geoAdded += excluded.count - prevCount
                 }
-                engine.logExternal("tunnel: excludedRoutes=\(excluded.count) (geoipCN=\(geoAdded)/\(CustomRuleEngine.shared.geoipCNCIDRs.count), maxPrefix=22)")
+                let coverage = selection.totalAddresses > 0
+                    ? Double(selection.coveredAddresses) / Double(selection.totalAddresses) * 100
+                    : 100
+                engine.logExternal("tunnel: excludedRoutes=\(excluded.count) (geoipCN routes=\(geoAdded) selected=\(selection.routes.count)/merged=\(selection.mergedCount)/input=\(selection.inputCount) addrCoverage=\(String(format: "%.1f", coverage))%)")
             }
         }
         ipv4.excludedRoutes = excluded

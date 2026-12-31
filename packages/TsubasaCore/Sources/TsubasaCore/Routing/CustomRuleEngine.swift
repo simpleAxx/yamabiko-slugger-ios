@@ -441,11 +441,28 @@ public final class CustomRuleEngine: @unchecked Sendable {
         var geoipCNCIDRs: [IPv4CIDR] = []
         var geoipCNStarts: [UInt32] = []
         var geoipCNEnds: [UInt32] = []
+        /// True while `geoipCN*` holds the built-in China table
+        /// (`SplitRuleData`, via `SplitRules.shared`) because no usable
+        /// imported table was applied. Cleared only by a non-empty import.
+        var geoipCNIsBuiltinFallback: Bool = true
         var domesticDNS: [String] = []
         var remoteDNS: [String] = []
         var suppressHTTPS: Bool = true
         var totalRules: Int = 0
         var laneSpecs: Set<String> = []
+
+        /// Every snapshot starts with the built-in China CIDR table loaded,
+        /// so GEOIP-CN matching and domain-probe sorting can never be
+        /// silently dead just because the imported table is missing, empty,
+        /// or undecodable. `apply(payload:)` replaces it only when the
+        /// payload carries a non-empty imported table; `reset()` and a
+        /// fresh engine therefore also report the fallback state.
+        init() {
+            let cn = SplitRules.shared.allCIDRs.sorted { $0.network < $1.network }
+            geoipCNCIDRs = cn
+            geoipCNStarts = cn.map(\.network)
+            geoipCNEnds = cn.map(\.end)
+        }
     }
 
     private struct TrackerState {
@@ -503,13 +520,21 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 snap.directCIDR6.append(cidr6)
             }
         }
+        // Imported China table wins when usable. Empty, undecodable, or
+        // entirely filtered-out imports keep the built-in fallback already
+        // loaded in the snapshot (`geoipCNIsBuiltinFallback` stays true so
+        // callers can log a warning) instead of leaving GEOIP-CN matching
+        // and domain-probe sorting with no table at all.
         if !payload.geoipCNPackedBase64.isEmpty {
             let cn = SplitRules.decodePackedBase64(payload.geoipCNPackedBase64)
                 .filter { SplitRules.isValidPublicBypassCIDR($0) }
                 .sorted { $0.network < $1.network }
-            snap.geoipCNCIDRs = cn
-            snap.geoipCNStarts = cn.map(\.network)
-            snap.geoipCNEnds = cn.map(\.end)
+            if !cn.isEmpty {
+                snap.geoipCNCIDRs = cn
+                snap.geoipCNStarts = cn.map(\.network)
+                snap.geoipCNEnds = cn.map(\.end)
+                snap.geoipCNIsBuiltinFallback = false
+            }
         }
 
         for (key, packed) in payload.geositePackedBase64 {
@@ -622,6 +647,16 @@ public final class CustomRuleEngine: @unchecked Sendable {
         lock.withLock { $0.geoipCNCIDRs.count }
     }
 
+    /// True when the GEOIP-CN table in use is the built-in China table
+    /// (`SplitRuleData`, via `SplitRules.shared`) because the imported
+    /// table was missing, empty, undecodable, or entirely filtered out —
+    /// including a fresh/`reset()` engine that never applied a payload.
+    /// Domestic direct/probe sorting still works in this state; callers
+    /// should log a warning so a stale or missing import stays visible.
+    public var geoipCNIsBuiltinFallback: Bool {
+        lock.withLock { $0.geoipCNIsBuiltinFallback }
+    }
+
     /// Number of geosite categories with data loaded in the current snapshot.
     public var geositeCategoryCount: Int {
         lock.withLock { $0.geositeMatchers.count }
@@ -632,8 +667,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
         lock.withLock { snap in snap.geositeMatchers.values.reduce(0) { $0 + $1.data.entryCount } }
     }
 
-    /// Returns true iff `hostIP` matches an externally imported CN CIDR or public `directCIDRs` entry.
-    /// Never consults built-in `SplitRules.shared` tables.
+    /// Returns true iff `hostIP` matches the GEOIP-CN table in use (imported,
+    /// or the built-in fallback when the import was empty — see
+    /// `geoipCNIsBuiltinFallback`) or a public `directCIDRs` entry.
     public func isImportedDirectIPv4(_ hostIP: UInt32) -> Bool {
         if SplitRules.isLocalOrPrivateIPv4(hostIP) { return false }
         return lock.withLock { snap in
@@ -649,8 +685,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
         }
     }
 
-    /// Returns true iff `hostIP` is inside the imported GEOIP-CN table only
-    /// (not `directCIDRs`, never local/private). Domain-probe sorting requires
+    /// Returns true iff `hostIP` is inside the GEOIP-CN table in use only
+    /// (imported, or built-in fallback; not `directCIDRs`, never
+    /// local/private). Domain-probe sorting requires
     /// every domestic answer to satisfy this before a site may go direct.
     public func isGeoIPCNIPv4(_ hostIP: UInt32) -> Bool {
         if SplitRules.isLocalOrPrivateIPv4(hostIP) { return false }
@@ -672,7 +709,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
     /// connect time (`GeoIPRoutingEndpoint` re-checks them before dialing
     /// direct, and the non-probe path runs ordered matching), so their mere
     /// presence must not disable probe sorting for every domain. Requires a
-    /// non-empty GEOIP-CN table; without one nothing can ever sort direct.
+    /// non-empty GEOIP-CN table; the built-in fallback guarantees one even
+    /// when the imported table is empty.
     public func isUncoveredForProbe(domain rawDomain: String) -> Bool {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -801,7 +839,8 @@ public final class CustomRuleEngine: @unchecked Sendable {
     }
 
     /// Evaluates a domain or IPv4 literal strictly against imported custom rules and `MATCH`
-    /// (zero built-in rule lists). For a domain previously observed with resolved addresses,
+    /// (no built-in domain lists; only the GEOIP-CN table has a built-in
+    /// fallback). For a domain previously observed with resolved addresses,
     /// the cached A records are used so ordered `IP-CIDR` / `GEOIP` rules can be diagnosed too.
     public func evaluate(domain rawDomain: String) -> NameTryResult {
         let rawTrimmed = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)

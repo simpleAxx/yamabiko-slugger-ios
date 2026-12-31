@@ -50,6 +50,12 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     /// standalone-proxy tunnels always keep the refuse behaviour so proxy
     /// traffic can never leak over IPv6. Absent in old payloads = off.
     public var directIPv6Enabled: Bool
+    /// "无法判定 UDP 直连优先" (default on): in rule mode, outbound UDP that
+    /// no explicit rule and no GEOIP-CN entry can classify is relayed
+    /// directly instead of entering the proxy tunnel (domestic RTC/VoIP
+    /// media). Off restores default-proxy for unknown UDP. Absent in old
+    /// payloads = on. See `UDPFlowClassifier`.
+    public var udpUnknownDirectPreferred: Bool
     /// Probe DoH + domestic UDP preset (see `DNSSettings`); absent in old
     /// payloads, which decode as the historical `aliyun` default.
     public var dnsSettings: DNSSettings
@@ -113,6 +119,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
         case directIPv6Enabled = "direct_ipv6_enabled"
+        case udpUnknownDirectPreferred = "udp_unknown_direct_preferred"
         case dnsSettings = "dns_settings"
         case standaloneProxy = "standalone_proxy"
         case chainedProxy = "chained_proxy"
@@ -151,6 +158,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         routingPolicy: String = "rule",
         strictPrivacyDNS: Bool = false,
         directIPv6Enabled: Bool = false,
+        udpUnknownDirectPreferred: Bool = true,
         dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
@@ -187,6 +195,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
         self.directIPv6Enabled = directIPv6Enabled
+        self.udpUnknownDirectPreferred = udpUnknownDirectPreferred
         self.dnsSettings = dnsSettings
         self.standaloneProxy = standaloneProxy
         self.chainedProxy = chainedProxy
@@ -226,6 +235,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
+        udpUnknownDirectPreferred = try c.decodeIfPresent(Bool.self, forKey: .udpUnknownDirectPreferred) ?? true
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)
@@ -239,7 +249,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), directIPv6: \(directIPv6Enabled), dnsPreset: \(dnsSettings.preset.rawValue))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), directIPv6: \(directIPv6Enabled), udpUnknownDirect: \(udpUnknownDirectPreferred), dnsPreset: \(dnsSettings.preset.rawValue))"
     }
 }
 

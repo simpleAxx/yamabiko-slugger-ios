@@ -840,6 +840,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
         directIPv6Enabled: Bool = false,
+        udpUnknownDirectPreferred: Bool = true,
         dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
@@ -883,6 +884,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             routingPolicy: routingPolicy.rawValue,
             strictPrivacyDNS: strictPrivacyDNS,
             directIPv6Enabled: directIPv6Enabled,
+            udpUnknownDirectPreferred: udpUnknownDirectPreferred,
             dnsSettings: dnsSettings,
             standaloneProxy: standaloneProxy,
             chainedProxy: chainedProxy,
@@ -972,6 +974,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// domains resolve real AAAA and IPv6 goes native-direct in rule/direct
     /// mode; global mode still refuses. See `TunnelConfig.directIPv6Enabled`.
     public var directIPv6Enabled: Bool = false
+    /// "无法判定 UDP 直连优先" (default on): rule-mode UDP that no rule /
+    /// GEOIP-CN entry classifies goes direct instead of into the proxy
+    /// tunnel, so domestic calls do not lag. See
+    /// `TunnelConfig.udpUnknownDirectPreferred`.
+    public var udpUnknownDirectPreferred: Bool = true
     /// Probe DoH + domestic UDP preset; old config JSON without
     /// `dns_settings` decodes as the `aliyun` default.
     public var dnsSettings: DNSSettings = .default
@@ -1007,6 +1014,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
         case directIPv6Enabled = "direct_ipv6_enabled"
+        case udpUnknownDirectPreferred = "udp_unknown_direct_preferred"
         case dnsSettings = "dns_settings"
         case fakeIPEnabled = "fake_ip_enabled"
         case geositeDownloadEnabled = "geosite_download_enabled"
@@ -1036,6 +1044,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
         directIPv6Enabled: Bool = false,
+        udpUnknownDirectPreferred: Bool = true,
         dnsSettings: DNSSettings = .default,
         fakeIPEnabled: Bool = true,
         geositeDownloadEnabled: Bool = false,
@@ -1063,6 +1072,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
         self.directIPv6Enabled = directIPv6Enabled
+        self.udpUnknownDirectPreferred = udpUnknownDirectPreferred
         self.dnsSettings = dnsSettings
         self.fakeIPEnabled = fakeIPEnabled
         self.geositeDownloadEnabled = geositeDownloadEnabled
@@ -1093,6 +1103,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
+        udpUnknownDirectPreferred = try c.decodeIfPresent(Bool.self, forKey: .udpUnknownDirectPreferred) ?? true
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
         geositeDownloadEnabled = try c.decodeIfPresent(Bool.self, forKey: .geositeDownloadEnabled) ?? false

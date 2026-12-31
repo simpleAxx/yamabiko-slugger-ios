@@ -540,6 +540,7 @@ final class VPNManager {
             routingPolicy: effectivePolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
             directIPv6Enabled: config.directIPv6Enabled,
+            udpUnknownDirectPreferred: config.udpUnknownDirectPreferred,
             dnsSettings: config.dnsSettings,
             standaloneProxy: resolved.standalone,
             chainedProxy: resolved.chained,
@@ -858,6 +859,24 @@ final class VPNManager {
         config.directIPv6Enabled = enabled
         saveConfig()
         showToast(enabled ? "直连 IPv6 已开启" : "直连 IPv6 已关闭")
+
+        if vpnStatus == .connected, let node = activeNode {
+            if await tryHotSwitch(to: node) { return }
+            await connect(node: node)
+        } else if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    /// Applies the "无法判定 UDP 直连优先" toggle: persisted immediately,
+    /// then hot-switched inside the running tunnel when connected (the
+    /// extension rebuilds its UDP direct relay with the new classifier),
+    /// falling back to a full reconnect when the hot switch fails.
+    func setUDPUnknownDirectPreferred(_ enabled: Bool) async {
+        guard config.udpUnknownDirectPreferred != enabled else { return }
+        config.udpUnknownDirectPreferred = enabled
+        saveConfig()
+        showToast(enabled ? "无法判定 UDP 直连优先已开启" : "无法判定 UDP 直连优先已关闭")
 
         if vpnStatus == .connected, let node = activeNode {
             if await tryHotSwitch(to: node) { return }
