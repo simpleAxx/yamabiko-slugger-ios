@@ -669,6 +669,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 } catch {
                     self.engine.logExternal("tunnel: hotSwitch failed: \(error.localizedDescription)")
+                    // Roll back to previous healthy config instead of
+                    // leaving a dead session (engine.start stop()ed it).
+                    if let prevConfig, prevConfig.server != engineConfig.server {
+                        do {
+                            try self.engine.start(config: prevConfig) { [weak self] packets in
+                                guard let self else { return }
+                                let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                                let delivered = interceptor?.interceptInbound(packets) ?? packets
+                                self.writePacketsToFlow(delivered)
+                            }
+                            self.activeSettingsConfig = prevConfig
+                            self.activeSettingsServerHost = prevHost
+                            self.engine.logExternal("tunnel: hotSwitch rolled-back to \(prevConfig.name)")
+                            completion(.failure(NSError(domain: Self.extensionBundleID, code: 2005, userInfo: [NSLocalizedDescriptionKey: "hotSwitch rolled-back to \(prevConfig.name): \(error.localizedDescription)"])))
+                            return
+                        } catch {
+                            self.engine.logExternal("tunnel: hotSwitch rollback failed: \(error.localizedDescription)")
+                        }
+                    }
                     completion(.failure(error))
                     return
                 }

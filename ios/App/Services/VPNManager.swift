@@ -92,6 +92,7 @@ final class VPNManager {
     var vpnStatus: NEVPNStatus = .disconnected
     var connectedDate: Date?
     var isBusy: Bool = false
+    private var lastHotSwitchRolledBack = false
     /// Currently floating global toast (top of screen, every tab). Interaction
     /// results go through here instead of a fixed dashboard card or alert.
     var toast: ToastMessage?
@@ -668,7 +669,8 @@ final class VPNManager {
         }
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg) else { return false }
         let b64 = payloadData.base64EncodedString()
-        let res = await queryTunnelIPC(cmd: "switch:\(b64)", timeoutSeconds: 8.0)
+        let res = await queryTunnelIPC(cmd: "switch:\(b64)", timeoutSeconds: 25.0)
+        lastHotSwitchRolledBack = (res.error ?? "").contains("rolled-back") || (res.data.flatMap { String(data: $0, encoding: .utf8) } ?? "").contains("rolled-back")
         guard let data = res.data,
               let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) else {
             return false
@@ -1041,17 +1043,36 @@ final class VPNManager {
 
     /// Selects a node and seamlessly hot-switches inside the running VPN tunnel when connected.
     func switchNode(_ node: NodeConfig) async {
-        let wasDifferent = config.activeID != node.id
-        config.activeID = node.id
-        saveConfig()
+        let prevID = config.activeID
+        let wasDifferent = prevID != node.id
         if wasDifferent && vpnStatus == .connected {
+            // Pre-probe target BEFORE tearing healthy session: dead node
+            // (log id=50 jp-aliyun handshake timeout) must not kill the
+            // working tunnel. Probe fail -> stay on prev node.
+            await probeSingleNode(node)
+            if let r = probeResults[node.id], !r.ok {
+                showToast("「\(node.name)」连不上（\(r.message)），已保留当前节点", kind: .error)
+                return
+            }
+            config.activeID = node.id
+            saveConfig()
             if await tryHotSwitch(to: node) {
                 showToast("已无感切换到「\(node.name)」")
                 return
             }
+            if lastHotSwitchRolledBack {
+                config.activeID = prevID
+                saveConfig()
+                showToast("切换到「\(node.name)」失败，已恢复原节点", kind: .error)
+                return
+            }
             showToast("正在切换到「\(node.name)」…")
             await connect(node: node)
-        } else if wasDifferent && isConnectedOrConnecting {
+            return
+        }
+        config.activeID = node.id
+        saveConfig()
+        if wasDifferent && isConnectedOrConnecting {
             showToast("正在切换到「\(node.name)」…")
             await connect(node: node)
         } else {
@@ -3448,7 +3469,7 @@ final class VPNManager {
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
-                return (nil, "HTTP \(code)")
+                return (nil, "HTTP \(code): \(String(data: data, encoding: .utf8) ?? "")")
             }
             return (data, nil)
         } catch {
