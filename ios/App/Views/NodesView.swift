@@ -844,15 +844,13 @@ private struct NodeEditorSheet: View {
                 return draft.obfsPrefix.isEmpty ? "quic" : draft.obfsPrefix.lowercased()
             },
             set: { val in
-                if val == "look:quic" {
-                    draft.look = "quic"
+                if val == "look:quic" || val == "look:tls" {
+                    draft.look = val == "look:quic" ? "quic" : "tls"
                     draft.obfsEnabled = false
-                    if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
-                        draft.lookName = draft.tcpSNI
-                    }
-                } else if val == "look:tls" {
-                    draft.look = "tls"
-                    draft.obfsEnabled = false
+                    // Explicitly picking browser mimicry opts into the
+                    // upstream-recommended browser hello (hello=browser),
+                    // matching the new-node template default.
+                    draft.hello = "browser"
                     if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
                         draft.lookName = draft.tcpSNI
                     }
@@ -913,7 +911,7 @@ private struct NodeEditorSheet: View {
                 Section {
                     DisclosureGroup("高级网络选项", isExpanded: $showAdvanced) {
                         Picker("伪装协议", selection: disguiseSelection) {
-                            Text("QUIC 浏览器拟态 (Chrome)").tag("look:quic")
+                            Text("QUIC 浏览器拟态 (Chrome)（推荐）").tag("look:quic")
                             Text("TLS 浏览器拟态 (Chrome)").tag("look:tls")
                             Text("QUIC 伪装（兼容）").tag("quic")
                             Text("DTLS 1.2").tag("dtls")
@@ -921,16 +919,22 @@ private struct NodeEditorSheet: View {
                             Text("TLS").tag("tls")
                         }
 
-                        if isMimicSelected {
-                            HStack {
-                                Text("伪装域名 (SNI)")
-                                Spacer()
-                                TextField("必填，如 www.cloudflare.com", text: coverDomainBinding)
-                                    .multilineTextAlignment(.trailing)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                            }
+                        // SNI row stays in this fixed slot for every disguise
+                        // choice; only the placeholder changes. Previously the
+                        // mimic row sat here while the legacy row sat below
+                        // 端口跳跃， so switching protocols made the row jump.
+                        // One shared binding keeps the typed value across switches.
+                        HStack {
+                            Text("SNI 域名")
+                            Spacer()
+                            TextField(
+                                isMimicSelected ? "可选，留空自动轮换" : "可选，TCP 回落校验",
+                                text: coverDomainBinding
+                            )
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                         }
 
                         Toggle("抗量子加密 (ML-KEM-768)", isOn: $draft.pqEnabled)
@@ -950,18 +954,6 @@ private struct NodeEditorSheet: View {
                                 .multilineTextAlignment(.trailing)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                        }
-
-                        if !isMimicSelected {
-                            HStack {
-                                Text("TLS 域名 (SNI)")
-                                Spacer()
-                                TextField("可选，TCP 回落校验", text: $draft.tcpSNI)
-                                    .multilineTextAlignment(.trailing)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                            }
                         }
 
                         HStack {
