@@ -3042,6 +3042,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         lastData: ContinuousClock.Instant
     ) {
         link.setFECLateGrace(rttSeconds: link.slowestRTT())
+        link.setHARQDeadline(rttSeconds: link.slowestRTT())
         let (loss, symbols) = link.inboundLossSample()
         let peerK = Int(link.peerGenerationSize() + 0.5)
         let k = peerK >= 1 ? min(peerK, FECConstants.maxGenK) : cfg.fecGen
@@ -3096,10 +3097,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fecLogSources = rep.sources
             st.fecLogRepairs = rep.repairs
             let overhead = ds > 0 ? (100.0 * Double(dr) / Double(ds)) : 0.0
-            let nacks = link.nackCount()
+            let harq = link.harqStats()
             return String(
-                format: "fec: inbound %.2f%% (%d syms, ~%d/gen) -> ask %d/gen | egress overhead %.1f%% (peer asks %d) | harq: %llu nacks, %llu ans",
-                loss * 100.0, symbols, k, r, overhead, rep.redundancy, nacks, rep.answered
+                format: "fec: inbound %.2f%% (%d syms, ~%d/gen) -> ask %d/gen | egress overhead %.1f%% (peer asks %d) | harq: %llu nacks, %llu ans-in, %llu ans-out",
+                loss * 100.0, symbols, k, r, overhead, rep.redundancy, harq.nacksSent, harq.answersIn, rep.answered
             )
         }
         if let logLine {

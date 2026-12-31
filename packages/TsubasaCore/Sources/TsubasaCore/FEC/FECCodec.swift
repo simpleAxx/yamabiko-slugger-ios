@@ -345,15 +345,32 @@ public enum FECMath {
     }
 
     /// Ask cap: repairs per generation must stay a bounded share of the
-    /// generation. With tiny generations (k~1, flush remnants) an uncapped
-    /// ask of 1-2/gen is 67-100% overhead and eats the throughput it
-    /// protects (Build 76 speedtest stall: loss 0%, overhead 67-100%).
-    /// Clean path (loss 0 over a real sample) asks 0 -- official calm
-    /// semantics for fec-min 0; a forced floor of 1 only applies while
-    /// loss is actually measured.
+    /// generation, and the bound scales with measured loss. With tiny
+    /// generations (k~1, flush remnants) an uncapped ask of 1-2/gen is
+    /// 67-100% overhead and eats the throughput it protects (Build 76
+    /// speedtest stall: loss 0%, overhead 67-100%) -- so at low loss the
+    /// share stays at the historical 1/4. But a fixed 1/4 share pins the
+    /// ask at 1/gen for k=2-3 no matter the loss: at 8.5% inbound loss
+    /// (Build 91, jp-cloud-v6, RTT ~270ms) residual loss stayed ~3% and
+    /// the download collapsed, while official Go asks RepairsFor's full
+    /// answer there (~3-4/gen, relay/calm.go repairsFor for sparse
+    /// generations; no share cap) and the server, once asked, stops
+    /// applying its sparse-generation firstRepairs=3 default
+    /// (link.closeGenLocked) -- asking 1 actively lowered protection.
+    /// Share = clamp(12*loss, 1/4, 1): 8.5% loss allows up to the whole
+    /// generation (ask 3 at k=3, residual ~0.1%), 2% keeps 1/4, and the
+    /// ask never exceeds k, so overhead is bounded by 100% and only
+    /// approaches it while generations are tiny *and* loss is high --
+    /// exactly when the absolute rate is low and protection matters
+    /// most. As throughput recovers generations widen toward fecGen and
+    /// the same ask is a far smaller share. Clean path (loss 0 over a
+    /// real sample) asks 0 -- official calm semantics for fec-min 0; a
+    /// forced floor of 1 only applies while loss is actually measured.
     public static func cappedAsk(r: Int, k: Int, loss: Double, symbols: Int, floorR: Int) -> Int {
         if loss <= 0 && symbols >= 64 { return 0 }
-        let shareCap = loss > 0.10 ? max(1, k / 2) : max(1, k / 4)
+        let kk = max(1, k)
+        let share = min(1.0, max(0.25, loss * 12.0))
+        let shareCap = max(1, Int((Double(kk) * share).rounded(.up)))
         var out = min(max(0, r), shareCap)
         if loss > 0 { out = max(out, min(max(0, floorR), shareCap)) }
         return out

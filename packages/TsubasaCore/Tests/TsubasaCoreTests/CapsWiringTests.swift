@@ -199,6 +199,37 @@ final class FECAskCapTests: XCTestCase {
     func testHighLossWiderCap() {
         XCTAssertEqual(FECMath.cappedAsk(r: 8, k: 16, loss: 0.2, symbols: 128, floorR: 1), 8)
     }
+    // Build 91 regression: jp-cloud-v6, k~2-3, loss 7-8.5% pinned ask at
+    // 1/gen by the old fixed k/4 share; residual loss ~3% collapsed the
+    // download. The share now scales with loss (clamp(12*loss, 1/4, 1)).
+    func testSparseGenerationHighLossAskScales() {
+        XCTAssertEqual(FECMath.cappedAsk(r: 4, k: 3, loss: 0.085, symbols: 500, floorR: 1), 3)
+        XCTAssertEqual(FECMath.cappedAsk(r: 3, k: 2, loss: 0.085, symbols: 500, floorR: 1), 2)
+        XCTAssertEqual(FECMath.cappedAsk(r: 3, k: 3, loss: 0.07, symbols: 500, floorR: 1), 3)
+        XCTAssertEqual(FECMath.cappedAsk(r: 3, k: 3, loss: 0.05, symbols: 500, floorR: 1), 2)
+    }
+    func testAskNeverExceedsGeneration() {
+        for k in 1...16 {
+            for loss in [0.0, 0.01, 0.03, 0.085, 0.2, 0.5] {
+                let ask = FECMath.cappedAsk(r: 64, k: k, loss: loss, symbols: 500, floorR: 1)
+                XCTAssertLessThanOrEqual(ask, k, "k=\(k) loss=\(loss)")
+            }
+        }
+    }
+    func testLowLossShareUnchanged() {
+        // Historical 1/4 share at low loss: no overhead regression.
+        XCTAssertEqual(FECMath.cappedAsk(r: 8, k: 16, loss: 0.02, symbols: 500, floorR: 1), 4)
+        XCTAssertEqual(FECMath.cappedAsk(r: 2, k: 3, loss: 0.02, symbols: 500, floorR: 1), 1)
+        XCTAssertEqual(FECMath.cappedAsk(r: 2, k: 1, loss: 0.085, symbols: 500, floorR: 1), 1)
+    }
+    func testAskMonotonicInLoss() {
+        var prev = 0
+        for loss in [0.005, 0.01, 0.02, 0.04, 0.06, 0.085, 0.12, 0.2] {
+            let ask = FECMath.cappedAsk(r: 16, k: 8, loss: loss, symbols: 500, floorR: 1)
+            XCTAssertGreaterThanOrEqual(ask, prev, "loss=\(loss)")
+            prev = ask
+        }
+    }
 }
 
 extension CapsWiringTests {

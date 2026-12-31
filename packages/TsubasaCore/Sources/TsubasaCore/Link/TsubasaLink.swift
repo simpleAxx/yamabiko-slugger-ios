@@ -96,7 +96,7 @@ public final class TsubasaLink: @unchecked Sendable {
     private static let harqSparePPM = 30000 // 3%
     private static let harqCopyGap: Duration = .milliseconds(20)
     private static let harqMinWait: Duration = .milliseconds(60)
-    private static let nackScanMax = 64
+    private static let nackScanMax = 256 // official Go link.nackScanMax
     private static let nackPerFrame = 32
     private static let wideGen = 128
     private static let busyAt: Double = 16.0
@@ -365,6 +365,7 @@ public final class TsubasaLink: @unchecked Sendable {
         var nRecovered: UInt64 = 0
         var nRebuilt: UInt64 = 0
         var nNacks: UInt64 = 0
+        var nAnsIn: UInt64 = 0 // repair symbols received for generations we had NACKed (peer HARQ answers)
         var symbolsIn: UInt64 = 0
         var peerSent: UInt64 = 0
         var vanishedLength: Int = 0
@@ -1334,6 +1335,38 @@ public final class TsubasaLink: @unchecked Sendable {
     }
     public func nackCount() -> UInt64 { counterLock.withLock { $0.nNacks } }
 
+    /// HARQ counters: NACK entries we sent, repair symbols received for
+    /// generations we had NACKed (peer answers; `repairStats().answered`
+    /// is the opposite direction -- repairs *we* sent answering the
+    /// peer, official Go `HARQStats` semantics, so it reads 0 whenever
+    /// the peer never NACKs us regardless of download HARQ health).
+    public func harqStats() -> (nacksSent: UInt64, answersIn: UInt64) {
+        counterLock.withLock { ($0.nNacks, $0.nAnsIn) }
+    }
+
+    /// RTT-adaptive HARQ retention. The official fixed 400ms deadline
+    /// (Go HARQConfig default) leaves almost no window at RTT ~270ms:
+    /// a generation is retired 400ms after its first symbol, while a
+    /// NACK answer needs a full round trip after the shortfall is even
+    /// detectable. Keep generations for max(400ms, 2.5*RTT), capped at
+    /// 1.5s; byte caps in the encoder/decoder still bound memory.
+    public func setHARQDeadline(rttSeconds: Double) {
+        guard rttSeconds > 0 else { return }
+        let target = min(1.5, max(0.4, 2.5 * rttSeconds))
+        let cfg: HARQConfig? = sendLock.withLock { st in
+            guard st.harqOn else { return nil }
+            let cur = durationSeconds(st.harq.deadline)
+            guard abs(target - cur) > 0.05 else { return nil }
+            st.harq.deadline = .milliseconds(Int(target * 1000))
+            st.enc?.setRetention(gens: Self.harqKeepGens, maxBytes: st.harq.keepBytes, maxAge: st.harq.deadline * 2)
+            return st.harq
+        }
+        guard let cfg else { return }
+        decodeLock.withLock { dst in
+            dst.dec?.setRetention(maxGens: Self.harqKeepGens, maxAge: cfg.deadline, maxBytes: cfg.decodeMaxBytes)
+        }
+    }
+
     public func pathsSnapshot() -> [PathStat] {
         let (counts, bytes) = recvLock.withLock { ($0.paths.map(\.pkts), $0.paths.map(\.bytes)) }
         return pathSet.snapshot(estimators: estimators, recvCounts: counts, recvBytes: bytes)
@@ -2017,7 +2050,11 @@ public final class TsubasaLink: @unchecked Sendable {
         case .fecRepair:
             let results: [(events: [LinkEvent], reconstructed: Bool)] = decodeLock.withLock { dst in
                 guard let dec = dst.dec, Int(f.fecK) <= FECConstants.maxGenK else { return [] }
-                counterLock.withLock { $0.symbolsIn &+= 1 }
+                let wasNacked = dst.nacks[f.fecGen] != nil
+                counterLock.withLock {
+                    $0.symbolsIn &+= 1
+                    if wasNacked { $0.nAnsIn &+= 1 }
+                }
                 let meta = RepairMeta(gen: f.fecGen, k: f.fecK, e: f.fecE, seed: f.fecSeed)
                 let recs = dec.addRepair(meta, coded: f.data)
                 return recs.map { (routeInnerLocked($0.payload, dst: &dst), $0.reconstructed) }
