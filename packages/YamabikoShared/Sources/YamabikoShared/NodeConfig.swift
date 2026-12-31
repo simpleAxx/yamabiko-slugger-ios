@@ -976,6 +976,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// `dns_settings` decodes as the `aliyun` default.
     public var dnsSettings: DNSSettings = .default
     public var fakeIPEnabled: Bool = true
+    /// Geosite category data is opt-in: only downloaded (per referenced
+    /// category) after the user taps download / enables it. Default off
+    /// so users with only their own rules never fetch it.
+    public var geositeDownloadEnabled: Bool = false
     public var fakeIPFilter: [String] = []
     public var subscriptionURL: String = ""
     public var lastSubscriptionUpdate: String = ""
@@ -1005,6 +1009,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case directIPv6Enabled = "direct_ipv6_enabled"
         case dnsSettings = "dns_settings"
         case fakeIPEnabled = "fake_ip_enabled"
+        case geositeDownloadEnabled = "geosite_download_enabled"
         case fakeIPFilter = "fake_ip_filter"
         case subscriptionURL = "subscription_url"
         case lastSubscriptionUpdate = "last_subscription_update"
@@ -1033,6 +1038,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         directIPv6Enabled: Bool = false,
         dnsSettings: DNSSettings = .default,
         fakeIPEnabled: Bool = true,
+        geositeDownloadEnabled: Bool = false,
         fakeIPFilter: [String] = [],
         subscriptionURL: String = "",
         lastSubscriptionUpdate: String = "",
@@ -1059,6 +1065,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.directIPv6Enabled = directIPv6Enabled
         self.dnsSettings = dnsSettings
         self.fakeIPEnabled = fakeIPEnabled
+        self.geositeDownloadEnabled = geositeDownloadEnabled
         self.fakeIPFilter = fakeIPFilter
         self.subscriptionURL = subscriptionURL
         self.lastSubscriptionUpdate = lastSubscriptionUpdate
@@ -1088,6 +1095,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         fakeIPEnabled = try c.decodeIfPresent(Bool.self, forKey: .fakeIPEnabled) ?? true
+        geositeDownloadEnabled = try c.decodeIfPresent(Bool.self, forKey: .geositeDownloadEnabled) ?? false
         fakeIPFilter = try c.decodeIfPresent([String].self, forKey: .fakeIPFilter) ?? []
         subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL) ?? ""
         lastSubscriptionUpdate = try c.decodeIfPresent(String.self, forKey: .lastSubscriptionUpdate) ?? ""

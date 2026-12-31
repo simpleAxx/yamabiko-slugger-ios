@@ -72,3 +72,15 @@ final class DNSSettingsAppConfigTests: XCTestCase {
         )
     }
 }
+
+extension DNSSettingsAppConfigTests {
+    func testGeositeDownloadDefaultsOffAndRoundTrips() throws {
+        XCTAssertFalse(AppConfig().geositeDownloadEnabled)
+        let legacy = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.geositeDownloadEnabled)
+        var cfg = AppConfig()
+        cfg.geositeDownloadEnabled = true
+        let back = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(cfg))
+        XCTAssertTrue(back.geositeDownloadEnabled)
+    }
+}

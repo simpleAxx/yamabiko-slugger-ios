@@ -175,6 +175,12 @@ final class VPNManager {
         syncImportedRuleStatus()
         loadCachedListRules()
         loadCachedGeosite()
+        // Migration: installs that already downloaded geosite data keep
+        // updating it; fresh installs stay opt-in (default off).
+        if !config.geositeDownloadEnabled && !cachedGeosite.isEmpty {
+            config.geositeDownloadEnabled = true
+            saveConfig()
+        }
         appliedRulesFingerprint = currentRulesFingerprint
         appliedModulesFingerprint = modulesFingerprint
         appliedMitMFingerprint = mitmFingerprint
@@ -551,7 +557,7 @@ final class VPNManager {
         // Geosite/list data must be in cache before the payload is built;
         // the hourly auto-refresh throttle otherwise leaves a first
         // connect after adding a geosite rule with 0 categories loaded.
-        if referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
+        if config.geositeDownloadEnabled && referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
             _ = await refreshRuleData(force: false)
         }
         let built = await buildTunnelConfig(for: node)
@@ -607,7 +613,7 @@ final class VPNManager {
         // Geosite/list data must be in cache before the payload is built;
         // the hourly auto-refresh throttle otherwise leaves a first
         // connect after adding a geosite rule with 0 categories loaded.
-        if referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
+        if config.geositeDownloadEnabled && referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
             _ = await refreshRuleData(force: false)
         }
         let built = await buildTunnelConfig(for: node)
@@ -1747,16 +1753,75 @@ final class VPNManager {
     /// Human-readable geosite cache state for the rules UI footer.
     var geositeStatusSummary: String {
         let refs = referencedGeositeRefs()
-        guard !refs.isEmpty else { return "" }
         let loaded = refs.filter { cachedGeosite[$0.baseKey] != nil }
         let entries = loaded.reduce(0) { $0 + (cachedGeosite[$1.baseKey]?.entryCount ?? 0) }
-        return "Geosite \(loaded.count)/\(refs.count) 个分类（\(entries) 条域名数据，每日自动更新）"
+        if !config.geositeDownloadEnabled {
+            return refs.isEmpty
+                ? "Geosite 未启用：不下载分类数据，只用自己的规则不受影响"
+                : "Geosite 未启用：已引用 \(refs.count) 个分类但未下载，点「下载 Geosite 分类」后生效"
+        }
+        if refs.isEmpty {
+            return cachedGeosite.isEmpty
+                ? "Geosite 已启用：添加 GEOSITE 规则后点下载按需获取分类"
+                : "Geosite 已启用：本地缓存 \(cachedGeosite.count) 个分类"
+        }
+        return "Geosite \(loaded.count)/\(refs.count) 个分类已下载（\(entries) 条域名数据，按需更新）"
+    }
+
+    /// Whether a category typed in the rule editor is already downloaded.
+    func isGeositeCategoryDownloaded(_ value: String) -> Bool {
+        guard let ref = GeositeRuleRef.parse(value) else { return false }
+        return cachedGeosite[ref.baseKey] != nil
+    }
+
+    var hasReferencedGeosite: Bool { !referencedGeositeRefs().isEmpty }
+
+    /// Toggle opt-in. Turning off stops all geosite fetching (cache kept,
+    /// so existing rules keep working offline); turning on does not
+    /// download by itself — the download button does.
+    func setGeositeDownloadEnabled(_ on: Bool) {
+        config.geositeDownloadEnabled = on
+        saveConfig()
+        showToast(on ? "已启用 Geosite，点下载按钮按需获取分类" : "已停用 Geosite 下载（本地缓存保留）")
+    }
+
+    /// On-demand download button: enable + fetch only the categories
+    /// referenced by enabled rules (or one category from the editor).
+    func downloadGeositeData(category: String? = nil) async {
+        if !config.geositeDownloadEnabled {
+            config.geositeDownloadEnabled = true
+            saveConfig()
+        }
+        var extra: [GeositeRuleRef] = []
+        if let category, let ref = GeositeRuleRef.parse(category) { extra = [ref] }
+        let result = await refreshRuleData(force: true, includeGeosite: true,
+                                           extraGeositeRefs: extra, geositeOnly: true)
+        if result.totalGeosite == 0 {
+            showToast("没有引用 Geosite 的规则，先添加 GEOSITE 规则再下载", kind: .warning)
+        } else if result.loadedGeosite == 0 {
+            showToast("Geosite 下载失败，请检查网络后重试", kind: .error)
+        } else if result.changed && isConnectedOrConnecting {
+            showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类，正在重连应用…")
+            await reconnect()
+        } else {
+            showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类")
+        }
+    }
+
+    /// Delete downloaded geosite cache and turn opt-in off.
+    func clearGeositeData() {
+        cachedGeosite = [:]
+        try? FileManager.default.removeItem(at: geositeCacheURL)
+        config.geositeDownloadEnabled = false
+        saveConfig()
+        showToast("已删除 Geosite 本地数据")
+        if isConnectedOrConnecting { Task { await reconnect() } }
     }
 
     /// Manual/import refresh: force-refetch every list URL and geosite
     /// category now. Kept under the old name for the existing UI call site.
     func refreshCustomRuleLists(silent: Bool = false) async {
-        let result = await refreshRuleData(force: true)
+        let result = await refreshRuleData(force: true, includeGeosite: config.geositeDownloadEnabled)
         if !silent {
             let total = result.totalLists + result.totalGeosite
             let loaded = result.loadedLists + result.loadedGeosite
@@ -1786,19 +1851,23 @@ final class VPNManager {
         }
     }
 
-    private func refreshRuleData(force: Bool) async
+    private func refreshRuleData(force: Bool, includeGeosite: Bool? = nil,
+                                 extraGeositeRefs: [GeositeRuleRef] = [],
+                                 geositeOnly: Bool = false) async
         -> (changed: Bool, loadedLists: Int, totalLists: Int, loadedGeosite: Int, totalGeosite: Int) {
+        // Opt-in gate: no geosite fetching at all unless enabled/download.
+        let wantGeosite = includeGeosite ?? config.geositeDownloadEnabled
         let listValues = config.customRules.filter { $0.enabled && $0.kind == .list }.map(\.value)
             + config.modules.filter(\.enabled).flatMap { $0.rules.filter { $0.enabled && $0.kind == .list }.map(\.value) }
-        let refs = referencedGeositeRefs()
+        let refs = wantGeosite ? referencedGeositeRefs() + extraGeositeRefs.filter { e in !referencedGeositeRefs().contains { $0.baseKey == e.baseKey } } : []
         let totalLists = Set(listValues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
             .filter { !$0.isEmpty }.count
         guard !ruleDataRefreshing else {
             return (false, 0, totalLists, 0, refs.count)
         }
-        let listTargets = force
+        let listTargets = geositeOnly ? [] : (force
             ? Array(Set(listValues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
-            : RuleListData.staleURLs(listRuleValues: listValues, cache: cachedListRules)
+            : RuleListData.staleURLs(listRuleValues: listValues, cache: cachedListRules))
         let initialGeositeTargets = refs.filter { ref in
             force || cachedGeosite[ref.baseKey]?.isStale() != false
         }
@@ -1839,7 +1908,7 @@ final class VPNManager {
 
         // Recompute after the list pass: a list fetched just now may carry
         // GEOSITE entries whose category data should arrive in the same run.
-        let refsAfterLists = referencedGeositeRefs()
+        let refsAfterLists = wantGeosite ? referencedGeositeRefs() + extraGeositeRefs.filter { e in !referencedGeositeRefs().contains { $0.baseKey == e.baseKey } } : []
         let geositeTargets = refsAfterLists.filter { ref in
             force || cachedGeosite[ref.baseKey]?.isStale() != false
         }

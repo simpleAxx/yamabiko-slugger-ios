@@ -353,11 +353,43 @@ private struct RuleSubscriptionView: View {
                 }
 
                 HIGActionRow(
-                    title: "刷新远程列表 / Geosite",
+                    title: "刷新远程列表",
                     icon: "arrow.clockwise",
                     iconColor: .teal
                 ) {
                     Task { await vpn.refreshCustomRuleLists(silent: false) }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { vpn.config.geositeDownloadEnabled },
+                    set: { vpn.setGeositeDownloadEnabled($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("启用 Geosite 分类数据")
+                        Text("可选下载：只下载规则引用的分类，不用的人不下载")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HIGActionRow(
+                    title: "下载 / 更新 Geosite 分类",
+                    icon: "arrow.down.circle",
+                    iconColor: .indigo
+                ) {
+                    Task { await vpn.downloadGeositeData() }
+                }
+                .disabled(!vpn.hasReferencedGeosite)
+
+                if vpn.config.geositeDownloadEnabled {
+                    HIGActionRow(
+                        title: "删除 Geosite 本地数据",
+                        icon: "trash",
+                        iconColor: .red,
+                        role: .destructive
+                    ) {
+                        vpn.clearGeositeData()
+                    }
                 }
 
                 HIGActionRow(
@@ -370,7 +402,7 @@ private struct RuleSubscriptionView: View {
                 }
             } footer: {
                 Text("规则地址留空时自动跟随订阅地址（同面板 rules.json），订阅刷新时与节点、远程模块一起载入；填写外部地址则以外部为准。\n当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
-                     + (vpn.geositeStatusSummary.isEmpty ? "" : "\n" + vpn.geositeStatusSummary))
+                     + "\n" + vpn.geositeStatusSummary)
             }
         }
         .yamabikoCompactList()
@@ -840,9 +872,21 @@ private struct RuleEditorSheet: View {
                     Toggle("no-resolve（不主动解析域名）", isOn: $noResolve)
                 }
                 if kind == .geosite {
-                    Text("填社区分类名，如 netflix、cn、geolocation-!cn（非国内）。数据每日自动更新，规则顺序决定优先：国外分类放前面走代理，cn 放后面直连。")
+                    Text("填社区分类名，如 netflix、cn、geolocation-!cn（非国内）。分类数据可选下载（不下载不生效），规则顺序决定优先：国外分类放前面走代理，cn 放后面直连。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    if vpn.isGeositeCategoryDownloaded(value) {
+                        Label("该分类已下载", systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                    } else {
+                        Button {
+                            Task { await vpn.downloadGeositeData(category: value) }
+                        } label: {
+                            Label("下载该 Geosite 分类", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
                 if kind == .list {
                     Text("填规则列表 URL（Clash classical / 域名集 / IP 集均可），每日自动刷新并展开为后缀/CIDR 规则，动作以本条为准。")
