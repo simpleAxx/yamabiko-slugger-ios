@@ -28,6 +28,36 @@ public typealias FakeTCPDialer = @Sendable (
     _ onDatagramBatch: @escaping @Sendable ([Data]) -> Void
 ) throws -> (link: TsubasaLink, wire: any FakeTCPWireBackend, rttMs: Int)
 
+/// Monotonic identity of the engine's current session.
+///
+/// `hotSwitch` goes through `start()` -> `stop()`, so every stop/start
+/// invalidates the previous generation. Async work captured under an old
+/// generation (an in-flight reconnect, a TCP/TLS escalation dial, a UDP
+/// recovery probe, a stream-disconnect callback) must never install over
+/// or tear down the newer session: `running` alone cannot tell them
+/// apart, because the new session sets it back to `true` (2026-12-31
+/// log: hotSwitch to jp-cloud-v6 canary-verified 15:29:06, then the old
+/// escalation's failure callback at 15:29:10 reconnected over it).
+struct SessionGeneration: Equatable, Sendable {
+    private(set) var value: UInt64 = 0
+
+    mutating func invalidate() {
+        value &+= 1
+    }
+
+    /// Whether work captured as `captured` may still act on the session.
+    func isCurrent(_ captured: UInt64, running: Bool) -> Bool {
+        running && captured == value
+    }
+
+    /// Whether `captured` still owns session-scoped flags (e.g. the
+    /// `reconnecting` flag a stale reconnect's `defer` must not clear
+    /// out from under the new session's reconnect).
+    func owns(_ captured: UInt64) -> Bool {
+        captured == value
+    }
+}
+
 /// Pure Swift `tsubasa-stealth` VPN Tunnel Engine designed for Apple `NEPacketTunnelProvider` & macOS daemon.
 ///
 /// Features:
@@ -150,6 +180,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         var reconnecting: Bool = false
         var pendingPathChange: Bool = false
         var pathGeneration: UInt64 = 0
+        /// Bumped by every `stop()` (hence every `start()`/hotSwitch);
+        /// see `SessionGeneration`.
+        var sessionGeneration = SessionGeneration()
         var announcedHARQLinkID: UInt32 = 0
 
         var bytesUp: UInt64 = 0
@@ -354,6 +387,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         deliverPackets: @escaping @Sendable ([Data]) -> Void
     ) throws {
         stop()
+        // `stop()` invalidated every older session; this start (a
+        // hotSwitch included) owns the fresh generation. Anything still
+        // in flight under an older one is stale and must not install.
+        let sessionGen = stateLock.withLock { $0.sessionGeneration.value }
 
         let cfg = normalized(rawConfig)
         if cfg.standaloneProxy != nil || cfg.isDirectMode {
@@ -542,21 +579,22 @@ public final class TsubasaEngine: @unchecked Sendable {
             return
         }
 
-        logger.log("--- connecting \(cfg.server) (transport=\(mode) \(obfsDesc) pq=\(cfg.pqEnabled ? "on" : "off") hop=\(cfg.portHop) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=swift) ---")
+        logger.log("--- connecting \(cfg.server) (transport=\(mode) \(obfsDesc) pq=\(cfg.pqEnabled ? "on" : "off") hop=\(cfg.portHop.isEmpty ? "anchored" : cfg.portHop) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=swift) ---")
 
         do {
             switch mode {
             case "tcp":
-                try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
             case "udp":
                 if lookLower == "tls" {
                     logger.log("look=tls is TCP-only -> connecting via TCP TLS mimicry")
-                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                 } else {
                     try establishUDP(
                         endpoint: endpoint,
                         psk: psk,
                         cfg: cfg,
+                        sessionGeneration: sessionGen,
                         shaper: shaper,
                         hopRange: hopRange,
                         hopInterval: hopInterval,
@@ -565,10 +603,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                 }
             case "faketcp":
                 if hasFakeTCPBackend {
-                    try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, timeoutSeconds: 6.0)
+                    try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 6.0)
                 } else {
                     logger.log("Fake-TCP requires macOS root daemon (euid==0); falling back to TCP/TLS")
-                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                 }
             case "faketcp-auto":
                 if !hasFakeTCPBackend {
@@ -579,6 +617,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         endpoint: endpoint,
                         psk: psk,
                         cfg: cfg,
+                        sessionGeneration: sessionGen,
                         shaper: shaper,
                         hopRange: hopRange,
                         hopInterval: hopInterval,
@@ -586,33 +625,34 @@ public final class TsubasaEngine: @unchecked Sendable {
                     )
                 } catch let cryptoErr as TsubasaCryptoError {
                     if case .unsupportedVersion = cryptoErr { throw cryptoErr }
-                    if isStopped() { throw cryptoErr }
+                    if !isCurrentSession(sessionGen) { throw cryptoErr }
                     if hasFakeTCPBackend {
                         logger.log("faketcp-auto -> UDP failed (\(cryptoErr.localizedDescription)), switching to Fake-TCP")
-                        try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, timeoutSeconds: 6.0)
+                        try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 6.0)
                     } else {
                         logger.log("faketcp-auto -> UDP failed (\(cryptoErr.localizedDescription)), falling back to TCP/TLS")
-                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                     }
                 } catch {
-                    if isStopped() { throw error }
+                    if !isCurrentSession(sessionGen) { throw error }
                     if hasFakeTCPBackend {
                         logger.log("faketcp-auto -> UDP failed (\(error.localizedDescription)), switching to Fake-TCP")
-                        try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, timeoutSeconds: 6.0)
+                        try establishFakeTCP(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 6.0)
                     } else {
                         logger.log("faketcp-auto -> UDP failed (\(error.localizedDescription)), falling back to TCP/TLS")
-                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                     }
                 }
             default: // "auto": try UDP for 6s (unless look=tls), then transparently fall back to TCP/TLS
                 if lookLower == "tls" {
-                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                 } else {
                     do {
                         try establishUDP(
                             endpoint: endpoint,
                             psk: psk,
                             cfg: cfg,
+                            sessionGeneration: sessionGen,
                             shaper: shaper,
                             hopRange: hopRange,
                             hopInterval: hopInterval,
@@ -622,19 +662,26 @@ public final class TsubasaEngine: @unchecked Sendable {
                         if case .unsupportedVersion = cryptoErr {
                             throw cryptoErr
                         }
-                        if isStopped() { throw cryptoErr }
+                        if !isCurrentSession(sessionGen) { throw cryptoErr }
                         logger.log("auto -> UDP failed (\(cryptoErr.localizedDescription)), falling back to TCP/TLS")
-                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                     } catch {
-                        if isStopped() { throw error }
+                        if !isCurrentSession(sessionGen) { throw error }
                         logger.log("auto -> UDP failed (\(error.localizedDescription)), falling back to TCP/TLS")
-                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                        try establishStream(endpoint: endpoint, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                     }
                 }
             }
+            guard isCurrentSession(sessionGen) else {
+                throw TsubasaEngineError.cancelled
+            }
             installTimers()
         } catch {
-            stop()
+            // A superseded start (newer hotSwitch/stop already owns the
+            // engine) must not tear the new session down on its way out.
+            if stateLock.withLock({ $0.sessionGeneration.owns(sessionGen) }) {
+                stop()
+            }
             throw error
         }
     }
@@ -655,6 +702,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.running = false
             st.sleeping = false
             st.reconnecting = false
+            st.pendingPathChange = false
+            st.sessionGeneration.invalidate()
             st.udpRecoveryProbing = false
             st.fastTimerSuspended = false
             st.keepaliveTimerSuspended = false
@@ -1506,13 +1555,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         endpoint: ServerEndpoint,
         psk: Data,
         cfg: TunnelConfig,
+        sessionGeneration sessionGen: UInt64,
         shaper: (any WireShaper)?,
         hopRange: (lo: UInt16, hi: UInt16)?,
         hopInterval: Double,
         timeoutSeconds: Double,
         cancelCheck: (@Sendable () -> Bool)? = nil
     ) throws {
-        let effectiveCancel: @Sendable () -> Bool = cancelCheck ?? { [weak self] in self?.isStopped() ?? true }
+        guard isCurrentSession(sessionGen) else {
+            throw TsubasaEngineError.cancelled
+        }
+        let effectiveCancel: @Sendable () -> Bool = { [weak self] in
+            (cancelCheck?() ?? false) || !(self?.isCurrentSession(sessionGen) ?? false)
+        }
         let (savedWin, savedMaxWire) = stateLock.withLock { st -> (DropWindow, Int) in
             st.haveCalib ? (st.calibWin, st.calibMaxWire) : (DropWindow(), cfg.maxWire)
         }
@@ -1607,7 +1662,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         let hasStreams = link.hasCapability(TsubasaCrypto.capStream)
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
-        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?) in
+        let installed: (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?)? = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?)? in
+            // Stale dial: a hotSwitch/stop superseded this session while
+            // handshaking. Install nothing over the new session.
+            guard st.sessionGeneration.isCurrent(sessionGen, running: st.running) else { return nil }
             let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
             let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
             let vdnsIP = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
@@ -1685,6 +1743,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             return (old, prevLink, prevCal, keep, drop)
         }
+        guard let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = installed else {
+            wire.close()
+            logger.log("stale session discarded: datagram dial for \(cfg.server) superseded by hotSwitch/stop, new session untouched")
+            throw TsubasaEngineError.cancelled
+        }
         if let prevLink = oldPrevLink {
             link.inheritRate(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
@@ -1750,6 +1813,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Rebind surviving StreamConn token to the new UDP session immediately!
         liveStream?.ping()
 
+        guard isCurrentSession(sessionGen) else {
+            logger.log("stale session discarded: UDP session for \(cfg.server) superseded right after install")
+            throw TsubasaEngineError.cancelled
+        }
         if UDPBlackholePolicy.shouldRunCanary(mode: cfg.transport) {
             startUDPCanary(link: link, wire: wire, initialPath0Sent: path0SentCount, rttMs: rttMs)
         }
@@ -1761,13 +1828,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         endpoint: ServerEndpoint,
         psk: Data,
         cfg: TunnelConfig,
+        sessionGeneration sessionGen: UInt64,
         timeoutSeconds: Double,
         cancelCheck: (@Sendable () -> Bool)? = nil
     ) throws {
         guard let dialer = fakeTCPDialerLock.withLock({ $0.dialer }) else {
             throw FakeTCPError.unsupported("Fake-TCP backend not registered")
         }
-        let effectiveCancel: @Sendable () -> Bool = cancelCheck ?? { [weak self] in self?.isStopped() ?? true }
+        guard isCurrentSession(sessionGen) else {
+            throw TsubasaEngineError.cancelled
+        }
+        let effectiveCancel: @Sendable () -> Bool = { [weak self] in
+            (cancelCheck?() ?? false) || !(self?.isCurrentSession(sessionGen) ?? false)
+        }
         let targetPort: UInt16 = (cfg.fakeTCPPort > 0 && cfg.fakeTCPPort <= 65535)
             ? UInt16(cfg.fakeTCPPort)
             : endpoint.port
@@ -1821,7 +1894,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         let hasStreams = link.hasCapability(TsubasaCrypto.capStream)
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
-        let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?) in
+        let installed: (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?)? = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, ActiveStreamConn?)? in
+            // Stale dial: a hotSwitch/stop superseded this session while
+            // handshaking. Install nothing over the new session.
+            guard st.sessionGeneration.isCurrent(sessionGen, running: st.running) else { return nil }
             let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
             let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
             let vdnsIP = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
@@ -1894,6 +1970,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             return (old, prevLink, prevCal, keep, drop)
         }
+        guard let (oldTransport, oldPrevLink, oldCalib, survivingStream, streamToClose) = installed else {
+            wire.close()
+            logger.log("stale session discarded: datagram dial for \(cfg.server) superseded by hotSwitch/stop, new session untouched")
+            throw TsubasaEngineError.cancelled
+        }
         if let prevLink = oldPrevLink {
             link.inheritRate(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
@@ -1918,6 +1999,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         reorderLock.withLock { $0 = rb }
         retireOldTransport(oldTransport)
 
+        guard isCurrentSession(sessionGen) else {
+            logger.log("stale session discarded: Fake-TCP session for \(cfg.server) superseded right after install")
+            throw TsubasaEngineError.cancelled
+        }
         logger.log("Fake-TCP connected endpoint=\(fakeEndpoint.host):\(fakeEndpoint.port) session=\(link.id) rtt=\(rttMs)ms pq=\(link.isSecured ? "mlkem768" : "off") maxWire=\(baseMaxWire) streams=\(hasStreams ? "v2-stripes" : "off")")
         if let shapeWire = link.encodeShapeCfg(win: DropWindow(), maxWire: baseMaxWire) {
             wire.send(shapeWire)
@@ -1936,6 +2021,7 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private func startUDPCanary(link: TsubasaLink, wire: UDPMultiPath, initialPath0Sent: Int, rttMs: Int) {
         let linkID = link.id
+        let sessionGen = stateLock.withLock { $0.sessionGeneration.value }
         let neededProbes = max(5, 8 - initialPath0Sent)
         let targetOrdinal = max(1, 6 - initialPath0Sent) // the exact 6th UDP datagram on path 0
 
@@ -1993,7 +2079,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         controlQueue.asyncAfter(deadline: .now() + deadlineSec) { [weak self] in
             guard let self else { return }
             let action: (escalate: Bool, deadCount: Int, sessionDown: UInt64, mode: String, adaptive: AdaptivePathPolicy.BlackholeDecision, configuredPaths: Int)? = self.stateLock.withLock { st in
-                guard st.running && !st.sleeping && !st.reconnecting else { return nil }
+                guard st.sessionGeneration.isCurrent(sessionGen, running: st.running),
+                      !st.sleeping && !st.reconnecting else { return nil }
                 guard st.udpCanaryLinkID == linkID else { return nil }
                 guard !st.udpCanaryVerified else { return nil }
                 if UDPBlackholePolicy.shouldResetDeadCount(sessionBytesDown: st.udpSessionBytesDown) {
@@ -2053,7 +2140,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         logger.log("calibrated: shaping wire [\(win.lo),\(win.hi)] maxWire=\(clampedMaxWire)")
     }
 
-    private func establishStream(endpoint: ServerEndpoint, psk: Data, cfg: TunnelConfig) throws {
+    private func establishStream(endpoint: ServerEndpoint, psk: Data, cfg: TunnelConfig, sessionGeneration sessionGen: UInt64) throws {
+        guard isCurrentSession(sessionGen) else {
+            throw TsubasaEngineError.cancelled
+        }
         let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2080,13 +2170,17 @@ public final class TsubasaEngine: @unchecked Sendable {
                 self?.handleInboundDatagramBatch(msgs, isStream: true)
             },
             onDisconnect: { [weak self] reason in
-                self?.handleStreamDisconnect(reason: reason)
+                self?.handleStreamDisconnect(reason: reason, sessionGeneration: sessionGen)
             }
         )
 
         link.wantReports(0.250)
 
-        let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers, prevDeadUDPs) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int) in
+        let installed: (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int)? = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int)? in
+            // Stale TCP/TLS escalation: the dial has no cancellation, so
+            // a hotSwitch during the handshake must discard its result
+            // here instead of installing over the new session.
+            guard st.sessionGeneration.isCurrent(sessionGen, running: st.running) else { return nil }
             let old = st.transport
             let prevLink = st.link
             if case .stream = old, let prevL = st.link {
@@ -2152,6 +2246,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.consecutiveDeadUDPs = 0
             return (old, prevLink, prevCal, sc, br, st.streamLate, st.streamAnswers, prevDead)
         }
+        guard let (oldTransport, oldPrevLink, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers, prevDeadUDPs) = installed else {
+            stream.close()
+            logger.log("stale session discarded: TCP/TLS dial for \(cfg.server) superseded by hotSwitch/stop, new session untouched")
+            throw TsubasaEngineError.cancelled
+        }
         if let prevLink = oldPrevLink {
             _ = link.sayInPlaceOf(prevLink)
         }
@@ -2171,6 +2270,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         reorderLock.withLock { $0 = nil }
         retireOldTransport(oldTransport)
 
+        guard isCurrentSession(sessionGen) else {
+            logger.log("stale session discarded: TCP/TLS session for \(cfg.server) superseded right after install")
+            throw TsubasaEngineError.cancelled
+        }
         stream.startPulse(queue: controlQueue, link: link, beatSeconds: 5.0)
         // Stream mode runs its own Wire v2 streamPulse; disarm the 25ms UDP fastTimer so it stays at 0 Hz.
         stateLock.withLock { st in
@@ -2187,17 +2290,23 @@ public final class TsubasaEngine: @unchecked Sendable {
         logger.log("TCP/TLS connected session=\(link.id) mode=\(mode) rtt=\(rttMs)ms \(tlsMode) pq=\(link.isSecured ? "mlkem768" : "off")\(temporaryNote)")
     }
 
-    private func handleStreamDisconnect(reason: String) {
-        let sessionAge: Double = stateLock.withLock { st in
-            if case .stream(let s) = st.transport {
-                if let l = st.link {
-                    let (late, answers) = l.lateness()
-                    st.streamLate = late
-                    st.streamAnswers = answers
-                }
-                return s.sessionAgeSeconds
+    private func handleStreamDisconnect(reason: String, sessionGeneration sessionGen: UInt64) {
+        // A disconnect from a stream belonging to a superseded session
+        // (hotSwitch already installed a new one) must not reconnect
+        // over the new session.
+        let sessionAge: Double? = stateLock.withLock { st in
+            guard st.sessionGeneration.isCurrent(sessionGen, running: st.running),
+                  case .stream(let s) = st.transport else { return nil }
+            if let l = st.link {
+                let (late, answers) = l.lateness()
+                st.streamLate = late
+                st.streamAnswers = answers
             }
-            return 0
+            return s.sessionAgeSeconds
+        }
+        guard let sessionAge else {
+            logger.log("TCP/TLS disconnected (\(reason)) ignored: stale session superseded by hotSwitch/stop")
+            return
         }
         logger.log("TCP/TLS disconnected (\(reason))")
         // Match Go relay/stream.go supervise: reconnect immediately if session lived >= 200ms,
@@ -2929,7 +3038,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         enum KeepaliveAction {
             case none
             case sendDatagramKeepalive(TsubasaLink, ActiveTransport)
-            case probeUDPRecovery(endpoint: ServerEndpoint, serverPorts: [UInt16], psk: Data, shaper: (any WireShaper)?, look: String, lookName: String, hello: String, hopRange: (UInt16, UInt16)?, pathGen: UInt64)
+            case probeUDPRecovery(endpoint: ServerEndpoint, serverPorts: [UInt16], psk: Data, shaper: (any WireShaper)?, look: String, lookName: String, hello: String, hopRange: (UInt16, UInt16)?, pathGen: UInt64, sessionGen: UInt64)
         }
 
         let action: KeepaliveAction = stateLock.withLock { st in
@@ -3000,7 +3109,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                     lookName: lookName,
                     hello: cfg.hello,
                     hopRange: st.hopRange,
-                    pathGen: st.pathGeneration
+                    pathGen: st.pathGeneration,
+                    sessionGen: st.sessionGeneration.value
                 )
 
             case .none:
@@ -3013,19 +3123,24 @@ public final class TsubasaEngine: @unchecked Sendable {
             break
         case .sendDatagramKeepalive(let link, let transport):
             sendWire(link.keepalive(), over: transport)
-        case .probeUDPRecovery(let endpoint, let serverPorts, let psk, let shaper, let look, let lookName, let hello, let hopRange, let pathGen):
+        case .probeUDPRecovery(let endpoint, let serverPorts, let psk, let shaper, let look, let lookName, let hello, let hopRange, let pathGen, let sessionGen):
             reconnectQueue.async { [weak self] in
                 guard let self else { return }
                 let stillEligible: @Sendable () -> Bool = { [weak self] in
                     guard let self else { return false }
                     return self.stateLock.withLock { st in
-                        guard st.running && !st.sleeping && !st.reconnecting else { return false }
+                        guard st.sessionGeneration.isCurrent(sessionGen, running: st.running),
+                              !st.sleeping && !st.reconnecting else { return false }
                         guard case .stream = st.transport else { return false }
                         return st.pathGeneration == pathGen
                     }
                 }
                 defer {
-                    self.stateLock.withLock { $0.udpRecoveryProbing = false }
+                    self.stateLock.withLock { st in
+                        if st.sessionGeneration.owns(sessionGen) {
+                            st.udpRecoveryProbing = false
+                        }
+                    }
                 }
                 guard stillEligible() else { return }
                 let ok = UDPMultiPath.probeUDPConnectivity(
@@ -3202,21 +3317,26 @@ public final class TsubasaEngine: @unchecked Sendable {
         settleMs: Int = 0,
         preferFakeTCP: Bool = false
     ) {
-        let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, (any WireShaper)?, (UInt16, UInt16)?, Double, UInt64)? in
+        let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, (any WireShaper)?, (UInt16, UInt16)?, Double, UInt64, UInt64)? in
             guard st.running && !st.reconnecting else { return nil }
             guard let cfg = st.config, let ep = st.endpoint, let psk = st.psk else { return nil }
             st.reconnecting = true
             st.pendingPathChange = false
-            return (cfg, ep, psk, st.shaper, st.hopRange, st.hopIntervalSec, st.pathGeneration)
+            return (cfg, ep, psk, st.shaper, st.hopRange, st.hopIntervalSec, st.pathGeneration, st.sessionGeneration.value)
         }
-        guard let (cfg, ep, psk, shaper, hopRange, hopInterval, initialGen) = snapshot else { return }
+        guard let (cfg, ep, psk, shaper, hopRange, hopInterval, initialGen, sessionGen) = snapshot else { return }
 
         reconnectQueue.async { [weak self] in
             guard let self else { return }
             defer {
-                self.stateLock.withLock {
-                    $0.reconnecting = false
-                    $0.pendingPathChange = false
+                // Only the owning generation clears the flags: a stale
+                // reconnect finishing after a hotSwitch must not clear
+                // the new session's reconnect state.
+                self.stateLock.withLock { st in
+                    if st.sessionGeneration.owns(sessionGen) {
+                        st.reconnecting = false
+                        st.pendingPathChange = false
+                    }
                 }
             }
             if settleMs > 0 {
@@ -3233,9 +3353,14 @@ public final class TsubasaEngine: @unchecked Sendable {
             var tryFakeTCPFirst = preferFakeTCP && hasFakeTCP
             var udpConsecutiveFails = 0
 
-            while !self.isStopped() {
+            // A hotSwitch/stop supersedes this whole reconnect: exit
+            // instead of redialing the old node over the new session.
+            // (Path changes within the session still adapt via curGen.)
+            while self.isCurrentSession(sessionGen) {
                 let latestGen = self.stateLock.withLock { st -> UInt64 in
-                    st.pendingPathChange = false
+                    if st.sessionGeneration.owns(sessionGen) {
+                        st.pendingPathChange = false
+                    }
                     return st.pathGeneration
                 }
                 if latestGen != curGen {
@@ -3249,25 +3374,28 @@ public final class TsubasaEngine: @unchecked Sendable {
                 let attemptGen = curGen
                 let cancelledForAttempt: @Sendable () -> Bool = { [weak self] in
                     guard let self else { return true }
-                    return self.stateLock.withLock { !$0.running || $0.pathGeneration != attemptGen }
+                    return self.stateLock.withLock {
+                        !$0.sessionGeneration.isCurrent(sessionGen, running: $0.running)
+                            || $0.pathGeneration != attemptGen
+                    }
                 }
 
                 do {
                     switch mode {
                     case "tcp":
-                        try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                        try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                     case "udp":
                         if lookLower == "tls" {
-                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                         } else if tryStreamFirst {
                             do {
-                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
                                 tryStreamFirst = false
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
@@ -3275,12 +3403,12 @@ public final class TsubasaEngine: @unchecked Sendable {
                         } else {
                             do {
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 if cancelledForAttempt() { continue }
                                 // Repeated handshake failure is also a
                                 // zero-progress streak: temporarily escalate
@@ -3295,33 +3423,37 @@ public final class TsubasaEngine: @unchecked Sendable {
                         }
                     case "faketcp":
                         if hasFakeTCP {
-                            try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
+                            try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
                         } else {
-                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                         }
                     case "faketcp-auto":
                         if tryStreamFirst && lookLower != "tls" {
                             do {
-                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
                                 tryStreamFirst = false
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
                             }
                         } else if tryFakeTCPFirst {
                             do {
-                                try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
+                                try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
                             } catch {
-                                if self.isStopped() { return }
-                                self.stateLock.withLock { $0.autoWire?.switchFailed() }
+                                if !self.isCurrentSession(sessionGen) { return }
+                                self.stateLock.withLock { st in
+                                    if st.sessionGeneration.owns(sessionGen) {
+                                        st.autoWire?.switchFailed()
+                                    }
+                                }
                                 tryFakeTCPFirst = false
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
@@ -3329,32 +3461,32 @@ public final class TsubasaEngine: @unchecked Sendable {
                         } else {
                             do {
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 if cancelledForAttempt() { continue }
                                 if hasFakeTCP {
-                                    try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
+                                    try self.establishFakeTCP(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, timeoutSeconds: 3.5, cancelCheck: cancelledForAttempt)
                                 } else {
-                                    try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                    try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                                 }
                             }
                         }
                     default:
                         if lookLower == "tls" {
-                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                         } else if tryStreamFirst {
                             do {
-                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
                                 tryStreamFirst = false
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
@@ -3362,17 +3494,17 @@ public final class TsubasaEngine: @unchecked Sendable {
                         } else {
                             do {
                                 try self.establishUDP(
-                                    endpoint: ep, psk: psk, cfg: cfg, shaper: shaper,
+                                    endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen, shaper: shaper,
                                     hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
                                     cancelCheck: cancelledForAttempt
                                 )
                             } catch {
-                                if self.isStopped() { return }
+                                if !self.isCurrentSession(sessionGen) { return }
                                 if cancelledForAttempt() { continue }
                                 udpConsecutiveFails += 1
                                 if udpConsecutiveFails >= 2 {
                                     self.logger.log("reconnect: UDP failed (\(error.localizedDescription)), trying TCP/TLS")
-                                    try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                    try self.establishStream(endpoint: ep, psk: psk, cfg: cfg, sessionGeneration: sessionGen)
                                 } else {
                                     throw error
                                 }
@@ -3380,6 +3512,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                         }
                     }
 
+                    guard self.isCurrentSession(sessionGen) else {
+                        self.logger.log("reconnect: session superseded by hotSwitch/stop, discarding stale reconnect (\(reason))")
+                        return
+                    }
                     let needsAnotherPass = self.stateLock.withLock { $0.pendingPathChange || $0.pathGeneration != attemptGen }
                     if needsAnotherPass {
                         self.logger.log("path changed during handshake -> refreshing on newest interface")
@@ -3392,28 +3528,28 @@ public final class TsubasaEngine: @unchecked Sendable {
                         self.logger.log("reconnect aborted: \(cryptoErr.localizedDescription)")
                         return
                     }
-                    if self.isStopped() { return }
+                    if !self.isCurrentSession(sessionGen) { return }
                     if cancelledForAttempt() {
                         backoffMs = 200
                         continue
                     }
                     self.logger.log("reconnect retry failed: \(cryptoErr.localizedDescription)")
                     var remaining = backoffMs
-                    while remaining > 0 && !self.isStopped() && !cancelledForAttempt() {
+                    while remaining > 0 && !cancelledForAttempt() {
                         let step = min(100, remaining)
                         Thread.sleep(forTimeInterval: Double(step) / 1000.0)
                         remaining -= step
                     }
                     backoffMs = min(backoffMs * 2, 2000)
                 } catch {
-                    if self.isStopped() { return }
+                    if !self.isCurrentSession(sessionGen) { return }
                     if cancelledForAttempt() {
                         backoffMs = 200
                         continue
                     }
                     self.logger.log("reconnect retry failed: \(error.localizedDescription)")
                     var remaining = backoffMs
-                    while remaining > 0 && !self.isStopped() && !cancelledForAttempt() {
+                    while remaining > 0 && !cancelledForAttempt() {
                         let step = min(100, remaining)
                         Thread.sleep(forTimeInterval: Double(step) / 1000.0)
                         remaining -= step
@@ -3421,11 +3557,16 @@ public final class TsubasaEngine: @unchecked Sendable {
                     backoffMs = min(backoffMs * 2, 2000)
                 }
             }
+            self.logger.log("reconnect: session superseded by hotSwitch/stop, discarding stale reconnect (\(reason))")
         }
     }
 
-    private func isStopped() -> Bool {
-        stateLock.withLock { !$0.running }
+    /// Whether work captured under `sessionGen` may still act: the
+    /// engine is running *and* no stop/start (hotSwitch) has superseded
+    /// that generation since. `isStopped()` alone is not enough — a
+    /// hotSwitch sets `running` back to `true` for the new session.
+    private func isCurrentSession(_ sessionGen: UInt64) -> Bool {
+        stateLock.withLock { $0.sessionGeneration.isCurrent(sessionGen, running: $0.running) }
     }
 
     /// Performs a real 1-RTT `tsubasa` UDP handshake latency probe (supports IPv4 & IPv6,

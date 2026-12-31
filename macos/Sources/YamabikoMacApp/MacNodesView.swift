@@ -351,7 +351,7 @@ private struct MacNodeEditorSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
-                    TextField("端口跳跃范围（如 15000-15999）", text: $draft.portHop)
+                    TextField("端口跳跃范围（留空锚定基础端口，如 15000-15999）", text: $draft.portHop)
                     if !isMimicSelected {
                         TextField("TLS 域名 (SNI，可选)", text: $draft.tcpSNI)
                     }

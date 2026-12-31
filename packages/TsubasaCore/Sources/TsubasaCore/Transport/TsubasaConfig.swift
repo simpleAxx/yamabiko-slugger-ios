@@ -143,7 +143,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         transport: String = "auto",
         tcpSNI: String = "",
         tcpInsecure: Bool = false,
-        portHop: String = "15000-15999",
+        portHop: String = "", // anchored on the base port unless a hop range is explicitly configured
         portHopInterval: String = "120s",
         paths: Int = 4,
         obfsEnabled: Bool = true,

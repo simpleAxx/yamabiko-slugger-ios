@@ -1911,8 +1911,10 @@ final class UDPMultiPath: @unchecked Sendable {
             slotBegunAt: Array(repeating: Date(), count: slots.count)
         ))
 
-        if hopRange != nil && hopIntervalSeconds > 0 {
+        if Self.shouldScheduleRoutineHop(hasHopRange: hopRange != nil, intervalSeconds: hopIntervalSeconds) {
             scheduleNextHop()
+        } else if let hopRange {
+            logger.log("port-hop: range \(hopRange.lo)-\(hopRange.hi) anchored (routine rotation off; dead paths re-hop, base-port anchor kept)")
         }
     }
 
@@ -2200,7 +2202,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 st.hopTimer = nil
                 return (t, false)
             }
-            return (nil, st.hopTimer == nil && hopRange != nil && hopIntervalSeconds > 0)
+            return (nil, st.hopTimer == nil && Self.shouldScheduleRoutineHop(hasHopRange: hopRange != nil, intervalSeconds: hopIntervalSeconds))
         }
         action.cancel?.cancel()
         if action.needSchedule {
@@ -2217,7 +2219,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 st.hopTimer = nil
                 return (t, false)
             }
-            return (nil, st.hopTimer == nil && hopRange != nil && hopIntervalSeconds > 0)
+            return (nil, st.hopTimer == nil && Self.shouldScheduleRoutineHop(hasHopRange: hopRange != nil, intervalSeconds: hopIntervalSeconds))
         }
         action.cancel?.cancel()
         if action.needSchedule {
@@ -2241,7 +2243,8 @@ final class UDPMultiPath: @unchecked Sendable {
     /// halving throughput and leaving speedtests on one path.
     /// Throttled to once per 15s per path.
     func hopPathNow(_ idx: Int) {
-        guard let range = hopRange else { return }
+        guard Self.shouldFastRehopDeadPath(hasHopRange: hopRange != nil),
+              let range = hopRange else { return }
         let allowed = stateLock.withLock { st -> Bool in
             guard !st.closed, !st.idle, !st.sleeping,
                   idx >= 0, idx < st.slots.count else { return false }
@@ -2258,7 +2261,8 @@ final class UDPMultiPath: @unchecked Sendable {
     }
 
     private func scheduleNextHop(waitOverride: Double? = nil) {
-        guard let range = hopRange else { return }
+        guard Self.shouldScheduleRoutineHop(hasHopRange: hopRange != nil, intervalSeconds: hopIntervalSeconds),
+              let range = hopRange else { return }
         let jitter = Double.random(in: 0.75...1.25)
         let targetInterval = max(5.0, hopIntervalSeconds * jitter)
         let elapsed = stateLock.withLock { durationSeconds(.now - $0.lastHopAt) }
@@ -2406,6 +2410,27 @@ final class UDPMultiPath: @unchecked Sendable {
         } else {
             newSlot.close()
         }
+    }
+
+    /// Routine port rotation is OFF (2026-12-31): with QUIC/Chrome
+    /// mimicry the cover no longer needs frequent port changes, and
+    /// every routine hop gambles a live path on a fresh port that may
+    /// be carrier-filtered (the sole-alive deferral only covered the
+    /// busy single-path case). A configured hop range is still honored
+    /// for the initial dispersed placement (base-port anchor + strata,
+    /// see `dispersedPort`), CapBack flow renewal and dead-path
+    /// revival (`hopPathNow`) — it just never rotates a live path on
+    /// a timer. No hop configured = every path anchored on the base
+    /// port, as before.
+    static func shouldScheduleRoutineHop(hasHopRange: Bool, intervalSeconds: Double) -> Bool {
+        _ = (hasHopRange, intervalSeconds)
+        return false
+    }
+
+    /// Dead paths still re-hop fast within a configured range instead
+    /// of waiting for a reconnect.
+    static func shouldFastRehopDeadPath(hasHopRange: Bool) -> Bool {
+        hasHopRange
     }
 
     static func randomPort(lo: UInt16, hi: UInt16) -> UInt16 {

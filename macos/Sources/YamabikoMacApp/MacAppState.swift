@@ -1073,7 +1073,7 @@ final class MacAppState {
         let pw = scalar("password") ?? ""
         let tp = scalar("transport") ?? "auto"
         let sni = scalar("tcp-sni") ?? ""
-        let hop = scalar("port-hop") ?? "15000-15999"
+        let hop = scalar("port-hop") ?? "" // no legacy hop = anchored on the base port
         let paths = Int(scalar("paths") ?? "4") ?? 4
         let tunAddr = scalar("tun-addr") ?? ""
 

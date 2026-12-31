@@ -62,6 +62,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var ipcServer: TunnelIPCServer?
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    /// Monotonic hotSwitch identity: a newer hotSwitch (or stopTunnel)
+    /// invalidates any older one still waiting on network-settings
+    /// application, so it cannot start its engine over the newer node.
+    /// The engine has its own session generation for stale reconnects;
+    /// this guards the provider-level async settings hop.
+    private let hotSwitchGenerationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private let latestNWPathLock = OSAllocatedUnfairLock<Network.NWPath?>(initialState: nil)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
     private let udpRelayLock = OSAllocatedUnfairLock<DirectUDPRelay?>(initialState: nil)
@@ -482,10 +488,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             endpoint = parsed
         }
         let newHost = endpoint?.host ?? newConfig.standaloneProxy?.host ?? "10.9.0.1"
+        let hotSwitchGen = hotSwitchGenerationLock.withLock { gen -> UInt64 in
+            gen &+= 1
+            return gen
+        }
 
         tunnelQueue.async { [weak self] in
             guard let self, !self.stoppingLock.withLock({ $0 }) else {
                 completion(.failure(NSError(domain: Self.extensionBundleID, code: 2003, userInfo: [NSLocalizedDescriptionKey: "隧道正在关闭"])))
+                return
+            }
+            guard self.hotSwitchGenerationLock.withLock({ $0 }) == hotSwitchGen else {
+                self.engine.logExternal("tunnel: hotSwitch to \(newConfig.name) superseded by a newer hotSwitch, discarded")
+                completion(.failure(NSError(domain: Self.extensionBundleID, code: 2004, userInfo: [NSLocalizedDescriptionKey: "热切换已被更新的请求取代"])))
                 return
             }
 
@@ -638,6 +653,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let startEngine: () -> Void = { [weak self] in
                 guard let self else { return }
+                guard self.hotSwitchGenerationLock.withLock({ $0 }) == hotSwitchGen,
+                      !self.stoppingLock.withLock({ $0 }) else {
+                    self.engine.logExternal("tunnel: hotSwitch to \(newConfig.name) superseded before engine start, discarded")
+                    completion(.failure(NSError(domain: Self.extensionBundleID, code: 2004, userInfo: [NSLocalizedDescriptionKey: "热切换已被更新的请求取代"])))
+                    return
+                }
                 self.engine.logExternal("tunnel: hotSwitch -> \(newConfig.name) (\(newConfig.server)) mode=\(newConfig.routingPolicy) exit=\(newConfig.meshExitSpec.isEmpty ? (newConfig.chainedProxy != nil ? "chained" : (newConfig.standaloneProxy != nil ? "proxy" : "direct")) : newConfig.meshExitSpec)")
                 do {
                     try self.engine.start(config: engineConfig) { [weak self] packets in
@@ -808,6 +829,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.info("stopTunnel reason=\(reason.rawValue) (\(reasonName))")
         engine.logExternal("tunnel: stopTunnel reason=\(reason.rawValue) (\(reasonName)) kind=\(kind)")
         stoppingLock.withLock { $0 = true }
+        hotSwitchGenerationLock.withLock { $0 &+= 1 }
         meshSettingsRefreshItem?.cancel()
         meshSettingsRefreshItem = nil
         activeSettingsConfig = nil

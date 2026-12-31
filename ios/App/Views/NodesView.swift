@@ -950,7 +950,7 @@ private struct NodeEditorSheet: View {
                         HStack {
                             Text("端口跳跃")
                             Spacer()
-                            TextField("15000-15999", text: $draft.portHop)
+                            TextField("留空锚定基础端口", text: $draft.portHop)
                                 .multilineTextAlignment(.trailing)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
