@@ -1497,9 +1497,13 @@ def mesh_get_status(conn=None, include_hidden=False):
 def mesh_generate_invite(rights="open,leave,manage"):
     key = _read_mesh_owner_key()
     if not key:
+        print("[mesh-invite] failed: mesh not initialized or owner key unreadable", file=sys.stderr, flush=True)
         return False, "Mesh 未初始化或主密钥缺失"
     ok, out = _run_mesh_cmd(["invite", MESH_DIR, "-can", rights, "-key", key])
     if not ok:
+        # Log server-side: previously the 500 body was the only copy of the error,
+        # so journal showed bare 500s with no cause (e.g. mesh file permissions).
+        print(f"[mesh-invite] failed rights={rights}: {out}", file=sys.stderr, flush=True)
         return False, out
     m = re.search(r"tsubasa-join:\S+", out)
     return (True, m.group(0)) if m else (False, out or "未生成邀请码")
@@ -2765,7 +2769,36 @@ class PanelHandler(BaseHTTPRequestHandler):
                         ctype = "application/javascript; charset=utf-8"
                     else:
                         ctype = "text/plain; charset=utf-8"
-                    return self._serve_local_file(rule_path, ctype, is_head=is_head)
+                    if rel == "china-ip.txt":
+                        return self._serve_local_file(rule_path, ctype, is_head=is_head)
+                    # Module/script/rules files embed derived subscription URLs
+                    # (script-path, geoip_cn_url). Render them per requester so a
+                    # token rotation cannot strand a dead token in the file and
+                    # one user never receives another user's token.
+                    with open(rule_path, "r", encoding="utf-8") as rf:
+                        rendered = rf.read()
+                    rendered = re.sub(
+                        r"https://serve-sub\.999330\.xyz/(?:sub/)?[A-Za-z0-9_-]{20,}/",
+                        "https://serve-sub.999330.xyz" + sub_prefix + "/",
+                        rendered,
+                    )
+                    rendered = rendered.replace("__SUB_PREFIX__", sub_prefix)
+                    raw = rendered.encode("utf-8")
+                    etag = f'"{sha256_bytes(raw)[:16]}"'
+                    if self.headers.get("If-None-Match", "") == etag:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    if not is_head:
+                        self.wfile.write(raw)
+                    return
                 return self.send_text(404, "Not Found")
 
             allow_mesh = user_allows_mesh(u)
