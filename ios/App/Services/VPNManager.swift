@@ -2715,8 +2715,9 @@ final class VPNManager {
         guard vpnStatus == .connected else {
             return
         }
-        let task = Task { [weak self] in
-            await self?.performLogsFetch()
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performLogsFetch()
         }
         logsRefreshTask = task
         await task.value
