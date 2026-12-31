@@ -60,13 +60,42 @@ public enum SubscriptionResources {
     /// does not depend on raw.githubusercontent.com being reachable for
     /// the hundreds of files a category like `cn` resolves through.
     public static func geositeFileURL(subscriptionURL: String, category: String) -> URL? {
-        let name = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !name.isEmpty, name.count <= 64,
-              name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "!" }),
+        guard let name = validGeositeName(category),
               let base = panelBaseURL(subscriptionURL: subscriptionURL) else {
             return nil
         }
         return base.appendingPathComponent("geosite").appendingPathComponent(name)
+    }
+
+    /// Panel-resolved geosite category: `<panelBase>/geosite-resolved/<name>`.
+    /// The panel flattens the whole v2fly `include:` graph server-side
+    /// (363 files for `cn`) into one file, so the client downloads a
+    /// category in a single request instead of hundreds of proxied files
+    /// that serially timed out. Attributes are preserved in the flat file;
+    /// the client still applies its own `@attr` rule filter locally.
+    public static func geositeResolvedURL(subscriptionURL: String, category: String) -> URL? {
+        guard let name = validGeositeName(category),
+              let base = panelBaseURL(subscriptionURL: subscriptionURL) else {
+            return nil
+        }
+        return base.appendingPathComponent("geosite-resolved").appendingPathComponent(name)
+    }
+
+    /// Panel-hosted GeoIP CN CIDR list: `<panelBase>/china-ip.txt`.
+    /// First source for the GeoIP download button; public gaoyifan
+    /// mirrors are the fallback when the panel is unreachable.
+    public static func chinaIPURL(subscriptionURL: String) -> URL? {
+        panelBaseURL(subscriptionURL: subscriptionURL)?
+            .appendingPathComponent("china-ip.txt")
+    }
+
+    private static func validGeositeName(_ category: String) -> String? {
+        let name = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty, name.count <= 64,
+              name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "!" }) else {
+            return nil
+        }
+        return name
     }
 
     /// Rule-pack address that rides along with the subscription:

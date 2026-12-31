@@ -1532,7 +1532,20 @@ GEOSITE_UPSTREAMS = (
     "https://testingcf.jsdelivr.net/gh/v2fly/domain-list-community@master/data/{name}",
     "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@master/data/{name}",
 )
-_geosite_fetch_lock = threading.Lock()
+# Per-name locks: one global lock serialized every uncached category fetch,
+# so resolving `cn` (363 files) through the proxy took 363 sequential
+# upstream round trips and clients timed out long before it finished.
+_geosite_locks_guard = threading.Lock()
+_geosite_locks = {}
+
+
+def _geosite_lock(name):
+    with _geosite_locks_guard:
+        lock = _geosite_locks.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _geosite_locks[name] = lock
+        return lock
 
 
 def geosite_category_bytes(name):
@@ -1548,7 +1561,7 @@ def geosite_category_bytes(name):
                 return f.read(), ""
     except OSError:
         pass
-    with _geosite_fetch_lock:
+    with _geosite_lock(name):
         # Re-check inside the lock: a concurrent request may have filled it.
         try:
             if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
@@ -1586,6 +1599,161 @@ def geosite_category_bytes(name):
         except OSError:
             pass
         return None, last_err
+
+
+GEOSITE_RESOLVED_MAX_FILES = 512
+GEOSITE_RESOLVED_MAX_DEPTH = 8
+GEOSITE_RESOLVED_MAX_ENTRIES = 400_000
+GEOSITE_RESOLVED_MAX_BYTES = 16 * 1024 * 1024
+GEOSITE_RESOLVED_CONCURRENCY = 16
+
+
+def _parse_geosite_file(text):
+    """Mirror of the client's v2fly parser: returns (entries, includes)
+    where entries are (head, frozenset(attrs)) and includes are
+    (name, required frozenset, excluded frozenset)."""
+    entries = []
+    includes = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0]
+        tokens = line.split()
+        if not tokens:
+            continue
+        head = tokens[0]
+        attr_tokens = [t for t in tokens[1:] if t.startswith("@")]
+        if head.startswith("include:"):
+            name = head[len("include:"):].lower()
+            if not GEOSITE_NAME_RE.match(name):
+                continue
+            required, excluded = set(), set()
+            for t in attr_tokens:
+                attr = t[1:].lower()
+                if attr[:1] in ("-", "!"):
+                    excluded.add(attr[1:])
+                elif attr:
+                    required.add(attr)
+            includes.append((name, frozenset(required), frozenset(excluded)))
+        else:
+            attrs = frozenset(t[1:].lower() for t in attr_tokens if len(t) > 1)
+            entries.append((head, attrs))
+    return entries, includes
+
+
+def geosite_resolved_bytes(name):
+    """Returns (bytes, error, missing_count): the category with its whole
+    include: graph resolved server-side into one flat v2fly-format file
+    (attributes preserved, exact duplicates removed), so the client makes
+    a single request instead of hundreds. 24h disk cache; stale cache is
+    served when resolution fails. A partial result (some include files
+    unreachable) is returned but not cached, so the next request retries
+    the missing files instead of pinning a truncated category for a day."""
+    if not GEOSITE_NAME_RE.match(name or ""):
+        return None, "invalid geosite category", 0
+    cache_dir = os.path.join(db.DATA_DIR, "geosite-resolved-cache")
+    cache_path = os.path.join(cache_dir, name)
+
+    def _fresh():
+        try:
+            if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
+                with open(cache_path, "rb") as f:
+                    return f.read()
+        except OSError:
+            pass
+        return None
+
+    body = _fresh()
+    if body is not None:
+        return body, "", 0
+    with _geosite_lock("resolved:" + name):
+        body = _fresh()
+        if body is not None:
+            return body, "", 0
+        from concurrent.futures import ThreadPoolExecutor
+
+        file_cache = {}  # name -> parsed | None (fetch failed)
+        seen_jobs = set()
+        level = [(name, frozenset(), frozenset(), 0)]
+        out_lines = []
+        seen_entries = set()
+        missing_names = set()
+        root_error = ""
+        fetched = 0
+        while level:
+            jobs = []
+            for job in level:
+                sig = (job[0], job[1], job[2])
+                if sig in seen_jobs or job[3] > GEOSITE_RESOLVED_MAX_DEPTH:
+                    continue
+                seen_jobs.add(sig)
+                jobs.append(job)
+            if not jobs:
+                break
+            want = []
+            for job in jobs:
+                if job[0] not in file_cache and job[0] not in want:
+                    if fetched + len(want) >= GEOSITE_RESOLVED_MAX_FILES:
+                        break
+                    want.append(job[0])
+            if want:
+                fetched += len(want)
+                with ThreadPoolExecutor(max_workers=GEOSITE_RESOLVED_CONCURRENCY) as pool:
+                    results = list(pool.map(geosite_category_bytes, want))
+                for fname, (fbody, ferr) in zip(want, results):
+                    if fbody is None:
+                        file_cache[fname] = None
+                        if fname == name:
+                            root_error = ferr
+                    else:
+                        file_cache[fname] = _parse_geosite_file(
+                            fbody.decode("utf-8", "replace"))
+            nxt = []
+            for jname, required, excluded, depth in jobs:
+                parsed = file_cache.get(jname)
+                if parsed is None:
+                    if depth > 0:
+                        missing_names.add(jname)
+                    continue
+                entries, includes = parsed
+                for head, attrs in entries:
+                    if not required.issubset(attrs) or excluded & attrs:
+                        continue
+                    key = (head, attrs)
+                    if key in seen_entries:
+                        continue
+                    seen_entries.add(key)
+                    line = head + "".join(" @" + a for a in sorted(attrs))
+                    out_lines.append(line)
+                    if len(out_lines) >= GEOSITE_RESOLVED_MAX_ENTRIES:
+                        break
+                for inc_name, inc_req, inc_excl in includes:
+                    nxt.append((inc_name, required | inc_req,
+                                excluded | inc_excl, depth + 1))
+                if len(out_lines) >= GEOSITE_RESOLVED_MAX_ENTRIES:
+                    break
+            if len(out_lines) >= GEOSITE_RESOLVED_MAX_ENTRIES:
+                break
+            level = nxt
+        if not out_lines:
+            try:
+                if os.path.isfile(cache_path):
+                    with open(cache_path, "rb") as f:
+                        return f.read(), "", len(missing_names)
+            except OSError:
+                pass
+            return None, root_error or "geosite resolution produced no entries", len(missing_names)
+        body = ("\n".join(out_lines) + "\n").encode("utf-8")
+        if len(body) > GEOSITE_RESOLVED_MAX_BYTES:
+            return None, "resolved geosite category too large", len(missing_names)
+        if not missing_names:
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                tmp = cache_path + f".tmp{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(body)
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
+        return body, "", len(missing_names)
 
 
 def mesh_revoke_machine(machine):
@@ -2735,6 +2903,28 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if not is_head:
                     self.wfile.write(raw)
+                return
+
+            # Geosite resolved category: /sub/<token>/geosite-resolved/<name>
+            # Whole include: graph flattened server-side into one file, so
+            # the client needs a single request (cn = 363 files otherwise).
+            if rest.startswith("geosite-resolved/") and self.command in ("GET", "HEAD"):
+                if not user_is_active(u):
+                    return self.send_json(403, {"error": "用户已禁用或过期"})
+                gname = urllib.parse.unquote(rest[len("geosite-resolved/"):]).strip().lower()
+                with _db_lock_released():
+                    body, gerr, gmissing = geosite_resolved_bytes(gname)
+                if body is None:
+                    return self.send_json(502, {"error": f"geosite-resolved {gname}: {gerr}"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                if gmissing:
+                    self.send_header("X-Geosite-Missing-Files", str(gmissing))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not is_head:
+                    self.wfile.write(body)
                 return
 
             # Geosite category proxy: /sub/<token>/geosite/<name>

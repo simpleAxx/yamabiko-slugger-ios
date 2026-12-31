@@ -521,6 +521,40 @@ public enum GeositeData {
     /// Fallback path when the v2fly file is unreachable: build the category
     /// from a plain domain list. Attribute-filtered refs cannot be satisfied
     /// by a plain list, so they return nil (caller keeps old cache).
+    /// Builds category data from the panel's flattened geosite file
+    /// (`/geosite-resolved/<name>`): plain v2fly lines with attributes
+    /// preserved and no `include:` left. The rule's own `@attr` filter is
+    /// applied here. Returns nil when the text still contains includes
+    /// (not actually resolved) or yields no entries, so callers fall back
+    /// to client-side include resolution.
+    public static func categoryFromResolved(ref: GeositeRuleRef, text: String) -> GeositeCategoryData? {
+        let parsed = parseV2Fly(text)
+        guard parsed.includes.isEmpty else { return nil }
+        let required = Set(ref.requiredAttributes)
+        let excluded = Set(ref.excludedAttributes)
+        var suffixes: [String] = []
+        var fulls: [String] = []
+        var keywords: [String] = []
+        var droppedRegexp = 0
+        for entry in parsed.entries {
+            guard required.isSubset(of: entry.attributes),
+                  excluded.isDisjoint(with: entry.attributes) else { continue }
+            switch entry.kind {
+            case "suffix": suffixes.append(entry.value)
+            case "full": fulls.append(entry.value)
+            case "keyword": keywords.append(entry.value)
+            case "regexp": droppedRegexp += 1
+            default: continue
+            }
+            if suffixes.count + fulls.count + keywords.count > maxEntries { break }
+        }
+        let data = GeositeCategoryData(
+            name: ref.baseKey, suffixes: suffixes, fullDomains: fulls,
+            keywords: keywords, droppedRegexpCount: droppedRegexp
+        ).minimized()
+        return data.isEmpty ? nil : data
+    }
+
     public static func categoryFromPlainList(ref: GeositeRuleRef, text: String) -> GeositeCategoryData? {
         guard ref.requiredAttributes.isEmpty, ref.excludedAttributes.isEmpty else { return nil }
         var suffixes: [String] = []

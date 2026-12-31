@@ -1649,16 +1649,11 @@ final class VPNManager {
 
         let cnURLString = pack.geoipCNURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         Task {
-            if !cnURLString.isEmpty, let cnURL = URL(string: cnURLString) {
-                if let (data, resp) = try? await URLSession.shared.data(from: cnURL),
-                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                   let packed = SplitRules.parseAndPackImportedCIDRs(String(decoding: data, as: UTF8.self)) {
-                    config.geoipCNPackedBase64 = packed.packedBase64
-                    config.geoipCNCount = packed.count
-                    syncImportedRuleStatus()
-                    saveConfig()
-                }
-            }
+            // Same multi-source GeoIP fetch as the manual download button:
+            // panel china-ip.txt first, then the pack's own URL, then the
+            // gaoyifan mirrors. Previously this silently fetched only the
+            // pack URL once, with no fallback and no error surfaced.
+            _ = await fetchGeoIPCN(extraURL: cnURLString.isEmpty ? nil : URL(string: cnURLString))
             await refreshCustomRuleLists(silent: true)
             if !deferReconnect, isConnectedOrConnecting, let node = activeNode {
                 await connect(node: node)
@@ -1762,8 +1757,8 @@ final class VPNManager {
         }
         if refs.isEmpty {
             return cachedGeosite.isEmpty
-                ? "Geosite 已启用：添加 GEOSITE 规则后点下载按需获取分类"
-                : "Geosite 已启用：本地缓存 \(cachedGeosite.count) 个分类"
+                ? "Geosite 已启用：点下载获取常用分类（cn、category-ads-all），或添加 GEOSITE 规则后按需下载"
+                : "Geosite 已启用：本地缓存 \(cachedGeosite.count) 个分类（\(cachedGeosite.values.reduce(0) { $0 + $1.entryCount }) 条域名数据）"
         }
         return "Geosite \(loaded.count)/\(refs.count) 个分类已下载（\(entries) 条域名数据，按需更新）"
     }
@@ -1785,19 +1780,27 @@ final class VPNManager {
         showToast(on ? "已启用 Geosite，点下载按钮按需获取分类" : "已停用 Geosite 下载（本地缓存保留）")
     }
 
-    /// On-demand download button: enable + fetch only the categories
-    /// referenced by enabled rules (or one category from the editor).
+    /// On-demand download button: enable + fetch the categories referenced
+    /// by enabled rules (or one category from the editor). With no
+    /// referencing rule the explicit tap downloads the two common
+    /// categories (`cn`, `category-ads-all`) instead of doing nothing —
+    /// previously the button was disabled in exactly that state, so users
+    /// with a rule pack containing no GEOSITE rule could never download.
     func downloadGeositeData(category: String? = nil) async {
         if !config.geositeDownloadEnabled {
             config.geositeDownloadEnabled = true
             saveConfig()
         }
         var extra: [GeositeRuleRef] = []
-        if let category, let ref = GeositeRuleRef.parse(category) { extra = [ref] }
+        if let category, let ref = GeositeRuleRef.parse(category) {
+            extra = [ref]
+        } else if !hasReferencedGeosite {
+            extra = ["cn", "category-ads-all"].compactMap { GeositeRuleRef.parse($0) }
+        }
         let result = await refreshRuleData(force: true, includeGeosite: true,
                                            extraGeositeRefs: extra, geositeOnly: true)
         if result.totalGeosite == 0 {
-            showToast("没有引用 Geosite 的规则，先添加 GEOSITE 规则再下载", kind: .warning)
+            showToast("没有可下载的 Geosite 分类", kind: .warning)
         } else if result.loadedGeosite == 0 {
             showToast("Geosite 下载失败，请检查网络后重试", kind: .error)
         } else if result.changed && isConnectedOrConnecting {
@@ -1806,6 +1809,90 @@ final class VPNManager {
         } else {
             showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类")
         }
+    }
+
+    /// Human-readable GeoIP CN state for the rules UI footer.
+    var geoipStatusSummary: String {
+        config.geoipCNCount > 0
+            ? "GeoIP 中国 IP 库：\(config.geoipCNCount) 段"
+            : "GeoIP 中国 IP 库：未下载，点「下载 / 更新 GeoIP 中国 IP 库」获取"
+    }
+
+    private enum GeoIPFetchResult {
+        case success(count: Int, source: String)
+        case failure(String)
+    }
+
+    /// Manual GeoIP download button. Success reports the segment count and
+    /// source; failure reports why (previously GeoIP only arrived silently
+    /// during rule-pack import, so a failed fetch was invisible).
+    func downloadGeoIPData() async {
+        switch await fetchGeoIPCN(extraURL: nil) {
+        case .success(let count, let source):
+            if isConnectedOrConnecting {
+                showToast("已下载 GeoIP 中国 IP 库（\(count) 段，来源 \(source)），正在重连应用…")
+                await reconnect()
+            } else {
+                showToast("已下载 GeoIP 中国 IP 库（\(count) 段，来源 \(source)）")
+            }
+        case .failure(let reason):
+            showToast("GeoIP 下载失败：\(reason)", kind: .error)
+        }
+    }
+
+    /// Multi-source GeoIP CN fetch shared by the download button and
+    /// rule-pack import: panel `china-ip.txt` first (same host/token as
+    /// the subscription), then an optional pack-provided URL, then the
+    /// gaoyifan raw/jsDelivr mirrors. Applies and persists on success.
+    private func fetchGeoIPCN(extraURL: URL?) async -> GeoIPFetchResult {
+        var sources: [(name: String, url: URL)] = []
+        if let panel = SubscriptionResources.chinaIPURL(subscriptionURL: config.subscriptionURL) {
+            sources.append(("面板", panel))
+        }
+        if let extraURL, extraURL.scheme?.lowercased() == "https" {
+            sources.append(("规则集", extraURL))
+        }
+        for (name, raw) in [
+            ("gaoyifan raw", "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"),
+            ("jsDelivr", "https://testingcf.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt"),
+            ("jsDelivr", "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt"),
+        ] {
+            if let url = URL(string: raw) { sources.append((name, url)) }
+        }
+        var seen = Set<String>()
+        sources = sources.filter { seen.insert($0.url.absoluteString).inserted }
+        var lastError = "无可用下载源（请先填写订阅地址）"
+        for source in sources {
+            var req = URLRequest(url: source.url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: 30)
+            req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    lastError = "\(source.name)：无 HTTP 响应"
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    lastError = "\(source.name)：HTTP \(http.statusCode)"
+                    continue
+                }
+                guard data.count <= 4 * 1024 * 1024,
+                      let packed = SplitRules.parseAndPackImportedCIDRs(
+                        String(decoding: data, as: UTF8.self)),
+                      packed.count >= 100 else {
+                    lastError = "\(source.name)：内容不是有效的中国 IP 段列表"
+                    continue
+                }
+                config.geoipCNPackedBase64 = packed.packedBase64
+                config.geoipCNCount = packed.count
+                syncImportedRuleStatus()
+                saveConfig()
+                return .success(count: packed.count, source: source.name)
+            } catch {
+                lastError = "\(source.name)：\(error.localizedDescription)"
+            }
+        }
+        return .failure(lastError)
     }
 
     /// Delete downloaded geosite cache and turn opt-in off.
@@ -1914,10 +2001,17 @@ final class VPNManager {
         }
         let subscriptionURL = config.subscriptionURL
         for ref in geositeTargets {
-            var data = await GeositeData.resolve(ref: ref) { name in
-                await Self.fetchGeositeFile(name, subscriptionURL: subscriptionURL)
+            // Panel-resolved single request first: the panel flattens the
+            // include graph server-side. The old per-file walk (363 files
+            // for `cn`, each proxied) serially timed out on the client.
+            var data = await Self.fetchGeositeResolved(ref: ref, subscriptionURL: subscriptionURL)
+            var source = "panel-resolved"
+            if data == nil {
+                data = await GeositeData.resolve(ref: ref) { name in
+                    await Self.fetchGeositeFile(name, subscriptionURL: subscriptionURL)
+                }
+                source = "v2fly"
             }
-            var source = "v2fly"
             if data == nil,
                let fallback = GeositeData.sourceURLs(category: ref.category).last,
                fallback.source == "loyalsoldier",
@@ -1945,8 +2039,9 @@ final class VPNManager {
         case failed
     }
 
-    private nonisolated static func fetchText(url: URL, etag: String?, maxBytes: Int) async -> FetchTextResult {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    private nonisolated static func fetchText(url: URL, etag: String?, maxBytes: Int,
+                                              timeout: TimeInterval = 20) async -> FetchTextResult {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
         if let etag, !etag.isEmpty {
             req.setValue(etag, forHTTPHeaderField: "If-None-Match")
@@ -1978,6 +2073,18 @@ final class VPNManager {
             }
         }
         return nil
+    }
+
+    /// One panel-resolved category file. First resolution on the panel can
+    /// take a while (it fetches the include graph upstream, then caches
+    /// 24h), so this gets a long timeout instead of the 20s per-file one.
+    private nonisolated static func fetchGeositeResolved(ref: GeositeRuleRef,
+                                                         subscriptionURL: String) async -> GeositeCategoryData? {
+        guard let url = SubscriptionResources.geositeResolvedURL(
+            subscriptionURL: subscriptionURL, category: ref.category) else { return nil }
+        guard case .ok(let text, _) = await fetchText(
+            url: url, etag: nil, maxBytes: 16 * 1024 * 1024, timeout: 120) else { return nil }
+        return GeositeData.categoryFromResolved(ref: ref, text: text)
     }
 
     private func buildCustomRulesPayload(maxListEntries: Int? = nil) -> CustomRulePayload {

@@ -372,6 +372,11 @@ private struct RuleSubscriptionView: View {
                     }
                 }
 
+                // Never disabled: with no GEOSITE rule referencing a
+                // category, the tap downloads the common categories
+                // (cn, category-ads-all) on demand. Disabling it in that
+                // state made geosite undownloadable for rule packs
+                // without GEOSITE rules.
                 HIGActionRow(
                     title: "下载 / 更新 Geosite 分类",
                     icon: "arrow.down.circle",
@@ -379,7 +384,14 @@ private struct RuleSubscriptionView: View {
                 ) {
                     Task { await vpn.downloadGeositeData() }
                 }
-                .disabled(!vpn.hasReferencedGeosite)
+
+                HIGActionRow(
+                    title: "下载 / 更新 GeoIP 中国 IP 库",
+                    icon: "arrow.down.circle",
+                    iconColor: .orange
+                ) {
+                    Task { await vpn.downloadGeoIPData() }
+                }
 
                 if vpn.config.geositeDownloadEnabled {
                     HIGActionRow(
@@ -402,7 +414,8 @@ private struct RuleSubscriptionView: View {
                 }
             } footer: {
                 Text("规则地址留空时自动跟随订阅地址（同面板 rules.json），订阅刷新时与节点、远程模块一起载入；填写外部地址则以外部为准。\n当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
-                     + "\n" + vpn.geositeStatusSummary)
+                     + "\n" + vpn.geositeStatusSummary
+                     + "\n" + vpn.geoipStatusSummary)
             }
         }
         .yamabikoCompactList()

@@ -88,4 +88,31 @@ final class SubscriptionResourcesTests: XCTestCase {
         XCTAssertNil(SubscriptionResources.geositeFileURL(subscriptionURL: sub, category: "../etc"))
         XCTAssertNil(SubscriptionResources.geositeFileURL(subscriptionURL: "", category: "cn"))
     }
+
+    func testGeositeResolvedURL() {
+        XCTAssertEqual(
+            SubscriptionResources.geositeResolvedURL(subscriptionURL: sub, category: "cn")?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/geosite-resolved/cn")
+        XCTAssertEqual(
+            SubscriptionResources.geositeResolvedURL(subscriptionURL: legacySub, category: "category-ads-all")?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/geosite-resolved/category-ads-all")
+        XCTAssertEqual(
+            SubscriptionResources.geositeResolvedURL(subscriptionURL: sub, category: " CN ")?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/geosite-resolved/cn")
+        XCTAssertNil(SubscriptionResources.geositeResolvedURL(subscriptionURL: sub, category: "../etc"))
+        XCTAssertNil(SubscriptionResources.geositeResolvedURL(subscriptionURL: sub, category: ""))
+        XCTAssertNil(SubscriptionResources.geositeResolvedURL(subscriptionURL: "", category: "cn"))
+    }
+
+    func testChinaIPURL() {
+        XCTAssertEqual(
+            SubscriptionResources.chinaIPURL(subscriptionURL: sub)?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/china-ip.txt")
+        XCTAssertEqual(
+            SubscriptionResources.chinaIPURL(subscriptionURL: legacySub)?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/china-ip.txt")
+        XCTAssertNil(SubscriptionResources.chinaIPURL(subscriptionURL: ""))
+        XCTAssertNil(SubscriptionResources.chinaIPURL(
+            subscriptionURL: "http://panel.example.com/sub/abcdefgh12345678/nodes.txt"))
+    }
 }

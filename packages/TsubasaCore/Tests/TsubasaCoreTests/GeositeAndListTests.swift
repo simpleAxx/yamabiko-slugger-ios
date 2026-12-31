@@ -357,6 +357,42 @@ final class GeositeAndListTests: XCTestCase {
         XCTAssertFalse(GeositeData.includeURLs(category: "category-ai-!cn").isEmpty)
     }
 
+    func testCategoryFromResolvedFlatFile() {
+        // Panel-flattened file: attributes preserved, no include: lines.
+        let flat = """
+        domain:google.com
+        domain:ads.google.com @ads
+        full:exact.example.com @ads
+        keyword:doubleclick @ads
+        regexp:^ad[0-9]+\\.example\\.com$
+        """
+        let all = GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("google")!, text: flat)
+        XCTAssertEqual(all?.suffixes, ["ads.google.com", "google.com"])
+        XCTAssertEqual(all?.fullDomains, ["exact.example.com"])
+        XCTAssertEqual(all?.keywords, ["doubleclick"])
+        XCTAssertEqual(all?.droppedRegexpCount, 1)
+
+        // The rule's own @attr filter applies to the flat file locally.
+        let adsOnly = GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("google@ads")!, text: flat)
+        XCTAssertEqual(adsOnly?.suffixes, ["ads.google.com"])
+        XCTAssertEqual(adsOnly?.name, "google@ads")
+        let noAds = GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("google@!ads")!, text: flat)
+        XCTAssertEqual(noAds?.suffixes, ["google.com"])
+        XCTAssertTrue(noAds?.keywords.isEmpty ?? false)
+
+        // Not actually resolved (include: remains) or empty -> nil, so the
+        // caller falls back to client-side include resolution.
+        XCTAssertNil(GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("cn")!, text: "include:alibaba\ndomain:x.com\n"))
+        XCTAssertNil(GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("cn")!, text: ""))
+        XCTAssertNil(GeositeData.categoryFromResolved(
+            ref: GeositeRuleRef.parse("google@nope")!, text: flat))
+    }
+
     func testGeositeSourceURLs() {
         let urls = GeositeData.sourceURLs(category: "netflix")
         XCTAssertEqual(urls.map(\.source), ["v2fly", "loyalsoldier"])
