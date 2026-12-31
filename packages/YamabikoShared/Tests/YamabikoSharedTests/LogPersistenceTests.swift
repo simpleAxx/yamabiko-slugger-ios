@@ -164,7 +164,8 @@ final class LogPersistenceTests: XCTestCase {
         let state = PersistedLogState(coreLines: ["a", separator, "b"],
                                       errorLines: ["e"],
                                       lastFetchedCoreSeq: 42,
-                                      coreSessionClosed: true)
+                                      coreSessionClosed: true,
+                                      coreLineTimestamps: Array(repeating: Date().timeIntervalSince1970, count: 3))
         XCTAssertTrue(store.save(state))
         XCTAssertEqual(store.load(), state)
 
