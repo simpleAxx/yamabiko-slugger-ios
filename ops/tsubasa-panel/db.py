@@ -297,6 +297,11 @@ def init_db():
                     obfs_prefix TEXT DEFAULT 'tls',
                     look_mode TEXT DEFAULT '',
                     look_name TEXT DEFAULT '',
+                    client_paths INTEGER DEFAULT 0,
+                    client_transport TEXT DEFAULT '',
+                    client_hello TEXT DEFAULT '',
+                    client_pq INTEGER DEFAULT -1,
+                    client_ports TEXT DEFAULT '',
                     outbound_policy TEXT DEFAULT 'auto',
                     tun_addr TEXT DEFAULT '10.9.0.1/24',
                     interface TEXT DEFAULT 'eth0',
@@ -508,6 +513,15 @@ def init_db():
             _ensure_col("users", "allow_mesh", "INTEGER DEFAULT 0")
             _ensure_col("servers", "look_mode", "TEXT DEFAULT ''")
             _ensure_col("servers", "look_name", "TEXT DEFAULT ''")
+            # Per-server client config pushed via subscription links.
+            # Sentinels mean "do not push, keep App default":
+            # client_paths 0 (App default 4), client_transport '' (udp),
+            # client_hello '' (auto), client_pq -1 (on), client_ports ''.
+            _ensure_col("servers", "client_paths", "INTEGER DEFAULT 0")
+            _ensure_col("servers", "client_transport", "TEXT DEFAULT ''")
+            _ensure_col("servers", "client_hello", "TEXT DEFAULT ''")
+            _ensure_col("servers", "client_pq", "INTEGER DEFAULT -1")
+            _ensure_col("servers", "client_ports", "TEXT DEFAULT ''")
             _ensure_col("servers", "outbound_policy", "TEXT DEFAULT 'auto'")
             _ensure_col("servers", "exit_mode", "TEXT DEFAULT 'direct'")
             _ensure_col("servers", "exit_mesh_node", "TEXT DEFAULT ''")

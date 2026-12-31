@@ -453,7 +453,7 @@ function renderServers() {
               ${s.upgrade?.stage_status === 'active' ? `<span class="badge b-warn">双端口 :${s.upgrade.stage_port}${s.migration ? ` · ${s.migration.migrated_count}/${s.migration.eligible_total} 已切` : ""}</span>` : ""}
             </td>
             <td class="mono">${esc(s.version || "-")}<div class="muted">gen ${s.generation || 0} / wire v${s.wire_protocol || 0}</div></td>
-            <td class="mono">UDP ${s.port}<div class="muted">hop:${esc(s.hop_range || "无")} | ${s.look_mode==='quic' ? `<span class="badge b-ok">QUIC拟态</span> ${esc(s.look_name||'www.cloudflare.com')}` : esc(s.obfs_prefix)}${outboundPolicyBadge(s.outbound_policy)}${serverExitBadge(s)}</div></td>
+            <td class="mono">UDP ${s.port}<div class="muted">hop:${esc(s.hop_range || "无")}${s.client_paths ? ` | ${s.client_paths}路并发` : ""}${s.client_transport ? ` | ${esc(s.client_transport)}` : ""} | ${s.look_mode==='quic' ? `<span class="badge b-ok">QUIC拟态</span> ${esc(s.look_name||'www.cloudflare.com')}` : esc(s.obfs_prefix)}${outboundPolicyBadge(s.outbound_policy)}${serverExitBadge(s)}</div></td>
             <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted">${esc(s.quota_mode)} · 每月${s.quota_reset_day}日</div></td>
             <td class="mono">${s.active_sessions}<div class="muted">流:${s.active_flows}</div></td>
             <td>
@@ -597,6 +597,7 @@ function outboundPolicyBadge(pol) {
 function openServerModal(id = null) {
   const s = id ? cache.servers.find(x => x.id === id) : {
     name:"", ipv4:"", ipv6:"", enable_ipv4:1, enable_ipv6:1, port:15300, hop_range:"15000-15999", obfs_prefix:"tls", look_mode:"", look_name:"www.cloudflare.com",
+    client_paths:0, client_transport:"", client_hello:"", client_pq:-1, client_ports:"",
     tun_addr:"10.9.0.1/24", interface:"eth0", outbound_policy:"auto", enabled:1, sort_order:100,
     quota_limit_gb:1000, quota_mode:"both", quota_reset_day:19, quota_units:1000, group_tag:"", notes:""
   };
@@ -634,6 +635,40 @@ function openServerModal(id = null) {
           <option value="none" ${s.obfs_prefix==='none'?'selected':''}>none（混淆无前缀）</option>
           <option value="off" ${s.obfs_prefix==='off'?'selected':''}>off（关闭混淆）</option>
         </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>多路径并发（订阅下发 paths）</label>
+        <select id="sv_client_paths">
+          <option value="0" ${!s.client_paths?'selected':''}>不下发（App 默认 4 路）</option>
+          ${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}" ${Number(s.client_paths)===n?'selected':''}>${n} 路</option>`).join("")}
+        </select>
+        <div class="muted" style="font-size:11px;margin-top:3px">2 路分散（一路锚定基础端口+一路跳端口）更抗 UDP 黑洞；改后客户端刷新订阅生效，不重启节点。</div>
+      </div>
+      <div class="form-group"><label>传输策略（订阅下发 transport）</label>
+        <select id="sv_client_transport">
+          <option value="" ${!s.client_transport?'selected':''}>不下发（App 默认 UDP）</option>
+          <option value="auto" ${s.client_transport==='auto'?'selected':''}>自动（UDP 优先）</option>
+          <option value="udp" ${s.client_transport==='udp'?'selected':''}>仅 UDP</option>
+          <option value="tcp" ${s.client_transport==='tcp'?'selected':''}>仅 TCP (TLS)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>多端口 ports（留空不下发，逗号分隔 ≤8）</label><input id="sv_client_ports" value="${esc(s.client_ports || '')}" placeholder="如 443,8443"></div>
+      <div class="form-group"><label>hello / 抗量子 pq（订阅下发）</label>
+        <div style="display:flex;gap:6px">
+          <select id="sv_client_hello">
+            <option value="" ${!s.client_hello?'selected':''}>hello 不下发</option>
+            <option value="browser" ${s.client_hello==='browser'?'selected':''}>hello=browser</option>
+            <option value="legacy" ${s.client_hello==='legacy'?'selected':''}>hello=legacy</option>
+          </select>
+          <select id="sv_client_pq">
+            <option value="-1" ${Number(s.client_pq ?? -1)===-1?'selected':''}>pq 不下发</option>
+            <option value="1" ${Number(s.client_pq)===1?'selected':''}>pq 开</option>
+            <option value="0" ${Number(s.client_pq)===0?'selected':''}>pq 关</option>
+          </select>
+        </div>
       </div>
     </div>
     <div class="form-row">
@@ -719,6 +754,11 @@ async function saveServer(id) {
     obfs_prefix: document.getElementById("sv_obfs").value,
     look_mode: document.getElementById("sv_look_mode").value,
     look_name: document.getElementById("sv_look_name").value.trim(),
+    client_paths: Number(document.getElementById("sv_client_paths").value),
+    client_transport: document.getElementById("sv_client_transport").value,
+    client_ports: document.getElementById("sv_client_ports").value.trim(),
+    client_hello: document.getElementById("sv_client_hello").value,
+    client_pq: Number(document.getElementById("sv_client_pq").value),
     interface: document.getElementById("sv_iface").value,
     tun_addr: document.getElementById("sv_tun").value,
     outbound_policy: document.getElementById("sv_outbound_policy").value,

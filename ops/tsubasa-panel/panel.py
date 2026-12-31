@@ -1229,7 +1229,67 @@ def build_peers_toml_for_server(conn, server_row):
     return text, sha256_bytes(text.encode("utf-8"))
 
 
-def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip="", is_ipv6=False, hop_range="", look_mode="", look_name="", exit_spec="", exit_ip="", server_exit_ip="", server_exit_name=""):
+def normalize_client_cfg(b, cur=None):
+    """Validate per-server client config pushed in subscription links.
+
+    Mirrors App NodeConfig.parseImport keys: paths=1..8, transport=
+    auto|udp|tcp, hello=browser|legacy, pq=0|1, ports=a,b (<=8).
+    Sentinels (paths 0, transport/hello/ports "", pq -1) mean "do not
+    push" so existing subscriptions keep App defaults unchanged.
+    Returns (dict, error_message).
+    """
+    cur = cur or {}
+    def pick(key, default):
+        return b.get(key, cur.get(key, default))
+    try:
+        paths = int(pick("client_paths", 0) or 0)
+    except (TypeError, ValueError):
+        return None, "多路径并发必须是 0（不下发）或 1-8"
+    if paths != 0 and not (1 <= paths <= 8):
+        return None, "多路径并发必须是 0（不下发）或 1-8"
+    transport = str(pick("client_transport", "") or "").strip().lower()
+    if transport not in ("", "auto", "udp", "tcp"):
+        return None, "传输策略必须是 auto / udp / tcp 或留空不下发"
+    hello = str(pick("client_hello", "") or "").strip().lower()
+    if hello not in ("", "browser", "legacy"):
+        return None, "hello 必须是 browser / legacy 或留空不下发"
+    try:
+        pq = int(pick("client_pq", -1))
+    except (TypeError, ValueError):
+        return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
+    if pq not in (-1, 0, 1):
+        return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
+    ports_raw = str(pick("client_ports", "") or "").strip()
+    ports = ""
+    if ports_raw:
+        parts = [x.strip() for x in ports_raw.replace("，", ",").split(",") if x.strip()]
+        try:
+            nums = [int(x) for x in parts]
+        except ValueError:
+            return None, "多端口 ports 必须是逗号分隔的端口号"
+        if not nums or len(nums) > 8 or len(set(nums)) != len(nums) or any(n < 1 or n > 65535 for n in nums):
+            return None, "多端口 ports 需 1-8 个不重复的 1-65535 端口"
+        if transport == "tcp":
+            return None, "ports= 仅支持 UDP / auto 传输，不能与 transport=tcp 同下发"
+        ports = ",".join(str(n) for n in nums)
+    return {"client_paths": paths, "client_transport": transport,
+            "client_hello": hello, "client_pq": pq, "client_ports": ports}, ""
+
+
+def server_client_cfg(s):
+    keys = s.keys() if hasattr(s, "keys") else ()
+    cfg, _ = normalize_client_cfg({}, {
+        "client_paths": s["client_paths"] if "client_paths" in keys else 0,
+        "client_transport": s["client_transport"] if "client_transport" in keys else "",
+        "client_hello": s["client_hello"] if "client_hello" in keys else "",
+        "client_pq": s["client_pq"] if "client_pq" in keys else -1,
+        "client_ports": s["client_ports"] if "client_ports" in keys else "",
+    })
+    return cfg or {"client_paths": 0, "client_transport": "", "client_hello": "",
+                   "client_pq": -1, "client_ports": ""}
+
+
+def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip="", is_ipv6=False, hop_range="", look_mode="", look_name="", exit_spec="", exit_ip="", server_exit_ip="", server_exit_name="", client_cfg=None):
     enc_pw = urllib.parse.quote(password, safe="")
     enc_name = urllib.parse.quote(name, safe="")
     h = host.strip().strip("[]")
@@ -1241,11 +1301,22 @@ def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip=""
         q_parts.append(f"ip={urllib.parse.quote(tip_cidr, safe='')}")
     lm = (look_mode or "").strip().lower()
     ln = (look_name or "").strip()
+    cc = client_cfg or {}
     if lm == "quic":
         q_parts.append("look=quic")
+        if cc.get("client_hello"):
+            q_parts.append(f"hello={cc['client_hello']}")
         q_parts.append(f"sni={urllib.parse.quote(ln or 'www.cloudflare.com', safe='')}")
     elif obfs_prefix and obfs_prefix != "off":
         q_parts.append(f"obfs={urllib.parse.quote(obfs_prefix, safe='')}")
+    if cc.get("client_transport"):
+        q_parts.append(f"transport={cc['client_transport']}")
+    if cc.get("client_paths"):
+        q_parts.append(f"paths={int(cc['client_paths'])}")
+    if cc.get("client_ports"):
+        q_parts.append(f"ports={urllib.parse.quote(cc['client_ports'], safe=',')}")
+    if cc.get("client_pq") in (0, 1):
+        q_parts.append(f"pq={int(cc['client_pq'])}")
     hr = parse_hop_range(hop_range)
     if hr:
         q_parts.append(f"hop={hr[0]}-{hr[1]}")
@@ -1328,7 +1399,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "exit_mode": ex_mode,
                 "exit_ip": server_exit_ip_val,
                 "exit_name": server_exit_name_val,
-                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv4"], use_port, s["name"], s["obfs_prefix"], use_tun_ip, is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
+                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv4"], use_port, s["name"], s["obfs_prefix"], use_tun_ip, is_ipv6=False, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val, client_cfg=server_client_cfg(s)),
             })
 
         ep_v6 = f"{s['id']}:ipv6"
@@ -1348,7 +1419,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
                 "exit_mode": ex_mode,
                 "exit_ip": server_exit_ip_val,
                 "exit_name": server_exit_name_val,
-                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv6"], use_port, label, s["obfs_prefix"], use_tun_ip, is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val),
+                "link": format_tsubasa_link(db.decrypt_field("users.password", u_row["password"]), s["ipv6"], use_port, label, s["obfs_prefix"], use_tun_ip, is_ipv6=True, hop_range=use_hop, look_mode=(s["look_mode"] if "look_mode" in s.keys() else ""), look_name=(s["look_name"] if "look_name" in s.keys() else ""), exit_spec=exit_spec_val, exit_ip=exit_ip_val, server_exit_ip=server_exit_ip_val, server_exit_name=server_exit_name_val, client_cfg=server_client_cfg(s)),
             })
 
     if preferred_key:
@@ -2346,6 +2417,7 @@ def serialize_server(conn, s):
     d["upgrade"] = upg
     d["migration"] = build_migration_summary(conn, s, upg)
     d["suggested_stage_port"] = suggest_stage_port(s["port"], s["hop_range"])
+    d.update(server_client_cfg(s))
     d["enable_ipv4"] = 1 if d.get("enable_ipv4") is None else int(d["enable_ipv4"])
     d["enable_ipv6"] = 1 if d.get("enable_ipv6") is None else int(d["enable_ipv6"])
     d["outbound_policy"] = normalize_outbound_policy(d.get("outbound_policy"))
@@ -3596,11 +3668,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                     name = (b.get("name") or "").strip()
                     if not name:
                         return self.send_json(400, {"error": "节点名称不能为空"})
+                    ccfg, ccfg_err = normalize_client_cfg(b)
+                    if ccfg_err:
+                        return self.send_json(400, {"error": ccfg_err})
                     tok = secrets.token_urlsafe(32)
                     cur = conn.execute(
-                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, tun_addr, interface, outbound_policy,
+                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, client_paths, client_transport, client_hello, client_pq, client_ports, tun_addr, interface, outbound_policy,
                            enabled, sort_order, quota_limit_gb, quota_mode, quota_reset_day, quota_units, group_tag, notes, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             name, db.encrypt_field("servers.agent_token", tok),
                             (b.get("ipv4") or "").strip(),
@@ -3612,6 +3687,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             (b.get("obfs_prefix") or "tls").strip(),
                             ("quic" if (b.get("look_mode") or "").strip().lower() == "quic" else ""),
                             ((b.get("look_name") or "").strip() or ("www.cloudflare.com" if (b.get("look_mode") or "").strip().lower() == "quic" else "")),
+                            ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
                             (b.get("tun_addr") or "10.9.0.1/24").strip(),
                             (b.get("interface") or "eth0").strip(),
                             normalize_outbound_policy(b.get("outbound_policy")),
@@ -3670,8 +3746,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                             new_emesh = msg_ex
                         if new_emode != "proxy":
                             new_epid = 0
+                        ccfg, ccfg_err = normalize_client_cfg(b, server_client_cfg(srv))
+                        if ccfg_err:
+                            return self.send_json(400, {"error": ccfg_err})
                         conn.execute(
-                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, tun_addr=?, interface=?, outbound_policy=?,
+                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, client_paths=?, client_transport=?, client_hello=?, client_pq=?, client_ports=?, tun_addr=?, interface=?, outbound_policy=?,
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?,
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
@@ -3681,7 +3760,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 (b.get("ipv6", srv["ipv6"]) or "").strip().strip("[]"),
                                 1 if b.get("enable_ipv4", bool(srv["enable_ipv4"] if srv["enable_ipv4"] is not None else 1)) else 0,
                                 1 if b.get("enable_ipv6", bool(srv["enable_ipv6"] if srv["enable_ipv6"] is not None else 1)) else 0,
-                                new_port, new_hop, new_obfs, new_lm, new_ln, new_tun, new_iface, new_out,
+                                new_port, new_hop, new_obfs, new_lm, new_ln,
+                                ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
+                                new_tun, new_iface, new_out,
                                 new_emode, new_emesh, new_epid,
                                 1 if b.get("enabled", bool(srv["enabled"])) else 0,
                                 int(b.get("sort_order", srv["sort_order"])),

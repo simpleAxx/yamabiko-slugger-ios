@@ -607,17 +607,21 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
         if !lookTrimmed.isEmpty {
             items.append(URLQueryItem(name: "look", value: lookTrimmed))
-            if hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "browser" {
-                items.append(URLQueryItem(name: "hello", value: "browser"))
+            let helloTrimmed = hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if helloTrimmed == "browser" || helloTrimmed == "legacy" {
+                items.append(URLQueryItem(name: "hello", value: helloTrimmed))
             }
         } else if obfsEnabled {
             let p = obfsPrefix.isEmpty ? "quic" : obfsPrefix.lowercased()
             items.append(URLQueryItem(name: "obfs", value: p))
         }
         let trLower = transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trLower == "tcp" || trLower == "udp" || trLower == "faketcp" || trLower == "faketcp-auto" {
+        // auto must be explicit: re-import defaults to udp, so omitting
+        // it would silently change the node's transport.
+        if trLower == "auto" || trLower == "tcp" || trLower == "udp" || trLower == "faketcp" || trLower == "faketcp-auto" {
             items.append(URLQueryItem(name: "transport", value: trLower))
         }
+        items.append(URLQueryItem(name: "paths", value: String(max(1, min(8, paths)))))
         if fakeTCPPort > 0 && fakeTCPPort <= 65535 {
             items.append(URLQueryItem(name: "faketcp", value: String(fakeTCPPort)))
         }

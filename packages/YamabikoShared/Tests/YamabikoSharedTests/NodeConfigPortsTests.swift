@@ -64,6 +64,18 @@ final class NodeConfigPortsTests: XCTestCase {
         }
     }
 
+    func testShareURIRoundTripsPathsTransportHello() throws {
+        // Panel subscription may push paths=/transport=/hello=; App share
+        // export must not drop them (paths was previously lost).
+        let node = try NodeConfig.parseImport(
+            "tsubasa://secret@example.com:443?look=quic&hello=legacy&transport=auto&paths=2#hk")
+        XCTAssertEqual(node.paths, 2)
+        let reparsed = try NodeConfig.parseImport(node.shareURI)
+        XCTAssertEqual(reparsed.paths, 2)
+        XCTAssertEqual(reparsed.transport, "auto")
+        XCTAssertEqual(reparsed.hello, "legacy")
+    }
+
     func testNodeConfigServerPortsCodableRoundTrip() throws {
         var node = NodeConfig.emptyTemplate()
         node.serverPorts = "443,8443"
