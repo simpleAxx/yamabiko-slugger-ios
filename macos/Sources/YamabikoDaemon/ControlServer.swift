@@ -90,7 +90,7 @@ final class DaemonController: @unchecked Sendable {
 
             do {
                 let interceptor: PacketDNSInterceptor? = (wantGlobal && ruleMode)
-                    ? makeDNSInterceptor(utun: utun, dnsServers: req.tunnel.dns, strictPrivacyDNS: strictPrivacyDNS)
+                    ? makeDNSInterceptor(utun: utun, dnsServers: req.tunnel.dns, strictPrivacyDNS: strictPrivacyDNS, bypassDomains: [ep.host])
                     : nil
                 stateLock.withLock { $0.dnsInterceptor = interceptor }
 
@@ -230,7 +230,7 @@ final class DaemonController: @unchecked Sendable {
                 return
             }
             let newInt: PacketDNSInterceptor? = (wantGlobal && ruleMode)
-                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS)
+                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, bypassDomains: [host])
                 : nil
             let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                 let old = st.dnsInterceptor
@@ -263,7 +263,7 @@ final class DaemonController: @unchecked Sendable {
             }
             if mode == "tun" {
                 let newInt: PacketDNSInterceptor? = ruleMode
-                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS)
+                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, bypassDomains: [host])
                     : nil
                 let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                     let old = st.dnsInterceptor
@@ -277,7 +277,7 @@ final class DaemonController: @unchecked Sendable {
         }
     }
 
-    private func makeDNSInterceptor(utun: UTUNDevice, dnsServers: [String], strictPrivacyDNS: Bool = false) -> PacketDNSInterceptor {
+    private func makeDNSInterceptor(utun: UTUNDevice, dnsServers: [String], strictPrivacyDNS: Bool = false, bypassDomains: [String] = []) -> PacketDNSInterceptor {
         let vdns = SplitRules.virtualDNSIP(for: "\(utun.tunIP)/\(utun.prefixLen)")
         let remoteDNS = dnsServers.first ?? "1.1.1.1"
         return PacketDNSInterceptor(
@@ -285,6 +285,7 @@ final class DaemonController: @unchecked Sendable {
             remoteDNS: remoteDNS,
             strictPrivacyDNS: strictPrivacyDNS,
             suppressHTTPSSVCB: true,
+            bypassDomains: bypassDomains,
             sendToTunnel: { [weak self] pkt in
                 self?.engine.pushPackets([pkt])
             },

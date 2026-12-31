@@ -2387,7 +2387,9 @@ public final class MeshRuntime: @unchecked Sendable {
 
     private func reachedAddrs(for n: MeshNode) -> [MeshAddrPort] {
         var out = n.cert.at
-        for p in n.said.at where !p.seen && !p.near && !out.contains(p.addr) {
+        // Upstream v314.03 (`relay/mesh.go:reachedAt`): owner-signed `cert.at` is trusted as written,
+        // while self-reported `said.at` must be publicly routable (`open`: non-private, non-CGNAT, non-metadata).
+        for p in n.said.at where !p.seen && !p.near && p.addr.ip.isPubliclyReachable && !out.contains(p.addr) {
             out.append(p.addr)
         }
         return out

@@ -79,6 +79,9 @@ enum StreamWireConstants {
     static let quicFixedBit: UInt8 = 0x40
     static let quicAlwaysBytes = 1200
     static let quicIPHeadBytes = 28
+    /// Upstream `v314.03` (`internal/stream/wire.go:lastNumber`): QUIC-aligned 62-bit packet number cap
+    /// so nothing added to a packet number can overflow `UInt64` (single hostile packet hang guard).
+    static let lastNumber: UInt64 = (1 << 62) - 1
 }
 
 /// Wire helpers for `CapDatagramPacket` (bit 19, `v313.05`) and Mesh UDP stream datagram chunking.
@@ -583,7 +586,7 @@ enum StreamWireCodec {
 
             let pn = r.readUv()
             let below = r.readUv()
-            if r.failed || pn == 0 {
+            if r.failed || pn == 0 || pn > StreamWireConstants.lastNumber {
                 return nil
             }
             r.pn = pn
@@ -736,7 +739,9 @@ enum StreamWireCodec {
                 f.type = .repair
                 f.brief = (ft == .briefRepair)
                 f.uncut = (ft == .wholeRepair)
-                f.off = r.readUv()
+                let rawOff = r.readUv()
+                // Upstream v314.03: a repair always follows what it repairs; clamp invalid offsets >= r.pn.
+                f.off = rawOff >= r.pn ? 0 : rawOff
                 f.max = r.readUv()
                 f.id = r.readUv()
                 if f.brief {

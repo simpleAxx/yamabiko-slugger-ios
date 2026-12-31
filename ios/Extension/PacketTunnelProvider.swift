@@ -308,6 +308,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
                     directModeOnly: config.isDirectMode && !isStandalone && !needsMeshExit,
                     directIPv6Enabled: config.directIPv6BypassEnabled,
+                    bypassDomains: [resolvedServerHost] + activePeerHosts,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -566,6 +567,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     selectiveFakeIPForFastPath: useSelectiveFastPath,
                     directModeOnly: newConfig.isDirectMode && !isStandalone && !needsMeshExit,
                     directIPv6Enabled: newConfig.directIPv6BypassEnabled,
+                    bypassDomains: [newHost] + updatedPeers,
                     shouldFakeIPForMitM: { [weak self] (host: String) -> Bool in
                         self?.engine.shouldFakeIPForMitM(host: host) ?? false
                     },
@@ -1094,16 +1096,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
                 self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public), physIf=\(physIf ?? "auto", privacy: .public)) -> make-before-break reconnect")
+                // Wi-Fi <-> 5G endpoint refresh (upstream v3.5.8): re-resolve the
+                // domain-name server endpoint and peer hosts on the new physical
+                // path (server domain itself resolves direct via bypassDomains,
+                // never through utun), fold any new IPs into the TUN excluded
+                // routes, then reconnect. `handleNetworkPathChange()` clears the
+                // engine's resolved-address cache, so the reconnect dials the
+                // freshly resolved endpoint instead of the stale Wi-Fi/5G one.
+                // IPv4-literal servers keep the NAT64-synthesized exclusion refresh.
                 if let cfg = self.activeSettingsConfig,
-                   let ep = ServerEndpoint.parse(cfg.server),
-                   self.isIPv4Literal(ep.host) {
-                    let (_, nat64V6s) = self.resolveEndpointLiterals(ep.host)
+                   let ep = ServerEndpoint.parse(cfg.server) {
                     var added = false
-                    for ip6 in nat64V6s where !self.activeSettingsPeerHosts.contains(ip6) {
-                        self.activeSettingsPeerHosts.append(ip6)
-                        added = true
+                    var hostsToRefresh: [String] = [ep.host]
+                    for host in self.activeSettingsPeerHosts
+                    where !self.isIPv4Literal(host) && !self.isIPv6Literal(host)
+                        && !hostsToRefresh.contains(host) {
+                        hostsToRefresh.append(host)
+                    }
+                    for host in hostsToRefresh {
+                        let (v4s, v6s) = self.resolveEndpointLiterals(host)
+                        // Domain hosts: exclude every freshly resolved IP from utun.
+                        // IPv4 literal: only its NAT64-synthesized IPv6 needs excluding.
+                        let fresh = self.isIPv4Literal(host) ? v6s : (v4s + v6s)
+                        for ip in fresh where !self.activeSettingsPeerHosts.contains(ip) {
+                            self.activeSettingsPeerHosts.append(ip)
+                            added = true
+                        }
                     }
                     if added {
+                        self.engine.logExternal("tunnel: NWPath endpoint refresh -> peerHosts=\(self.activeSettingsPeerHosts.joined(separator: ","))")
                         self.scheduleMeshRouteRefresh()
                     }
                 }

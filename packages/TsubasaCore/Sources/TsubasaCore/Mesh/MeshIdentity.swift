@@ -215,9 +215,37 @@ public struct MeshIP: Hashable, Comparable, Sendable, CustomStringConvertible {
         return !isUnspecified && !isLoopback && !isMulticast && !isLinkLocalUnicast
     }
 
-    /// Matches Go `relay.open(a)`: globally routable outside RFC1918 & CGNAT (`100.64.0.0/10`).
+    /// Upstream `v314.03` (`relay/forhost.go:hostsOwn`): cloud instance metadata endpoints
+    /// that must never be reached or accepted as self-reported peer addresses.
+    public var isCloudMetadata: Bool {
+        if let v = ipv4HostOrder {
+            switch v {
+            case 0xA9FE_A9FE, // 169.254.169.254 (AWS/GCP/Azure/DO/etc.)
+                 0xA9FE_AA02, // 169.254.170.2 (AWS ECS)
+                 0xA9FE_AA17, // 169.254.170.23 (AWS EKS Pod Identity)
+                 0xA9FE_0017, // 169.254.0.23 (Tencent Cloud)
+                 0x6464_64C8, // 100.100.100.200 (Alibaba Cloud)
+                 0xA83F_8110, // 168.63.129.16 (Azure WireServer)
+                 0xC000_00C0: // 192.0.0.192 (Oracle Cloud)
+                return true
+            default:
+                return false
+            }
+        }
+        let b = [UInt8](bytes)
+        guard b.count == 16, b[0] == 0xFD else { return false }
+        // fd00:ec2::254, fd00:ec2::23 (AWS), fd20:ce::254 (GCP), fd00:a9fe:a9fe::1 (Akamai)
+        if b == [0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54] { return true }
+        if b == [0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x23] { return true }
+        if b == [0xFD, 0x20, 0x00, 0xCE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54] { return true }
+        if b == [0xFD, 0x00, 0xA9, 0xFE, 0xA9, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01] { return true }
+        return false
+    }
+
+    /// Matches Go `relay.open(a)` (`v314.03`): globally routable outside RFC1918, CGNAT (`100.64.0.0/10`),
+    /// `0.0.0.0/8`, and cloud instance metadata (`hostsOwn`).
     public var isPubliclyReachable: Bool {
-        guard isGlobalUnicast && !isPrivate else { return false }
+        guard isGlobalUnicast && !isPrivate && !isCloudMetadata else { return false }
         if let v = ipv4HostOrder {
             let b0 = (v >> 24) & 0xFF
             let b1 = (v >> 16) & 0xFF
@@ -663,11 +691,14 @@ struct MeshWireReader {
             guard let ip = addr() else { return [] }
             let port = u16()
             let how = u8()
-            out.append(MeshPlace(
-                addr: MeshAddrPort(ip: ip, port: port),
-                seen: (how & 1) != 0,
-                near: (how & 2) != 0
-            ))
+            // Upstream v314.03 (`mesh/whereabouts.go:places`): drop port 0, unspecified, multicast, or link-local addresses.
+            if port != 0 && (ip.isGlobalUnicast || ip.isLoopback) {
+                out.append(MeshPlace(
+                    addr: MeshAddrPort(ip: ip, port: port),
+                    seen: (how & 1) != 0,
+                    near: (how & 2) != 0
+                ))
+            }
         }
         return out
     }
