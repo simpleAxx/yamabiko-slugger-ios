@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch tsubasa mesh state rewrites and restore panel access
+
+[Path]
+PathChanged=/etc/tsubasa/mesh/map
+PathChanged=/etc/tsubasa/mesh/network
+PathChanged=/etc/tsubasa/mesh/control.sock
+Unit=tsubasa-mesh-perms.service
+
+[Install]
+WantedBy=multi-user.target

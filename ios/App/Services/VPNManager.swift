@@ -1177,6 +1177,14 @@ final class VPNManager {
             loaded.append("模块 \(refreshedModules) 个")
         }
 
+        // Geosite/list data rides the same sync: rules that just arrived
+        // may reference categories with no cached data yet, and stale
+        // categories refresh here instead of waiting for the hourly
+        // auto-check. `changed` feeds the caller's single reconnect.
+        let ruleData = await refreshRuleData(force: false)
+        if ruleData.loadedGeosite > 0 {
+            loaded.append("Geosite \(ruleData.loadedGeosite)/\(ruleData.totalGeosite) 个分类")
+        }
         if !silent {
             if loaded.isEmpty {
                 showToast("未同步到规则/模块，请检查订阅地址", kind: .warning)
@@ -1184,7 +1192,7 @@ final class VPNManager {
                 showToast("订阅已同步载入：" + loaded.joined(separator: " · "))
             }
         }
-        return subscriptionResourcesFingerprint != before
+        return ruleData.changed || subscriptionResourcesFingerprint != before
     }
 
     /// Content fingerprint of rules + modules, excluding module
@@ -1625,9 +1633,10 @@ final class VPNManager {
         let geositeTargets = refsAfterLists.filter { ref in
             force || cachedGeosite[ref.baseKey]?.isStale() != false
         }
+        let subscriptionURL = config.subscriptionURL
         for ref in geositeTargets {
             var data = await GeositeData.resolve(ref: ref) { name in
-                await Self.fetchGeositeFile(name)
+                await Self.fetchGeositeFile(name, subscriptionURL: subscriptionURL)
             }
             var source = "v2fly"
             if data == nil,
@@ -1673,10 +1682,21 @@ final class VPNManager {
                    etag: http.value(forHTTPHeaderField: "ETag"))
     }
 
-    private nonisolated static func fetchGeositeFile(_ name: String) async -> String? {
-        guard let url = GeositeData.includeURL(category: name) else { return nil }
-        if case .ok(let text, _) = await fetchText(url: url, etag: nil, maxBytes: 4 * 1024 * 1024) {
-            return text
+    /// One v2fly category file. The panel proxy goes first: it caches
+    /// server-side and its host is already direct-routed, while
+    /// raw.githubusercontent.com (the only source before) is unreliable
+    /// from the client network and `cn` needs 363 of these files.
+    /// Public jsDelivr mirrors and raw follow as fallbacks.
+    private nonisolated static func fetchGeositeFile(_ name: String, subscriptionURL: String) async -> String? {
+        var urls: [URL] = []
+        if let panel = SubscriptionResources.geositeFileURL(subscriptionURL: subscriptionURL, category: name) {
+            urls.append(panel)
+        }
+        urls.append(contentsOf: GeositeData.includeURLs(category: name))
+        for url in urls {
+            if case .ok(let text, _) = await fetchText(url: url, etag: nil, maxBytes: 4 * 1024 * 1024) {
+                return text
+            }
         }
         return nil
     }

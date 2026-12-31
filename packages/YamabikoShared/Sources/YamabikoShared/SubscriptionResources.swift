@@ -55,6 +55,20 @@ public enum SubscriptionResources {
         return comps.url
     }
 
+    /// Panel-proxied geosite category file: `<panelBase>/geosite/<name>`.
+    /// The panel caches v2fly category files server-side, so the client
+    /// does not depend on raw.githubusercontent.com being reachable for
+    /// the hundreds of files a category like `cn` resolves through.
+    public static func geositeFileURL(subscriptionURL: String, category: String) -> URL? {
+        let name = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty, name.count <= 64,
+              name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "!" }),
+              let base = panelBaseURL(subscriptionURL: subscriptionURL) else {
+            return nil
+        }
+        return base.appendingPathComponent("geosite").appendingPathComponent(name)
+    }
+
     /// Rule-pack address that rides along with the subscription:
     /// `<panelBase>/rules.json`.
     public static func derivedRulePackURL(subscriptionURL: String) -> URL? {

@@ -339,6 +339,24 @@ final class GeositeAndListTests: XCTestCase {
                                              source: "v2fly", entryCount: 1).isStale(now: now))
     }
 
+    func testResolveBangIncludeNamesAndManyFiles() async {
+        // Real v2fly names carry `!` (`category-ai-!cn`); they must not be
+        // dropped, and a graph wider than the old 128-file cap must resolve
+        // in full (`cn` is 363 files).
+        var files: [String: String] = [
+            "root": "include:category-ai-!cn\n" + (0..<200).map { "include:cat-\($0)" }.joined(separator: "\n"),
+            "category-ai-!cn": "domain:ai.example.net\n",
+        ]
+        for i in 0..<200 {
+            files["cat-\(i)"] = "domain:site\(i).example.net\n"
+        }
+        let data = await GeositeData.resolve(ref: GeositeRuleRef.parse("root")!) { files[$0] }
+        XCTAssertEqual(data?.suffixes.count, 201)
+        XCTAssertTrue(data?.suffixes.contains("ai.example.net") ?? false)
+        XCTAssertTrue(GeositeData.isValidCategoryName("category-ai-!cn"))
+        XCTAssertFalse(GeositeData.includeURLs(category: "category-ai-!cn").isEmpty)
+    }
+
     func testGeositeSourceURLs() {
         let urls = GeositeData.sourceURLs(category: "netflix")
         XCTAssertEqual(urls.map(\.source), ["v2fly", "loyalsoldier"])

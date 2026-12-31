@@ -429,7 +429,15 @@ func main() {
 			}
 			ctl.mesh, set.mesh = cfg.Mesh, cfg.Mesh
 			cfg.Mesh.Keeper = ctl.handler()
-			if ln, _, err := controlListen("unix:"+meshSocket(*meshDir), *cfgPath); err != nil {
+			// The mesh socket is given to whoever may write the mesh
+			// directory (local.give: group-writable dir -> 0660 with the
+			// dir's group), not the config file: the panel runs as its
+			// own user with group write on the mesh dir, and with the
+			// config path (often unset under flag/env startup) the
+			// socket stayed root-only 0600, so panel invites silently
+			// fell back to direct directory edits the running server
+			// then overwrote, stranding invitees with 0 peers.
+			if ln, _, err := controlListen("unix:"+meshSocket(*meshDir), *meshDir); err != nil {
 				log.Printf("tsubasa-tun: 'tsubasa-tun mesh' will not reach this server while it runs: %v", err)
 			} else {
 				defer ln.Close()

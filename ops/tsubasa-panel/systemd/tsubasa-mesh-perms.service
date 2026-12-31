@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore group access on tsubasa mesh state for panel (tspanel)
+After=tsubasa-tun.service
+
+[Service]
+Type=oneshot
+# map/network: panel (tspanel) reads mesh status. control.sock: panel must
+# reach the RUNNING server to generate invites; without group write on the
+# socket the mesh CLI falls back to editing the mesh directory directly,
+# the invitation never enters the server's in-memory map, and invitees
+# join with 0 peers. The mesh dir itself is root:tspanel 2770.
+ExecStart=/bin/sh -c 'chgrp tspanel /etc/tsubasa/mesh/map /etc/tsubasa/mesh/network /etc/tsubasa/mesh/control.sock 2>/dev/null; chmod 0640 /etc/tsubasa/mesh/map /etc/tsubasa/mesh/network 2>/dev/null; chmod 0660 /etc/tsubasa/mesh/control.sock 2>/dev/null; true'

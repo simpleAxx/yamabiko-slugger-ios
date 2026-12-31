@@ -217,7 +217,14 @@ public struct GeositeMatcher: Sendable {
 public enum GeositeData {
     /// Daily refresh cadence shared by geosite categories and list URLs.
     public static let refreshInterval: TimeInterval = 24 * 3600
-    public static let maxIncludeFiles = 128
+    /// `cn` alone resolves through 363 include files and
+    /// `category-ads-all` through 209; the old 128 cap silently truncated
+    /// those categories to whichever third of the graph DFS reached first.
+    public static let maxIncludeFiles = 512
+    /// Concurrent category-file fetches during include resolution. The
+    /// sequential walk needed minutes for `cn` on a slow link, so the
+    /// pre-connect refresh timed out / was killed and no data landed.
+    public static let resolveConcurrency = 16
     public static let maxIncludeDepth = 8
     public static let maxEntries = 400_000
 
@@ -242,7 +249,10 @@ public enum GeositeData {
 
     public static func isValidCategoryName(_ s: String) -> Bool {
         guard !s.isEmpty, s.count <= 64 else { return false }
-        return s.allSatisfy { $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" }
+        // `!` is part of real category file names (`category-ai-!cn`,
+        // included by `geolocation-!cn`); rejecting it silently dropped
+        // those subtrees from the resolved data.
+        return s.allSatisfy { $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "!" }
     }
 
     public static func normalizeDomain(_ raw: String) -> String {
@@ -272,8 +282,21 @@ public enum GeositeData {
     }
 
     public static func includeURL(category: String) -> URL? {
-        guard isValidCategoryName(category) else { return nil }
-        return URL(string: "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/\(category)")
+        includeURLs(category: category).first
+    }
+
+    /// Mirrors for one v2fly category file, best first. raw.githubusercontent
+    /// is frequently unreachable/slow from the client network; the jsDelivr
+    /// mirrors serve the same repo and are what the rule lists already use.
+    /// The App additionally tries the panel's geosite proxy before these.
+    public static func includeURLs(category: String) -> [URL] {
+        guard isValidCategoryName(category) else { return [] }
+        let encoded = category.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? category
+        return [
+            "https://testingcf.jsdelivr.net/gh/v2fly/domain-list-community@master/data/\(encoded)",
+            "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@master/data/\(encoded)",
+            "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/\(encoded)",
+        ].compactMap { URL(string: $0) }
     }
 
     // MARK: - v2fly domain-list-community parsing
@@ -405,52 +428,88 @@ public enum GeositeData {
         var visited = Set<String>()
         var fetchedFiles = 0
 
-        // Stack of (category, required, excluded, depth); DFS keeps it simple
-        // and sequential fetching is fine at daily cadence.
-        var stack: [(name: String, required: Set<String>, excluded: Set<String>, depth: Int)] = [
+        // Breadth-first by include depth, fetching each level's missing
+        // files concurrently: `cn` is 363 files, and the old sequential
+        // DFS took minutes on a slow link (and stopped at 128 files).
+        typealias Job = (name: String, required: Set<String>, excluded: Set<String>, depth: Int)
+        var level: [Job] = [
             (ref.category, Set(ref.requiredAttributes), Set(ref.excludedAttributes), 0)
         ]
-        while let job = stack.popLast() {
-            let signature = job.name + "|" + job.required.sorted().joined(separator: ",")
-                + "|" + job.excluded.sorted().joined(separator: ",")
-            guard visited.insert(signature).inserted, job.depth <= maxIncludeDepth else { continue }
-            let parsed: ParsedFile?
-            if let cached = fileCache[job.name] {
-                parsed = cached
-            } else {
-                guard fetchedFiles < maxIncludeFiles else { continue }
-                fetchedFiles += 1
-                if let text = await fetch(job.name) {
-                    parsed = parseV2Fly(text)
-                } else {
-                    parsed = nil
+        while !level.isEmpty {
+            var jobs: [Job] = []
+            for job in level {
+                let signature = job.name + "|" + job.required.sorted().joined(separator: ",")
+                    + "|" + job.excluded.sorted().joined(separator: ",")
+                guard visited.insert(signature).inserted, job.depth <= maxIncludeDepth else { continue }
+                jobs.append(job)
+            }
+            if jobs.isEmpty { break }
+
+            // Fetch the files this level needs that are not cached yet.
+            var missing: [String] = []
+            for job in jobs where fileCache[job.name] == nil && !missing.contains(job.name) {
+                guard fetchedFiles + missing.count < maxIncludeFiles else { break }
+                missing.append(job.name)
+            }
+            if !missing.isEmpty {
+                fetchedFiles += missing.count
+                let fetched = await withTaskGroup(of: (String, ParsedFile?).self) { group in
+                    var inFlight = 0
+                    var iterator = missing.makeIterator()
+                    func enqueueNext() {
+                        guard inFlight < resolveConcurrency, let name = iterator.next() else { return }
+                        inFlight += 1
+                        group.addTask {
+                            if let text = await fetch(name) {
+                                return (name, parseV2Fly(text))
+                            }
+                            return (name, nil)
+                        }
+                    }
+                    for _ in 0..<resolveConcurrency { enqueueNext() }
+                    var out: [(String, ParsedFile?)] = []
+                    while let item = await group.next() {
+                        inFlight -= 1
+                        out.append(item)
+                        enqueueNext()
+                    }
+                    return out
                 }
-                fileCache[job.name] = parsed
-            }
-            guard let file = parsed else {
-                if job.depth == 0 { return nil }
-                continue
-            }
-            for entry in file.entries {
-                guard job.required.isSubset(of: entry.attributes),
-                      job.excluded.isDisjoint(with: entry.attributes) else { continue }
-                switch entry.kind {
-                case "suffix": suffixes.append(entry.value)
-                case "full": fulls.append(entry.value)
-                case "keyword": keywords.append(entry.value)
-                case "regexp": droppedRegexp += 1
-                default: continue
+                for (name, parsed) in fetched {
+                    // `.some` so a failed fetch is cached as nil instead of
+                    // removing the key and being refetched at every level.
+                    fileCache[name] = .some(parsed)
                 }
-                if suffixes.count + fulls.count + keywords.count > maxEntries { break }
             }
-            for inc in file.includes {
-                stack.append((
-                    name: inc.name,
-                    required: job.required.union(inc.requiredAttributes),
-                    excluded: job.excluded.union(inc.excludedAttributes),
-                    depth: job.depth + 1
-                ))
+
+            var next: [Job] = []
+            for job in jobs {
+                guard let file = fileCache[job.name] ?? nil else {
+                    if job.depth == 0 { return nil }
+                    continue
+                }
+                for entry in file.entries {
+                    guard job.required.isSubset(of: entry.attributes),
+                          job.excluded.isDisjoint(with: entry.attributes) else { continue }
+                    switch entry.kind {
+                    case "suffix": suffixes.append(entry.value)
+                    case "full": fulls.append(entry.value)
+                    case "keyword": keywords.append(entry.value)
+                    case "regexp": droppedRegexp += 1
+                    default: continue
+                    }
+                    if suffixes.count + fulls.count + keywords.count > maxEntries { break }
+                }
+                for inc in file.includes {
+                    next.append((
+                        name: inc.name,
+                        required: job.required.union(inc.requiredAttributes),
+                        excluded: job.excluded.union(inc.excludedAttributes),
+                        depth: job.depth + 1
+                    ))
+                }
             }
+            level = next
         }
         let data = GeositeCategoryData(
             name: ref.baseKey, suffixes: suffixes, fullDomains: fulls,

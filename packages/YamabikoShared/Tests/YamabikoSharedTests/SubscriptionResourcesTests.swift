@@ -77,4 +77,15 @@ final class SubscriptionResourcesTests: XCTestCase {
             URL(string: "https://panel.example.com/a/b/c/watermark.sgmodule")!,
             subscriptionURL: sub))
     }
+
+    func testGeositeFileURL() {
+        XCTAssertEqual(
+            SubscriptionResources.geositeFileURL(subscriptionURL: sub, category: "cn")?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/geosite/cn")
+        XCTAssertEqual(
+            SubscriptionResources.geositeFileURL(subscriptionURL: legacySub, category: "category-ai-!cn")?.absoluteString,
+            "https://panel.example.com/sub/abcdefgh12345678/geosite/category-ai-!cn")
+        XCTAssertNil(SubscriptionResources.geositeFileURL(subscriptionURL: sub, category: "../etc"))
+        XCTAssertNil(SubscriptionResources.geositeFileURL(subscriptionURL: "", category: "cn"))
+    }
 }

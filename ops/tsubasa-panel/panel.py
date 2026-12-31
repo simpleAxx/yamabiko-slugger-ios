@@ -1371,8 +1371,43 @@ def _read_mesh_owner_key():
         return ""
 
 
+def _mesh_socket_blocked():
+    """True when the running tsubasa-tun mesh control socket exists but the
+    panel user cannot connect to it (permission denied).
+
+    The `tsubasa-tun mesh` CLI falls back to editing the mesh directory
+    directly when the socket is unreachable. Against a running server that
+    fallback is silently destructive: an invitation written straight to the
+    `map` file is not in the server's in-memory map, gets overwritten on
+    its next keep, and the invitee can then never be admitted (joins with
+    0 peers). Fail closed instead so the permission problem is visible.
+    A stale socket (connection refused, server down) is not blocked: the
+    direct-directory path is the intended one then.
+    """
+    sock_path = os.path.join(MESH_DIR, "control.sock")
+    if not os.path.exists(sock_path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(sock_path)
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def _run_mesh_cmd(args, timeout=15):
     import subprocess
+    if _mesh_socket_blocked():
+        return False, (
+            "Mesh 控制套接字权限不足：面板用户连不上运行中 tsubasa-tun 的 "
+            f"{MESH_DIR}/control.sock（需 root:tspanel 0660）。"
+            "已拒绝直写 mesh 目录生成无效邀请码，请修复套接字权限后重试。"
+        )
     try:
         with _db_lock_released():
             r = subprocess.run(
@@ -1479,6 +1514,74 @@ def mesh_generate_share(thing):
         return False, out
     m = re.search(r"tsubasa-join:\S+", out)
     return (True, m.group(0)) if m else (False, out or "未生成分享码")
+
+
+# --- Geosite category file proxy -------------------------------------------
+# iOS resolves geosite categories through the v2fly include graph (cn alone
+# pulls 363 files). Fetching those straight from raw.githubusercontent.com
+# is unreliable from the client network, so the panel proxies and caches
+# each category file for 24h; the client asks here first (same subscription
+# token, host already direct-routed) and falls back to public mirrors.
+GEOSITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_!-]{0,63}$")
+GEOSITE_UPSTREAMS = (
+    "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/{name}",
+    "https://testingcf.jsdelivr.net/gh/v2fly/domain-list-community@master/data/{name}",
+    "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@master/data/{name}",
+)
+_geosite_fetch_lock = threading.Lock()
+
+
+def geosite_category_bytes(name):
+    """Returns (bytes, error) for one v2fly category file, 24h disk cache
+    under the panel data dir. Stale cache is served when upstream fails."""
+    if not GEOSITE_NAME_RE.match(name or ""):
+        return None, "invalid geosite category"
+    cache_dir = os.path.join(db.DATA_DIR, "geosite-cache")
+    cache_path = os.path.join(cache_dir, name)
+    try:
+        if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
+            with open(cache_path, "rb") as f:
+                return f.read(), ""
+    except OSError:
+        pass
+    with _geosite_fetch_lock:
+        # Re-check inside the lock: a concurrent request may have filled it.
+        try:
+            if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
+                with open(cache_path, "rb") as f:
+                    return f.read(), ""
+        except OSError:
+            pass
+        last_err = "upstream unavailable"
+        for tpl in GEOSITE_UPSTREAMS:
+            url = tpl.format(name=urllib.parse.quote(name, safe=""))
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "yamabiko-panel"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    body = resp.read(4 * 1024 * 1024 + 1)
+                if resp.status != 200 or not body or len(body) > 4 * 1024 * 1024:
+                    last_err = f"upstream HTTP {resp.status}"
+                    continue
+            except Exception as e:
+                last_err = str(e)
+                continue
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                tmp = cache_path + f".tmp{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(body)
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
+            return body, ""
+        # Upstream down: stale cache beats no category data.
+        try:
+            if os.path.isfile(cache_path):
+                with open(cache_path, "rb") as f:
+                    return f.read(), ""
+        except OSError:
+            pass
+        return None, last_err
 
 
 def mesh_revoke_machine(machine):
@@ -2628,6 +2731,24 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if not is_head:
                     self.wfile.write(raw)
+                return
+
+            # Geosite category proxy: /sub/<token>/geosite/<name>
+            if rest.startswith("geosite/") and self.command in ("GET", "HEAD"):
+                if not user_is_active(u):
+                    return self.send_json(403, {"error": "用户已禁用或过期"})
+                gname = urllib.parse.unquote(rest[len("geosite/"):]).strip().lower()
+                with _db_lock_released():
+                    body, gerr = geosite_category_bytes(gname)
+                if body is None:
+                    return self.send_json(502, {"error": f"geosite {gname}: {gerr}"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not is_head:
+                    self.wfile.write(body)
                 return
 
             # File download: /sub/<token>/files/<rel> or legacy direct /<token>/<rel>

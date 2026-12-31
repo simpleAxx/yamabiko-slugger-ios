@@ -345,10 +345,21 @@ final class GoMeshBackend: @unchecked Sendable {
         }
         peerEntries.sort()
         let status: String
-        if !selfIP.isEmpty {
-            status = "已入网 (Swift原生) · 本机 \(selfIP) · \(peerEntries.count) 节点"
-        } else {
-            status = "已入网 (Swift原生) · \(peerEntries.count) 节点"
+        switch snap.state {
+        case "coming":
+            // Invited but not yet admitted: saying 已入网 here hid the
+            // stuck-join failure (0 peers) behind a success label.
+            status = "入网中 (Swift原生) · 等待节点确认 · \(peerEntries.count) 节点"
+        case "late":
+            status = "入网邀请已过期 (Swift原生) · 将重新申请邀请"
+        case "out":
+            status = "已被移出组网 (Swift原生) · 将重新申请邀请"
+        default:
+            if !selfIP.isEmpty {
+                status = "已入网 (Swift原生) · 本机 \(selfIP) · \(peerEntries.count) 节点"
+            } else {
+                status = "已入网 (Swift原生) · \(peerEntries.count) 节点"
+            }
         }
         return (status, peerEntries)
     }
@@ -422,7 +433,19 @@ final class GoMeshBackend: @unchecked Sendable {
                     return
                 }
                 let loadedState = mgr.statusSnapshot().state
-                if (loadedState == "out" || loadedState == "late"),
+                // A "coming" identity whose invitation was lost server-side
+                // (never gossiped, so no peer can admit it) stays coming
+                // forever; the old code only re-joined on out/late and the
+                // fresh invite fetched above was thrown away. Re-join when
+                // the join attempt is older than 10 minutes and still not
+                // admitted — a healthy join settles in seconds, and the
+                // age guard keeps a slow-but-live join from churn-looping
+                // on every tunnel restart.
+                let networkFile = rootURL.appendingPathComponent("mesh/network")
+                let joinAge = (try? FileManager.default.attributesOfItem(atPath: networkFile.path))?[.modificationDate]
+                    .flatMap { ($0 as? Date).map { Date().timeIntervalSince($0) } } ?? 0
+                let stuckComing = loadedState == "coming" && joinAge > 600
+                if (loadedState == "out" || loadedState == "late" || stuckComing),
                    status == 200,
                    let line = invite, line.hasPrefix("tsubasa-join:") {
                     let cleanName = MeshCert.sanitizeName(deviceName.isEmpty ? MeshDir.defaultHostName() : deviceName)
