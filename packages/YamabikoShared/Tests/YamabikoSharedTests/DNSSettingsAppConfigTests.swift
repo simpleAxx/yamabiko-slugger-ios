@@ -86,17 +86,17 @@ extension DNSSettingsAppConfigTests {
 }
 
 extension DNSSettingsAppConfigTests {
-    func testUDPUnknownDirectPreferredDefaultsOnAndRoundTrips() throws {
-        XCTAssertTrue(AppConfig().udpUnknownDirectPreferred)
+    func testUDPUnknownDirectPreferredDefaultsOffAndRoundTrips() throws {
+        XCTAssertFalse(AppConfig().udpUnknownDirectPreferred)
         let legacy = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
-        XCTAssertTrue(legacy.udpUnknownDirectPreferred)
+        XCTAssertFalse(legacy.udpUnknownDirectPreferred)
         var cfg = AppConfig()
-        cfg.udpUnknownDirectPreferred = false
+        cfg.udpUnknownDirectPreferred = true
         let back = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(cfg))
-        XCTAssertFalse(back.udpUnknownDirectPreferred)
+        XCTAssertTrue(back.udpUnknownDirectPreferred)
 
         let node = NodeConfig(id: "n1", name: "n", server: "198.51.100.1:443", password: "secret")
-        XCTAssertTrue(node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24").udpUnknownDirectPreferred)
+        XCTAssertFalse(node.toTunnelConfig(pskHex: "00", deviceTunAddr: "10.9.0.42/24").udpUnknownDirectPreferred)
         XCTAssertFalse(node.toTunnelConfig(
             pskHex: "00", deviceTunAddr: "10.9.0.42/24", udpUnknownDirectPreferred: false
         ).udpUnknownDirectPreferred)

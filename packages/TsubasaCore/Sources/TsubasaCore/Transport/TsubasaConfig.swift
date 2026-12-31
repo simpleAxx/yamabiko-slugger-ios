@@ -158,7 +158,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         routingPolicy: String = "rule",
         strictPrivacyDNS: Bool = false,
         directIPv6Enabled: Bool = false,
-        udpUnknownDirectPreferred: Bool = true,
+        udpUnknownDirectPreferred: Bool = false,
         dnsSettings: DNSSettings = .default,
         standaloneProxy: UpstreamProxyConfig? = nil,
         chainedProxy: UpstreamProxyConfig? = nil,
@@ -235,7 +235,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         directIPv6Enabled = try c.decodeIfPresent(Bool.self, forKey: .directIPv6Enabled) ?? false
-        udpUnknownDirectPreferred = try c.decodeIfPresent(Bool.self, forKey: .udpUnknownDirectPreferred) ?? true
+        udpUnknownDirectPreferred = try c.decodeIfPresent(Bool.self, forKey: .udpUnknownDirectPreferred) ?? false
         dnsSettings = (try? c.decodeIfPresent(DNSSettings.self, forKey: .dnsSettings)) ?? .default
         standaloneProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .standaloneProxy)
         chainedProxy = try c.decodeIfPresent(UpstreamProxyConfig.self, forKey: .chainedProxy)

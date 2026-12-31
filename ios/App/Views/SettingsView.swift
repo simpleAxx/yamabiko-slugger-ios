@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(VPNManager.self) private var vpn
     @Environment(\.colorScheme) private var colorScheme
     @State private var themeHaptic = 0
+    @State private var showNetworkTips = false
 
     private var appVersion: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.6"
@@ -104,29 +105,24 @@ struct SettingsView: View {
                     }
                     .frame(minHeight: 30)
 
-                    HStack(spacing: 12) {
-                        HIGIconBadge(systemName: "phone.fill", color: .orange)
-                        Toggle(isOn: Binding(
-                            get: { vpn.config.udpUnknownDirectPreferred },
-                            set: { newValue in
-                                Task { await vpn.setUDPUnknownDirectPreferred(newValue) }
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("无法判定 UDP 直连优先")
-                                    .font(.body)
-                                Text(vpn.config.udpUnknownDirectPreferred ? "未知 UDP 直连，国内通话不绕隧道" : "未知 UDP 走代理隧道")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                    }
-                    .frame(minHeight: 30)
                 } header: {
-                    Text("网络")
-                } footer: {
-                    Text("默认关闭：IPv6 流量收进隧道后直接拒绝，AAAA 不应答，避免双栈网络泄漏或卡顿。启用后，规则/直连模式下判定为直连的域名会解析真实 AAAA 并走原生 IPv6 直连；代理、拦截、指定出口与未判定域名的 AAAA 与 HTTPS/SVCB（ipv6hint）一律不应答，不暴露国内 IPv6，全局模式仍拒绝全部 IPv6。注意：开启后，IPv6 字面量地址、或经应用自带 DNS 学到的 AAAA 也会直连。严格隐私 DNS 开启时本开关不生效。连接中切换为热切换、不断开隧道。\n「无法判定 UDP 直连优先」默认开启：规则模式下，国内 IP 段的 UDP（微信/钉钉/腾讯会议等通话媒体）一律直连、不进隧道；无法判定归属的 UDP 也优先直连，避免国内通话卡顿。代价是境外 QUIC 等未知 UDP 也可能直连（通常会自动回退 TCP 代理）。明确写了代理/拦截/指定出口规则的 UDP、以及未知 DNS，仍按规则走。关闭后未知 UDP 恢复走代理。")
+                    HStack {
+                        Text("网络")
+                        Spacer()
+                        Button {
+                            showNetworkTips = true
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("网络说明")
+                    }
+                    .textCase(nil)
+                }
+                .sheet(isPresented: $showNetworkTips) {
+                    NetworkTipsView()
                 }
 
                 // Logs & Diagnostics
@@ -522,6 +518,50 @@ private struct LogSettingsView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("系统、网络连接、错误三类日志将全部删除，无法恢复。")
+        }
+    }
+}
+
+
+/// Network section explainer, kept behind a small tips button instead of a
+/// long section footer.
+private struct NetworkTipsView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    tip(
+                        title: "启用 IPv6",
+                        body: "默认关闭：IPv6 流量收进隧道后直接拒绝，AAAA 不应答，避免双栈网络泄漏或卡顿。启用后，规则/直连模式下判定为直连的域名会解析真实 AAAA 并走原生 IPv6 直连；代理、拦截、指定出口与未判定域名的 AAAA 与 HTTPS/SVCB（ipv6hint）一律不应答，不暴露国内 IPv6，全局模式仍拒绝全部 IPv6。注意：开启后，IPv6 字面量地址、或经应用自带 DNS 学到的 AAAA 也会直连。严格隐私 DNS 开启时本开关不生效。连接中切换为热切换、不断开隧道。"
+                    )
+                    tip(
+                        title: "UDP 自动判定",
+                        body: "无需开关，自动判定：规则模式下，国内 IP 段的 UDP（微信/钉钉/腾讯会议等通话媒体）一律直连、不进隧道；国外及无法判定归属的 UDP 走代理隧道。明确写了代理/拦截/指定出口规则的 UDP、以及未知 DNS，仍按规则走。"
+                    )
+                }
+                .padding(20)
+            }
+            .navigationTitle("网络说明")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func tip(title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.headline)
+            Text(body)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

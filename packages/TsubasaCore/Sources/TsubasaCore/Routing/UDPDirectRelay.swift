@@ -59,7 +59,7 @@ public struct UDPFlowClassifier: Sendable {
     public var isKnownDirect: @Sendable (UInt32) -> Bool
 
     public init(
-        unknownDirectPreferred: Bool = true,
+        unknownDirectPreferred: Bool = false,
         matchIPv4: @escaping @Sendable (UInt32) -> (action: String, by: String)?,
         isGeoIPCN: @escaping @Sendable (UInt32) -> Bool,
         geoipCNCount: @escaping @Sendable () -> Int,

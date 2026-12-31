@@ -276,17 +276,17 @@ final class UDPDirectRelayTests: XCTestCase {
 
     // MARK: - Config defaults
 
-    func testTunnelConfigUDPUnknownDirectDefaultsOn() throws {
+    func testTunnelConfigUDPUnknownDirectDefaultsOff() throws {
         let old = #"{"server":"198.51.100.1:443","psk_hex":"00","routing_policy":"rule"}"#
         let decoded = try JSONDecoder().decode(TunnelConfig.self, from: Data(old.utf8))
-        XCTAssertTrue(decoded.udpUnknownDirectPreferred)
+        XCTAssertFalse(decoded.udpUnknownDirectPreferred)
 
         var cfg = TunnelConfig(server: "198.51.100.1:443", pskHex: "00")
-        XCTAssertTrue(cfg.udpUnknownDirectPreferred)
-        cfg.udpUnknownDirectPreferred = false
+        XCTAssertFalse(cfg.udpUnknownDirectPreferred)
+        cfg.udpUnknownDirectPreferred = true
         let back = try JSONDecoder().decode(
             TunnelConfig.self, from: JSONEncoder().encode(cfg)
         )
-        XCTAssertFalse(back.udpUnknownDirectPreferred)
+        XCTAssertTrue(back.udpUnknownDirectPreferred)
     }
 }
