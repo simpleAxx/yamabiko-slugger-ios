@@ -185,3 +185,16 @@ final class FECGeneration31391Tests: XCTestCase {
         XCTAssertEqual(dec.currentLateGrace, .milliseconds(1000))
     }
 }
+
+final class FECAskCapTests: XCTestCase {
+    func testCleanPathAsksZero() {
+        XCTAssertEqual(FECMath.cappedAsk(r: 2, k: 1, loss: 0, symbols: 128, floorR: 1), 0)
+    }
+    func testTinyGenerationCap() {
+        XCTAssertEqual(FECMath.cappedAsk(r: 2, k: 1, loss: 0.01, symbols: 128, floorR: 1), 1)
+        XCTAssertEqual(FECMath.cappedAsk(r: 8, k: 16, loss: 0.01, symbols: 128, floorR: 1), 4)
+    }
+    func testHighLossWiderCap() {
+        XCTAssertEqual(FECMath.cappedAsk(r: 8, k: 16, loss: 0.2, symbols: 128, floorR: 1), 8)
+    }
+}

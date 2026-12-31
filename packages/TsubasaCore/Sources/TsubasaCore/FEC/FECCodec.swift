@@ -344,6 +344,21 @@ public enum FECMath {
         return lo
     }
 
+    /// Ask cap: repairs per generation must stay a bounded share of the
+    /// generation. With tiny generations (k~1, flush remnants) an uncapped
+    /// ask of 1-2/gen is 67-100% overhead and eats the throughput it
+    /// protects (Build 76 speedtest stall: loss 0%, overhead 67-100%).
+    /// Clean path (loss 0 over a real sample) asks 0 -- official calm
+    /// semantics for fec-min 0; a forced floor of 1 only applies while
+    /// loss is actually measured.
+    public static func cappedAsk(r: Int, k: Int, loss: Double, symbols: Int, floorR: Int) -> Int {
+        if loss <= 0 && symbols >= 64 { return 0 }
+        let shareCap = loss > 0.10 ? max(1, k / 2) : max(1, k / 4)
+        var out = min(max(0, r), shareCap)
+        if loss > 0 { out = max(out, min(max(0, floorR), shareCap)) }
+        return out
+    }
+
     public static func wilsonUpper(p rawP: Double, n: Int, z: Double = 1.645) -> Double {
         if n <= 0 { return rawP }
         let p = min(1.0, max(0.0, rawP))

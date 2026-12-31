@@ -12,6 +12,7 @@ public struct FlowRecord: Codable, Equatable, Identifiable, Sendable {
     public var bytesDown: UInt64
     public let openedAt: Double
     public var closedAt: Double?
+    public var closeReason: String = ""
 
     public var isActive: Bool { closedAt == nil }
 
@@ -96,10 +97,11 @@ public final class FlowTracker: @unchecked Sendable {
         }
     }
 
-    public func close(id: UInt64) {
+    public func close(id: UInt64, reason: String = "") {
         lock.withLock { st in
             guard var rec = st.active.removeValue(forKey: id) else { return }
             rec.closedAt = Date().timeIntervalSince1970
+            rec.closeReason = reason
             st.recentClosed.append(rec)
             if st.recentClosed.count > maxRecent {
                 st.recentClosed.removeFirst(st.recentClosed.count - maxRecent)

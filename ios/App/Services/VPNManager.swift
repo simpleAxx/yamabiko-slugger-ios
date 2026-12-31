@@ -503,6 +503,12 @@ final class VPNManager {
         isBusy = true
         defer { isBusy = false }
 
+        // Geosite/list data must be in cache before the payload is built;
+        // the hourly auto-refresh throttle otherwise leaves a first
+        // connect after adding a geosite rule with 0 categories loaded.
+        if referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
+            _ = await refreshRuleData(force: false)
+        }
         let built = await buildTunnelConfig(for: node)
         guard let tunnelCfg = built.config else {
             if let msg = built.error { showToast(msg) }
@@ -553,6 +559,12 @@ final class VPNManager {
             reconnectTask?.cancel()
             reconnectTask = nil
             reconnectAttempt = 0
+        }
+        // Geosite/list data must be in cache before the payload is built;
+        // the hourly auto-refresh throttle otherwise leaves a first
+        // connect after adding a geosite rule with 0 categories loaded.
+        if referencedGeositeRefs().contains(where: { cachedGeosite[$0.baseKey] == nil }) {
+            _ = await refreshRuleData(force: false)
         }
         let built = await buildTunnelConfig(for: node)
         guard let tunnelCfg = built.config else {
@@ -1932,7 +1944,7 @@ final class VPNManager {
         if !flows.isEmpty {
             lines.append("RecentFlows:")
             for f in flows.prefix(16) {
-                lines.append("  \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive)")
+                lines.append("  \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive) dur=\(String(format: "%.1f", (f.closedAt ?? Date().timeIntervalSince1970) - f.openedAt))s close=\(f.closeReason)")
             }
         }
         if !routeTrace.isEmpty {

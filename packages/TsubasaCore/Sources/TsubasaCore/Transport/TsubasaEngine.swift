@@ -2718,15 +2718,16 @@ public final class TsubasaEngine: @unchecked Sendable {
         let (loss, symbols) = link.inboundLossSample()
         let peerK = Int(link.peerGenerationSize() + 0.5)
         let k = peerK >= 1 ? min(peerK, FECConstants.maxGenK) : cfg.fecGen
-        let r: Int
+        let rawR: Int
         if symbols < 8 {
-            r = cfg.fecMin
+            rawR = cfg.fecMin
         } else if symbols < 32 {
-            r = FECMath.repairsFor(p: loss, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: min(2, cfg.fecMaxR))
+            rawR = FECMath.repairsFor(p: loss, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: min(2, cfg.fecMaxR))
         } else {
             let p = FECMath.wilsonUpper(p: loss, n: symbols, z: 1.645)
-            r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMaxR)
+            rawR = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMaxR)
         }
+        let r = FECMath.cappedAsk(r: rawR, k: k, loss: loss, symbols: symbols, floorR: cfg.fecMin)
 
         let shouldSend: Bool = stateLock.withLock { st in
             if dataAge >= 5.0 && st.fecLastR == r && st.lastFecAdaptData == lastData {
@@ -2738,7 +2739,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard shouldSend else { return }
 
         if symbols >= 64 && loss == 0 {
-            if let w = link.encodeFecRest(redundancy: cfg.fecMin) {
+            if let w = link.encodeFecRest(redundancy: 0) {
                 sendWire(w, over: transport)
             }
         } else {
