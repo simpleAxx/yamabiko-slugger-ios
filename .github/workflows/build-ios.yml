@@ -26,6 +26,11 @@ on:
         required: false
         default: false
         type: boolean
+      deploy_ota:
+        description: "Deploy OTA from GitHub (default false: mac builds deploy OTA first, GitHub only verifies compilation and must not overwrite OTA)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -436,7 +441,7 @@ jobs:
           retention-days: 30
 
       - name: Sign & Deploy OTA on Same Runner
-        if: steps.cfg.outputs.signed != 'true' && env.HAS_OTA == 'true'
+        if: inputs.deploy_ota == true && steps.cfg.outputs.signed != 'true' && env.HAS_OTA == 'true'
         env:
           HAS_OTA: ${{ secrets.OTA_UPLOAD_TOKEN != '' && secrets.OTA_SLUG != '' && secrets.IOS_CERT_P12 != '' && secrets.IOS_APP_PROFILE != '' }}
           IOS_CERT_P12: ${{ secrets.IOS_CERT_P12 }}
