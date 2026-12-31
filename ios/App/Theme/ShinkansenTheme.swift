@@ -54,6 +54,12 @@ extension View {
             .listSectionSpacing(.compact)
             .environment(\.defaultMinListRowHeight, 36)
     }
+
+    /// Row insets matching the compact custom-rules list rows, so dense
+    /// pages (rules, geo databases) share one row height/padding rhythm.
+    func yamabikoCompactRow() -> some View {
+        self.listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+    }
 }
 
 // MARK: - Apple iOS Settings HIG Reusable List Components

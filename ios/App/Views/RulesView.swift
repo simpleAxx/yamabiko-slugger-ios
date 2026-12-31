@@ -315,6 +315,10 @@ private struct RuleSubscriptionView: View {
 
     var body: some View {
         @Bindable var vpn = vpn
+        // Compact layout unified with the custom-rules list: 32pt rows,
+        // 3/12 row insets, single-line subheadline titles with caption2
+        // status, and each geo database's download/delete paired as
+        // trailing text buttons on one row instead of separate tall rows.
         List {
             Section {
                 HIGTextFieldRow(icon: "link", iconColor: .blue) {
@@ -326,6 +330,7 @@ private struct RuleSubscriptionView: View {
                         .submitLabel(.done)
                         .onSubmit { vpn.saveConfigPublic() }
                 }
+                .yamabikoCompactRow()
 
                 HIGActionRow(
                     title: vpn.isUpdatingRules ? "同步中…" : "同步规则",
@@ -339,6 +344,7 @@ private struct RuleSubscriptionView: View {
                 .disabled(vpn.isUpdatingRules
                           || (vpn.config.rulePackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                               && vpn.config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .yamabikoCompactRow()
 
                 HIGActionRow(
                     title: "从剪贴板导入",
@@ -351,6 +357,7 @@ private struct RuleSubscriptionView: View {
                         vpn.showToast("剪贴板为空", kind: .warning)
                     }
                 }
+                .yamabikoCompactRow()
 
                 HIGActionRow(
                     title: "刷新远程列表",
@@ -359,65 +366,69 @@ private struct RuleSubscriptionView: View {
                 ) {
                     Task { await vpn.refreshCustomRuleLists(silent: false) }
                 }
+                .yamabikoCompactRow()
+            } header: {
+                Text("规则源")
+            } footer: {
+                Text("地址留空自动跟随订阅（同面板 rules.json），填写外部地址则以外部为准。已导入 \(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段。")
+            }
 
-                Toggle(isOn: Binding(
-                    get: { vpn.config.geositeDownloadEnabled },
-                    set: { vpn.setGeositeDownloadEnabled($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
+            Section {
+                HStack(spacing: 10) {
+                    HIGIconBadge(systemName: "globe.asia.australia.fill", color: .indigo)
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("启用 Geosite 分类数据")
-                        Text("可选下载：只下载规则引用的分类，不用的人不下载")
-                            .font(.footnote)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text("可选下载，只下载规则引用的分类")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                    Spacer(minLength: 6)
+                    Toggle("", isOn: Binding(
+                        get: { vpn.config.geositeDownloadEnabled },
+                        set: { vpn.setGeositeDownloadEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
                 }
+                .frame(minHeight: 24)
+                .yamabikoCompactRow()
 
-                // Never disabled: with no GEOSITE rule referencing a
-                // category, the tap downloads the common categories
-                // (cn, category-ads-all) on demand. Disabling it in that
-                // state made geosite undownloadable for rule packs
-                // without GEOSITE rules.
-                HIGActionRow(
-                    title: "下载 / 更新 Geosite 分类",
+                // Download is never disabled: with no GEOSITE rule the tap
+                // fetches the common categories (cn, category-ads-all).
+                // Delete only shows when local data actually exists.
+                geoDatabaseRow(
                     icon: "arrow.down.circle",
-                    iconColor: .indigo
-                ) {
-                    Task { await vpn.downloadGeositeData() }
-                }
+                    iconColor: .indigo,
+                    title: "Geosite 分类",
+                    status: vpn.geositeStatusSummary,
+                    hasLocalData: vpn.hasGeositeLocalData,
+                    download: { Task { await vpn.downloadGeositeData() } },
+                    delete: { vpn.clearGeositeData() }
+                )
+                .yamabikoCompactRow()
 
-                // Each geo database gets its own download + delete pair,
-                // grouped together; delete only shows when local data
-                // actually exists.
-                if vpn.hasGeositeLocalData {
-                    HIGActionRow(
-                        title: "删除 Geosite 本地数据",
-                        icon: "trash",
-                        iconColor: .red,
-                        role: .destructive
-                    ) {
-                        vpn.clearGeositeData()
-                    }
-                }
-
-                HIGActionRow(
-                    title: "下载 / 更新 GeoIP 中国 IP 库",
+                geoDatabaseRow(
                     icon: "arrow.down.circle",
-                    iconColor: .orange
-                ) {
-                    Task { await vpn.downloadGeoIPData() }
-                }
+                    iconColor: .orange,
+                    title: "GeoIP 中国 IP 库",
+                    status: vpn.geoipStatusSummary,
+                    hasLocalData: vpn.config.geoipCNCount > 0,
+                    download: { Task { await vpn.downloadGeoIPData() } },
+                    delete: { vpn.clearGeoIPData() }
+                )
+                .yamabikoCompactRow()
+            } header: {
+                Text("Geo 数据库")
+            } footer: {
+                Text("不用的人不下载，只用自己的规则不受影响。")
+            }
 
-                if vpn.config.geoipCNCount > 0 {
-                    HIGActionRow(
-                        title: "删除 GeoIP 中国 IP 库",
-                        icon: "trash",
-                        iconColor: .red,
-                        role: .destructive
-                    ) {
-                        vpn.clearGeoIPData()
-                    }
-                }
-
+            Section {
                 HIGActionRow(
                     title: "清空全部规则",
                     icon: "trash",
@@ -426,15 +437,43 @@ private struct RuleSubscriptionView: View {
                 ) {
                     vpn.clearAllImportedRules()
                 }
-            } footer: {
-                Text("规则地址留空时自动跟随订阅地址（同面板 rules.json），订阅刷新时与节点、远程模块一起载入；填写外部地址则以外部为准。\n当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。"
-                     + "\n" + vpn.geositeStatusSummary
-                     + "\n" + vpn.geoipStatusSummary)
+                .yamabikoCompactRow()
             }
         }
         .yamabikoCompactList()
+        .environment(\.defaultMinListRowHeight, 32)
         .navigationTitle("规则订阅与导入")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// One compact row per geo database: status as caption2 subtitle,
+    /// download/delete as paired trailing text buttons (same density as
+    /// the custom-rules rows' trailing captions).
+    private func geoDatabaseRow(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        status: String,
+        hasLocalData: Bool,
+        download: @escaping () -> Void,
+        delete: @escaping () -> Void
+    ) -> some View {
+        HIGRow(icon: icon, iconColor: iconColor, title: title, subtitle: status) {
+            HStack(spacing: 12) {
+                Button("下载", action: download)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("下载或更新\(title)")
+                if hasLocalData {
+                    Button("删除", role: .destructive, action: delete)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("删除\(title)本地数据")
+                }
+            }
+            .fixedSize()
+        }
     }
 }
 
@@ -567,7 +606,7 @@ private struct CustomRulesListView: View {
                             }
                         }
                         .frame(minHeight: 26)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+                        .yamabikoCompactRow()
                         .contextMenu {
                             Button { editingRule = rule } label: {
                                 Label("编辑规则", systemImage: "pencil")

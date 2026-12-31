@@ -1821,11 +1821,11 @@ final class VPNManager {
         if !config.geositeDownloadEnabled {
             return refs.isEmpty
                 ? "Geosite 未启用：不下载分类数据，只用自己的规则不受影响"
-                : "Geosite 未启用：已引用 \(refs.count) 个分类但未下载，点「下载 Geosite 分类」后生效"
+                : "Geosite 未启用：已引用 \(refs.count) 个分类但未下载，点「下载」后生效"
         }
         if refs.isEmpty {
             return cachedGeosite.isEmpty
-                ? "Geosite 已启用：点下载获取常用分类（cn、category-ads-all），或添加 GEOSITE 规则后按需下载"
+                ? "Geosite 已启用：点「下载」获取常用分类（cn、category-ads-all），或添加 GEOSITE 规则后按需下载"
                 : "Geosite 已启用：本地缓存 \(cachedGeosite.count) 个分类（\(cachedGeosite.values.reduce(0) { $0 + $1.entryCount }) 条域名数据）"
         }
         return "Geosite \(loaded.count)/\(refs.count) 个分类已下载（\(entries) 条域名数据，按需更新）"
@@ -1883,7 +1883,7 @@ final class VPNManager {
     var geoipStatusSummary: String {
         config.geoipCNCount > 0
             ? "GeoIP 中国 IP 库：\(config.geoipCNCount) 段"
-            : "GeoIP 中国 IP 库：未下载，点「下载 / 更新 GeoIP 中国 IP 库」获取"
+            : "GeoIP 中国 IP 库：未下载，点「下载」获取"
     }
 
     private enum GeoIPFetchResult {
