@@ -190,4 +190,46 @@ final class LogPersistenceTests: XCTestCase {
         XCTAssertEqual(loaded.errorLines.first, "e-10")
         try? FileManager.default.removeItem(at: dir)
     }
+
+    // MARK: - Connection log (separate from system log)
+
+    func testConnectionSnapshotUpdatesInPlaceAndAppendsNew() {
+        var state = PersistedLogState(coreLines: ["sys-1"], errorLines: ["err-1"])
+        // Snapshot order is newest first, as the flow tracker returns it.
+        state = LogHistory.mergeConnectionSnapshot(state: state, entries: [
+            (key: "flow-2@200", line: "[flow-2@200] proxy b.example down=10 active=true"),
+            (key: "flow-1@100", line: "[flow-1@100] direct a.example down=5 active=true"),
+        ])
+        XCTAssertEqual(state.connectionLines, [
+            "[flow-1@100] direct a.example down=5 active=true",
+            "[flow-2@200] proxy b.example down=10 active=true",
+        ])
+        // Re-poll: flow-1 closed with more bytes, flow-3 is new. No dupes.
+        state = LogHistory.mergeConnectionSnapshot(state: state, entries: [
+            (key: "flow-3@300", line: "[flow-3@300] proxy c.example down=1 active=true"),
+            (key: "flow-1@100", line: "[flow-1@100] direct a.example down=99 active=false"),
+        ])
+        XCTAssertEqual(state.connectionLines.count, 3)
+        XCTAssertEqual(state.connectionLines[0], "[flow-1@100] direct a.example down=99 active=false")
+        XCTAssertEqual(state.connectionLines[2], "[flow-3@300] proxy c.example down=1 active=true")
+        // System/error history untouched by connection recording.
+        XCTAssertEqual(state.coreLines, ["sys-1"])
+        XCTAssertEqual(state.errorLines, ["err-1"])
+    }
+
+    func testClearedConnectionsKeepsSystemAndError() {
+        let state = PersistedLogState(coreLines: ["sys"], errorLines: ["err"],
+                                      connectionLines: ["[flow-1@1] x"])
+        let cleared = LogHistory.clearedConnections(state)
+        XCTAssertTrue(cleared.connectionLines.isEmpty)
+        XCTAssertEqual(cleared.coreLines, ["sys"])
+        XCTAssertEqual(cleared.errorLines, ["err"])
+    }
+
+    func testOldPersistedJSONWithoutConnectionLinesDecodes() throws {
+        let json = #"{"coreLines":["a"],"errorLines":["b"],"lastFetchedCoreSeq":7,"coreSessionClosed":true}"#
+        let state = try JSONDecoder().decode(PersistedLogState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.coreLines, ["a"])
+        XCTAssertTrue(state.connectionLines.isEmpty)
+    }
 }

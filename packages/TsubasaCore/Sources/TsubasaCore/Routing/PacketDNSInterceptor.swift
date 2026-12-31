@@ -69,7 +69,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     public let fakeIPEnabled: Bool
     public let selectiveFakeIPForFastPath: Bool
     public let directModeOnly: Bool
-    /// Opt-in "直连支持 IPv6": direct-judged domains resolve real AAAA via
+    /// Opt-in "启用 IPv6": direct-judged domains resolve real AAAA via
     /// domestic DNS (see `isDirectIPv6Eligible`). Never effective under
     /// strict-privacy DNS (a plaintext domestic query would break it).
     public let directIPv6Enabled: Bool
@@ -629,25 +629,106 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     }
 
     /// Whether `qname` may resolve a real AAAA for native IPv6 direct egress.
-    /// Only a positive direct judgement counts: a direct custom/geosite/MATCH
-    /// rule (via `evaluate`), a fresh domain-probe direct verdict, a
-    /// fake-ip-filter hit, or direct mode itself. Block/proxy/lane/unknown,
-    /// MitM hostnames (must stay on FakeIP so rewriting sees the flow), and
-    /// strict-privacy DNS (already folded into `directIPv6Enabled`) never do.
+    /// Layer-1 leak tightening: only an explicit direct judgement counts —
+    /// a direct custom/geosite/MATCH rule (via `evaluate`), or direct mode
+    /// itself. Proxy/block/lane verdicts are explicitly rejected and can
+    /// never be overridden by a domain-probe direct verdict or a
+    /// fake-ip-filter hit (anycast IP-check sites were probe-judged direct
+    /// and leaked the domestic IPv6); probe/filter alone no longer suffice
+    /// either, since `evaluate` defaults uncovered names to proxy. MitM
+    /// hostnames (must stay on FakeIP so rewriting sees the flow) and
+    /// strict-privacy DNS (folded into `directIPv6Enabled`) never qualify.
     func isDirectIPv6Eligible(qname: String) -> Bool {
         guard directIPv6Enabled else { return false }
         if shouldFakeIPForMitM?(qname) == true { return false }
         let verdict = CustomRuleEngine.shared.evaluate(domain: qname).verdict
-        if verdict == "block" || CustomRuleEngine.laneSpec(of: verdict) != nil {
-            return false
+        if verdict == "proxy" || verdict == "block"
+            || CustomRuleEngine.laneSpec(of: verdict) != nil {
+            // Direct mode has no proxy verdicts to honour; block/lane still bind.
+            if !(directModeOnly && verdict == "proxy") { return false }
         }
         if directModeOnly { return true }
-        if verdict == "direct" { return true }
-        if FakeIPPool.shared.matchesFilter(qname) { return true }
-        if DomainProbeStore.shared.freshEntry(forHost: qname)?.verdict == .direct {
+        return verdict == "direct"
+    }
+
+    /// Major mainland-China IPv6 allocations (operator/cloud supernets).
+    /// AAAA answers for direct-judged domains are filtered to these (plus
+    /// user-imported IPv6 direct CIDRs): a misjudged foreign site then gets
+    /// no usable AAAA instead of a native-direct connection that exposes
+    /// the domestic IPv6. Fail-closed: an unlisted domestic address just
+    /// falls back to direct IPv4.
+    static let chinaIPv6Prefixes: [IPv6CIDR] = [
+        "240e::/20",        // China Telecom
+        "2409:8000::/20",   // China Mobile
+        "2408:8000::/20",   // China Unicom
+        "240c:c000::/20",   // CERNET2
+        "240d:4000::/21",   // CERNET
+        "2001:da8::/32",    // CERNET
+        "2001:250::/32",    // CERNET
+        "2408:4000::/22",   // Alibaba Cloud CN
+        "2400:3200::/32",   // Alibaba
+        "2402:4e00::/32",   // Tencent
+        "240c:4000::/22",   // Baidu
+        "240a:c000::/20",   // Sinopec / CN enterprise
+    ].compactMap(IPv6CIDR.parse)
+
+    static func isChinaIPv6(_ addr: [UInt8]) -> Bool {
+        guard addr.count == 16 else { return false }
+        if chinaIPv6Prefixes.contains(where: { $0.contains(addr) }) { return true }
+        // User-imported IPv6 direct networks count as domestic too.
+        if let hit = CustomRuleEngine.shared.matchIPv6(addr),
+           hit.action == "direct", hit.by.hasPrefix("direct-cidr:") {
             return true
         }
         return false
+    }
+
+    /// Filters a domestic AAAA response to China IPv6 addresses only.
+    /// Keeps the question and non-AAAA answers (e.g. CNAME) verbatim,
+    /// drops authority/additional sections, and returns nil when no
+    /// domestic AAAA remains (caller answers empty NOERROR). Returns the
+    /// kept/dropped counts for logging.
+    static func filterChinaAAAA(
+        response: Data
+    ) -> (data: Data, kept: Int, dropped: Int)? {
+        let b = [UInt8](response)
+        guard b.count >= 12 else { return nil }
+        let qd = (Int(b[4]) << 8) | Int(b[5])
+        let an = (Int(b[6]) << 8) | Int(b[7])
+        var off = 12
+        for _ in 0..<qd {
+            guard let next = skipDNSName(b, from: off), next + 4 <= b.count else { return nil }
+            off = next + 4
+        }
+        let questionEnd = off
+        var keptRecords: [[UInt8]] = []
+        var kept = 0, dropped = 0
+        for _ in 0..<an {
+            let start = off
+            guard let nameEnd = skipDNSName(b, from: off), nameEnd + 10 <= b.count else { return nil }
+            let type = (Int(b[nameEnd]) << 8) | Int(b[nameEnd + 1])
+            let rdlen = (Int(b[nameEnd + 8]) << 8) | Int(b[nameEnd + 9])
+            let end = nameEnd + 10 + rdlen
+            guard end <= b.count else { return nil }
+            if type == 28 {
+                let addr = Array(b[(nameEnd + 10)..<end])
+                if rdlen == 16, isChinaIPv6(addr) {
+                    keptRecords.append(Array(b[start..<end])); kept += 1
+                } else {
+                    dropped += 1
+                }
+            } else {
+                keptRecords.append(Array(b[start..<end]))
+            }
+            off = end
+        }
+        guard kept > 0 else { return nil }
+        var out = Array(b[0..<questionEnd])
+        out[6] = UInt8(keptRecords.count >> 8)
+        out[7] = UInt8(keptRecords.count & 0xFF)
+        out[8] = 0; out[9] = 0; out[10] = 0; out[11] = 0
+        for r in keptRecords { out.append(contentsOf: r) }
+        return (Data(out), kept, dropped)
     }
 
     /// Real AAAA for a direct-judged domain via domestic DNS, cached like any
@@ -677,14 +758,18 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         }
         dnsQueue.async { [weak self] in
             guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
-            if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) {
-                self.cacheResponse(qname: qname, qtype: 28, resp: resp)
+            if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700),
+               let filtered = Self.filterChinaAAAA(response: resp) {
+                self.cacheResponse(qname: qname, qtype: 28, resp: filtered.data)
                 self.deliverToTUN([Self.buildIPv4UDP(
                     srcIP: self.virtualDNSIP, srcPort: 53,
                     dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                    payload: resp
+                    payload: filtered.data
                 )])
             } else {
+                // No domestic AAAA (or domestic DNS failed): empty NOERROR,
+                // client falls back to direct IPv4 — never leak foreign AAAA
+                // onto the native IPv6 path.
                 self.deliverEmptyNoError(parsed: parsed, dns: dns)
             }
         }

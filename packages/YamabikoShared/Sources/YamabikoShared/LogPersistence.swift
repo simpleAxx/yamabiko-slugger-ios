@@ -14,6 +14,11 @@ public struct PersistedLogState: Codable, Equatable, Sendable {
     public var coreLines: [String]
     /// App-side error-log history, oldest first.
     public var errorLines: [String]
+    /// VPN network-connection log history (one line per flow, updated in
+    /// place while the flow is active), oldest first. Recorded separately
+    /// from the VPN system (core) log above so connection history survives
+    /// disconnects instead of living only in the extension's flow tracker.
+    public var connectionLines: [String]
     /// Extension log sequence number covered by the last merged snapshot.
     /// The extension increments it once per logged line, so a snapshot with
     /// sequence `S` ends at the `S`-th line of its session and
@@ -27,22 +32,25 @@ public struct PersistedLogState: Codable, Equatable, Sendable {
 
     public init(coreLines: [String] = [],
                 errorLines: [String] = [],
+                connectionLines: [String] = [],
                 lastFetchedCoreSeq: UInt64 = 0,
                 coreSessionClosed: Bool = false) {
         self.coreLines = coreLines
         self.errorLines = errorLines
+        self.connectionLines = connectionLines
         self.lastFetchedCoreSeq = lastFetchedCoreSeq
         self.coreSessionClosed = coreSessionClosed
     }
 
     private enum CodingKeys: String, CodingKey {
-        case coreLines, errorLines, lastFetchedCoreSeq, coreSessionClosed
+        case coreLines, errorLines, connectionLines, lastFetchedCoreSeq, coreSessionClosed
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         coreLines = try c.decodeIfPresent([String].self, forKey: .coreLines) ?? []
         errorLines = try c.decodeIfPresent([String].self, forKey: .errorLines) ?? []
+        connectionLines = try c.decodeIfPresent([String].self, forKey: .connectionLines) ?? []
         lastFetchedCoreSeq = try c.decodeIfPresent(UInt64.self, forKey: .lastFetchedCoreSeq) ?? 0
         coreSessionClosed = try c.decodeIfPresent(Bool.self, forKey: .coreSessionClosed) ?? false
     }
@@ -51,6 +59,7 @@ public struct PersistedLogState: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(coreLines, forKey: .coreLines)
         try c.encode(errorLines, forKey: .errorLines)
+        try c.encode(connectionLines, forKey: .connectionLines)
         try c.encode(lastFetchedCoreSeq, forKey: .lastFetchedCoreSeq)
         try c.encode(coreSessionClosed, forKey: .coreSessionClosed)
     }
@@ -61,6 +70,7 @@ public struct PersistedLogState: Codable, Equatable, Sendable {
 public enum LogHistory {
     public static let coreLineLimit = 1000
     public static let errorLineLimit = 250
+    public static let connectionLineLimit = 500
 
     public static func capped(_ lines: [String], limit: Int) -> [String] {
         guard limit > 0 else { return [] }
@@ -178,6 +188,47 @@ public enum LogHistory {
         return next
     }
 
+    /// Merges one flow-tracker snapshot into the connection-log history.
+    /// Each entry carries a stable `key` (flow id + open time, unique
+    /// across extension sessions) embedded in its line as `[key]`; a flow
+    /// seen again (bytes grew, then closed) updates its existing line in
+    /// place instead of appending duplicates on every poll, and genuinely
+    /// new flows append in snapshot order reversed to oldest-first.
+    public static func mergeConnectionSnapshot(state: PersistedLogState,
+                                               entries: [(key: String, line: String)],
+                                               limit: Int = connectionLineLimit) -> PersistedLogState {
+        var next = state
+        var lines = state.connectionLines
+        var indexByKey: [String: Int] = [:]
+        for (i, line) in lines.enumerated() {
+            if let key = connectionKey(of: line) { indexByKey[key] = i }
+        }
+        for entry in entries.reversed() {
+            if let i = indexByKey[entry.key] {
+                lines[i] = entry.line
+            } else {
+                indexByKey[entry.key] = lines.count
+                lines.append(entry.line)
+            }
+        }
+        next.connectionLines = capped(lines, limit: limit)
+        return next
+    }
+
+    /// Extracts the `[key]` prefix a connection-log line was stored with.
+    public static func connectionKey(of line: String) -> String? {
+        guard line.hasPrefix("["), let end = line.firstIndex(of: "]") else { return nil }
+        let key = String(line[line.index(after: line.startIndex)..<end])
+        return key.isEmpty ? nil : key
+    }
+
+    /// Manual clear of connection history; system/error history untouched.
+    public static func clearedConnections(_ state: PersistedLogState) -> PersistedLogState {
+        var next = state
+        next.connectionLines = []
+        return next
+    }
+
     /// Manual clear of core history. The fetched sequence and session flag
     /// are preserved so the next fetch appends only genuinely new lines
     /// instead of re-adding the whole extension ring.
@@ -215,6 +266,7 @@ public final class LogHistoryStore: @unchecked Sendable {
         var capped = state
         capped.coreLines = LogHistory.capped(state.coreLines, limit: LogHistory.coreLineLimit)
         capped.errorLines = LogHistory.capped(state.errorLines, limit: LogHistory.errorLineLimit)
+        capped.connectionLines = LogHistory.capped(state.connectionLines, limit: LogHistory.connectionLineLimit)
         return capped
     }
 

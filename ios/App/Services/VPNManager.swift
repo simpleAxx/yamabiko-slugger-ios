@@ -85,6 +85,9 @@ final class VPNManager {
     private(set) var logState: PersistedLogState
     var logs: [String] { logState.coreLines }
     var errorLogs: [String] { logState.errorLines }
+    /// VPN network-connection log history, recorded separately from the
+    /// VPN system (core) log and persisted across disconnects.
+    var connectionLogs: [String] { logState.connectionLines }
     /// Latest extension log sequence seen (telemetry or log fetch).
     var logSeq: UInt64 = 0
     var logCap: Int = RingLogger.defaultCapacity
@@ -159,6 +162,7 @@ final class VPNManager {
     /// a fresh final fetch instead of racing the telemetry-triggered one.
     @ObservationIgnored private var logsRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastLogFetchAt: Date?
+    @ObservationIgnored private var lastFlowFetchAt: Date?
     /// Bumped when history is cleared or a session is marked closed, so a
     /// fetch that was in flight across that change merges against the
     /// current state instead of resurrecting cleared lines / reopening a
@@ -672,6 +676,7 @@ final class VPNManager {
                     // a separator instead of replacing history.
                     if vpnStatus == .connected {
                         await refreshLogs()
+                        await refreshFlows()
                     }
                     markCoreLogSessionClosed()
                     plannedStopInProgress = true
@@ -818,6 +823,7 @@ final class VPNManager {
         // after stopVPNTunnel its in-memory ring is gone.
         if vpnStatus == .connected {
             await refreshLogs()
+            await refreshFlows()
         }
         if vpnStatus != .disconnected && vpnStatus != .invalid {
             markCoreLogSessionClosed()
@@ -886,7 +892,7 @@ final class VPNManager {
         }
     }
 
-    /// Applies the "直连支持 IPv6" toggle: persisted immediately, then
+    /// Applies the "启用 IPv6" toggle: persisted immediately, then
     /// hot-switched inside the running tunnel when connected (the extension
     /// rebuilds its DNS interceptor and re-applies network settings so the
     /// IPv6 default-route claim appears/disappears), falling back to a full
@@ -895,7 +901,7 @@ final class VPNManager {
         guard config.directIPv6Enabled != enabled else { return }
         config.directIPv6Enabled = enabled
         saveConfig()
-        showToast(enabled ? "直连 IPv6 已开启" : "直连 IPv6 已关闭")
+        showToast(enabled ? "IPv6 已启用" : "IPv6 已关闭")
 
         if vpnStatus == .connected, let node = activeNode {
             if await tryHotSwitch(to: node) { return }
@@ -2457,6 +2463,7 @@ final class VPNManager {
 
     func refreshFlows() async {
         guard vpnStatus == .connected else { return }
+        lastFlowFetchAt = Date()
         let res = await queryTunnelIPC(cmd: "flows")
         guard let data = res.data else {
             if let err = res.error { recordIPCErrorOnce(err) }
@@ -2464,6 +2471,21 @@ final class VPNManager {
         }
         if let snap = try? JSONDecoder().decode(FlowsSnapshot.self, from: data) {
             flows = snap.flows
+            // Record into the separate, persisted connection-log history
+            // (updated in place per flow), so it survives disconnects and
+            // can be uploaded together with the system log afterwards.
+            let entries = snap.flows.map { f -> (key: String, line: String) in
+                let key = "flow-\(f.id)@\(Int(f.openedAt))"
+                let ts = Self.logSeparatorFormatter.string(from: Date(timeIntervalSince1970: f.openedAt))
+                let dur = (f.closedAt ?? Date().timeIntervalSince1970) - f.openedAt
+                let line = "[\(key)] [\(ts)] \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive) dur=\(String(format: "%.1f", dur))s close=\(f.closeReason)"
+                return (key: key, line: line)
+            }
+            let merged = LogHistory.mergeConnectionSnapshot(state: logState, entries: entries)
+            if merged != logState {
+                logState = merged
+                persistLogs()
+            }
         }
     }
 
@@ -2529,11 +2551,16 @@ final class VPNManager {
             if !t.meshStatus.isEmpty { lines.append("Mesh: \(t.meshStatus)") }
             if !t.meshPeers.isEmpty { lines.append("MeshPeers: \(t.meshPeers.joined(separator: " ; "))") }
         }
-        if !flows.isEmpty {
-            lines.append("RecentFlows:")
-            for f in flows.prefix(16) {
-                lines.append("  \(f.action) \(f.addr) host=\(f.host) rule=\(f.ruleTag) up=\(f.bytesUp) down=\(f.bytesDown) active=\(f.isActive) dur=\(String(format: "%.1f", (f.closedAt ?? Date().timeIntervalSince1970) - f.openedAt))s close=\(f.closeReason)")
-            }
+        // Unified upload: system log, connection log and error log are
+        // recorded separately but always uploaded together in one report,
+        // each under its own section (connection history is the persisted
+        // copy, so it is present even when uploading after disconnect).
+        lines.append("\n--- VPN 网络连接日志 (Connection Logs) ---")
+        lines.append("RecentFlows:")
+        if connectionLogs.isEmpty {
+            lines.append("  (暂无连接记录)")
+        } else {
+            lines.append(contentsOf: connectionLogs.suffix(200).map { "  " + $0 })
         }
         if !routeTrace.isEmpty {
             lines.append("RouteTrace:")
@@ -2542,10 +2569,10 @@ final class VPNManager {
         if let last = lastDisconnectError {
             lines.append("LastDisconnectError: \(last)")
         }
-        lines.append("\n--- Error Logs ---")
+        lines.append("\n--- 错误日志 (Error Logs) ---")
         lines.append(contentsOf: errorLogs.suffix(120))
-        lines.append("\n--- Core Logs ---")
-        lines.append(contentsOf: logs.suffix(120))
+        lines.append("\n--- VPN 系统日志 (Core Logs) ---")
+        lines.append(contentsOf: logs.suffix(200))
         return sanitizeText(lines.joined(separator: "\n"))
     }
 
@@ -2715,9 +2742,8 @@ final class VPNManager {
         guard vpnStatus == .connected else {
             return
         }
-        let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
-            await self.performLogsFetch()
+        let task = Task { [weak self] in
+            await self?.performLogsFetch()
         }
         logsRefreshTask = task
         await task.value
@@ -2797,6 +2823,13 @@ final class VPNManager {
         persistLogs()
     }
 
+    /// Manual clear of connection-log history; system/error logs untouched.
+    func clearConnectionLogs() {
+        logState = LogHistory.clearedConnections(logState)
+        logStateGeneration += 1
+        persistLogs()
+    }
+
     /// Manual clear from the error-log page: wipes persisted error history.
     func clearErrorLogs() {
         logState = LogHistory.clearedErrors(logState)
@@ -2827,6 +2860,11 @@ final class VPNManager {
             if snap.logSeq != logState.lastFetchedCoreSeq,
                lastLogFetchAt.map({ Date().timeIntervalSince($0) >= 10 }) ?? true {
                 Task { [weak self] in await self?.refreshLogs() }
+            }
+            // Same throttled cadence for the connection log, so flows are
+            // recorded even when the connection page is not open.
+            if lastFlowFetchAt.map({ Date().timeIntervalSince($0) >= 10 }) ?? true {
+                Task { [weak self] in await self?.refreshFlows() }
             }
             if snap.running {
                 ingestTelemetrySample(snap)

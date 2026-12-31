@@ -969,7 +969,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
-    /// "直连支持 IPv6" opt-in, default off (historical behaviour: IPv6 is
+    /// "启用 IPv6" opt-in, default off (historical behaviour: IPv6 is
     /// claimed into utun and refused, AAAA suppressed). On: direct-judged
     /// domains resolve real AAAA and IPv6 goes native-direct in rule/direct
     /// mode; global mode still refuses. See `TunnelConfig.directIPv6Enabled`.

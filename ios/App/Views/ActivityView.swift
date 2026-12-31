@@ -31,7 +31,7 @@ struct ActivityView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("视图", selection: $section) {
-                    Text("连接 (\(vpn.flows.count))").tag(0)
+                    Text("网络连接 (\(vpn.isConnectedOrConnecting ? vpn.flows.count : vpn.connectionLogs.count))").tag(0)
                     Text("错误 (\(vpn.errorLogs.count))").tag(1)
                 }
                 .pickerStyle(.segmented)
@@ -52,12 +52,22 @@ struct ActivityView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if section == 0 {
-                        Button {
-                            Task { await vpn.refreshFlows() }
+                        Menu {
+                            Button {
+                                Task { await vpn.refreshFlows() }
+                            } label: {
+                                Label("刷新连接", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(!vpn.isConnectedOrConnecting)
+                            Button(role: .destructive) {
+                                vpn.clearConnectionLogs()
+                            } label: {
+                                Label("清空网络连接日志", systemImage: "trash")
+                            }
+                            .disabled(vpn.connectionLogs.isEmpty)
                         } label: {
-                            Image(systemName: "arrow.clockwise")
+                            Image(systemName: "ellipsis.circle")
                         }
-                        .disabled(!vpn.isConnectedOrConnecting)
                     } else {
                         Menu {
                             Button {
@@ -89,12 +99,20 @@ struct ActivityView: View {
 
     private var flowsList: some View {
         List {
-            if !vpn.isConnectedOrConnecting {
+            if !vpn.isConnectedOrConnecting && vpn.connectionLogs.isEmpty {
                 ContentUnavailableView(
                     "隧道未连接",
                     systemImage: "wifi.slash",
-                    description: Text("连接后将自动刷新实时连接。")
+                    description: Text("连接后将自动刷新实时连接，连接日志会单独记录并保留。")
                 )
+            } else if !vpn.isConnectedOrConnecting {
+                Section("历史网络连接日志 (\(vpn.connectionLogs.count))") {
+                    ForEach(Array(vpn.connectionLogs.reversed().enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
             } else if filteredFlows.isEmpty {
                 ContentUnavailableView(
                     "暂无连接",
@@ -253,7 +271,7 @@ struct LogsDetailView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .searchable(text: $searchText, prompt: "筛选日志关键词")
-        .navigationTitle("运行日志")
+        .navigationTitle("VPN 系统日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {

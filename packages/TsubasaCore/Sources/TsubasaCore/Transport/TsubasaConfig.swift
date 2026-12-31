@@ -44,7 +44,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global" | "direct"
     public var strictPrivacyDNS: Bool
-    /// "直连支持 IPv6" opt-in (default off): in rule/direct mode, domains
+    /// "启用 IPv6" opt-in (default off): in rule/direct mode, domains
     /// judged direct get real AAAA answers and IPv6 traffic bypasses utun
     /// natively instead of being claimed + refused. Global mode and
     /// standalone-proxy tunnels always keep the refuse behaviour so proxy

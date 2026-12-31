@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import TsubasaCore
 
-/// "直连支持 IPv6" opt-in: default off, AAAA only for positively
+/// "启用 IPv6" opt-in: default off, AAAA only for positively
 /// direct-judged domains, never in global/standalone/strict-privacy setups.
 final class DirectIPv6Tests: XCTestCase {
 
@@ -80,7 +80,9 @@ final class DirectIPv6Tests: XCTestCase {
         XCTAssertFalse(on.isDirectIPv6Eligible(qname: "www.direct.example"))
     }
 
-    func testProbeDirectVerdictEligible() {
+    func testProbeDirectVerdictAloneNotEligible() {
+        // Layer-1 tightening: a probe direct verdict alone (anycast
+        // IP-check sites) must not release AAAA; explicit direct rule needed.
         applyRules()
         DomainProbeStore.shared.record(
             registrableDomain: "probed.example",
@@ -89,9 +91,39 @@ final class DirectIPv6Tests: XCTestCase {
             ipv4s: [],
             definitive: true
         )
+        DomainProbeStore.shared.record(
+            registrableDomain: "proxy.example",
+            probedHost: "www.proxy.example",
+            verdict: .direct,
+            ipv4s: [],
+            definitive: true
+        )
         let on = makeInterceptor(directIPv6Enabled: true)
         defer { on.stop() }
-        XCTAssertTrue(on.isDirectIPv6Eligible(qname: "www.probed.example"))
+        XCTAssertFalse(on.isDirectIPv6Eligible(qname: "www.probed.example"))
+        // Explicit proxy rule is never overridden by probe direct.
+        XCTAssertFalse(on.isDirectIPv6Eligible(qname: "www.proxy.example"))
+        XCTAssertTrue(on.isDirectIPv6Eligible(qname: "www.direct.example"))
+    }
+
+    func testFilterChinaAAAAKeepsOnlyDomestic() {
+        func response(addrs: [[UInt8]]) -> Data {
+            var b: [UInt8] = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, UInt8(addrs.count), 0, 0, 0, 0]
+            b += [3] + Array("www".utf8) + [7] + Array("example".utf8) + [0, 0, 28, 0, 1]
+            for a in addrs {
+                b += [0xC0, 0x0C, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16] + a
+            }
+            return Data(b)
+        }
+        let cn: [UInt8] = [0x24, 0x0e, 0x03, 0x00] + [UInt8](repeating: 0, count: 11) + [1]
+        let foreign: [UInt8] = [0x26, 0x06, 0x47, 0x00] + [UInt8](repeating: 0, count: 11) + [1]
+        let mixed = PacketDNSInterceptor.filterChinaAAAA(response: response(addrs: [foreign, cn]))
+        XCTAssertEqual(mixed?.kept, 1)
+        XCTAssertEqual(mixed?.dropped, 1)
+        XCTAssertEqual(mixed?.data.count, 12 + 17 + 28)
+        XCTAssertNil(PacketDNSInterceptor.filterChinaAAAA(response: response(addrs: [foreign])))
+        XCTAssertTrue(PacketDNSInterceptor.isChinaIPv6(cn))
+        XCTAssertFalse(PacketDNSInterceptor.isChinaIPv6(foreign))
     }
 
     func testTunnelConfigDefaultsOffAndBypassGating() throws {

@@ -93,9 +93,9 @@ struct SettingsView: View {
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("直连支持 IPv6")
+                                Text("启用 IPv6")
                                     .font(.body)
-                                Text(vpn.config.directIPv6Enabled ? "直连域名可走原生 IPv6" : "IPv6 一律拒绝（防泄漏）")
+                                Text(vpn.config.directIPv6Enabled ? "直连走原生 IPv6，代理域名不暴露国内 IPv6" : "IPv6 一律拒绝（防泄漏）")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }
@@ -126,7 +126,7 @@ struct SettingsView: View {
                 } header: {
                     Text("网络")
                 } footer: {
-                    Text("默认关闭：IPv6 流量收进隧道后直接拒绝，AAAA 不应答，避免双栈网络泄漏或卡顿。开启后，规则/直连模式下判定为直连的域名会解析真实 AAAA 并走原生 IPv6 直连；代理、拦截、指定出口与未判定域名仍不应答 AAAA，全局模式仍拒绝全部 IPv6。注意：开启后，IPv6 字面量地址、或经应用自带 DNS 学到的 AAAA 也会直连。严格隐私 DNS 开启时本开关不生效。连接中切换为热切换、不断开隧道。\n「无法判定 UDP 直连优先」默认开启：规则模式下，国内 IP 段的 UDP（微信/钉钉/腾讯会议等通话媒体）一律直连、不进隧道；无法判定归属的 UDP 也优先直连，避免国内通话卡顿。代价是境外 QUIC 等未知 UDP 也可能直连（通常会自动回退 TCP 代理）。明确写了代理/拦截/指定出口规则的 UDP、以及未知 DNS，仍按规则走。关闭后未知 UDP 恢复走代理。")
+                    Text("默认关闭：IPv6 流量收进隧道后直接拒绝，AAAA 不应答，避免双栈网络泄漏或卡顿。启用后，规则/直连模式下判定为直连的域名会解析真实 AAAA 并走原生 IPv6 直连；代理、拦截、指定出口与未判定域名的 AAAA 与 HTTPS/SVCB（ipv6hint）一律不应答，不暴露国内 IPv6，全局模式仍拒绝全部 IPv6。注意：开启后，IPv6 字面量地址、或经应用自带 DNS 学到的 AAAA 也会直连。严格隐私 DNS 开启时本开关不生效。连接中切换为热切换、不断开隧道。\n「无法判定 UDP 直连优先」默认开启：规则模式下，国内 IP 段的 UDP（微信/钉钉/腾讯会议等通话媒体）一律直连、不进隧道；无法判定归属的 UDP 也优先直连，避免国内通话卡顿。代价是境外 QUIC 等未知 UDP 也可能直连（通常会自动回退 TCP 代理）。明确写了代理/拦截/指定出口规则的 UDP、以及未知 DNS，仍按规则走。关闭后未知 UDP 恢复走代理。")
                 }
 
                 // Logs & Diagnostics
@@ -137,7 +137,7 @@ struct SettingsView: View {
                         HIGRow(
                             icon: "doc.text.magnifyingglass",
                             iconColor: .teal,
-                            title: "运行日志"
+                            title: "VPN 系统日志"
                         ) {
                             Text("\(vpn.logs.count) 行")
                                 .font(.caption.monospacedDigit())
@@ -146,7 +146,7 @@ struct SettingsView: View {
                     }
 
                     HIGActionRow(
-                        title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏错误日志",
+                        title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏诊断日志（系统+连接+错误）",
                         icon: "icloud.and.arrow.up",
                         iconColor: .blue,
                         isLoading: vpn.uploadingLogs
