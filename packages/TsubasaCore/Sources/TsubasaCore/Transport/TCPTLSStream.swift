@@ -193,9 +193,13 @@ final class TCPTLSStream: @unchecked Sendable {
             params = NWParameters(tls: nil, tcp: tcpOpts)
         }
 
+        // Audit P0-10 (C8): port 0 used to force-unwrap crash.
+        guard let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
+            throw TsubasaEngineError.invalidConfig("invalid port \(endpoint.port)")
+        }
         let nwEndpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(endpoint.host),
-            port: NWEndpoint.Port(rawValue: endpoint.port)!
+            port: nwPort
         )
         let conn = NWConnection(to: nwEndpoint, using: params)
 
@@ -637,7 +641,7 @@ final class TCPTLSStream: @unchecked Sendable {
             let rem = keep - durationSeconds(now - sent)
             nextSec = min(Self.pathAckIntervalSeconds, max(rem, Self.pathTickSeconds))
         }
-        let nextMs = max(10, Int((nextSec * 1000.0).rounded()))
+        let nextMs = SafeNumeric.int(nextSec * 1000.0, min: 10, max: 60_000, fallback: 10)
         stateLock.withLock { st in
             guard !st.closed else { return }
             st.pulseTimer?.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .milliseconds(5))
@@ -646,10 +650,13 @@ final class TCPTLSStream: @unchecked Sendable {
 
     private static func jittered(_ base: Double) -> Double {
         let factor = Double.random(in: (1.0 - streamJitterSpread)...(1.0 + streamJitterSpread))
-        return max(0.5, base * factor)
+        return SafeNumeric.clamp(base * factor, min: 0.5, max: 3600, fallback: 0.5)
     }
 
-    private func sendEncodedBytes(_ plainFramed: Data, priority: Bool) {
+    /// Returns false when the bytes were not queued (closed or
+    /// in-flight cap) instead of silently discarding (audit P0-14).
+    @discardableResult
+    private func sendEncodedBytes(_ plainFramed: Data, priority: Bool) -> Bool {
         let allowed = stateLock.withLock { st -> Bool in
             guard !st.closed else { return false }
             if !priority && st.inFlightBytes >= Self.maxInFlightBytes {
@@ -658,7 +665,7 @@ final class TCPTLSStream: @unchecked Sendable {
             st.inFlightBytes += plainFramed.count
             return true
         }
-        guard allowed else { return }
+        guard allowed else { return false }
         let trackLen = plainFramed.count
 
         if let c2s = mimicC2S {
@@ -686,24 +693,27 @@ final class TCPTLSStream: @unchecked Sendable {
                 }
             })
         }
+        return true
     }
 
-    func send(_ msg: Data, priority: Bool = false) {
-        guard !msg.isEmpty, msg.count <= 0xFFFF else { return }
-        sendEncodedBytes(Self.frameMessage(msg), priority: priority)
+    @discardableResult
+    func send(_ msg: Data, priority: Bool = false) -> Bool {
+        guard !msg.isEmpty, msg.count <= 0xFFFF else { return false }
+        return sendEncodedBytes(Self.frameMessage(msg), priority: priority)
     }
 
-    func sendBatch(_ msgs: [Data]) {
-        guard !msgs.isEmpty else { return }
+    @discardableResult
+    func sendBatch(_ msgs: [Data]) -> Bool {
+        guard !msgs.isEmpty else { return true }
         if msgs.count == 1 {
-            send(msgs[0], priority: false)
-            return
+            return send(msgs[0], priority: false)
         }
         var chunks: [Data] = []
         var cur = Data()
         cur.reserveCapacity(min(Self.sendBatchChunkLimit, msgs.count * 1400))
+        var allOK = true
         for m in msgs {
-            guard !m.isEmpty, m.count <= 0xFFFF else { continue }
+            guard !m.isEmpty, m.count <= 0xFFFF else { allOK = false; continue }
             let need = 2 + m.count
             if !cur.isEmpty && cur.count + need > Self.sendBatchChunkLimit {
                 chunks.append(cur)
@@ -719,8 +729,9 @@ final class TCPTLSStream: @unchecked Sendable {
             chunks.append(cur)
         }
         for chunk in chunks {
-            sendEncodedBytes(chunk, priority: false)
+            if !sendEncodedBytes(chunk, priority: false) { allOK = false }
         }
+        return allOK
     }
 
     func close() {

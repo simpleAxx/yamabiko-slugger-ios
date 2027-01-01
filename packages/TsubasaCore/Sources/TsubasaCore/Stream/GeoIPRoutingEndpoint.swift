@@ -24,6 +24,7 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.yamabiko.geoip.route", qos: .userInitiated)
     private var resolved: (any TCPStreamEndpoint)?
+    private var resolvedQueue: EndpointWriteQueue?
     private var pendingOut = Data()
     private var pendingCloseWrite = false
     private var closed = false
@@ -135,6 +136,11 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 return
             }
             self.resolved = chosen
+            // Audit P0-8: pending bytes go through a partial-write
+            // queue; later writes use the same queue so they cannot
+            // overtake the unflushed head.
+            let wq = EndpointWriteQueue(endpoint: chosen, cap: 512 * 1024)
+            self.resolvedQueue = wq
             let buf = self.pendingOut
             self.pendingOut.removeAll(keepingCapacity: false)
             let doCloseWrite = self.pendingCloseWrite
@@ -143,10 +149,10 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
 
             chosen.setEventObserver(obs)
             if !buf.isEmpty {
-                _ = chosen.writeNonBlocking(buf)
+                _ = wq.enqueue(buf)
             }
             if doCloseWrite {
-                chosen.closeWrite()
+                wq.closeWriteWhenDrained()
             }
         }
     }
@@ -168,9 +174,9 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
 
     var availableWriteCapacity: Int {
         lock.lock()
-        if let ep = resolved {
+        if let wq = resolvedQueue {
             lock.unlock()
-            return ep.availableWriteCapacity
+            return wq.room
         }
         let cap = (closed || failed) ? 0 : max(0, 512 * 1024 - pendingOut.count)
         lock.unlock()
@@ -193,9 +199,9 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     func writeNonBlocking(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
         lock.lock()
-        if let ep = resolved {
+        if let wq = resolvedQueue {
             lock.unlock()
-            return ep.writeNonBlocking(data)
+            return wq.enqueue(data)
         }
         if closed || failed {
             lock.unlock()
@@ -229,9 +235,9 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
 
     func closeWrite() {
         lock.lock()
-        if let ep = resolved {
+        if let wq = resolvedQueue {
             lock.unlock()
-            ep.closeWrite()
+            wq.closeWriteWhenDrained()
             return
         }
         pendingCloseWrite = true
@@ -245,7 +251,10 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         pendingOut.removeAll(keepingCapacity: false)
         let ep = resolved
         resolved = nil
+        let wq = resolvedQueue
+        resolvedQueue = nil
         lock.unlock()
+        wq?.cancel()
         ep?.close()
     }
 
@@ -256,7 +265,10 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         pendingOut.removeAll(keepingCapacity: false)
         let ep = resolved
         resolved = nil
+        let wq = resolvedQueue
+        resolvedQueue = nil
         lock.unlock()
+        wq?.cancel()
         ep?.reset(code: code)
     }
 }

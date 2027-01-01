@@ -1114,7 +1114,7 @@ final class CCRate {
         let n = Int((f.delivered + f.lost) / Double(mss) + 0.5)
         let k = Int(f.lost / Double(mss) + 0.5)
         let edge = 1.0 / Double(n + 2)
-        return CCChance.tooMany(n: n, k: k, q: min(max(lossDown, edge), 1.0 - edge))
+        return CCChance.tooMany(n: n, k: k, q: min(max(SafeNumeric.ratio(lossDown), edge), 1.0 - edge))
     }
 
     private func againOnLine(_ d: CCPhaseFate) {
@@ -1150,10 +1150,13 @@ final class CCRate {
     }
 
     func lossFactor() -> Double {
-        if fateRuns < 1 || congested || lossDown >= 1.0 {
+        // Audit P0-10: NaN lossDown used to poison every window/
+        // pacing computation downstream.
+        let loss = SafeNumeric.ratio(lossDown)
+        if fateRuns < 1 || congested || loss >= 1.0 {
             return 1.0
         }
-        return 1.0 / (1.0 - lossDown)
+        return SafeNumeric.clamp(1.0 / (1.0 - loss), min: 1, max: 16, fallback: 1)
     }
 
     private func checkFullPipe(_ rs: CCRateSample) {
@@ -1228,7 +1231,7 @@ final class CCRate {
         if curBw == 0 || minRTTNs == 0 {
             return initCwnd
         }
-        return Int(g * curBw * (Double(minRTTNs) * 1e-9))
+        return SafeNumeric.int(g * curBw * (Double(minRTTNs) * 1e-9), min: 0, max: 256 << 20, fallback: initCwnd)
     }
 
     func cwnd() -> Int {
@@ -1240,16 +1243,16 @@ final class CCRate {
     func unheard() -> Int {
         let curBw = bw.get()
         guard curBw > 0 && backNs > 0 else { return 0 }
-        return Int(curBw * (Double(backNs) * 1e-9) * lossFactor())
+        return SafeNumeric.int(curBw * (Double(backNs) * 1e-9) * lossFactor(), min: 0, max: 256 << 20)
     }
 
     func out() -> Int {
         if mode == .probeRTT {
             let base = tripNs > 0 ? min(minRTTNs, tripNs) : minRTTNs
-            let win = Int(cwndGain * bw.get() * (Double(base) * 1e-9) * lossFactor())
+            let win = SafeNumeric.int(cwndGain * bw.get() * (Double(base) * 1e-9) * lossFactor(), min: 0, max: 256 << 20)
             return max(Self.minCwndPackets * mss, win)
         }
-        var w = Int(Double(bdpGain(cwndGain)) * lossFactor()) + 3 * mss
+        var w = SafeNumeric.int(Double(bdpGain(cwndGain)) * lossFactor(), min: 0, max: 256 << 20) + 3 * mss
         if bw.get() == 0 || (!pathSampled && w < initCwnd) {
             w = initCwnd
         }
@@ -1293,7 +1296,7 @@ final class CCRate {
                 floor = max(floor, initial)
             }
             let rate = gain() * curBw * (1.0 - Self.bbrMargin) * lossFactor()
-            return max(rate, floor)
+            return SafeNumeric.clamp(max(rate, floor), min: 0, max: 1e12, fallback: floor)
         }
         return max(initial, floor)
     }

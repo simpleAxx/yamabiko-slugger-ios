@@ -144,8 +144,7 @@ public struct GeositeCategoryData: Equatable, Sendable {
     }
 
     public static func unpack(base64: String) -> GeositeCategoryData? {
-        guard let compressed = Data(base64Encoded: base64),
-              let raw = try? (compressed as NSData).decompressed(using: .zlib) as Data,
+        guard let raw = BoundedDecompression.decodeBase64Zlib(base64),
               let text = String(data: raw, encoding: .utf8) else {
             return nil
         }

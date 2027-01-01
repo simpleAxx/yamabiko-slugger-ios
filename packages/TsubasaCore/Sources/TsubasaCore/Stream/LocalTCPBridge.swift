@@ -27,10 +27,17 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let maxConnections = 512
     private static let localRecvWindow = 2048 * 1024
     private static let maxLocalInFlight = 2048 * 1024
+    /// Audit P0-7 (M3): global bridge buffer ceiling across all
+    /// flows (tx unacked + pending-to-stream + OOO). Per-flow 2 MiB
+    /// windows times 512 flows was not a bound at all.
+    private static let globalBufferCap = 8 * 1024 * 1024
+    private static let maxQueuedInboundBytes = 4 * 1024 * 1024
     #else
     private static let maxConnections = 1024
     private static let localRecvWindow = 2048 * 1024
     private static let maxLocalInFlight = 2048 * 1024
+    private static let globalBufferCap = 64 * 1024 * 1024
+    private static let maxQueuedInboundBytes = 16 * 1024 * 1024
     #endif
     private static let maxDeliverBatch = 32
     private static let maxSegsPerFlowPerTurn = 64
@@ -199,6 +206,10 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let activeKeysLock = OSAllocatedUnfairLock(initialState: Set<FlowKey>())
     private let pendingEventsLock = OSAllocatedUnfairLock(initialState: PendingStreamEvents())
     private var conns: [FlowKey: TCPConn] = [:]
+    /// Sum over flows of txBytes + pendingToStream + OOO bytes.
+    /// Maintained incrementally on bridgeQueue at every mutation.
+    private var bridgeBufferedBytes: Int = 0
+    private let queuedInboundLock = OSAllocatedUnfairLock(initialState: 0)
     private var timer: DispatchSourceTimer?
     private var timerMode: TimerMode = .off
     private var sleeping: Bool = false
@@ -275,7 +286,20 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 c.stream.reset(code: StreamResetCode.stopped)
             }
             conns.removeAll()
+            bridgeBufferedBytes = 0
+            NEMemoryBudget.shared.release(category: .bridge, owner: "bridge")
         }
+    }
+
+    private func adjustBridgeBytes(_ delta: Int) {
+        guard delta != 0 else { return }
+        bridgeBufferedBytes = max(0, bridgeBufferedBytes + delta)
+        NEMemoryBudget.shared.setAccounted(
+            category: .bridge, owner: "bridge", bytes: bridgeBufferedBytes)
+    }
+
+    private var bridgeRoom: Int {
+        max(0, Self.globalBufferCap - bridgeBufferedBytes)
     }
 
     /// Synchronously filters a burst of outbound IPv4 packets from TUN.
@@ -344,8 +368,22 @@ public final class LocalTCPBridge: @unchecked Sendable {
         }
 
         if !captured.isEmpty {
-            bridgeQueue.async { [weak self] in
-                self?.processInboundFromOS(captured)
+            // Audit M3: the async handoff queue itself is bounded.
+            // Over the cap we drop captured TCP packets (the OS
+            // retransmits) rather than queueing without limit or
+            // leaking them past the bridge into passthrough.
+            let capturedBytes = captured.reduce(0) { $0 + $1.count }
+            let admitted = queuedInboundLock.withLock { queued -> Bool in
+                guard queued + capturedBytes <= Self.maxQueuedInboundBytes else { return false }
+                queued += capturedBytes
+                return true
+            }
+            if admitted {
+                bridgeQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.queuedInboundLock.withLock { $0 = max(0, $0 - capturedBytes) }
+                    self.processInboundFromOS(captured)
+                }
             }
         }
         return passthrough
@@ -886,6 +924,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     let end = first.seq &+ first.seqLen
                     if Self.seqLE(end, conn.sndUna) {
                         conn.txBytes -= first.payload.count
+                        adjustBridgeBytes(-first.payload.count)
                         conn.txHead += 1
                     } else {
                         break
@@ -972,8 +1011,12 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 needAck = true
             } else {
                 // Out-of-order segment from local OS: buffer if room and emit immediate dup-ACK
-                if conn.ooo.count < Self.maxOutOfOrderSegs {
+                let oooBytes = conn.ooo.reduce(0) { $0 + $1.data.count }
+                if conn.ooo.count < Self.maxOutOfOrderSegs,
+                   oooBytes + seg.payload.count <= Self.localRecvWindow,
+                   seg.payload.count <= bridgeRoom {
                     insertOOO(conn: conn, seq: seg.seq, data: seg.payload, fin: hasFin)
+                    adjustBridgeBytes(seg.payload.count)
                 }
                 needAck = true
                 immediateOOO = true
@@ -1001,12 +1044,24 @@ public final class LocalTCPBridge: @unchecked Sendable {
         return (needAck && !sentDown, hadUpstream)
     }
 
-    private func acceptUpstreamBytes(conn: TCPConn, data: Data) {
-        guard !data.isEmpty else { return }
-        conn.rcvNxt &+= UInt32(data.count)
-        onByteCount?(UInt64(data.count), 0)
-        FlowTracker.shared.addBytes(id: conn.flowID, up: UInt64(data.count))
-        conn.pendingToStream.push(data)
+    /// Accepts upstream bytes under the advertised-window and
+    /// global bridge caps (audit M4). Only accepted bytes advance
+    /// `rcvNxt` (and thus get ACKed); the remainder stays the OS's
+    /// responsibility to retransmit once the window reopens,
+    /// instead of being silently buffered past the window.
+    @discardableResult
+    private func acceptUpstreamBytes(conn: TCPConn, data: Data) -> Int {
+        guard !data.isEmpty else { return 0 }
+        let room = min(Self.localRecvWindow - conn.pendingToStream.count, bridgeRoom)
+        let accepted = min(max(0, room), data.count)
+        guard accepted > 0 else { return 0 }
+        conn.rcvNxt &+= UInt32(accepted)
+        onByteCount?(UInt64(accepted), 0)
+        FlowTracker.shared.addBytes(id: conn.flowID, up: UInt64(accepted))
+        conn.pendingToStream.push(
+            accepted == data.count ? data : Data(data.prefix(accepted)))
+        adjustBridgeBytes(accepted)
+        return accepted
     }
 
     private func flushPendingToStream(conn: TCPConn) {
@@ -1016,9 +1071,18 @@ public final class LocalTCPBridge: @unchecked Sendable {
             let chunk = conn.pendingToStream.read(maxBytes: min(cap, 262_144))
             let written = conn.stream.writeNonBlocking(chunk)
             if written < 0 {
-                conn.pendingToStream.reset()
-                break
+                // Audit M4: bytes already ACKed to the OS cannot be
+                // silently dropped while the flow lives on. Fail the
+                // flow closed with RST so the app sees the loss.
+                let rst = buildRawRST(
+                    srcIP: conn.key.dstIP, srcPort: conn.key.dstPort,
+                    dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
+                    seq: conn.sndNxt, ack: conn.rcvNxt, ackFlag: true)
+                tearDown(conn: conn, resetStream: true, reason: "stream-write-error")
+                deliverBatched([rst])
+                return
             }
+            adjustBridgeBytes(-written)
             if written < chunk.count {
                 var rest = StreamByteQueue()
                 rest.push(chunk[chunk.startIndex.advanced(by: written)...])
@@ -1052,6 +1116,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         while let first = conn.ooo.first {
             if Self.seqGT(first.seq, conn.rcvNxt) { break }
             conn.ooo.removeFirst()
+            adjustBridgeBytes(-first.data.count)
             let segEnd = first.seq &+ UInt32(first.data.count)
             if Self.seqGT(segEnd, conn.rcvNxt) {
                 let skip = Int(conn.rcvNxt &- first.seq)
@@ -1073,7 +1138,11 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private func pumpStreamToOS(conn: TCPConn, now: ContinuousClock.Instant, maxSegs: Int, out: inout [Data]) -> Int {
         guard conn.state == .established || conn.state == .closeWait, maxSegs > 0 else { return 0 }
         let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
-        let room = maxWin - conn.txBytes
+        // Global bridge cap also gates downstream reads: when other
+        // flows hold the budget, leave bytes in the stream (its own
+        // recvCap backpressures the peer) instead of copying them
+        // into txQueue.
+        let room = min(maxWin - conn.txBytes, bridgeRoom)
         guard room > 0 else {
             if conn.sndWnd == 0 && !conn.hasTxPending {
                 conn.zeroWindowBlocked = true
@@ -1106,6 +1175,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 let tx = TxSegment(seq: seq, flags: flags, payload: segData, options: [], sentAt: now, retries: 0)
                 conn.txQueue.append(tx)
                 conn.txBytes += take
+                adjustBridgeBytes(take)
                 out.append(buildSegment(
                     conn: conn, seq: seq, flags: flags, options: [], payload: segData,
                     now: now, cachedStreamWriteCap: snap.availableWriteCapacity
@@ -1153,6 +1223,12 @@ public final class LocalTCPBridge: @unchecked Sendable {
     }
 
     private func tearDown(conn: TCPConn, resetStream: Bool, reason: String = "teardown") {
+        let held = conn.txBytes + conn.pendingToStream.count
+            + conn.ooo.reduce(0) { $0 + $1.data.count }
+        adjustBridgeBytes(-held)
+        conn.txBytes = 0
+        conn.pendingToStream.reset()
+        conn.ooo.removeAll()
         FlowTracker.shared.close(id: conn.flowID, reason: reason)
         conn.stream.setEventObserver(nil)
         if resetStream {
@@ -1329,7 +1405,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private func advertisedRecvWindow(_ conn: TCPConn, cachedStreamWriteCap: Int? = nil) -> Int {
         let streamRoom = cachedStreamWriteCap ?? conn.stream.availableWriteCapacity
         let pending = conn.pendingToStream.count
-        let avail = min(Self.localRecvWindow, max(0, streamRoom - pending))
+        let avail = min(Self.localRecvWindow,
+                        max(0, streamRoom - pending),
+                        bridgeRoom)
         conn.lastAdvertisedWnd = avail
         return avail
     }

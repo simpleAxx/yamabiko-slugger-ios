@@ -592,14 +592,11 @@ final class UDPSocketSlot: @unchecked Sendable {
     func sendRawDatagram(_ raw: Data) -> Bool {
         if stateLock.withLock({ $0.closed }) { return false }
         let sent = Self.sendWithDFRecovery(fd: fd, family: addr.family, data: raw)
-        if sent < 0 {
-            let e = errno
-            if e == ENOBUFS || e == EAGAIN || e == EWOULDBLOCK || e == EMSGSIZE {
-                return true
-            }
-            return false
-        }
-        return true
+        // Audit P0-14: EAGAIN/ENOBUFS/EMSGSIZE mean the datagram
+        // never entered the kernel send queue. Reporting success
+        // booked it as in-flight upstream and delayed recovery to
+        // PTO; report the local loss honestly.
+        return sent >= 0
     }
 
     @discardableResult
@@ -614,7 +611,7 @@ final class UDPSocketSlot: @unchecked Sendable {
             case closed
             case normal
             case early(MimicClientHandshake, MimicDataShaper)
-            case buffered
+            case buffered(accepted: Bool)
         }
         let mode: Mode = stateLock.withLock { st in
             guard !st.closed else { return .closed }
@@ -627,16 +624,18 @@ final class UDPSocketSlot: @unchecked Sendable {
                 }
                 if st.heldPackets.count < Self.maxHeldPackets {
                     st.heldPackets.append(sealed)
+                    return .buffered(accepted: true)
                 }
-                return .buffered
+                // Held queue full: packet dropped, say so.
+                return .buffered(accepted: false)
             }
             return .normal
         }
         switch mode {
         case .closed:
             return false
-        case .buffered:
-            return true
+        case .buffered(let accepted):
+            return accepted
         case .early(let hs, let ds):
             return sendRawDatagram(hs.early(shaper: ds, packet: sealed))
         case .normal:
@@ -672,10 +671,7 @@ final class UDPSocketSlot: @unchecked Sendable {
             let wire = shaper?.wrap(sealed) ?? sealed
             let sent = Self.sendWithDFRecovery(fd: sockFD, family: fam, data: wire)
             if sent < 0 {
-                let e = errno
-                if e != ENOBUFS && e != EAGAIN && e != EWOULDBLOCK && e != EMSGSIZE {
-                    allOK = false
-                }
+                allOK = false
             }
         }
         return allOK

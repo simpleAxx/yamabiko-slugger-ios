@@ -497,6 +497,10 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var pqSecured: Bool = false
     public var meshStatus: String = ""
     public var meshPeers: [String] = []
+    /// Hot-switch responses only: true when the extension applied
+    /// the envelope's rules/MitM payloads (audit P0-12). The app
+    /// marks rules/modules/MitM fingerprints applied only then.
+    public var hotSwitchApplied: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case running
@@ -513,6 +517,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case pqSecured = "pq_secured"
         case meshStatus = "mesh_status"
         case meshPeers = "mesh_peers"
+        case hotSwitchApplied = "hot_switch_applied"
     }
 
     public init(
@@ -529,7 +534,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         logCap: Int,
         pqSecured: Bool = false,
         meshStatus: String = "",
-        meshPeers: [String] = []
+        meshPeers: [String] = [],
+        hotSwitchApplied: Bool? = nil
     ) {
         self.running = running
         self.active = active
@@ -545,6 +551,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.pqSecured = pqSecured
         self.meshStatus = meshStatus
         self.meshPeers = meshPeers
+        self.hotSwitchApplied = hotSwitchApplied
     }
 
     public init(from decoder: Decoder) throws {
@@ -563,6 +570,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         pqSecured = try c.decodeIfPresent(Bool.self, forKey: .pqSecured) ?? false
         meshStatus = try c.decodeIfPresent(String.self, forKey: .meshStatus) ?? ""
         meshPeers = try c.decodeIfPresent([String].self, forKey: .meshPeers) ?? []
+        hotSwitchApplied = try c.decodeIfPresent(Bool.self, forKey: .hotSwitchApplied)
     }
 }
 

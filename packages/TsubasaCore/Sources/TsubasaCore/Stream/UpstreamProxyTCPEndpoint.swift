@@ -50,6 +50,12 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
     private let targetHost: String
     private let targetPort: UInt16
     private let underlying: any TCPStreamEndpoint
+    /// Audit P0-8: every byte to the underlying endpoint (handshake,
+    /// flushed pending payload, established payload) goes through
+    /// this FIFO queue, so partial writes are retried in order and
+    /// established writes cannot overtake an unflushed head.
+    private let writeQueue: EndpointWriteQueue
+    private var handshakeOut = Data()
     private let lock = NSLock()
 
     private var phase: Phase
@@ -69,6 +75,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         self.targetHost = parsed.host
         self.targetPort = parsed.port
         self.underlying = underlying
+        self.writeQueue = EndpointWriteQueue(endpoint: underlying, cap: 512 * 1024)
         self.phase = proxy.isHTTP ? .httpConnectSent : .socks5GreetingSent
 
         underlying.setEventObserver { [weak self] in
@@ -90,7 +97,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         } else {
             initial = Self.buildSOCKS5Greeting(hasAuth: !proxy.username.isEmpty)
         }
-        _ = underlying.writeNonBlocking(initial)
+        _ = writeQueue.enqueue(initial)
     }
 
     public static func buildSOCKS5Greeting(hasAuth: Bool) -> Data {
@@ -180,6 +187,10 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
                 lock.lock()
                 rxBuf.append(chunk)
                 let (nextNotify, toFlush, doCloseWrite, done) = advanceStateLocked()
+                if !handshakeOut.isEmpty {
+                    flushData = (flushData ?? Data()) + handshakeOut
+                    handshakeOut.removeAll(keepingCapacity: false)
+                }
                 if nextNotify { notify = true }
                 if let toFlush { flushData = (flushData ?? Data()) + toFlush }
                 if doCloseWrite { shouldCloseWrite = true }
@@ -203,10 +214,10 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         }
 
         if let flushData, !flushData.isEmpty {
-            _ = underlying.writeNonBlocking(flushData)
+            _ = writeQueue.enqueue(flushData)
         }
         if shouldCloseWrite {
-            underlying.closeWrite()
+            writeQueue.closeWriteWhenDrained()
         }
         if notify {
             let obs = lock.withLock { observer }
@@ -228,12 +239,12 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
             if method == 0x02 {
                 phase = .socks5AuthSent
                 let auth = Self.buildSOCKS5Auth(username: proxy.username, password: proxy.password)
-                _ = underlying.writeNonBlocking(auth)
+                handshakeOut.append(auth)
                 return advanceStateLocked()
             } else if method == 0x00 {
                 phase = .socks5ConnectSent
                 let req = Self.buildSOCKS5Connect(host: targetHost, port: targetPort)
-                _ = underlying.writeNonBlocking(req)
+                handshakeOut.append(req)
                 return advanceStateLocked()
             } else {
                 phase = .failed(.closed)
@@ -250,7 +261,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
             }
             phase = .socks5ConnectSent
             let req = Self.buildSOCKS5Connect(host: targetHost, port: targetPort)
-            _ = underlying.writeNonBlocking(req)
+            handshakeOut.append(req)
             return advanceStateLocked()
 
         case .socks5ConnectSent:
@@ -324,7 +335,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         }
         if case .established = phase {
             lock.unlock()
-            return underlying.availableWriteCapacity
+            return writeQueue.room
         }
         let room = max(0, 262_144 - pendingOut.count)
         lock.unlock()
@@ -362,7 +373,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         }
         if case .established = phase {
             lock.unlock()
-            return underlying.writeNonBlocking(data)
+            return writeQueue.enqueue(data)
         }
         let room = max(0, 262_144 - pendingOut.count)
         let take = min(room, data.count)
@@ -387,7 +398,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
             if case .established = phase { isEst = true } else { isEst = false }
             let pendingRoom = max(0, 262_144 - pendingOut.count)
             lock.unlock()
-            let cap = isEst ? underlying.availableWriteCapacity : pendingRoom
+            let cap = isEst ? writeQueue.room : pendingRoom
             return .init(result: .data(out), remainingReadBytes: rem, availableWriteCapacity: cap)
         }
         switch phase {
@@ -412,7 +423,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         }
         if case .established = phase {
             lock.unlock()
-            underlying.closeWrite()
+            writeQueue.closeWriteWhenDrained()
             return
         }
         pendingWriteClose = true
@@ -430,6 +441,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         rxBuf.removeAll(keepingCapacity: false)
         observer = nil
         lock.unlock()
+        writeQueue.cancel()
         underlying.setEventObserver(nil)
         underlying.close()
     }
@@ -445,6 +457,7 @@ public final class UpstreamProxyTCPEndpoint: TCPStreamEndpoint, @unchecked Senda
         rxBuf.removeAll(keepingCapacity: false)
         observer = nil
         lock.unlock()
+        writeQueue.cancel()
         underlying.setEventObserver(nil)
         underlying.reset(code: code)
     }

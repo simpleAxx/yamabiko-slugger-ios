@@ -79,6 +79,73 @@ public struct HARQConfig: Sendable {
 /// Wire v2 protocol link binding sizing, inner framing, trailing TLV fields, FEC + HARQ,
 /// unified per-path CC (`PathEstimator`), statistical `10^-6` failover (`PathSet`),
 /// and AEAD session — matching `third_party/tsubasa/link/{link,fields,paths}.go` (v310.29).
+
+/// 8-slot MRU ring of stream connection tokens for `Cap312`
+/// `TypeStreamShort` compression.
+///
+/// Audit P0-15: short frames carry only the token's low byte, and
+/// `ending` used to return the *first* ring entry sharing that byte.
+/// With 8 random tokens the chance of a low-byte collision is ~10%,
+/// and a collision silently routed stream bytes to the wrong
+/// connection. Expansion now succeeds only when exactly one distinct
+/// token matches; ambiguity drops the short frame (the sender's
+/// full-header retransmission / next packet re-syncs), and the send
+/// side only chooses the short header when the low byte is unique
+/// across both rings the peer will consult.
+final class StreamTokenRing: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<[UInt32]>(initialState: [])
+
+    func has(_ token: UInt32) -> Bool {
+        lock.withLock { $0.contains(token) }
+    }
+
+    func add(_ token: UInt32) {
+        guard token != 0 else { return }
+        lock.withLock { ring in
+            if ring.first == token { return }
+            ring.removeAll { $0 == token }
+            ring.insert(token, at: 0)
+            if ring.count > 8 {
+                ring.removeLast(ring.count - 8)
+            }
+        }
+    }
+
+    /// All distinct tokens in the ring ending in `lastByte`.
+    func matches(_ lastByte: UInt8) -> [UInt32] {
+        lock.withLock { ring in
+            ring.filter { $0 != 0 && UInt8(truncatingIfNeeded: $0) == lastByte }
+        }
+    }
+
+    /// The unique token ending in `lastByte`, or nil when there is
+    /// none *or more than one* (ambiguous — never guess).
+    func ending(_ lastByte: UInt8) -> UInt32? {
+        let m = matches(lastByte)
+        return m.count == 1 ? m[0] : nil
+    }
+
+    /// True when `token` is in the ring and no other ring entry
+    /// shares its low byte, so a short header is unambiguous.
+    func hasUniqueLowByte(_ token: UInt32) -> Bool {
+        guard token != 0 else { return false }
+        let byte = UInt8(truncatingIfNeeded: token)
+        return lock.withLock { ring in
+            ring.contains(token)
+                && ring.allSatisfy { $0 == token || UInt8(truncatingIfNeeded: $0) != byte }
+        }
+    }
+
+    /// True when some *other* token in the ring shares `token`'s
+    /// low byte (the peer's expansion would be ambiguous).
+    func hasConflictingLowByte(_ token: UInt32) -> Bool {
+        let byte = UInt8(truncatingIfNeeded: token)
+        return lock.withLock { ring in
+            ring.contains { $0 != 0 && $0 != token && UInt8(truncatingIfNeeded: $0) == byte }
+        }
+    }
+}
+
 public final class TsubasaLink: @unchecked Sendable {
     private static let fecLongMTUReserve = (FrameCodec.fecRepairHdr - FrameCodec.fecDataHdr) + FECConstants.symOverhead // 8
     private static let fecShortMTUReserve = (FrameCodec.fecRepairShortHdr - FrameCodec.fecDataShortHdr) + FECConstants.symOverhead // 3
@@ -108,35 +175,7 @@ public final class TsubasaLink: @unchecked Sendable {
     public static let pqExtra = 8
     public static let pqTimeoutSeconds: Double = 8.0
 
-    /// 8-slot MRU ring of stream connection tokens for `Cap312` `TypeStreamShort` compression.
-    private final class TokenRing: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock<[UInt32]>(initialState: [])
-
-        func has(_ token: UInt32) -> Bool {
-            lock.withLock { $0.contains(token) }
-        }
-
-        func add(_ token: UInt32) {
-            guard token != 0 else { return }
-            lock.withLock { ring in
-                if ring.first == token { return }
-                ring.removeAll { $0 == token }
-                ring.insert(token, at: 0)
-                if ring.count > 8 {
-                    ring.removeLast(ring.count - 8)
-                }
-            }
-        }
-
-        func ending(_ lastByte: UInt8) -> UInt32? {
-            lock.withLock { ring in
-                for tok in ring where tok != 0 && UInt8(truncatingIfNeeded: tok) == lastByte {
-                    return tok
-                }
-                return nil
-            }
-        }
-    }
+    private typealias TokenRing = StreamTokenRing
 
     public static func pqWaitSeconds(rttSeconds: Double) -> Double {
         min(max(rttSeconds + rttSeconds / 4.0 + 0.020, 0.060), 1.0)
@@ -505,7 +544,14 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     private func streamHdrLen(for token: UInt32) -> Int {
-        if shortFramesEnabled && heardTokens.has(token) {
+        // Short header only when the peer can expand the low byte
+        // unambiguously: unique among tokens it heard from us
+        // (our said ring) and not colliding with its own token
+        // (our heard ring). Otherwise pay the full header.
+        if shortFramesEnabled,
+           heardTokens.hasUniqueLowByte(token),
+           !saidTokens.hasConflictingLowByte(token),
+           !heardTokens.hasConflictingLowByte(token) {
             return FrameCodec.streamShortHdr
         }
         return FrameCodec.streamHdr
@@ -1785,10 +1831,15 @@ public final class TsubasaLink: @unchecked Sendable {
         switch f.type {
         case .stream:
             let byte = UInt8(truncatingIfNeeded: f.token)
-            guard let fullTok = saidTokens.ending(byte) ?? heardTokens.ending(byte) else {
-                return false
+            // Combine both rings: a match in each with different
+            // tokens is ambiguous and must not guess (P0-15).
+            var distinct: [UInt32] = []
+            for tok in saidTokens.matches(byte) + heardTokens.matches(byte)
+            where !distinct.contains(tok) {
+                distinct.append(tok)
             }
-            f.token = fullTok
+            guard distinct.count == 1 else { return false }
+            f.token = distinct[0]
         case .data:
             let cur = counterLock.withLock { UInt32(truncatingIfNeeded: $0.peerSent) }
             f.seq = near(cur, f.seq, bits: 24)

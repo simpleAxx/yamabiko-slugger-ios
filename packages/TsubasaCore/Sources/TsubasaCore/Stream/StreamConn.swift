@@ -11,7 +11,7 @@ struct CircuitBreakerWindow {
     private var events: [ContinuousClock.Instant] = []
 
     init(windowSeconds: Double) {
-        self.windowSeconds = windowSeconds
+        self.windowSeconds = SafeNumeric.seconds(windowSeconds, cap: 3600)
     }
 
     /// Records a failure at `now`; returns the in-window failure count.
@@ -232,7 +232,7 @@ public struct StreamConfig: Sendable {
         self.sendBatch = sendBatch
         self.sendOnPath = sendOnPath
         self.sendBatchOnPath = sendBatchOnPath
-        self.overhead = max(0, overhead)
+        self.overhead = min(max(0, overhead), 4096)
         let rttSeed = initialRTTSeconds > 0 ? initialRTTSeconds : 0.300
         if let path {
             self.path = path
@@ -279,10 +279,23 @@ public struct StreamConfig: Sendable {
         self.maxDatagramsYetBytes = maxDatagramsYetBytes ?? Self.macMaxDatagramsYetBytes
         #endif
         self.maxAckDelaySeconds = 0.005
-        self.initialRTTSeconds = rttSeed
-        self.initialMSS = max(1200, initialMSS)
+        // Audit P0-10: every numeric config knob is finite/range
+        // clamped — a negative sendBuffer used to park writers
+        // forever, NaN durations trapped conversions downstream.
+        self.connWindow = min(max(self.connWindow, 64 * 1024), 256 << 20)
+        self.streamWindow = min(max(self.streamWindow, 16 * 1024), 256 << 20)
+        self.sendBuffer = min(max(self.sendBuffer, 64 * 1024), 64 << 20)
+        if self.maxInFlightBytes < 0 { self.maxInFlightBytes = 0 }
+        self.maxInFlightBytes = min(self.maxInFlightBytes, 256 << 20)
+        self.maxRecvSpan = min(max(self.maxRecvSpan, 1024), 1 << 20)
+        self.maxRecvSets = min(max(self.maxRecvSets, 16), 65_536)
+        self.maxDatagramsInBytes = min(max(self.maxDatagramsInBytes, 0), 16 << 20)
+        self.maxDatagramsYetBytes = min(max(self.maxDatagramsYetBytes, 0), 16 << 20)
+        self.keepaliveSeconds = SafeNumeric.seconds(self.keepaliveSeconds, cap: 3600)
+        self.initialRTTSeconds = SafeNumeric.clamp(rttSeed, min: 0.001, max: 10, fallback: 0.3)
+        self.initialMSS = min(max(256, initialMSS), 65_535)
         self.tailRepair = tailRepair
-        self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.idleTimeoutSeconds = SafeNumeric.seconds(idleTimeoutSeconds, cap: 7 * 86_400)
         self.log = log
     }
 }
@@ -1258,6 +1271,9 @@ public final class StreamConn: @unchecked Sendable {
 
         weak var stripe: SenderStripe? = nil
         var isRepair: Bool = false
+        /// The local send path refused this packet (EAGAIN/ENOBUFS/
+        /// held-full/closed): it never left the device (audit P0-14).
+        var localDropped: Bool = false
         var ownBytes: Data? = nil
         var must: Bool = false
         var isIn: Bool = false
@@ -1452,6 +1468,9 @@ public final class StreamConn: @unchecked Sendable {
     private var fedStreams: [TsubasaStream] = []
     private var outq: [Data] = []
     private var outFiller: [Bool] = []
+    private var outPNs: [UInt64] = []
+    /// PNs whose batch flush failed before their SentPacket existed.
+    private var pendingLocalDrops: Set<UInt64> = []
     private var outPath: UInt8 = 0
     private var headLen: Int = 0
     private var rxFrames: [StreamWireFrame] = []
@@ -1566,6 +1585,9 @@ public final class StreamConn: @unchecked Sendable {
     private var repairsOver: UInt64 = 0
     // Deadlock & runaway-repair circuit-breaker state (owned strictly by `connQueue`)
     private var recvCapDrops: Int = 0
+    /// Coded repair bytes retained across recv sets (audit M9).
+    private var repairCodedBytes: Int = 0
+    private let budgetOwner = "streamconn-\(UUID().uuidString)"
     private var recvCapDropSince: ContinuousClock.Instant? = nil
     private var recvCapDropBase: UInt64 = 0
     private var recvCapDropLastAt: ContinuousClock.Instant? = nil
@@ -1757,6 +1779,7 @@ public final class StreamConn: @unchecked Sendable {
                     self.touchedStripes.removeAll(keepingCapacity: false)
                     self.supply.removeAll(keepingCapacity: false)
                     self.sets.removeAll(keepingCapacity: false)
+                    self.repairCodedBytes = 0
                     self.lateResetSentAt.removeAll(keepingCapacity: false)
                     self.idleRepairBytes = 0
                 }
@@ -1968,6 +1991,8 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     public func close() {
+        NEMemoryBudget.shared.release(category: .streamRecv, owner: budgetOwner)
+        NEMemoryBudget.shared.release(category: .streamSend, owner: budgetOwner)
         let streams: [TsubasaStream] = sharedLock.withLock { st in
             guard !st.closed else { return [] }
             st.closed = true
@@ -2435,10 +2460,29 @@ public final class StreamConn: @unchecked Sendable {
 
     private func recvCap() -> Int {
         #if os(iOS)
-        return Self.computeRecvCap(connWindow: cfg.connWindow, isIOS: true)
+        let base = Self.computeRecvCap(connWindow: cfg.connWindow, isIOS: true)
+        // Audit P0-7 (M1): the global NE budget arbitrates between
+        // receive-held and everything else (send in-flight, bridge,
+        // MitM, FEC). A lone download still gets the full 32 MiB;
+        // when other categories are resident the cap shrinks by
+        // exactly their share instead of summing past Jetsam.
+        let own = store.held + repairCodedBytes
+        let room = NEMemoryBudget.shared.availableBytes(creditingOwn: own)
+        return min(base, own + room)
         #else
         return Self.computeRecvCap(connWindow: cfg.connWindow, isIOS: false)
         #endif
+    }
+
+    /// Publishes this connection's resident bytes to the global
+    /// budget ledger (called on the publish cadence).
+    private func publishBudget() {
+        NEMemoryBudget.shared.setAccounted(
+            category: .streamRecv, owner: budgetOwner,
+            bytes: store.held + repairCodedBytes)
+        NEMemoryBudget.shared.setAccounted(
+            category: .streamSend, owner: budgetOwner,
+            bytes: max(0, listed))
     }
 
     private func recvNext() -> UInt64 {
@@ -2457,7 +2501,13 @@ public final class StreamConn: @unchecked Sendable {
         while drop < sets.count && sets[drop].first < w {
             drop += 1
         }
-        if drop > 0 { sets.removeFirst(drop) }
+        if drop > 0 {
+            for i in 0..<drop {
+                repairCodedBytes -= sets[i].repairs.reduce(0) { $0 + $1.coded.count }
+            }
+            if repairCodedBytes < 0 { repairCodedBytes = 0 }
+            sets.removeFirst(drop)
+        }
     }
 
     private func setFree(_ set: StreamRecvSet, last: UInt64) {
@@ -3002,6 +3052,12 @@ public final class StreamConn: @unchecked Sendable {
     ) {
         let first = f.off
         let span = f.max
+        // Audit P0-10 (C5): range-check in UInt64 before converting;
+        // Int(f.id) trapped for f.id > Int.max.
+        guard f.id >= 1, f.id <= UInt64(StreamStripeConstants.stripeMax) else {
+            repairsIn &+= 1
+            return
+        }
         let k = Int(f.id)
         repairsIn &+= 1
         if first != 0 && first < store.base {
@@ -3031,6 +3087,8 @@ public final class StreamConn: @unchecked Sendable {
         let set = setOf(first)
         if set.uncut && !f.uncut && !f.brief {
             set.k = 0
+            repairCodedBytes -= set.repairs.reduce(0) { $0 + $1.coded.count }
+            if repairCodedBytes < 0 { repairCodedBytes = 0 }
             set.repairs.removeAll(keepingCapacity: false)
         }
         if set.k == 0 {
@@ -3050,7 +3108,18 @@ public final class StreamConn: @unchecked Sendable {
             }
             return
         }
+        // Audit M9: duplicate seeds carry no new information —
+        // dedup instead of appending and re-solving; and coded
+        // repair bytes count against the receive budget, so a
+        // repair flood cannot grow memory outside recvCap.
+        if set.repairs.contains(where: { $0.seed == f.seed }) {
+            return
+        }
+        if store.held + repairCodedBytes + f.data.count > recvCap() + (4 << 20) {
+            return
+        }
         set.repairs.append(StreamRecvRepair(seed: f.seed, coded: f.data))
+        repairCodedBytes += f.data.count
         setTry(set, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
     }
 
@@ -3146,6 +3215,8 @@ public final class StreamConn: @unchecked Sendable {
         store.releaseStripeBytes(first: set.first, span: set.span)
         let rebuilt = set.got < set.k
         set.whole = true
+        repairCodedBytes -= set.repairs.reduce(0) { $0 + $1.coded.count }
+        if repairCodedBytes < 0 { repairCodedBytes = 0 }
         set.repairs.removeAll(keepingCapacity: false)
         if !set.brief {
             reportWhole()
@@ -3295,7 +3366,7 @@ public final class StreamConn: @unchecked Sendable {
         var n = 0
         var i = ps.count - 1
         while i >= 0 && ps[i].pn >= far.settled {
-            if ps[i].pn >= passed(path: ps[i].path) {
+            if !ps[i].localDropped && ps[i].pn >= passed(path: ps[i].path) {
                 n += 1
             }
             i -= 1
@@ -3311,7 +3382,9 @@ public final class StreamConn: @unchecked Sendable {
             if pkt.pn >= max(passed(path: pkt.path), t.next) {
                 break
             }
-            sentSum += pkt.size
+            if !pkt.localDropped {
+                sentSum += pkt.size
+            }
             n += 1
         }
         guard n > 0 else { return }
@@ -4608,7 +4681,11 @@ public final class StreamConn: @unchecked Sendable {
                 lane.paced(size: ownOffset + cfg.overhead, rate: laneRate, now: now)
             }
             pathCounters[targetPath, default: PathCounters()].txReportPkts &+= 1
-            emit(Data(txScratch[0..<ownOffset]), filler: true, path: targetPath)
+            if !emit(Data(txScratch[0..<ownOffset]), filler: true, path: targetPath) {
+                // Report never left: re-arm instead of assuming the
+                // peer heard it (audit P0-14).
+                ackDue = ContinuousClock.Instant.now + .milliseconds(10)
+            }
             return (true, false)
         }
 
@@ -4620,7 +4697,7 @@ public final class StreamConn: @unchecked Sendable {
             pathCounters[targetPath, default: PathCounters()].txDataPkts &+= 1
             pathCounters[targetPath, default: PathCounters()].txDataBytes &+= UInt64(pktLen)
         }
-        emit(fullPkt, filler: !carries, path: targetPath)
+        let emitOK = emit(fullPkt, filler: !carries, path: targetPath, pn: curPN)
         pingDue = false
         lastSendAt = now
 
@@ -4651,6 +4728,14 @@ public final class StreamConn: @unchecked Sendable {
         }
         lastEliciting = now
 
+        if !emitOK || pendingLocalDrops.remove(curPN) != nil {
+            // Synchronous local refusal: book the loss now (repair
+            // supply re-evaluates this turn) and pace the next
+            // attempt instead of spinning into a full socket buffer.
+            markLocalDropped(p)
+            nextSend = max(nextSend, now + .milliseconds(5))
+            return (true, false)
+        }
         var rate = aggregatePacingRate()
         if burstLeft > 0 {
             rate = max(rate, burstRate)
@@ -4671,9 +4756,14 @@ public final class StreamConn: @unchecked Sendable {
         return (true, true)
     }
 
-    private func emit(_ pkt: Data, filler: Bool, path: UInt8) {
-        sentBytes &+= UInt64(pkt.count)
-        sentPackets &+= 1
+    /// Emits one packet. Returns false when the local send path
+    /// refused it synchronously; batched packets return true
+    /// provisionally and a later flush failure marks the packet
+    /// local-dropped (audit P0-14: send results were ignored, so
+    /// locally discarded packets were booked as in-flight and only
+    /// recovered at PTO, with BBR/estimator state to match).
+    @discardableResult
+    private func emit(_ pkt: Data, filler: Bool, path: UInt8, pn: UInt64 = 0) -> Bool {
         if cfg.sendBatchOnPath != nil || cfg.sendBatch != nil {
             if !outq.isEmpty && outPath != path {
                 flushOutq()
@@ -4681,34 +4771,111 @@ public final class StreamConn: @unchecked Sendable {
             outPath = path
             outq.append(pkt)
             outFiller.append(filler)
+            outPNs.append(pn)
             if outq.count >= Self.maxBatch {
                 flushOutq()
+                // If this packet was in the flushed batch and the
+                // flush failed, it is already marked local-dropped;
+                // report that to the caller.
+                if pn > 0, let sp = recentSentPacket(pn: pn), sp.localDropped {
+                    return false
+                }
             }
-        } else if let sop = cfg.sendOnPath {
-            _ = sop(path, pkt, filler)
+            return true
+        }
+        let ok: Bool
+        if let sop = cfg.sendOnPath {
+            ok = sop(path, pkt, filler)
         } else {
-            _ = cfg.send(pkt, filler)
+            ok = cfg.send(pkt, filler)
+        }
+        if ok {
+            sentBytes &+= UInt64(pkt.count)
+            sentPackets &+= 1
+        } else {
+            lostCount &+= 1
+        }
+        return ok
+    }
+
+    private func recentSentPacket(pn: UInt64) -> SentPacket? {
+        var i = unacked.count - 1
+        while i >= unackedHead {
+            if unacked[i].pn == pn { return unacked[i] }
+            if unacked[i].pn < pn { return nil }
+            i -= 1
+        }
+        return nil
+    }
+
+    /// Books a packet as locally lost: removes it from in-flight
+    /// accounting exactly once and lets stripe repair/supply
+    /// re-evaluate immediately instead of at PTO.
+    private func markLocalDropped(_ sp: SentPacket) {
+        guard !sp.localDropped else { return }
+        sp.localDropped = true
+        lostCount &+= 1
+        listed = max(0, listed - sp.size)
+        let wire = sp.size + cfg.overhead
+        pv.inFlight = max(0, pv.inFlight - wire)
+        if let lane = lanes[sp.path] {
+            lane.pv.inFlight = max(0, lane.pv.inFlight - wire)
+        }
+        if let stripe = sp.stripe {
+            if sp.isRepair {
+                stripe.repFly = max(0, stripe.repFly - 1)
+            } else {
+                stripe.fly = max(0, stripe.fly - 1)
+            }
+            touch(stripe)
         }
     }
 
     private func flushOutq() {
         guard !outq.isEmpty else { return }
         flushes &+= 1
-        if let sbPath = cfg.sendBatchOnPath {
-            _ = sbPath(outPath, outq, outFiller)
-        } else if let sb = cfg.sendBatch {
-            _ = sb(outq, outFiller)
-        } else if let sop = cfg.sendOnPath {
-            for (i, p) in outq.enumerated() {
-                _ = sop(outPath, p, outFiller[i])
-            }
-        } else {
-            for (i, p) in outq.enumerated() {
-                _ = cfg.send(p, outFiller[i])
-            }
-        }
+        let pkts = outq
+        let fillers = outFiller
+        let pns = outPNs
+        let path = outPath
         outq.removeAll(keepingCapacity: true)
         outFiller.removeAll(keepingCapacity: true)
+        outPNs.removeAll(keepingCapacity: true)
+
+        var results: [Bool]
+        if let sbPath = cfg.sendBatchOnPath {
+            let ok = sbPath(path, pkts, fillers)
+            results = [Bool](repeating: ok, count: pkts.count)
+        } else if let sb = cfg.sendBatch {
+            let ok = sb(pkts, fillers)
+            results = [Bool](repeating: ok, count: pkts.count)
+        } else if let sop = cfg.sendOnPath {
+            results = pkts.enumerated().map { sop(path, $0.element, fillers[$0.offset]) }
+        } else {
+            results = pkts.enumerated().map { cfg.send($0.element, fillers[$0.offset]) }
+        }
+        for (i, ok) in results.enumerated() {
+            if ok {
+                sentBytes &+= UInt64(pkts[i].count)
+                sentPackets &+= 1
+            } else if pns[i] > 0 {
+                // Batch failure is all-or-nothing at this layer;
+                // packets that did leave will be repaired/acked
+                // normally, duplicates are harmless.
+                if let sp = recentSentPacket(pn: pns[i]) {
+                    markLocalDropped(sp)
+                } else {
+                    pendingLocalDrops.insert(pns[i])
+                }
+            } else {
+                lostCount &+= 1
+                // A dropped report must be re-sent promptly, not
+                // silently assumed delivered.
+                if fillers[i] {
+                    ackDue = min(ackDue ?? .now, ContinuousClock.Instant.now + .milliseconds(10))
+                }
+            }
+        }
     }
 
     private func wakeWriters() {
@@ -5009,6 +5176,7 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func publish() {
+        publishBudget()
         var base = StreamStats()
         base.srttMs = pv.srttSeconds * 1000.0
         base.minRttMs = pv.minRTTSeconds * 1000.0

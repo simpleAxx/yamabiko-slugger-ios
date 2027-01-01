@@ -288,9 +288,6 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
     private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated, autoreleaseFrequency: .workItem)
-    private let txQueue = DispatchQueue(label: "com.theslugger.yamabiko.tx", qos: .userInitiated, autoreleaseFrequency: .workItem)
-    private let txInFlightLock = OSAllocatedUnfairLock<Int>(initialState: 0)
-    private static let maxInFlightTxBatches = 1
     private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility, autoreleaseFrequency: .workItem)
     private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility, autoreleaseFrequency: .workItem)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
@@ -500,7 +497,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Floor default keepalive to >=25s on both iOS and macOS so even with -30% jitter
         // (25 * 0.70 = 17.5s), post-burst 8s idle windows stay 100% silent (tx=0, rx=0) while
         // keeping cellular/Wi-Fi NAT pinholes alive well below the server's 120s reaper.
-        let keepaliveSec = rawKeepaliveSec > 0 ? max(25.0, rawKeepaliveSec) : 0
+        let keepaliveSec = rawKeepaliveSec.isFinite && rawKeepaliveSec > 0 ? min(max(25.0, rawKeepaliveSec), 3600.0) : 0
         let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shaper: (any WireShaper)?
         if lookLower == "quic" {
@@ -865,9 +862,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         let initRTT = rawRTT > 0 ? min(max(rawRTT, 0.020), 0.300) : 0.250
         let initMSS = link.maxStreamPayload()
         var token = UInt32.random(in: 1...UInt32.max)
-        if let prev = fast.cur, token == prev.token {
-            token = token &+ 1
-            if token == 0 { token = 1 }
+        if let prev = fast.cur {
+            // Audit P0-15: short stream frames carry only the token
+            // low byte; a fresh token sharing the previous token's
+            // low byte makes peer expansion ambiguous while both
+            // tokens sit in its ring. Re-roll away from it.
+            var rolls = 0
+            while (token == prev.token
+                   || UInt8(truncatingIfNeeded: token) == UInt8(truncatingIfNeeded: prev.token))
+                    && rolls < 16 {
+                token = UInt32.random(in: 1...UInt32.max)
+                rolls += 1
+            }
+            if UInt8(truncatingIfNeeded: token) == UInt8(truncatingIfNeeded: prev.token) {
+                token ^= 0x100
+                if token == 0 { token = 1 }
+            }
         }
         let assignedToken = token
         let candidate = StreamConn(config: StreamConfig(
@@ -1050,40 +1060,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         wireToWake?.setIdle(false)
         guard let link else { return false }
         let sealed = path.map { link.encodeStreamBatch(on: $0, token: token, packets: pkts, fillers: fillers) } ?? link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
-        guard !sealed.isEmpty else { return false }
-        // Bounded async TX pipeline: run outer shaper + send on a dedicated serial txQueue so
-        // StreamConn can build the next batch & process inbound ACKs in parallel on another core.
-        let offload = txInFlightLock.withLock { n -> Bool in
-            if n < Self.maxInFlightTxBatches {
-                n += 1
-                return true
-            }
-            return false
-        }
-        if offload {
-            let batchCopy = sealed
-            switch transport {
-            case .udp(let wire):
-                txQueue.async { [weak self] in
-                    autoreleasepool {
-                        _ = wire.sendBatch(batchCopy)
-                    }
-                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
-                }
-                return true
-            case .faketcp(let wire):
-                txQueue.async { [weak self] in
-                    autoreleasepool {
-                        _ = wire.sendBatch(batchCopy)
-                    }
-                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
-                }
-                return true
-            default:
-                txInFlightLock.withLock { $0 = max(0, $0 - 1) }
-                return false
-            }
-        }
+        // Audit P0-14: sealed count must match the batch, and the
+        // send result must reach StreamConn. The old async TX
+        // offload returned true immediately and discarded the real
+        // result, booking locally-dropped packets as in-flight.
+        // sendBatch is a bounded sendmsg loop (no sleeps), so it
+        // runs synchronously; sealing above remains the parallel
+        // part. (maxInFlightTxBatches pipeline removed.)
+        guard sealed.count == pkts.count else { return false }
         switch transport {
         case .udp(let wire): return wire.sendBatch(sealed)
         case .faketcp(let wire): return wire.sendBatch(sealed)
@@ -2852,8 +2836,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         case .faketcp(let w):
             return w.send(wire)
         case .stream(let s):
-            s.send(wire, priority: false)
-            return true
+            return s.send(wire, priority: false)
         case .none:
             return false
         }
@@ -2894,7 +2877,8 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private static func nextJitteredKeepaliveMs(baseSeconds: Double) -> Int {
         let factor = Double.random(in: (1.0 - keepaliveJitterSpread)...(1.0 + keepaliveJitterSpread))
-        return max(1000, Int((baseSeconds * factor * 1000.0).rounded()))
+        return SafeNumeric.int(baseSeconds * factor * 1000.0,
+                               min: 1000, max: 3_600_000, fallback: 15_000)
     }
 
     private func installTimers() {
@@ -3223,7 +3207,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 sendWire(w, over: transport)
             }
         } else {
-            if let w = link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)) {
+            if let w = link.encodeFecCfg(redundancy: r, lossPPM: SafeNumeric.int(SafeNumeric.ratio(loss) * 1_000_000.0, min: 0, max: 1_000_000)) {
                 sendWire(w, over: transport)
             }
         }
@@ -3289,10 +3273,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                 let quietAge = durationSeconds(now - st.lastDataActivity)
                 let minQuiet = st.keepaliveSec * (1.0 - Self.keepaliveJitterSpread)
                 if quietAge < minQuiet {
-                    let remMs = max(1000, Int(((targetSec - quietAge) * 1000.0).rounded()))
+                    let remMs = SafeNumeric.int((targetSec - quietAge) * 1000.0, min: 1000, max: 3_600_000, fallback: 1000)
                     kaTimer.schedule(deadline: .now() + .milliseconds(remMs), leeway: .seconds(2))
                 } else {
-                    let nextMs = max(1000, Int((targetSec * 1000.0).rounded()))
+                    let nextMs = SafeNumeric.int(targetSec * 1000.0, min: 1000, max: 3_600_000, fallback: 1000)
                     kaTimer.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .seconds(2))
                 }
             }
@@ -3570,7 +3554,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             if backoff > 0 {
                 logger.log("reconnect backoff: deadUDP=\(deadCount) -> waiting \(Int(backoff))s before redial (persistent UDP blackhole)")
             }
-            triggerReconnect(reason: reason, preferStream: preferStream, settleMs: Int(backoff * 1000))
+            triggerReconnect(reason: reason, preferStream: preferStream, settleMs: SafeNumeric.int(backoff * 1000, min: 0, max: 600_000, fallback: 1000))
             return
         }
         // Re-attach the abandoned node (stripped of its own fallbacks)
@@ -3927,14 +3911,17 @@ public final class TsubasaEngine: @unchecked Sendable {
         c.name = c.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if c.name.isEmpty { c.name = c.server }
         if c.paths < 1 || c.paths > TsubasaCrypto.maxPaths { c.paths = 4 }
-        if c.fecGen <= 0 { c.fecGen = 16 }
+        // Audit P0-10: fecGen/target/durations from config files
+        // are range-clamped (NaN target slipped past `<= 0`).
+        c.fecGen = min(max(c.fecGen, 1), 1024)
         if c.fecMin <= 0 { c.fecMin = 1 }
+        c.fecMin = min(c.fecMin, 1024)
         if c.fecMax < 0 || c.fecMax > c.fecGen { c.fecMax = 0 } // 0 = fecGen (official maxR)
-        if c.fecTarget <= 0 { c.fecTarget = 0.001 }
+        c.fecTarget = SafeNumeric.clamp(c.fecTarget, min: 0.000_001, max: 0.5, fallback: 0.001)
         if c.obfsPrefix.isEmpty { c.obfsPrefix = "quic" }
         if c.transport.isEmpty { c.transport = "auto" }
         c.hello = c.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if c.maxWire <= 0 { c.maxWire = 1360 }
+        c.maxWire = min(max(c.maxWire, 576), 65_535)
         return c
     }
 }

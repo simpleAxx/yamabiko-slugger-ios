@@ -330,17 +330,23 @@ public enum MeshHTTPClient {
             }
             let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init)?
                 .trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(hexPart, radix: 16) else { return nil }
+            // Reject "-1"/"+1"/oversized sizes: Int(_, radix:) accepts
+            // a sign, and a negative chunkSize traps the range below.
+            guard !hexPart.isEmpty, hexPart.count <= 8,
+                  hexPart.allSatisfy({ $0.isHexDigit }),
+                  let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else { return nil }
             pos = lineEnd.upperBound
             if chunkSize == 0 {
                 return out
             }
-            guard pos + chunkSize <= data.endIndex else { return nil }
+            guard chunkSize <= data.endIndex - pos,
+                  out.count + chunkSize <= 8 * 1024 * 1024 else { return nil }
             out.append(data[pos..<(pos + chunkSize)])
             pos += chunkSize
-            if pos + 2 <= data.endIndex && data[pos] == 0x0D && data[pos + 1] == 0x0A {
-                pos += 2
+            guard pos + 2 <= data.endIndex, data[pos] == 0x0D, data[pos + 1] == 0x0A else {
+                return nil
             }
+            pos += 2
         }
         return out
     }
