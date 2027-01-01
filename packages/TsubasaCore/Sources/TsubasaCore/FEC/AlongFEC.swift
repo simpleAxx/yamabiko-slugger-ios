@@ -489,6 +489,14 @@ public final class AlongCame {
 
     /// Collects the next NACK lot of missing sources older than `before` with `n > after`.
     /// Returns `(askedTo, span, count)` where `span <= maxSpan (256)` and `count <= maxCount (16)`.
+    ///
+    /// Like official Go `Came.Wanted`, the count is capped at how short the
+    /// receiver actually is: `lack.count - rows.count`, minus the entries
+    /// already asked for (`n <= after`). Each held equation row already
+    /// covers one missing source once the rest arrive, so asking for the
+    /// full missing count on top of held rows over-asks — the peer then
+    /// sends repairs beyond need (Build 94 log: egress repairs > sources
+    /// by 1.5x), burning its HARQ token budget and amplifying bursts.
     public func missingLot(
         before cutoff: ContinuousClock.Instant,
         after: UInt64,
@@ -498,15 +506,23 @@ public final class AlongCame {
         var firstMissing: UInt64 = 0
         var lastMissing: UInt64 = 0
         var cnt = 0
+        var alreadyAsked = 0
         for l in lack {
+            if l.n <= after {
+                alreadyAsked += 1
+                continue
+            }
             if l.since > cutoff { break }
-            if l.n <= after { continue }
+            // Shortfall budget, recomputed as alreadyAsked settles: held
+            // rows cover part of the lack, so only ask for the remainder.
+            let budget = min(maxCount, lack.count - rows.count - alreadyAsked)
+            if budget <= 0 { return nil }
             if cnt == 0 {
                 firstMissing = l.n
                 lastMissing = l.n
                 cnt = 1
             } else {
-                if l.n &- firstMissing >= UInt64(maxSpan) || cnt >= maxCount {
+                if l.n &- firstMissing >= UInt64(maxSpan) || cnt >= budget {
                     break
                 }
                 lastMissing = l.n

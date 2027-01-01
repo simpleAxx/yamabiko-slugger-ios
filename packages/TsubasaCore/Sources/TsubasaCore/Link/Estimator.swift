@@ -799,6 +799,7 @@ public final class PathEstimator: @unchecked Sendable {
             }
             if advanced {
                 let inflight = st.sum >= st.ackSum ? Int(st.sum - st.ackSum) : 0
+                rs.nowNs = nowSinceEpoch
                 r.onAck(
                     now: now,
                     delivered: a.bytes,

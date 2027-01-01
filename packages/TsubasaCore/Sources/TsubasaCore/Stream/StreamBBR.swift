@@ -179,6 +179,8 @@ struct CCRateSample {
     var outNs: Int64 = 0
     var queueNs: Int64 = 0
     var sentAtNs: Int64 = 0
+    /// Estimator-epoch now, same domain as sentAtNs (probeRose trigger).
+    var nowNs: Int64 = 0
 }
 
 struct CCPhaseFate {
@@ -325,10 +327,9 @@ final class CCRate {
     static let lossRoundsOver: Int = 2
     static let alikeShare: Double = 0.6
     static let startupQueueRTT: Double = 1.25
-    static let cssGain: Double = 1.0 + (bbrHighGain - 1.0) / 4.0
+    static let fullGrowth: Double = 1.25
     static let startupQueueRounds: Int = 3
     static let minRTTWindowNs: Int64 = 10_000_000_000
-    static let probeRTTTimeNs: Int64 = 200_000_000
     static let minCwndPackets: Int = 4
     static let initCwndPackets: Int = 32
     static let phaseUncounted: UInt8 = 3
@@ -364,7 +365,6 @@ final class CCRate {
     var pathSampled: Bool = false
     private var cycleIdx: Int = 0
     private var cycleAt: ContinuousClock.Instant = .now
-    private var probeRTTUntil: ContinuousClock.Instant?
     private var probeRTTFrom: UInt64 = 0
     private var probeRTTMinNs: Int64 = 0
 
@@ -375,6 +375,8 @@ final class CCRate {
     private var backNs: Int64 = 0
     private var backNowNs: Int64 = 0
     private var inflatedRound: Int = 0
+    private var inflatedBw: Double = 0
+    private var ownNs: Int64 = 0
     private var hold: Bool = false
     private var ceiling: Double = 0
 
@@ -408,9 +410,12 @@ final class CCRate {
     private var sentForNs: Int64 = 0
     private var cutAt: ContinuousClock.Instant? = nil
     private var stillUntil: ContinuousClock.Instant? = nil
-    private var probeOverRate: Double = probeOver
-    private var probeBw: Double = 0
-    private var probeQNs: Int64 = 0
+    var probeOverRate: Double = probeOver // internal for tests
+    var probeBw: Double = 0
+    var probeQNs: Int64 = 0
+    private var probedNs: Int64 = 0
+    private var probedFromNs: Int64 = 0
+    private var emptyForNs: Int64 = 0
 
     private var roundFate = CCPhaseFate()
     private var roundAt: ContinuousClock.Instant?
@@ -655,8 +660,12 @@ final class CCRate {
             round &+= 1
             nextRoundAt = delivered
             checkFullPipe(rs)
+            var qDeltaNs: Int64 = 0
+            var hadQueueSample = false
             if qSeen {
-                giveWay(now: now)
+                giveWay(now: now, nowNs: rs.nowNs)
+                qDeltaNs = qRoundNs - qLastNs
+                hadQueueSample = true
                 qLastNs = qRoundNs
                 qSeen = false
             }
@@ -698,6 +707,9 @@ final class CCRate {
             mixedThirds = false
             roundFate = CCPhaseFate()
             roundAt = now
+            if hadQueueSample {
+                checkOverfull(appLimited: rs.appLimited, grewNs: qDeltaNs, roundNs: sentForNs)
+            }
             overrun()
         }
         if rs.rate > 0 && (!rs.appLimited || rs.rate > bw.get()) {
@@ -716,12 +728,15 @@ final class CCRate {
         }
         if rs.rttNs > 0 {
             if minRTTNs == 0 || rs.rttNs <= minRTTNs || (stale && rs.appLimited && mode != .probeRTT) {
+                if minRTTNs == 0 || rs.rttNs > minRTTNs || ownNs > rs.rttNs {
+                    ownNs = rs.rttNs
+                }
                 minRTTNs = rs.rttNs
                 minAt = now
             } else if rs.rttNs <= minRTTNs + keepNs() && mode != .probeRTT {
                 minAt = now
             }
-            if mode == .probeRTT, probeRTTUntil != nil, (probeRTTMinNs == 0 || rs.rttNs < probeRTTMinNs) {
+            if mode == .probeRTT, probeRTTFrom > 0, (probeRTTMinNs == 0 || rs.rttNs < probeRTTMinNs) {
                 probeRTTMinNs = rs.rttNs
             }
         }
@@ -741,6 +756,9 @@ final class CCRate {
                     pacingGain = Self.probeBWGains[1]
                 } else {
                     enterProbeBW(now: now)
+                    if !rs.appLimited && held(tripNs) {
+                        ask(share: 1.0)
+                    }
                 }
             }
         case .probeBW:
@@ -748,17 +766,40 @@ final class CCRate {
                 pacingGain = 1.0
                 cycleIdx = max(cycleIdx, 2)
                 cycleAt = now
+                probedNs = 0
+            } else if probedNs > 0 && rs.sentAtNs > probedNs {
+                // First ack of a packet sent after the probe ended: judge it.
+                // Rose => room for more: double `over` and probe again at
+                // once instead of cruising six rounds at +25% per cycle
+                // (official rate.go probeRose; a bw estimate knocked to 1/8
+                // otherwise needs ~75 RTT to climb back).
+                probedNs = 0
+                if probeRose() {
+                    probeOverRate = min(2 * probeOverRate, Self.bbrHighGain - 1)
+                    cyc[Int(cycles % 4)].full = false // did not cruise; judgeCycle must not judge it at gain 1.25
+                    beginProbe(now: now, nowNs: rs.nowNs)
+                } else {
+                    probeOverRate = Self.probeOver
+                    advanceCycle(now: now, nowNs: rs.nowNs, inflight: inflight)
+                }
             } else {
-                advanceCycle(now: now, inflight: inflight)
+                if probedNs > 0 && rs.sentAtNs > 0 && rs.sentAtNs < probedFromNs {
+                    probedNs = 0 // estimator epoch changed; don't wedge the trigger
+                }
+                advanceCycle(now: now, nowNs: rs.nowNs, inflight: inflight)
             }
         case .probeRTT:
-            if probeRTTUntil == nil && inflight <= out() {
-                probeRTTUntil = now.advanced(by: .nanoseconds(Self.probeRTTTimeNs))
-                probeRTTFrom = round
-            } else if let until = probeRTTUntil, round > probeRTTFrom && now > until {
+            if probeRTTFrom == 0 {
+                if inflight <= out() {
+                    probeRTTFrom = round + 1
+                    nextRoundAt = delivered
+                }
+            } else if round >= probeRTTFrom {
                 if probeRTTMinNs > 0 {
                     minRTTNs = probeRTTMinNs
                 }
+                tripNs = minRTTNs
+                ownNs = minRTTNs
                 minAt = now
                 if filled {
                     enterProbeBW(now: now)
@@ -767,12 +808,10 @@ final class CCRate {
                 }
             }
         }
-        if mode != .probeRTT, minRTTNs > 0, let mAt = minAt, durationNanos(now - mAt) > Self.minRTTWindowNs {
-            mode = .probeRTT
-            pacingGain = 1.0
-            cwndGain = 1.0
-            probeRTTUntil = nil
-            probeRTTMinNs = 0
+        if mode != .probeRTT, minRTTNs > 0, let mAt = minAt,
+           stillUntil == nil || now >= stillUntil!,
+           durationNanos(now - mAt) > Self.minRTTWindowNs || (!rs.appLimited && held(tripNs)) {
+            ask(share: 0.5)
         }
     }
 
@@ -780,19 +819,62 @@ final class CCRate {
         if mode != .startup || filled || hold || appLimited || minRTTNs == 0 || roundMinRTTNs == 0 {
             return
         }
+        // Official rate.go: three inflated rounds end startup only if bw
+        // stopped growing — a queue through which more still arrives is
+        // other traffic's, and ending startup there strands the estimate
+        // far below the path (evening paths: 5-24 Mbit/s, a minute to climb).
         let limit = Int64(Double(minRTTNs) * Self.startupQueueRTT) + 2_000_000
-        if roundMinRTTNs > limit {
-            inflatedRound += 1
-        } else {
+        if roundMinRTTNs <= limit {
             inflatedRound = 0
+            return
+        }
+        inflatedRound += 1
+        if inflatedRound == 1 {
+            inflatedBw = bw.get()
         }
         if inflatedRound >= Self.startupQueueRounds {
-            filled = true
-        } else if inflatedRound > 0 {
-            pacingGain = Self.cssGain
-        } else {
-            pacingGain = Self.bbrHighGain
+            filled = bw.get() <= Self.fullGrowth * inflatedBw
+            inflatedRound = 0
         }
+    }
+
+    /// Official `checkOverfull`: queue grew by more than half the round
+    /// while delivered did not grow — the pipe is full.
+    private func checkOverfull(appLimited: Bool, grewNs: Int64, roundNs: Int64) {
+        if mode != .startup || hold || appLimited || roundNs <= 0 {
+            return
+        }
+        if grewNs > roundNs / 2 && grewNs > minRTTNs / 4 && lastRound <= Self.fullGrowth * prevRound {
+            filled = true
+        }
+    }
+
+    /// Window holds the sender, not its rate: path longer than taken for.
+    private func held(_ rttNs: Int64) -> Bool {
+        mode == .probeBW && rttNs > minRTTNs + ownNs + keepNs()
+    }
+
+    /// Enter ProbeRTT with `share` of the held window (official `ask`).
+    private func ask(share: Double) {
+        mode = .probeRTT
+        pacingGain = 1.0
+        cwndGain = share
+        probeRTTFrom = 0
+        probeRTTMinNs = 0
+    }
+
+    /// Probe found room: over half the extra arrived, no queue left.
+    private func probeRose() -> Bool {
+        !skip && knee == 0 && bw.get() > probeBw * (1 + probeOverRate / 2)
+            && max(qLastNs, keepNs()) <= max(probeQNs, keepNs())
+    }
+
+    private func beginProbe(now: ContinuousClock.Instant, nowNs: Int64) {
+        beginCycle(full: true)
+        probedFromNs = nowNs
+        cycleIdx = 0
+        cycleAt = now
+        pacingGain = skip ? 1.0 : (1.0 + probeOverRate)
     }
 
     func phase(appLimited: Bool) -> UInt8 {
@@ -894,7 +976,7 @@ final class CCRate {
     /// Coexistence fairness (`giveWay` in `internal/cc/rate.go`, v312.25):
     /// scales down `bw` when the queue grows steadily across all three thirds of a cruise round,
     /// or starts probing early when the queue shrinks steadily across all three thirds.
-    private func giveWay(now: ContinuousClock.Instant) {
+    private func giveWay(now: ContinuousClock.Instant, nowNs: Int64) {
         guard mode == .probeBW,
               !mixedThirds,
               seenThirds.0 && seenThirds.1 && seenThirds.2,
@@ -903,11 +985,8 @@ final class CCRate {
             return
         }
         let k = keepNs()
-        if thirds.0 > thirds.1 &+ k && thirds.1 > thirds.2 &+ k && cycleIdx >= 2 {
-            beginCycle(full: true)
-            cycleIdx = 0
-            pacingGain = skip ? 1.0 : (1.0 + probeOverRate)
-            cycleAt = now
+        if thirds.0 > thirds.1 &+ k && thirds.1 > thirds.2 &+ k && cycleIdx >= 2 && probedNs == 0 {
+            beginProbe(now: now, nowNs: nowNs)
             return
         }
         let g1 = max(thirds.1, k) &- max(thirds.0, k)
@@ -1084,7 +1163,7 @@ final class CCRate {
             return
         }
         let curBw = bw.get()
-        if curBw >= fullBw * 1.25 {
+        if curBw >= fullBw * Self.fullGrowth {
             fullBw = curBw
             fullBwRounds = 0
             return
@@ -1104,12 +1183,14 @@ final class CCRate {
         cycleAt = now
     }
 
-    private func advanceCycle(now: ContinuousClock.Instant, inflight: Int) {
+    private func advanceCycle(now: ContinuousClock.Instant, nowNs: Int64, inflight: Int) {
         let elapsed = durationNanos(now - cycleAt) > minRTTNs
-        if pacingGain == 1.25 {
-            if !elapsed || inflight < bdpGain(1.25) { return }
-        } else if pacingGain == 0.75 {
-            if !elapsed && inflight > bdp() { return }
+        if pacingGain > 1.0 {
+            if !elapsed { return }
+            probedNs = nowNs // probe's last packet has gone; judge on its ack
+        } else if pacingGain < 1.0 {
+            if durationNanos(now - cycleAt) <= emptyForNs
+                && Double(inflight) > Double(bdp()) * lossFactor() { return }
         } else {
             if !elapsed { return }
         }
@@ -1117,18 +1198,25 @@ final class CCRate {
             cyc[Int(cycles % 4)].cruiseNs &+= max(0, durationNanos(now - cycleAt))
         }
         cycleIdx = (cycleIdx + 1) % Self.probeBWGains.count
-        if cycleIdx == 0 {
-            beginCycle(full: true)
-        } else if cycleIdx == 2 {
+        switch cycleIdx {
+        case 0:
+            beginProbe(now: now, nowNs: nowNs)
+            return
+        case 2:
             judgeCycle(cyc[Int((cycles &- 1) % 4)])
             if !skip {
                 queues = qProbeNs > keepNs()
                 qProbeNs = 0
             }
+        default:
+            break
         }
-        pacingGain = Self.probeBWGains[cycleIdx]
-        if skip && cycleIdx < 2 {
-            pacingGain = 1.0
+        pacingGain = 1.0
+        if cycleIdx == 1 && !skip {
+            // As far under the rate as the probe went over it, or longer:
+            // a bigger probe needs a deeper/longer drain to empty its queue.
+            pacingGain = max(1.0 - probeOverRate, 0.25)
+            emptyForNs = Int64(Double(minRTTNs) * probeOverRate / (1.0 - pacingGain))
         }
         cycleAt = now
     }
@@ -1157,7 +1245,9 @@ final class CCRate {
 
     func out() -> Int {
         if mode == .probeRTT {
-            return max(Self.minCwndPackets * mss, bdpGain(0.5))
+            let base = tripNs > 0 ? min(minRTTNs, tripNs) : minRTTNs
+            let win = Int(cwndGain * bw.get() * (Double(base) * 1e-9) * lossFactor())
+            return max(Self.minCwndPackets * mss, win)
         }
         var w = Int(Double(bdpGain(cwndGain)) * lossFactor()) + 3 * mss
         if bw.get() == 0 || (!pathSampled && w < initCwnd) {

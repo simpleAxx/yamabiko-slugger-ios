@@ -315,7 +315,7 @@ final class TsubasaCoreTests: XCTestCase {
         rate.onAck(
             now: now,
             delivered: delivered,
-            rs: CCRateSample(rate: 12_000, priorDelivered: 0, appLimited: false, rttNs: rtt100, outNs: rtt100, queueNs: 0),
+            rs: CCRateSample(rate: 1_000_000, priorDelivered: 0, appLimited: false, rttNs: rtt100, outNs: rtt100, queueNs: 0),
             inflight: 0
         )
         XCTAssertFalse(rate.filled)
@@ -334,7 +334,95 @@ final class TsubasaCoreTests: XCTestCase {
                 inflight: 16 * 1200
             )
         }
-        XCTAssertTrue(rate.filled, "3 consecutive inflated queue rounds must exit Startup")
+        XCTAssertTrue(rate.filled, "3 inflated rounds with flat bw must exit Startup")
+    }
+
+    func testCCRateStartupInflatedButGrowingStaysInStartup() {
+        // Official checkStartupQueue: inflated rounds while bw still grows
+        // >25% mean the queue is other traffic's — do not exit startup.
+        let rate = CCRate(mss: 1200)
+        var now: ContinuousClock.Instant = .now
+        var delivered: UInt64 = 0
+        var bwSample = 250_000.0
+        for _ in 0..<4 {
+            let prior = delivered
+            rate.fateOf(phase: CCRate.phaseUncounted, delivered: Double(8 * 1200), lost: 0)
+            delivered += UInt64(8 * 1200)
+            now = now + .milliseconds(160)
+            rate.onAck(
+                now: now,
+                delivered: delivered,
+                rs: CCRateSample(rate: bwSample, priorDelivered: prior, appLimited: false, rttNs: 160_000_000, outNs: 160_000_000, queueNs: 60_000_000),
+                inflight: 16 * 1200
+            )
+            bwSample *= 2
+        }
+        XCTAssertFalse(rate.filled, "bw doubling through inflated rounds must stay in startup")
+        XCTAssertEqual(rate.mode, .startup)
+    }
+
+    func testCCRateProbeRoseDoublesOverAndReprobes() {
+        let rate = CCRate(mss: 1200)
+        rate.mode = .probeBW
+        rate.minRTTNs = 50_000_000
+        rate.pacingGain = 1.25
+        rate.probeBw = 1_000_000
+        rate.probeQNs = 0
+        var now: ContinuousClock.Instant = .now + .milliseconds(100)
+        // Probe phase ends (elapsed > minRTT): probedNs recorded, drain gain.
+        rate.onAck(now: now, delivered: 1200,
+                   rs: CCRateSample(rate: 1_000_000, priorDelivered: 0, appLimited: false, rttNs: 50_000_000, outNs: 50_000_000, queueNs: 0, sentAtNs: 1_000, nowNs: 1_000),
+                   inflight: 1200)
+        XCTAssertEqual(rate.pacingGain, 0.75, accuracy: 0.001)
+        // Ack of a packet sent after the probe, bw rose > over/2, no queue:
+        // over doubles 0.25 -> 0.5 and it probes again immediately at 1.5.
+        now = now + .milliseconds(60)
+        rate.onAck(now: now, delivered: 2400,
+                   rs: CCRateSample(rate: 1_200_000, priorDelivered: 1200, appLimited: false, rttNs: 50_000_000, outNs: 50_000_000, queueNs: 0, sentAtNs: 2_000, nowNs: 2_000),
+                   inflight: 1200)
+        XCTAssertEqual(rate.probeOverRate, 0.5, accuracy: 0.001)
+        XCTAssertEqual(rate.pacingGain, 1.5, accuracy: 0.001)
+    }
+
+    func testCCRateProbeRoseFailureResetsOver() {
+        let rate = CCRate(mss: 1200)
+        rate.mode = .probeBW
+        rate.minRTTNs = 50_000_000
+        rate.pacingGain = 1.5
+        rate.probeOverRate = 0.5
+        rate.probeBw = 1_000_000
+        var now: ContinuousClock.Instant = .now + .milliseconds(100)
+        rate.onAck(now: now, delivered: 1200,
+                   rs: CCRateSample(rate: 1_000_000, priorDelivered: 0, appLimited: false, rttNs: 50_000_000, outNs: 50_000_000, queueNs: 0, sentAtNs: 1_000, nowNs: 1_000),
+                   inflight: 1200)
+        now = now + .milliseconds(60)
+        // bw barely rose (< over/2 = 25%): over resets to 0.25, no re-probe.
+        rate.onAck(now: now, delivered: 2400,
+                   rs: CCRateSample(rate: 1_050_000, priorDelivered: 1200, appLimited: false, rttNs: 50_000_000, outNs: 50_000_000, queueNs: 0, sentAtNs: 2_000, nowNs: 2_000),
+                   inflight: 1200)
+        XCTAssertEqual(rate.probeOverRate, 0.25, accuracy: 0.001)
+        XCTAssertEqual(rate.pacingGain, 1.0, accuracy: 0.001, "cruise, no immediate re-probe")
+    }
+
+    func testCCRateHeldTriggersProbeRTT() {
+        let rate = CCRate(mss: 1200)
+        rate.mode = .probeBW
+        rate.minRTTNs = 100_000_000
+        rate.pacingGain = 1.0
+        var now: ContinuousClock.Instant = .now + .milliseconds(200)
+        // Prime minAt/trip at the 100ms baseline first.
+        rate.onAck(now: now, delivered: 1200,
+                   rs: CCRateSample(rate: 1_000_000, priorDelivered: 0, appLimited: false, rttNs: 100_000_000, outNs: 100_000_000, queueNs: 0, sentAtNs: 1_000, nowNs: 1_000),
+                   inflight: 1200)
+        XCTAssertEqual(rate.mode, .probeBW)
+        now = now + .milliseconds(200)
+        // trip 300ms >> minRTT + own + keep: window holds sender, ask(0.5)
+        // immediately instead of waiting out the 10s minRTT window.
+        rate.onAck(now: now, delivered: 2400,
+                   rs: CCRateSample(rate: 1_000_000, priorDelivered: 1200, appLimited: false, rttNs: 300_000_000, outNs: 300_000_000, queueNs: 200_000_000, sentAtNs: 2_000, nowNs: 2_000),
+                   inflight: 1200)
+        XCTAssertEqual(rate.mode, .probeRTT)
+        XCTAssertEqual(rate.cwndGain, 0.5, accuracy: 0.001)
     }
 
     func testStreamTallyWireV2ThreeUvarintsAndExactBinomialLossShare() {

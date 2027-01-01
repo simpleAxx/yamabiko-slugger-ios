@@ -691,6 +691,8 @@ public final class TsubasaLink: @unchecked Sendable {
 
     public var isResting: Bool { sendLock.withLock { $0.rest } }
 
+    public func steadyPathID() -> UInt8 { pathSet.pickSteady() }
+
     /// Unified CC estimator of the steady path used by `StreamConn`.
     public func steadyEstimator() -> PathEstimator {
         estimators[Int(pathSet.pickSteady())]
@@ -908,9 +910,8 @@ public final class TsubasaLink: @unchecked Sendable {
         let now: ContinuousClock.Instant = .now
         saidTokens.add(token)
 
-        let bit = UInt32(1) << UInt32(path)
         let canFastBatch = !baseParams.win.isActive && !isAlongFEC
-            && (ctl.owedMask & bit) == 0 && ctl.dueMask == 0
+            && ctl.owedMask == 0 && ctl.dueMask == 0
 
         if canFastBatch {
             let useShort = shortHdr < FrameCodec.streamHdr
@@ -1176,8 +1177,10 @@ public final class TsubasaLink: @unchecked Sendable {
         var pl = rawPayload
 
         if traffic && !isPQPending {
-            let bit = UInt32(1) << UInt32(path)
-            if (ctl.owedMask & bit) != 0 || ctl.dueMask != 0 {
+            // Any owed report rides any path's packet (gather is cross-path);
+            // gating on this path's bit stranded other paths' reports once
+            // stream packets spread across lanes.
+            if ctl.owedMask != 0 || ctl.dueMask != 0 {
                 let room = roomBehind(pl.count)
                 if room > 0 {
                     let fields = gather(path: path, now: now, room: room, alone: false)

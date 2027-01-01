@@ -468,7 +468,7 @@ final class AlongLinkState {
         var totalRequested = 0
         var cursor = askedTo
         while totalRequested < cap,
-              let lot = came.missingLot(before: cutoff, after: cursor, maxCount: Self.lotMax, maxSpan: Self.longSpan)
+              let lot = came.missingLot(before: cutoff, after: cursor, maxCount: min(Self.lotMax, cap - totalRequested), maxSpan: Self.longSpan)
         {
             let lotID = nextLot
             nextLot &+= 1

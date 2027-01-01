@@ -101,7 +101,16 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Random spread (±30%) applied to each NAT keepalive beat to prevent periodic wire timing signatures.
     private static let keepaliveJitterSpread: Double = 0.30
 
-    /// Seconds of data silence before shifting the 25ms fast timer to 0 Hz (`.distantFuture`)
+    /// Active-gear fast-timer period. 8ms (was 25ms): the FEC deadlines it
+    /// drives are 2ms tail flush / 8ms soon horizon / 12ms NACK cadence, so
+    /// a 25ms tick quantized every HARQ ask and tail repair to 25-50ms —
+    /// at high RTT that pushed answers past the re-ask line and fed the
+    /// over-asking the missingLot row deduction now caps. Official Go uses
+    /// precise per-deadline alarms; 8ms is the iOS wakeup-budget compromise
+    /// (active traffic only; idle still disarms to 0 Hz).
+    private static let fastTickMs: Int = 8
+
+    /// Seconds of data silence before shifting the fast timer to 0 Hz (`.distantFuture`)
     /// and pausing background port-hopping so iOS/macOS CPUs and 5G radios can deep-sleep.
     /// Kept above `PathSet.busyForSeconds` (2s) and `onFailoverTick`'s active TX window (5s).
     private static let idleQuietSeconds: Double = 5.5
@@ -214,7 +223,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var staleStreamFarewellAt: [UInt32: ContinuousClock.Instant] = [:]
 
         // Adaptive 2-timer scheduler (all driven on `controlQueue`):
-        // - `fastTimer`: 25ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
+        // - `fastTimer`: 8ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
         // - `keepaliveTimer`: coarse NAT-pinhole keepalive (25s on iOS / 20s on macOS) with 2s coalescing leeway.
         var fastTimer: DispatchSourceTimer?
         var fastTimerSuspended: Bool = false
@@ -853,9 +862,27 @@ public final class TsubasaEngine: @unchecked Sendable {
             sendBatch: { [weak self] pkts, fillers in
                 self?.sendStreamBatch(token: assignedToken, pkts: pkts, fillers: fillers) ?? false
             },
+            // Cap312 lane wiring: without these, StreamConn's lane scheduler
+            // never engages (pickSendPath requires sendOnPath/sendBatchOnPath
+            // and cfg.paths), so with paths>1 every stream packet — data,
+            // ACKs and reports alike — was sealed onto the single steady
+            // path while the other paths carried only tunnel traffic. The
+            // download's ACK clock then rode one path's loss/queue alone;
+            // 1-path configs were unaffected, matching the field report
+            // (1 path fine, multi-path speed tests interrupt). Link already
+            // exposes per-path encode + streamPaths/estimator(on:).
+            sendOnPath: { [weak self] path, pkt, filler in
+                self?.sendStreamPacket(token: assignedToken, on: path, pkt: pkt, filler: filler) ?? false
+            },
+            sendBatchOnPath: { [weak self] path, pkts, fillers in
+                self?.sendStreamBatch(token: assignedToken, on: path, pkts: pkts, fillers: fillers) ?? false
+            },
             overhead: link.streamOverhead(),
             path: { [weak self] in
                 self?.currentStreamPath() ?? PathEstimator()
+            },
+            paths: { [weak self] in
+                self?.currentStreamPaths() ?? []
             },
             reads310: { [weak self] in
                 self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap310) ?? false } ?? false
@@ -915,6 +942,26 @@ public final class TsubasaEngine: @unchecked Sendable {
         return link?.steadyEstimator() ?? fallbackStreamPath
     }
 
+    /// Cap312 lane list for StreamConn: active timed paths with their
+    /// per-path CC accounts (`Link.StreamPaths` + `Link.Account(path)`).
+    /// Single-path / non-Cap312 sessions return just the steady path, so
+    /// lane scheduling stays inert exactly as before.
+    private func currentStreamPaths() -> [(id: UInt8, account: PathEstimator)] {
+        let (link, isUDP) = stateLock.withLock { st -> (TsubasaLink?, Bool) in
+            guard st.running, st.transport.isDatagram else { return (nil, false) }
+            if case .udp = st.transport { return (st.link, true) }
+            return (st.link, false)
+        }
+        guard let link else { return [] }
+        // FakeTCP is a single flow: sealing multiple path ids over it would
+        // show the peer one 4-tuple claiming many paths. Steady only.
+        guard isUDP else {
+            let steady = link.steadyPathID()
+            return [(id: steady, account: link.estimator(on: steady))]
+        }
+        return link.streamPaths().paths.map { (id: $0, account: link.estimator(on: $0)) }
+    }
+
     private func reportStreamNow(again: Bool) {
         let link = stateLock.withLock { st -> TsubasaLink? in
             guard st.running, st.transport.isDatagram else { return nil }
@@ -931,7 +978,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         return link?.maxStreamPayload() ?? 0
     }
 
-    private func sendStreamPacket(token: UInt32, pkt: Data, filler: Bool) -> Bool {
+    private func sendStreamPacket(token: UInt32, on path: UInt8? = nil, pkt: Data, filler: Bool) -> Bool {
         let now: ContinuousClock.Instant = .now
         let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
             guard st.running, st.transport.isDatagram, let l = st.link else { return (nil, .none, nil) }
@@ -946,11 +993,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         wireToWake?.setIdle(false)
         guard let link else { return false }
-        guard let sealed = try? link.encodeStream(token: token, packet: pkt, filler: filler) else { return false }
+        guard let sealed = try? (path.map { try link.encodeStream(on: $0, token: token, packet: pkt, filler: filler) } ?? link.encodeStream(token: token, packet: pkt, filler: filler)) else { return false }
         return sendWireBool(sealed, over: transport)
     }
 
-    private func sendStreamBatch(token: UInt32, pkts: [Data], fillers: [Bool]) -> Bool {
+    private func sendStreamBatch(token: UInt32, on path: UInt8? = nil, pkts: [Data], fillers: [Bool]) -> Bool {
         guard !pkts.isEmpty else { return true }
         var totalPayloadBytes: UInt64 = 0
         for p in pkts {
@@ -971,7 +1018,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         wireToWake?.setIdle(false)
         guard let link else { return false }
-        let sealed = link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
+        let sealed = path.map { link.encodeStreamBatch(on: $0, token: token, packets: pkts, fillers: fillers) } ?? link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
         guard !sealed.isEmpty else { return false }
         // Bounded async TX pipeline: run outer shaper + send on a dedicated serial txQueue so
         // StreamConn can build the next batch & process inbound ACKs in parallel on another core.
@@ -2350,7 +2397,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             throw TsubasaEngineError.cancelled
         }
         stream.startPulse(queue: controlQueue, link: link, beatSeconds: 5.0)
-        // Stream mode runs its own Wire v2 streamPulse; disarm the 25ms UDP fastTimer so it stays at 0 Hz.
+        // Stream mode runs its own Wire v2 streamPulse; disarm the UDP fastTimer so it stays at 0 Hz.
         stateLock.withLock { st in
             if case .stream = st.transport, !st.fastTimerSuspended {
                 st.fastTimerSuspended = true
@@ -2766,7 +2813,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Adaptive 2-Gear Protocol Timers (Active 25ms / Idle 0 Hz)
+    // MARK: - Adaptive 2-Gear Protocol Timers (Active 8ms / Idle 0 Hz)
 
     /// Re-arms `fastTimer` under `stateLock` so disarm (`.distantFuture`) and re-arm are strictly ordered.
     /// Returns the `UDPMultiPath` transport if port-hopping should also be resumed outside the lock.
@@ -2782,7 +2829,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard st.fastTimerSuspended else { return nil }
         st.fastTimerSuspended = false
         st.fastTickCount = 0
-        st.fastTimer?.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        st.fastTimer?.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), repeating: .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
         if resumePortHop, case .udp(let wire) = st.transport {
             return wire
         }
@@ -2806,10 +2853,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard cfg != nil else { return }
 
         // 1. Consolidated adaptive fast timer:
-        //    - Active gear: 25ms repeating (FEC flush, HARQ NACK, reorder hold, path probes, ACKs, FEC adapt, failover).
+        //    - Active gear: 8ms repeating (FEC flush, HARQ NACK, reorder hold, path probes, ACKs, FEC adapt, failover).
         //    - Idle gear: disarmed to `.distantFuture` (0 Hz CPU wakeups) once data is quiet >= 5.5s & queues are drained.
         let fast = DispatchSource.makeTimerSource(queue: controlQueue)
-        fast.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        fast.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), repeating: .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
         fast.setEventHandler { [weak self] in
             self?.onConsolidatedFastTick()
         }
@@ -2863,7 +2910,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             return
         }
 
-        // 1. FEC flush + initial HARQ announce + HARQ NACK scan (25ms)
+        // 1. FEC flush + initial HARQ announce + HARQ NACK scan (8ms tick)
         if cfg.fecEnabled {
             for w in link.flush() {
                 sendWire(w, over: transport)
@@ -2879,7 +2926,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        // 2. Reorder buffer hold-window flush (25ms -> 40ms hold)
+        // 2. Reorder buffer hold-window flush (40ms hold)
         let (flushed, reorderPending): ([Data], Int) = reorderLock.withLock { rb in
             guard let rb else { return ([], 0) }
             let out = rb.flush(now: now)
@@ -2897,7 +2944,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         // 3b. `CapProbed` PMTU probe bursts queued by length signals / re-probe
         // timers. Without draining, `pendingProbes` accumulated forever, the
         // ceiling stayed at half wire size, and `hasPendingFastWork()` pinned
-        // this timer at 40 Hz.
+        // this timer at full rate.
         for probe in link.reachProbes() {
             sendWire(probe.wire, over: transport)
         }
@@ -2911,21 +2958,21 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        // 5. Failover watchdog every 40 ticks (~1.0s)
-        if tick % 40 == 0 {
+        // 5. Failover watchdog every 125 ticks (~1.0s at 8ms)
+        if tick % 125 == 0 {
             onFailoverTick()
         }
 
-        // 6. Adaptive FEC feedback + faketcp-auto AutoWire step every 80 ticks (~2.0s)
-        if tick % 80 == 0 {
+        // 6. Adaptive FEC feedback + faketcp-auto AutoWire step every 250 ticks (~2.0s at 8ms)
+        if tick % 250 == 0 {
             if cfg.fecEnabled {
                 onFECAdaptTick(link: link, transport: transport, cfg: cfg, dataAge: dataAge, lastData: lastData)
             }
             onAutoWireTick(link: link)
         }
 
-        // 7. Log path summary every 400 ticks (~10s) when changed
-        if link.isMultipath && tick % 400 == 0 {
+        // 7. Log path summary every 1250 ticks (~10s at 8ms) when changed
+        if link.isMultipath && tick % 1250 == 0 {
             let paths = link.pathsSnapshot()
             let desc = paths.map { p -> String in
                 let star = p.active ? "*" : ""
@@ -3167,7 +3214,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 }
                 st.lastKeepaliveProbeAt = now
                 // A NAT keepalive is a single datagram. Do not wake the 25 ms fast timer
-                // for it: that turned every 25 s background keepalive into 5.5 s of 40 Hz
+                // for it: that turned every 25 s background keepalive into 5.5 s of fast-timer wakeups
                 // polling. If the peer owes a report/answer, the receive path wakes the
                 // timer briefly to flush it and then parks again.
                 return .sendDatagramKeepalive(link, st.transport)

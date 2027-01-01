@@ -3171,11 +3171,24 @@ public final class MeshRuntime: @unchecked Sendable {
                 guard let self else { return false }
                 return self.sendTalkPacket(peerID: peerID, token: token, packet: pkt, filler: filler, relayBy: relayBy)
             },
+            // Cap312 lane wiring, same as the main tunnel: without it mesh
+            // stream ACKs/data all ride the steady path of the best session.
+            sendOnPath: { [weak self] path, pkt, filler in
+                guard let self else { return false }
+                return self.sendTalkPacket(peerID: peerID, token: token, on: path, packet: pkt, filler: filler, relayBy: relayBy)
+            },
             overhead: spec.overhead,
             path: { [weak self] in
                 guard let self else { return PathEstimator() }
                 return self.stateLock.withLock { s in
                     self.bestSessionLocked(&s, for: peerID, preferredRelay: relayBy)?.link.steadyEstimator() ?? PathEstimator()
+                }
+            },
+            paths: { [weak self] in
+                guard let self else { return [] }
+                return self.stateLock.withLock { s in
+                    guard let link = self.bestSessionLocked(&s, for: peerID, preferredRelay: relayBy)?.link else { return [] }
+                    return link.streamPaths().paths.map { (id: $0, account: link.estimator(on: $0)) }
                 }
             },
             reads310: { true },
@@ -3238,7 +3251,7 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    private func sendTalkPacket(peerID: MeshID, token: UInt32, packet: Data, filler: Bool, relayBy: MeshID? = nil) -> Bool {
+    private func sendTalkPacket(peerID: MeshID, token: UInt32, on path: UInt8? = nil, packet: Data, filler: Bool, relayBy: MeshID? = nil) -> Bool {
         let (pair, dropReason, shouldLog): ((PeerSession, Data)?, String?, Bool) = stateLock.withLock { st in
             guard let sess = bestSessionLocked(&st, for: peerID, preferredRelay: relayBy) else {
                 let now = Date()
@@ -3247,7 +3260,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 return (nil, "no-session", logNow)
             }
             do {
-                let wire = try sess.link.encodeStream(token: token, packet: packet, filler: filler)
+                let wire = try (path.map { try sess.link.encodeStream(on: $0, token: token, packet: packet, filler: filler) } ?? sess.link.encodeStream(token: token, packet: packet, filler: filler))
                 return ((sess, wire), nil, false)
             } catch {
                 let now = Date()

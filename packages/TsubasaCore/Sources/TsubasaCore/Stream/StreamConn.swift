@@ -1934,7 +1934,11 @@ public final class StreamConn: @unchecked Sendable {
             }
             activeLanePath = mainLane?.id ?? pathList[0].id
         } else {
-            activeLanePath = 0
+            // Non-Cap312 (or no lanes): still seal on the steady path the
+            // paths closure reports, never a hardcoded 0 — with lane
+            // senders wired, emit() would otherwise encode on path 0 even
+            // when steady != 0.
+            activeLanePath = cfg.paths?().first?.id ?? 0
         }
     }
 
@@ -3851,6 +3855,17 @@ public final class StreamConn: @unchecked Sendable {
         if frames.isEmpty {
             pn &-= 1
             spoken &+= ownOffset + cfg.overhead
+            // Pure report: charge the lane's pacing clock so consecutive
+            // ACKs spread across lanes by ETA instead of all riding the
+            // single currently-best path (which may be blackholed).
+            if let lane = lanes[targetPath] {
+                let laneRate = lane.pv.pacing > 0 ? lane.pv.pacing : pv.pacing
+                if laneRate > 0 {
+                    let floor = now - .milliseconds(2)
+                    if lane.nextSend < floor { lane.nextSend = floor }
+                    lane.nextSend = lane.nextSend + streamDurationFromSeconds(Double(ownOffset + cfg.overhead) / laneRate)
+                }
+            }
             emit(Data(txScratch[0..<ownOffset]), filler: true, path: targetPath)
             return (true, false)
         }
