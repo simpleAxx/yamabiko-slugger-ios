@@ -106,7 +106,12 @@ public struct UDPFlowClassifier: Sendable {
         // 1. Explicit IP rules always win (incl. GEOIP,CN / IP-CIDR,proxy
         //    carve-outs a user wrote to force a CN segment via proxy).
         if let hit = matchIPv4(dstIP) {
-            return mapAction(hit.action, reason: "rule:\(hit.by)")
+            // MATCH,proxy is a fallback, not a classification: keep
+            // classifying (GEOIP/unknown) below. MATCH,block/direct
+            // and explicit IP rules apply immediately.
+            if !(hit.by == "match" && hit.action == "proxy") {
+                return mapAction(hit.action, reason: "rule:\(hit.by)")
+            }
         }
         if SplitRules.isLocalOrPrivateIPv4(dstIP) {
             return UDPFlowDecision(action: .pass, reason: "private")
@@ -134,14 +139,16 @@ public struct UDPFlowClassifier: Sendable {
         }
         // 4. Unknown. Plain DNS must not leak direct to an unclassified
         //    resolver just because the toggle is on.
-        if dstPort == 53 {
+        if dstPort == 53 || dstPort == 853 {
             return UDPFlowDecision(action: .proxy, reason: "unknown-dns-guard")
         }
         if unknownDirectPreferred {
-            let reason = geoipCNCount() == 0
-                ? "unknown-no-geoip-data"
-                : "unknown-direct-preferred"
-            return UDPFlowDecision(action: .direct, reason: reason)
+            // No GEOIP table at all means "unknown" carries no
+            // domestic signal; fail closed to the proxy (H4).
+            if geoipCNCount() == 0 {
+                return UDPFlowDecision(action: .proxy, reason: "unknown-no-geoip-data")
+            }
+            return UDPFlowDecision(action: .direct, reason: "unknown-direct-preferred")
         }
         return UDPFlowDecision(action: .proxy, reason: "unknown-default-proxy")
     }
@@ -176,8 +183,8 @@ public final class UDPDecisionLogLimiter: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     public init(windowSeconds: TimeInterval = 60, maxPerWindow: Int = 30) {
-        self.windowSeconds = windowSeconds
-        self.maxPerWindow = maxPerWindow
+        self.windowSeconds = windowSeconds.isFinite ? min(max(windowSeconds, 1), 3600) : 60
+        self.maxPerWindow = min(max(maxPerWindow, 0), 1000)
     }
 
     /// Returns `(emit, suppressedSummary)`: emit this decision line, and/or
@@ -196,6 +203,9 @@ public final class UDPDecisionLogLimiter: @unchecked Sendable {
             if let last = st.seen[key], now - last < windowSeconds {
                 st.suppressed += 1
                 return (false, summary)
+            }
+            if st.seen.count > 4096 {
+                st.seen = st.seen.filter { now - $0.value < windowSeconds }
             }
             if st.emittedInWindow >= maxPerWindow {
                 st.suppressed += 1
@@ -256,7 +266,8 @@ public enum GeoIPExcludedRoutePlanner {
     }
 
     public static func select(cidrs: [IPv4CIDR], budget: Int) -> Selection {
-        let merged = mergeExact(cidrs)
+        let budget = min(max(budget, 0), 10_000)
+        let merged = mergeExact(Array(cidrs.prefix(100_000)))
         let total = merged.reduce(UInt64(0)) { $0 + (UInt64($1.end) - UInt64($1.network) + 1) }
         guard budget > 0 else {
             return Selection(routes: [], inputCount: cidrs.count, mergedCount: merged.count,
@@ -302,6 +313,7 @@ public final class DirectUDPRelay: @unchecked Sendable {
 
     private struct State {
         var flows: [MeshUDPBridge.FlowKey: Flow] = [:]
+        var pendingCreates: Int = 0
         var stopped = false
     }
 
@@ -396,14 +408,26 @@ public final class DirectUDPRelay: @unchecked Sendable {
         }
         // Create off the packet-read path; UDP is lossy, the first datagram
         // of a flow is queued with creation so ICE/STUN probes are not lost.
+        // Bound the create queue itself (M12): a unique-flow flood must
+        // not pile unbounded closures/datagrams behind the serial queue.
+        let admitted = state.withLock { st -> Bool in
+            guard !st.stopped, st.pendingCreates < 256,
+                  st.flows.count + st.pendingCreates < Self.maxFlows + 64 else { return false }
+            st.pendingCreates += 1
+            return true
+        }
+        guard admitted else { return }
         createQueue.async { [weak self] in
             guard let self else { return }
+            defer { self.state.withLock { $0.pendingCreates = max(0, $0.pendingCreates - 1) } }
             if let flow = self.state.withLock({ $0.flows[dg.key] }) {
                 flow.touch()
                 self.sendPayload(dg.payload, on: flow)
                 return
             }
             guard !self.state.withLock({ $0.stopped }) else { return }
+            // Check capacity before opening a socket/thread (M12).
+            guard self.state.withLock({ $0.flows.count }) < Self.maxFlows else { return }
             guard let flow = self.openFlow(key: dg.key) else {
                 self.logger("udp-flow: direct relay open failed \(SplitRules.formatIPv4(dg.key.dstIP)):\(dg.key.dstPort) (dropped, no proxy fallback mid-flow)")
                 return
@@ -458,7 +482,7 @@ public final class DirectUDPRelay: @unchecked Sendable {
     private func startReader(_ flow: Flow) {
         let t = Thread { [weak self, weak flow] in
             guard let self, let flow else { return }
-            var buf = [UInt8](repeating: 0, count: 65535)
+            var buf = [UInt8](repeating: 0, count: 32768)
             while !flow.isClosed {
                 var pfd = pollfd(fd: flow.fd, events: Int16(POLLIN), revents: 0)
                 let rc = Darwin.poll(&pfd, 1, 1000)

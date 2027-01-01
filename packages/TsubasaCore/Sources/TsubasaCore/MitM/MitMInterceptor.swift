@@ -192,7 +192,7 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         case .directPassthrough(let ep):
             return ep.availableWriteCapacity
         case .sniffing:
-            return max(0, min(16_384 - sniffBufCount(), budgetRoom))
+            return max(0, min(32_768 - sniffBufCount(), budgetRoom))
         case .plainHTTP:
             if started, let target {
                 return min(endpointQueue(for: target).room, max(0, 768 * 1024 - resident))
@@ -326,7 +326,7 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             // needs (SNI within 8 KiB, HTTP head start). The caller
             // re-presents the remainder in the decided mode, so a
             // huge first write cannot balloon sniffBuf.
-            let sniffRoom = max(0, 16_384 - sniffBuf.count)
+            let sniffRoom = max(0, 32_768 - sniffBuf.count)
             let accepted = min(sniffRoom, data.count)
             if accepted > 0 {
                 sniffBuf.append(data.prefix(accepted))
@@ -408,7 +408,11 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                             if !self.writeWhole(snap, to: upstream) { self.finishOutError(.closed) }
                             return accepted
                         }
-                    } else if snap.count < 8192 {
+                    } else if snap.count < 32_768 && !Self.tlsHelloRecordsComplete(snap) {
+                        // Wait for the full ClientHello (possibly
+                        // split across records) before deciding;
+                        // deciding early lets a fragmented hello
+                        // bypass MitM/block/lane (R9/H7).
                         lock.unlock()
                         return accepted
                     }
@@ -701,6 +705,9 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         if HTTPRewriteEngine.headerEndIndex(in: buf) == nil && buf.count < 65536 {
             return accepted
         }
+        if !Self.httpRequestBodyComplete(buf) && buf.count < 98_304 {
+            return accepted
+        }
 
         let fallbackHost = Self.splitHostPort(dstAddr).host
         let httpHost = Self.extractHTTPHost(from: buf) ?? fallbackHost
@@ -757,7 +764,8 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     return accepted
                 }
                 let toSend = outcome?.rewrittenRequest ?? buf
-                let direct = openDirect(dstAddr)
+                let directPort = Self.splitHostPort(dstAddr).port
+                let direct = openDirect("\(httpHost):\(directPort)")
                 lock.lock()
                 mode = .directPassthrough(direct)
                 directEndpoint = direct
@@ -822,7 +830,17 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 targetStream = s
                 upstream.close()
             } else {
-                targetStream = upstream
+                // Rewritten target unreachable: fail closed instead
+                // of sending the rewritten request to the original
+                // origin (R7).
+                lock.lock()
+                mode = .closed
+                httpReqBuf.removeAll(keepingCapacity: false)
+                lock.unlock()
+                logger?("rewrite target dial failed \(newAddr) — failing closed")
+                finishOutError(.closed)
+                upstream.reset(code: 0)
+                return accepted
             }
         } else {
             targetStream = upstream
@@ -891,8 +909,18 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     return
                 }
                 self.lock.lock()
+                // Loopback listener is unauthenticated (H6): only
+                // the first (our own rawClientConn) connection is
+                // accepted; later ones cannot overwrite state.
+                if self.tlsAcceptedConn != nil {
+                    self.lock.unlock()
+                    accepted.cancel()
+                    return
+                }
                 self.tlsAcceptedConn = accepted
+                let lst = self.tlsListener
                 self.lock.unlock()
+                lst?.cancel()
                 accepted.stateUpdateHandler = { [weak self] aState in
                     if case .failed(let err) = aState {
                         self?.logger?("mitm tls failed \(sni): \(err.localizedDescription)")
@@ -1010,7 +1038,8 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 self.lock.lock()
                 let started = self.upstreamStarted
                 if !started {
-                    self.httpReqBuf.append(data)
+                    let room = max(0, 131_072 - self.httpReqBuf.count)
+                    if room > 0 { self.httpReqBuf.append(data.prefix(room)) }
                 }
                 let buf = self.httpReqBuf
                 self.lock.unlock()
@@ -1022,7 +1051,9 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     if let uc {
                         _ = self.nwQueue(for: uc).enqueue(data)
                     }
-                } else if HTTPRewriteEngine.headerEndIndex(in: buf) != nil || buf.count >= 65536 || isComplete {
+                } else if (HTTPRewriteEngine.headerEndIndex(in: buf) != nil
+                            && Self.httpRequestBodyComplete(buf))
+                            || buf.count >= 98_304 || isComplete {
                     self.dispatchMitMRequest(clientTLS: clientTLS, sni: sni, rawReq: buf)
                 }
             }
@@ -1042,6 +1073,17 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     }
 
     private func dispatchMitMRequest(clientTLS: NWConnection, sni: String, rawReq: Data) {
+        // Host header must agree with the SNI the leaf was minted
+        // for; a mismatch is vhost confusion (H7).
+        if let hostHeader = Self.extractHTTPHost(from: rawReq),
+           HostnameMatcher.normalizeHost(hostHeader) != HostnameMatcher.normalizeHost(sni) {
+            let resp = HTTPRewriteEngine.synthResponse(
+                code: 421, reason: "Misdirected Request",
+                contentType: "text/plain", body: Data())
+            let sq = nwQueue(for: clientTLS); _ = sq.enqueue(resp); sq.closeWhenDrained()
+            upstream.close()
+            return
+        }
         let reqMeta = HTTPRewriteEngine.parseRequestMeta(rawRequest: rawReq, scheme: "https", fallbackHost: sni)
         if let meta = reqMeta,
            let scriptResp = engine?.responseModifier.evaluateRequestScripts(
@@ -1105,12 +1147,14 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             targetStream = lane
             upstream.close()
         } else if targetHost != sni || targetPort != origPort {
-            if let fresh = try? openUpstream(targetAddr) {
-                targetStream = fresh
-                upstream.close()
-            } else {
-                targetStream = upstream
+            guard let fresh = try? openUpstream(targetAddr) else {
+                logger?("mitm rewrite target dial failed \(targetAddr) — failing closed")
+                upstream.reset(code: 0)
+                clientTLS.cancel()
+                return
             }
+            targetStream = fresh
+            upstream.close()
         } else if defaultDirect, let openDirect {
             targetStream = openDirect(targetAddr)
             upstream.close()
@@ -1173,8 +1217,15 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                     return
                 }
                 self.lock.lock()
+                if self.upAcceptedConn != nil {
+                    self.lock.unlock()
+                    accepted.cancel()
+                    return
+                }
                 self.upAcceptedConn = accepted
+                let lst = self.upListener
                 self.lock.unlock()
+                lst?.cancel()
                 accepted.start(queue: self.queue)
                 self.pumpNWToStream(conn: accepted, stream: targetStream)
                 self.pumpStreamToNW(stream: targetStream, dest: accepted)
@@ -1588,6 +1639,52 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             guard let self else { return }
             self.queue.async { drainLoop() }
         }
+    }
+
+    /// True when `data` holds complete TLS handshake records (or is
+    /// not TLS at all / malformed, in which case waiting is pointless).
+    static func tlsHelloRecordsComplete(_ data: Data) -> Bool {
+        let b = [UInt8](data)
+        var off = 0
+        var sawRecord = false
+        while off + 5 <= b.count {
+            guard b[off] == 0x16 else { return true }
+            let recLen = (Int(b[off + 3]) << 8) | Int(b[off + 4])
+            if recLen > 18_432 { return true }
+            if off + 5 + recLen > b.count { return false }
+            off += 5 + recLen
+            sawRecord = true
+            // One complete record with a full handshake message is
+            // enough for SNI extraction.
+            return sawRecord
+        }
+        return false
+    }
+
+    /// True when the buffered request head's body (Content-Length
+    /// or chunked) has fully arrived, or no body is declared.
+    /// Dispatching on header-end alone gave scripts/rewrites a
+    /// partial body (R7).
+    static func httpRequestBodyComplete(_ buf: Data) -> Bool {
+        guard let sep = HTTPRewriteEngine.headerEndIndex(in: buf) else { return false }
+        let head = String(decoding: buf[..<sep.lowerBound], as: UTF8.self)
+        var contentLength: Int?
+        var chunked = false
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if k == "content-length" { contentLength = Int(v) }
+            if k == "transfer-encoding" && v.lowercased().hasSuffix("chunked") { chunked = true }
+        }
+        let body = buf[sep.upperBound...]
+        if chunked {
+            return HTTPResponseCodec.chunkedMessageEnd(Data(body)) != nil
+        }
+        if let contentLength {
+            return body.count >= contentLength
+        }
+        return true
     }
 
     private static func extractHTTPHost(from data: Data) -> String? {

@@ -64,7 +64,7 @@ public final class SiteChooser: @unchecked Sendable {
 
     /// Splits a comma- or whitespace-separated `look-name` list (`relay/sites.go:givenNames`).
     public static func givenNames(_ raw: String) -> [String] {
-        raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+        Array(raw.prefix(4096)).split(whereSeparator: { $0 == "," || $0.isWhitespace })
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
     }
@@ -114,6 +114,17 @@ public final class SiteChooser: @unchecked Sendable {
         let trimmed = given.trimmingCharacters(in: .whitespacesAndNewlines)
         let (cutSnapshot, doubtSnapshot) = lock.withLock { st -> ([String: Date], String) in
             st.cut = st.cut.filter { now.timeIntervalSince($0.value) <= Self.siteCutForSeconds }
+            // Expiry + caps for the learned-state dictionaries (H17).
+            st.odd = st.odd.filter { now.timeIntervalSince($0.value) <= Self.siteCutForSeconds }
+            st.once = st.once.filter { now.timeIntervalSince($0.value) <= Self.siteCutForSeconds }
+            st.hellos.removeAll { now.timeIntervalSince($0.at) > 3600 }
+            if st.hellos.count > 256 { st.hellos.removeFirst(st.hellos.count - 256) }
+            if st.ports.count > 64 {
+                st.ports = Dictionary(uniqueKeysWithValues: Array(st.ports.prefix(64)))
+            }
+            if st.far.count > 64 {
+                st.far = Dictionary(uniqueKeysWithValues: Array(st.far.prefix(64)))
+            }
             return (st.cut, st.doubt)
         }
         let isOff: (String) -> Bool = { name in

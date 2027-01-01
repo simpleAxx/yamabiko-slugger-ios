@@ -268,23 +268,23 @@ public struct ClientHello: Equatable, Sendable {
         body.reserveCapacity(1920)
         FrameCodec.appendBE16(&body, version)
         body.append(contentsOf: random)
-        body.append(UInt8(sessionID.count))
+        body.append(UInt8(truncatingIfNeeded: sessionID.count))
         body.append(contentsOf: sessionID)
-        FrameCodec.appendBE16(&body, UInt16(2 * cipherSuites.count))
+        FrameCodec.appendBE16(&body, UInt16(truncatingIfNeeded: 2 * cipherSuites.count))
         for s in cipherSuites {
             FrameCodec.appendBE16(&body, s)
         }
-        body.append(UInt8(compression.count))
+        body.append(UInt8(truncatingIfNeeded: compression.count))
         body.append(contentsOf: compression)
 
         var exts: [UInt8] = []
         exts.reserveCapacity(1800)
         for e in extensions {
             FrameCodec.appendBE16(&exts, e.type)
-            FrameCodec.appendBE16(&exts, UInt16(e.data.count))
+            FrameCodec.appendBE16(&exts, UInt16(truncatingIfNeeded: e.data.count))
             exts.append(contentsOf: e.data)
         }
-        FrameCodec.appendBE16(&body, UInt16(exts.count))
+        FrameCodec.appendBE16(&body, UInt16(truncatingIfNeeded: exts.count))
         body.append(contentsOf: exts)
 
         var out: [UInt8] = [
@@ -322,7 +322,7 @@ public struct ServerHello: Equatable, Sendable {
         FrameCodec.appendBE16(&verBytes, MimicConstants.versionTLS13)
         var ksBytes: [UInt8] = []
         FrameCodec.appendBE16(&ksBytes, group)
-        FrameCodec.appendBE16(&ksBytes, UInt16(keyExchange.count))
+        FrameCodec.appendBE16(&ksBytes, UInt16(truncatingIfNeeded: keyExchange.count))
         ksBytes.append(contentsOf: keyExchange)
         let sh = ServerHello(
             random: random,
@@ -373,17 +373,17 @@ public struct ServerHello: Equatable, Sendable {
         var body: [UInt8] = []
         FrameCodec.appendBE16(&body, MimicConstants.legacyVersion)
         body.append(contentsOf: random)
-        body.append(UInt8(sessionID.count))
+        body.append(UInt8(truncatingIfNeeded: sessionID.count))
         body.append(contentsOf: sessionID)
         FrameCodec.appendBE16(&body, suite)
         body.append(0)
         var exts: [UInt8] = []
         for e in extensions {
             FrameCodec.appendBE16(&exts, e.type)
-            FrameCodec.appendBE16(&exts, UInt16(e.data.count))
+            FrameCodec.appendBE16(&exts, UInt16(truncatingIfNeeded: e.data.count))
             exts.append(contentsOf: e.data)
         }
-        FrameCodec.appendBE16(&body, UInt16(exts.count))
+        FrameCodec.appendBE16(&body, UInt16(truncatingIfNeeded: exts.count))
         body.append(contentsOf: exts)
 
         var out: [UInt8] = [
@@ -746,10 +746,10 @@ public final class ClientHelloTemplate: Sendable {
     private static func buildSNI(_ name: String) -> Data {
         let nameBytes = Array(name.utf8)
         var entry: [UInt8] = [0]
-        FrameCodec.appendBE16(&entry, UInt16(nameBytes.count))
+        FrameCodec.appendBE16(&entry, UInt16(truncatingIfNeeded: nameBytes.count))
         entry.append(contentsOf: nameBytes)
         var out: [UInt8] = []
-        FrameCodec.appendBE16(&out, UInt16(entry.count))
+        FrameCodec.appendBE16(&out, UInt16(truncatingIfNeeded: entry.count))
         out.append(contentsOf: entry)
         return Data(out)
     }
@@ -758,7 +758,7 @@ public final class ClientHelloTemplate: Sendable {
         var list: [UInt8] = []
         func add(_ group: UInt16, _ key: Data) {
             FrameCodec.appendBE16(&list, group)
-            FrameCodec.appendBE16(&list, UInt16(key.count))
+            FrameCodec.appendBE16(&list, UInt16(truncatingIfNeeded: key.count))
             list.append(contentsOf: key)
         }
         if let rk = reservedKey {
@@ -769,7 +769,7 @@ public final class ClientHelloTemplate: Sendable {
             add(MimicConstants.groupX25519, fill.x25519Key)
         }
         var out: [UInt8] = []
-        FrameCodec.appendBE16(&out, UInt16(list.count))
+        FrameCodec.appendBE16(&out, UInt16(truncatingIfNeeded: list.count))
         out.append(contentsOf: list)
         return Data(out)
     }
@@ -781,11 +781,11 @@ public final class ClientHelloTemplate: Sendable {
         let binder = TsubasaCrypto.randomBytes(32)
         var b: [UInt8] = []
         b.reserveCapacity(2 + 2 + ticket.count + 4 + 2 + 1 + 32)
-        FrameCodec.appendBE16(&b, UInt16(2 + ticket.count + age.count))
-        FrameCodec.appendBE16(&b, UInt16(ticket.count))
+        FrameCodec.appendBE16(&b, UInt16(truncatingIfNeeded: 2 + ticket.count + age.count))
+        FrameCodec.appendBE16(&b, UInt16(truncatingIfNeeded: ticket.count))
         b.append(contentsOf: ticket)
         b.append(contentsOf: age)
-        FrameCodec.appendBE16(&b, UInt16(1 + binder.count))
+        FrameCodec.appendBE16(&b, UInt16(truncatingIfNeeded: 1 + binder.count))
         b.append(UInt8(binder.count))
         b.append(contentsOf: binder)
         return Data(b)
@@ -871,9 +871,9 @@ public enum ChromeTemplates {
         FrameCodec.appendBE16(&b, 0x0001)
         FrameCodec.appendBE16(&b, 0x0001)
         b.append(config)
-        FrameCodec.appendBE16(&b, UInt16(enc.count))
+        FrameCodec.appendBE16(&b, UInt16(truncatingIfNeeded: enc.count))
         b.append(contentsOf: enc)
-        FrameCodec.appendBE16(&b, UInt16(payload.count))
+        FrameCodec.appendBE16(&b, UInt16(truncatingIfNeeded: payload.count))
         b.append(contentsOf: payload)
         return Data(b)
     }

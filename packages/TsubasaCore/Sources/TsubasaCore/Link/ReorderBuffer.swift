@@ -28,6 +28,7 @@ public final class ReorderBuffer {
     private var skipHead: Int = 0
 
     public init(start: UInt32 = 0, maxDepth: Int = 256, hold: Duration = .milliseconds(40)) {
+        let maxDepth = min(max(maxDepth, 8), 4096)
         var n = 8
         while n < maxDepth {
             n *= 2
@@ -36,7 +37,8 @@ public final class ReorderBuffer {
         self.head = start
         self.ring = [Slot](repeating: Slot(), count: n)
         self.mask = UInt32(n - 1)
-        self.hold = hold < .milliseconds(1) ? .milliseconds(1) : hold
+        self.hold = hold < .milliseconds(1) ? .milliseconds(1)
+            : (hold > .seconds(10) ? .seconds(10) : hold)
     }
 
     /// Capacity of the fixed power-of-2 ring.
@@ -83,6 +85,7 @@ public final class ReorderBuffer {
     }
 
     public func push(seq: UInt32, payload: Data, now: ContinuousClock.Instant = .now, emit: (Data) -> Void) {
+        guard payload.count <= 65_535 else { return }
         let d = seq &- head
         if d == 0 {
             emit(payload)

@@ -50,6 +50,8 @@ public enum ErrorLogUploadResolver {
         comps.path = "/" + (baseSegments + ["error-logs"]).joined(separator: "/")
         comps.query = nil
         comps.fragment = nil
+        comps.user = nil
+        comps.password = nil
         return comps.url
     }
 
@@ -61,7 +63,19 @@ public enum ErrorLogUploadResolver {
     public static func resolve(manualURL: String, subscriptionURL: String) -> URL? {
         let manual = manualURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let derived = derivedURL(subscriptionURL: subscriptionURL)
-        if !manual.isEmpty, let url = URL(string: manual), url.host != nil {
+        if !manual.isEmpty, var comps = URLComponents(string: manual),
+           let host = comps.host, !host.isEmpty {
+            let scheme = comps.scheme?.lowercased() ?? ""
+            let loopback = host == "127.0.0.1" || host.lowercased() == "localhost"
+            // Diagnostics carry auth material: https only
+            // (loopback http allowed for local panel dev).
+            guard scheme == "https" || (scheme == "http" && loopback) else {
+                return derived
+            }
+            comps.user = nil
+            comps.password = nil
+            comps.fragment = nil
+            guard let url = comps.url else { return derived }
             if let derived, isStalePanelURL(url, derived: derived) { return derived }
             return url
         }
@@ -69,7 +83,9 @@ public enum ErrorLogUploadResolver {
     }
 
     public static func isStalePanelURL(_ manual: URL, derived: URL) -> Bool {
-        guard manual.host?.lowercased() == derived.host?.lowercased(),
+        guard manual.scheme?.lowercased() == derived.scheme?.lowercased(),
+              manual.host?.lowercased() == derived.host?.lowercased(),
+              (manual.port ?? 443) == (derived.port ?? 443),
               manual.path.hasSuffix("/error-logs"), manual != derived else { return false }
         return true
     }

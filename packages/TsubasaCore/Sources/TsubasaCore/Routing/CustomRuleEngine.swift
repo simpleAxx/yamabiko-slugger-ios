@@ -218,13 +218,19 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             guard let kc = Self.kindCode(for: r.kind),
                   let ac = Self.actionCode(for: r.action) else { continue }
             if kc == "m" {
-                if sawMatch { continue }
+                if sawMatch { break }
                 sawMatch = true
                 lines.append("m|\(ac)|0|MATCH")
-                continue
+                // MATCH is terminal: rules after it can never win in
+                // first-match semantics, so do not ship them (H1).
+                break
             }
             let rawVal = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawVal.isEmpty else { continue }
+            // Framing/injection guard (D13): a value carrying a
+            // newline or the field separator would forge extra rules.
+            guard !rawVal.isEmpty, rawVal.count <= 512,
+                  !rawVal.contains("\n"), !rawVal.contains("\r"),
+                  !rawVal.contains("|") else { continue }
             let normVal = (kc == "g") ? rawVal.uppercased() : rawVal.lowercased()
             let key = "\(kc)|\(normVal)|\(r.noResolve ? "1" : "0")"
             guard seen.insert(key).inserted else { continue }
@@ -263,7 +269,9 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
                   let action = actionName(for: String(parts[1])) else { continue }
             let noRes = (parts[2] == "1")
             let val = String(parts[3])
+            guard val.count <= 512 else { continue }
             rules.append(CustomRuleEntry(kind: kind, value: val, action: action, noResolve: noRes))
+            if kind == "match" { break }
         }
 
         return CustomRulePayload(
@@ -462,8 +470,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
         init() {
             let cn = SplitRules.shared.allCIDRs.sorted { $0.network < $1.network }
             geoipCNCIDRs = cn
-            geoipCNStarts = cn.map(\.network)
-            geoipCNEnds = cn.map(\.end)
+            let ranges = CustomRuleEngine.mergedRanges(cn)
+            geoipCNStarts = ranges.map(\.0)
+            geoipCNEnds = ranges.map(\.1)
         }
     }
 
@@ -551,11 +560,11 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
     public func apply(payload: CustomRulePayload) {
         var snap = Snapshot()
-        snap.domesticDNS = payload.domesticDNS.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        snap.remoteDNS = payload.remoteDNS.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        snap.domesticDNS = Array(payload.domesticDNS.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.prefix(8))
+        snap.remoteDNS = Array(payload.remoteDNS.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.prefix(8))
         snap.suppressHTTPS = payload.suppressHTTPS
 
-        for raw in payload.directCIDRs {
+        for raw in payload.directCIDRs.prefix(10_000) {
             if let cidr = Self.parseCIDR(raw) {
                 snap.directCIDRs.append(cidr)
             } else if let cidr6 = IPv6CIDR.parse(raw) {
@@ -573,20 +582,25 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 .sorted { $0.network < $1.network }
             if !cn.isEmpty {
                 snap.geoipCNCIDRs = cn
-                snap.geoipCNStarts = cn.map(\.network)
-                snap.geoipCNEnds = cn.map(\.end)
+                let ranges = Self.mergedRanges(cn)
+                snap.geoipCNStarts = ranges.map(\.0)
+                snap.geoipCNEnds = ranges.map(\.1)
                 snap.geoipCNIsBuiltinFallback = false
             }
         }
 
-        for (key, packed) in payload.geositePackedBase64 {
-            if let data = GeositeCategoryData.unpack(base64: packed), !data.isEmpty {
+        for (key, packed) in payload.geositePackedBase64.prefix(64) {
+            guard key.count <= 128, packed.count <= 8 * 1024 * 1024 else { continue }
+            if let data = GeositeCategoryData.unpack(base64: packed), !data.isEmpty,
+               data.name == key {
                 snap.geositeMatchers[key] = GeositeMatcher(data: data)
             }
         }
 
         var idx = 0
-        for r in payload.rules {
+        for r in payload.rules.prefix(200_000) {
+            // MATCH is terminal (H1): later rules never win.
+            if snap.matchRule != nil { break }
             let priority = idx
             idx += 1
             let kind = r.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -612,7 +626,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     snap.totalRules += 1
                 }
             case "keyword", "domain-keyword":
-                guard !val.isEmpty else { continue }
+                guard !val.isEmpty, val.count <= 253, snap.keywords.count < 20_000 else { continue }
                 snap.keywords.append((priority, val, act, "keyword:\(val)"))
                 snap.totalRules += 1
             case "cidr", "ip-cidr":
@@ -644,7 +658,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 }
             case "geoip":
                 let code = val.uppercased()
-                guard !code.isEmpty else { continue }
+                // Unknown GEOIP codes silently never match (D13);
+                // drop them at apply time instead of shipping dead rules.
+                guard ["CN", "GOOGLE", "PRIVATE", "LAN"].contains(code) else { continue }
                 snap.ipRules.append(IPRule(
                     priority: priority,
                     cidr: nil,
@@ -675,6 +691,13 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
         let finalSnap = snap
         lock.withLock { $0 = finalSnap }
+        // Tracker verdicts belong to the previous rule generation;
+        // stale direct IPs must not keep routing after an update (D11).
+        tracker.withLock { st in
+            st.ipToDomain.removeAll()
+            st.domainToIPv4.removeAll()
+            st.directIPs.removeAll()
+        }
         publishBudget()
     }
 
@@ -825,6 +848,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
         return lock.withLock { snap in
             let domPrio = host.isEmpty ? Int.max : (Self.bestDomainHit(host: host, snap: snap)?.priority ?? Int.max)
             for rule in snap.ipRules where rule.priority < domPrio && !rule.noResolve {
+                // CIDR6-only rules cannot match an IPv4 resolution;
+                // do not trigger a DNS lookup for them (D13).
+                if rule.cidr == nil && rule.geoip == nil { continue }
                 return true
             }
             return false
@@ -867,6 +893,13 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
         if let bestDom {
             return (bestDom.action, bestDom.by)
+        }
+        // A MATCH,block/direct is an explicit user decision; the
+        // imported direct-CIDR table must not fail-open past it.
+        // MATCH,proxy keeps the historical fallback semantics where
+        // direct CIDRs still classify (see UDP classifier, H1/H2).
+        if let m = snap.matchRule, m.action != "proxy" {
+            return (m.action, m.by)
         }
         if let ip = cachedIP {
             for c in snap.directCIDRs {
@@ -940,10 +973,16 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     return (rule.action, rule.by)
                 }
             }
+            if let m = snap.matchRule, m.action != "proxy" {
+                return (m.action, m.by)
+            }
             for c in snap.directCIDRs {
                 if ip >= c.network && ip <= c.end {
                     return ("direct", "direct-cidr:\(c.cidrString)")
                 }
+            }
+            if let m = snap.matchRule {
+                return (m.action, m.by)
             }
             return nil
         }
@@ -964,6 +1003,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
                     }
                 }
             }
+            if let m = snap.matchRule, m.action != "proxy" { return (m.action, m.by) }
             for c in snap.directCIDR6 where c.contains(address) {
                 return ("direct", "direct-cidr:\(c.cidrString)")
             }
@@ -1002,8 +1042,9 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
     public func recordDecision(domain: String, verdict: String, by: String, ipv4s: [UInt32] = []) {
         let host = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !host.isEmpty else { return }
-        let addrStrings = ipv4s.prefix(4).map { SplitRules.formatIPv4($0) }
+        guard !host.isEmpty, host.count <= 253 else { return }
+        let boundedIPv4s = Array(ipv4s.prefix(8))
+        let addrStrings = boundedIPv4s.prefix(4).map { SplitRules.formatIPv4($0) }
         let item = NameDecision(name: host, verdict: verdict, by: by, addrs: addrStrings)
 
         tracker.withLock { st in
@@ -1014,18 +1055,18 @@ public final class CustomRuleEngine: @unchecked Sendable {
             default:
                 if Self.laneSpec(of: verdict) != nil { st.laneCount &+= 1 } else { st.proxyCount &+= 1 }
             }
-            if !ipv4s.isEmpty {
+            if !boundedIPv4s.isEmpty {
                 if st.ipToDomain.count > 2048 {
                     st.ipToDomain.removeAll(keepingCapacity: true)
                 }
                 if st.domainToIPv4.count > 512, st.domainToIPv4[host] == nil {
                     st.domainToIPv4.removeAll(keepingCapacity: true)
                 }
-                st.domainToIPv4[host] = Array(ipv4s.prefix(8))
+                st.domainToIPv4[host] = boundedIPv4s
                 if verdict == "direct" && st.directIPs.count > 4096 {
                     st.directIPs.removeAll(keepingCapacity: true)
                 }
-                for ip in ipv4s {
+                for ip in boundedIPv4s {
                     st.ipToDomain[ip] = host
                     if verdict == "direct" {
                         st.directIPs.insert(ip)
@@ -1124,6 +1165,25 @@ public final class CustomRuleEngine: @unchecked Sendable {
             }
         }
         return best
+    }
+
+    /// Merges overlapping/adjacent CIDRs into disjoint ranges so
+    /// `ends` is monotonic and binary search cannot false-negative
+    /// on nested ranges (audit D12). The CIDR list itself is kept
+    /// verbatim for excludedRoutes; only the search index merges.
+    static func mergedRanges(_ input: [IPv4CIDR]) -> [(UInt32, UInt32)] {
+        let sorted = input.sorted { ($0.network, $0.end) < ($1.network, $1.end) }
+        var out: [(UInt32, UInt32)] = []
+        out.reserveCapacity(sorted.count)
+        for c in sorted {
+            if let last = out.last,
+               c.network <= last.1 || (last.1 < UInt32.max && c.network == last.1 + 1) {
+                if c.end > last.1 { out[out.count - 1].1 = c.end }
+            } else {
+                out.append((c.network, c.end))
+            }
+        }
+        return out
     }
 
     private static func binarySearchIPv4(_ ip: UInt32, starts: [UInt32], ends: [UInt32]) -> Bool {

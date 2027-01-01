@@ -452,14 +452,18 @@ enum StreamWireCodec {
         if brief { typ |= StreamWireConstants.flagBrief }
         if uncut { typ |= StreamWireConstants.flagUncut }
         out.append(typ)
-        out.append(UInt8(truncatingIfNeeded: back >> 16))
-        out.append(UInt8(truncatingIfNeeded: back >> 8))
-        out.append(UInt8(truncatingIfNeeded: back))
-        out.append(UInt8(truncatingIfNeeded: span >> 8))
-        out.append(UInt8(truncatingIfNeeded: span))
-        out.append(UInt8(truncatingIfNeeded: k - 1))
-        out.append(UInt8(truncatingIfNeeded: r >> 8))
-        out.append(UInt8(truncatingIfNeeded: r))
+        let backC = min(back, 0xFF_FFFF)
+        let spanC = min(span, 0xFFFF)
+        let kC = min(max(k, 1), 256)
+        let rC = min(max(r, 0), 0xFFFF)
+        out.append(UInt8(truncatingIfNeeded: backC >> 16))
+        out.append(UInt8(truncatingIfNeeded: backC >> 8))
+        out.append(UInt8(truncatingIfNeeded: backC))
+        out.append(UInt8(truncatingIfNeeded: spanC >> 8))
+        out.append(UInt8(truncatingIfNeeded: spanC))
+        out.append(UInt8(truncatingIfNeeded: kC - 1))
+        out.append(UInt8(truncatingIfNeeded: rC >> 8))
+        out.append(UInt8(truncatingIfNeeded: rC))
         out.append(contentsOf: coded)
     }
 

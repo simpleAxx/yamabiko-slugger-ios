@@ -24,6 +24,8 @@ public final class MitMCertAuthority: @unchecked Sendable {
     private let caKey: P256.Signing.PrivateKey
     private let caSubjectDER: Data
     private let caSKI: Data
+    private let caNotBefore: Date
+    private let caNotAfter: Date
     public let caCertPEM: String
     public let fingerprintSHA256: String
 
@@ -82,6 +84,10 @@ public final class MitMCertAuthority: @unchecked Sendable {
         let b64 = certDER.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
         let payloadUUID = UUID().uuidString.uppercased()
         let rootUUID = UUID().uuidString.uppercased()
+        let commonName = commonName
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -134,6 +140,26 @@ public final class MitMCertAuthority: @unchecked Sendable {
             throw NSError(domain: "MitMCertAuthority", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的 CA 证书 PEM"])
         }
         let key = try P256.Signing.PrivateKey(pemRepresentation: keyPEM)
+        // The key must match the certificate and the CA must be
+        // currently valid (R9): minting leaves from a mismatched or
+        // expired CA only produces identities clients reject, after
+        // traffic has already been diverted into MitM.
+        guard let spki = Self.extractSPKIDER(from: der),
+              spki == key.publicKey.derRepresentation else {
+            throw NSError(domain: "MitMCertAuthority", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "CA 私钥与证书不匹配"])
+        }
+        guard let validity = Self.extractValidity(from: der) else {
+            throw NSError(domain: "MitMCertAuthority", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "CA 证书有效期无法解析"])
+        }
+        let now = Date()
+        guard validity.0 <= now, now < validity.1 else {
+            throw NSError(domain: "MitMCertAuthority", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "CA 证书已过期或尚未生效"])
+        }
+        self.caNotBefore = validity.0
+        self.caNotAfter = validity.1
         self.caCertDER = der
         self.caKey = key
         self.caCertPEM = certPEM
@@ -143,8 +169,12 @@ public final class MitMCertAuthority: @unchecked Sendable {
     }
 
     public func identity(forHost rawHost: String) throws -> SecIdentity {
-        var norm = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if norm.hasSuffix(".") { norm.removeLast() }
+        let norm = HostnameMatcher.normalizeHost(rawHost)
+        guard norm.count <= 253,
+              norm.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else {
+            throw NSError(domain: "MitMCertAuthority", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "无效的主机名"])
+        }
         let host = norm.isEmpty ? "localhost" : norm
 
         if let cached = cacheLock.withLock({ $0.map[host] }) {
@@ -208,8 +238,13 @@ public final class MitMCertAuthority: @unchecked Sendable {
     public func mintLeafCertificate(for host: String) throws -> (certDER: Data, pkcs8KeyDER: Data) {
         let leafKey = P256.Signing.PrivateKey()
         let now = Date()
-        let notBefore = now.addingTimeInterval(-3600)
-        let notAfter = now.addingTimeInterval(365 * 86400)
+        // Leaf validity is intersected with the CA's (R9).
+        let notBefore = max(now.addingTimeInterval(-3600), caNotBefore)
+        let notAfter = min(now.addingTimeInterval(365 * 86400), caNotAfter)
+        guard notAfter > now else {
+            throw NSError(domain: "MitMCertAuthority", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "CA 证书已过期"])
+        }
         let serial = Self.randomSerial()
         let subjectDER = ASN1.name(commonName: host, org: "Yamabiko")
         let pubKeyDER = leafKey.publicKey.derRepresentation
@@ -286,12 +321,67 @@ public final class MitMCertAuthority: @unchecked Sendable {
         return tbsChildren[idx]
     }
 
+    private static func tbsChildren(from certDER: Data) -> [Data]? {
+        guard let outer = ASN1.parseChildren(of: certDER, expectedTag: 0x30), !outer.isEmpty else {
+            return nil
+        }
+        return ASN1.parseChildren(of: outer[0], expectedTag: 0x30)
+    }
+
+    private static func extractSPKIDER(from certDER: Data) -> Data? {
+        guard let children = tbsChildren(from: certDER) else { return nil }
+        let hasVersion = !children.isEmpty && children[0].first == 0xA0
+        let idx = hasVersion ? 6 : 5
+        guard idx < children.count else { return nil }
+        return children[idx]
+    }
+
+    private static func extractValidity(from certDER: Data) -> (Date, Date)? {
+        guard let children = tbsChildren(from: certDER) else { return nil }
+        let hasVersion = !children.isEmpty && children[0].first == 0xA0
+        let idx = hasVersion ? 4 : 3
+        guard idx < children.count,
+              let times = ASN1.parseChildren(of: children[idx], expectedTag: 0x30),
+              times.count == 2,
+              let nb = parseASN1Time(times[0]),
+              let na = parseASN1Time(times[1]) else { return nil }
+        return (nb, na)
+    }
+
+    private static func parseASN1Time(_ tlv: Data) -> Date? {
+        let b = [UInt8](tlv)
+        guard b.count >= 2 else { return nil }
+        let tag = b[0]
+        // Content after tag+length (short form only for times).
+        guard b[1] < 0x80, b.count == 2 + Int(b[1]) else { return nil }
+        let s = String(decoding: b[2...], as: UTF8.self)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        if tag == 0x17 { // UTCTime yyMMddHHmmssZ
+            fmt.dateFormat = "yyMMddHHmmss'Z'"
+            guard let d = fmt.date(from: s) else { return nil }
+            // RFC 5280: 50-99 => 1950-1999, 00-49 => 2000-2049.
+            let yy = Int(s.prefix(2)) ?? 0
+            if yy >= 50 {
+                return Calendar(identifier: .gregorian).date(byAdding: .year, value: -100, to: d)
+            }
+            return d
+        }
+        if tag == 0x18 { // GeneralizedTime
+            fmt.dateFormat = "yyyyMMddHHmmss'Z'"
+            return fmt.date(from: s)
+        }
+        return nil
+    }
+
     public static func pemEncode(label: String, der: Data) -> String {
         let b64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
         return "-----BEGIN \(label)-----\n\(b64)\n-----END \(label)-----\n"
     }
 
     public static func pemDecode(_ pem: String) -> Data? {
+        guard pem.count <= 65_536 else { return nil }
         let lines = pem.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("-----") }

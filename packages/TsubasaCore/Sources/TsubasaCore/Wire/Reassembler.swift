@@ -9,6 +9,7 @@ final class Reassembler {
         var buf: [UInt8]
         var covered: [Bool]
         var got: Int = 0
+        let createdAt: ContinuousClock.Instant = .now
 
         init(seq: UInt32, total: Int) {
             self.seq = seq
@@ -21,7 +22,7 @@ final class Reassembler {
     private let cap: Int
 
     init(maxInFlight: Int = 512) {
-        self.cap = maxInFlight > 0 ? maxInFlight : 512
+        self.cap = min(max(maxInFlight, 1), 512)
     }
 
     func push(_ f: ParsedFrame) -> Data? {
@@ -32,6 +33,13 @@ final class Reassembler {
         }
 
         let total = Int(f.total)
+        guard total <= 1_048_576 else { return nil }
+        // TTL: partials older than 30 s are dropped, not held
+        // forever by a slow fragment flood (M11).
+        let cutoff = ContinuousClock.Instant.now - .seconds(30)
+        for (k, v) in msgs where v.createdAt < cutoff {
+            msgs.removeValue(forKey: k)
+        }
         let p: Partial
         if let existing = msgs[f.msgID], existing.seq == f.seq, existing.buf.count == total {
             p = existing
@@ -65,12 +73,13 @@ final class Reassembler {
     }
 
     private func evict() {
-        while msgs.count > cap {
-            if let firstKey = msgs.keys.first {
-                msgs.removeValue(forKey: firstKey)
-            } else {
+        // Count *and* byte ceilings; evict oldest first.
+        while msgs.count > cap
+                || msgs.values.reduce(0, { $0 + $1.buf.count }) > 4_194_304 {
+            guard let oldest = msgs.min(by: { $0.value.createdAt < $1.value.createdAt }) else {
                 break
             }
+            msgs.removeValue(forKey: oldest.key)
         }
     }
 }

@@ -516,7 +516,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
         let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
-        tunMTU = mtu > 0 ? mtu : 1280
+        tunMTU = (576...9000).contains(mtu) ? mtu : 1280
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "udp"
         tcpSNI = try c.decodeIfPresent(String.self, forKey: .tcpSNI) ?? ""
         tcpInsecure = try c.decodeIfPresent(Bool.self, forKey: .tcpInsecure) ?? false
@@ -530,15 +530,17 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
         hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
-        fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
+        let rawFakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
+        fakeTCPPort = (1...65535).contains(rawFakeTCPPort) ? rawFakeTCPPort : 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
-        fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
-        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
-        fecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
+        fecGen = min(max(try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16, 1), 256)
+        fecMin = min(max(try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1, 0), 256)
+        let rawFecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
+        fecTarget = rawFecTarget.isFinite ? min(max(rawFecTarget, 0), 1) : 0.001
         fecHARQ = try c.decodeIfPresent(Bool.self, forKey: .fecHARQ) ?? true
         reorder = try c.decodeIfPresent(Bool.self, forKey: .reorder) ?? true
         keepalive = try c.decodeIfPresent(String.self, forKey: .keepalive) ?? "15s"
-        dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
+        dns = Array((try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]).prefix(8))
         nodeType = try c.decodeIfPresent(NodeType.self, forKey: .nodeType) ?? .tsubasa
         proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
         exitSpec = try c.decodeIfPresent(String.self, forKey: .exitSpec) ?? ""
@@ -639,6 +641,31 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         if !effectiveSNI.isEmpty {
             items.append(URLQueryItem(name: "sni", value: effectiveSNI))
         }
+        // Non-default tuning fields ride along so share/import is
+        // actually lossless (I12).
+        if !fecEnabled { items.append(URLQueryItem(name: "fec", value: "0")) }
+        if fecGen != 16 { items.append(URLQueryItem(name: "fec_gen", value: String(fecGen))) }
+        if fecMin != 1 { items.append(URLQueryItem(name: "fec_min", value: String(fecMin))) }
+        if fecTarget.isFinite, abs(fecTarget - 0.001) > 1e-12 {
+            items.append(URLQueryItem(name: "fec_target", value: String(fecTarget)))
+        }
+        if !fecHARQ { items.append(URLQueryItem(name: "fec_harq", value: "0")) }
+        if tunMTU != 1280 { items.append(URLQueryItem(name: "mtu", value: String(tunMTU))) }
+        if dns != ["1.1.1.1", "8.8.8.8"], !dns.isEmpty {
+            items.append(URLQueryItem(name: "dns", value: dns.joined(separator: ",")))
+        }
+        if keepalive != "15s", !keepalive.isEmpty {
+            items.append(URLQueryItem(name: "keepalive", value: keepalive))
+        }
+        if tcpInsecure { items.append(URLQueryItem(name: "insecure", value: "1")) }
+        if !reorder { items.append(URLQueryItem(name: "reorder", value: "0")) }
+        if portHopInterval != "120s", !portHopInterval.isEmpty {
+            items.append(URLQueryItem(name: "hop_interval", value: portHopInterval))
+        }
+        let tunTrimmed = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tunTrimmed.isEmpty {
+            items.append(URLQueryItem(name: "tun", value: tunTrimmed))
+        }
         let exTrimmed = exitSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         if exTrimmed.lowercased().hasPrefix("mesh:") {
             items.append(URLQueryItem(name: "exit", value: exTrimmed))
@@ -706,13 +733,21 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         var n = NodeConfig.emptyTemplate()
 
         let lower = s.lowercased()
-        if lower.hasPrefix("socks5://") || lower.hasPrefix("socks5h://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+        if lower.hasPrefix("https://") {
+            // No HTTPS-proxy client exists; importing as plain
+            // HTTP would silently downgrade (I12).
+            throw NSError(domain: "Yamabiko", code: 8, userInfo: [NSLocalizedDescriptionKey: "不支持 https:// 代理（不会降级为 http），请改用 http:// 或 socks5://"])
+        }
+        if lower.hasPrefix("socks5://") || lower.hasPrefix("socks5h://") || lower.hasPrefix("http://") {
             guard let comps = URLComponents(string: s),
                   let host = comps.host, !host.isEmpty else {
                 throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的代理链接，请检查主机与端口"])
             }
             let isSOCKS = lower.hasPrefix("socks5")
-            let port = comps.port ?? (isSOCKS ? 1080 : (lower.hasPrefix("https://") ? 443 : 8080))
+            let port = comps.port ?? (isSOCKS ? 1080 : 8080)
+            guard (1...65535).contains(port) else {
+                throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "代理端口无效"])
+            }
             let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             n.nodeType = isSOCKS ? .socks5 : .http
             n.server = cleanHost.contains(":") ? "[\(cleanHost)]:\(port)" : "\(cleanHost):\(port)"
@@ -806,6 +841,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         }
                     case "sni", "look_name":
                         if !v.isEmpty {
+                            guard v.count <= 253,
+                                  v.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_" }) else {
+                                throw NSError(domain: "Yamabiko", code: 9, userInfo: [NSLocalizedDescriptionKey: "sni= 不是合法域名"])
+                            }
                             n.tcpSNI = v
                             n.lookName = v
                             n.tcpInsecure = false
@@ -813,9 +852,34 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     case "hop":
                         if v.lowercased() == "none" || v.lowercased() == "off" {
                             n.portHop = ""
-                        } else {
+                        } else if !v.isEmpty {
+                            _ = try ConfigParsers.parsePortRange(v)
                             n.portHop = v
                         }
+                    case "hop_interval":
+                        if !v.isEmpty, v.count <= 32 { n.portHopInterval = v }
+                    case "fec":
+                        n.fecEnabled = !(v == "0" || v.lowercased() == "false" || v.lowercased() == "off")
+                    case "fec_gen":
+                        if let x = Int(v), (1...256).contains(x) { n.fecGen = x }
+                    case "fec_min":
+                        if let x = Int(v), (0...256).contains(x) { n.fecMin = x }
+                    case "fec_target":
+                        if let x = Double(v), x.isFinite, (0...1).contains(x) { n.fecTarget = x }
+                    case "fec_harq":
+                        n.fecHARQ = !(v == "0" || v.lowercased() == "false" || v.lowercased() == "off")
+                    case "mtu":
+                        if let x = Int(v), (576...9000).contains(x) { n.tunMTU = x }
+                    case "dns":
+                        let parts = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty && $0.count <= 45 }
+                        if !parts.isEmpty { n.dns = Array(parts.prefix(8)) }
+                    case "keepalive":
+                        if !v.isEmpty, v.count <= 32 { n.keepalive = v }
+                    case "insecure":
+                        n.tcpInsecure = (v == "1" || v.lowercased() == "true")
+                    case "reorder":
+                        n.reorder = !(v == "0" || v.lowercased() == "false" || v.lowercased() == "off")
                     case "ports":
                         if !v.isEmpty {
                             do {
@@ -826,7 +890,17 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                             }
                         }
                     case "tun", "ip":
-                        if !v.isEmpty { n.tunAddr = v }
+                        if !v.isEmpty {
+                            let parts = v.split(separator: "/")
+                            let ipOK = parts.count == 1 || parts.count == 2
+                            let prefixOK = parts.count == 1
+                                || (Int(parts[1]).map { (8...30).contains($0) } ?? false)
+                            guard ipOK, prefixOK, v.count <= 64,
+                                  v.allSatisfy({ $0.isNumber || $0 == "." || $0 == "/" || $0 == ":" || $0.isHexDigit }) else {
+                                throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "tun= 地址格式无效"])
+                            }
+                            n.tunAddr = v
+                        }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
                     case "exit":
@@ -1266,7 +1340,13 @@ public struct ScorecardSummary: Equatable, Sendable {
         guard let first = samples.first, let last = samples.last else {
             return ScorecardSummary()
         }
-        let avgLoss = samples.reduce(0.0) { $0 + $1.lossRatio } / Double(samples.count)
+        let finiteSamples = samples.filter {
+            $0.lossRatio.isFinite && $0.rttMs.isFinite && $0.minRttMs.isFinite
+        }
+        guard !finiteSamples.isEmpty else { return ScorecardSummary() }
+        let avgLoss = min(max(finiteSamples.reduce(0.0) {
+            $0 + min(max($1.lossRatio, 0), 1)
+        } / Double(finiteSamples.count), 0), 1)
         let dDel = last.delivered >= first.delivered ? (last.delivered - first.delivered) : 0
         let dRec = last.recovered >= first.recovered ? (last.recovered - first.recovered) : 0
 
@@ -1285,10 +1365,10 @@ public struct ScorecardSummary: Equatable, Sendable {
 
         let residual = max(0.0, avgLoss - masked)
 
-        let rtts = samples.map(\.rttMs).filter { $0 > 0 }.sorted()
+        let rtts = finiteSamples.map(\.rttMs).filter { $0 > 0 && $0 < 600_000 }.sorted()
         let p95 = rtts.isEmpty ? last.rttMs : rtts[min(rtts.count - 1, Int(Double(rtts.count) * 0.95))]
-        var winMin = last.minRttMs
-        for s in samples where s.minRttMs > 0 && (winMin == 0 || s.minRttMs < winMin) {
+        var winMin = last.minRttMs.isFinite ? last.minRttMs : 0
+        for s in finiteSamples where s.minRttMs > 0 && s.minRttMs < 600_000 && (winMin == 0 || s.minRttMs < winMin) {
             winMin = s.minRttMs
         }
 
@@ -1298,7 +1378,7 @@ public struct ScorecardSummary: Equatable, Sendable {
             jitter = p95 - winMin
             scoreDouble -= min(25.0, (jitter / winMin) * 100.0 * 0.5)
         }
-        let score = max(0, Int(scoreDouble.rounded()))
+        let score = scoreDouble.isFinite ? min(100, max(0, Int(scoreDouble.rounded()))) : 0
 
         let grade: String
         let verdict: String
@@ -1366,7 +1446,8 @@ public enum Formatters {
     }
 
     public static func rtt(_ ms: Double) -> String {
-        if ms <= 0 { return "-- ms" }
+        if !ms.isFinite || ms <= 0 { return "-- ms" }
+        if ms > 3_600_000 { return ">1 h" }
         if ms >= 10_000 { return String(format: "%.1f s", ms / 1000.0) }
         return "\(Int(ms.rounded())) ms"
     }
@@ -1384,7 +1465,7 @@ public enum Formatters {
     }
 
     public static func speedMbps(_ mbps: Double) -> String {
-        if mbps < 0.001 { return "0 Kbps" }
+        if !mbps.isFinite || mbps < 0.001 { return "0 Kbps" }
         if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded())) Kbps" }
         if mbps < 10.0 { return String(format: "%.2f Mbps", mbps) }
         if mbps < 100.0 { return String(format: "%.1f Mbps", mbps) }
@@ -1392,7 +1473,8 @@ public enum Formatters {
     }
 
     public static func niceCeiling(_ peak: Double) -> Double {
-        let padded = max(0.1, peak * 1.25)
+        guard peak.isFinite, peak > 0 else { return 0.1 }
+        let padded = max(0.1, min(peak, 1e9) * 1.25)
         let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
         for s in steps where padded <= s {
             return s
@@ -1401,7 +1483,8 @@ public enum Formatters {
     }
 
     public static func axisSpeedLabel(_ mbps: Double) -> String {
-        if mbps <= 0.0001 { return "0" }
+        if !mbps.isFinite || mbps <= 0.0001 { return "0" }
+        if mbps > 1e9 { return ">1G" }
         if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded()))K" }
         if mbps < 10.0 { return String(format: "%.1fM", mbps) }
         return "\(Int(mbps.rounded()))M"

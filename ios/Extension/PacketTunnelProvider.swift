@@ -574,6 +574,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 DomainProber.shared.invalidateInFlight()
                 self.engine.logExternal("dns: probe endpoint changed -> \(newConfig.dnsSettings.effectiveResolved.probeEndpoint.urlString), verdict cache cleared")
             }
+            if updatedPeers.count > 128 { updatedPeers = Array(updatedPeers.suffix(128)) }
             if !newHost.isEmpty && newHost != prevHost && !updatedPeers.contains(newHost) {
                 updatedPeers.append(newHost)
                 needSettingsUpdate = true
@@ -812,7 +813,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ) { [weak self] err in
                     guard let self else { return }
                     if let err {
-                        self.engine.logExternal("tunnel: hotSwitch route update failed: \(err.localizedDescription)")
+                        // Settings failed: old routes still installed;
+                        // starting the new engine would mismatch them.
+                        self.engine.logExternal("tunnel: hotSwitch route update failed, rolled back: \(err.localizedDescription)")
+                        self.tunnelQueue.async {
+                            rollbackRulesMitM()
+                            completion(.failure(err))
+                        }
+                        return
                     }
                     self.tunnelQueue.async {
                         startEngine()
@@ -979,19 +987,39 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastNWPathSig = ""
         lastNEPathSig = ""
 
+        let doneLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let finish: @Sendable () -> Void = {
+            let first = doneLock.withLock { d -> Bool in
+                if d { return false }
+                d = true
+                return true
+            }
+            if first { completionHandler() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { finish() }
         tunnelQueue.async { [weak self] in
             self?.engine.setOutboundInterface(name: nil)
             self?.engine.stop()
-            completionHandler()
+            finish()
         }
     }
 
     public override func sleep(completionHandler: @escaping () -> Void) {
         engine.logExternal("tunnel: sleep (device sleeping, session may be interrupted by system)")
+        let doneLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let finish: @Sendable () -> Void = {
+            let first = doneLock.withLock { d -> Bool in
+                if d { return false }
+                d = true
+                return true
+            }
+            if first { completionHandler() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { finish() }
         tunnelQueue.async { [weak self] in
             self?.goMeshBackend.setDeviceSleeping(true)
             self?.engine.handleSleep()
-            completionHandler()
+            finish()
         }
     }
 
@@ -1110,7 +1138,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var meshDNSReplies: [Data] = []
                 var ipv6Rejects: [Data] = []
                 ipv4.reserveCapacity(packets.count)
-                for i in 0..<packets.count {
+                for i in 0..<min(packets.count, protocols.count) {
                     let proto = protocols[i].int32Value
                     if proto == AF_INET {
                         let pkt = packets[i]
@@ -1357,6 +1385,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 added = true
             }
         }
+        if activeSettingsPeerHosts.count > 128 {
+            activeSettingsPeerHosts = Array(activeSettingsPeerHosts.suffix(128))
+        }
         if added {
             engine.logExternal("tunnel: NWPath endpoint refresh -> peerHosts=\(activeSettingsPeerHosts.joined(separator: ","))")
             scheduleMeshRouteRefresh()
@@ -1514,16 +1545,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // start: the engine may switch to one mid-tunnel on a UDP
         // blackhole without a settings rebuild, and its traffic must
         // never loop back into the tunnel it is carrying.
-        let peerHosts = peerHosts + config.fallbacks.compactMap {
+        let peerHosts = Array((peerHosts + config.fallbacks.compactMap {
             ServerEndpoint.parse($0.server)?.host
-        }
+        }).prefix(128))
         let parts = config.tunAddr.split(separator: "/")
-        let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
-        let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
+        let rawTunIP = parts.first.map(String.init) ?? "10.9.0.42"
+        let tunIP = isIPv4Literal(rawTunIP) ? rawTunIP : "10.9.0.42"
+        let rawPrefix = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
+        let prefixLen = (8...30).contains(rawPrefix) ? rawPrefix : 24
         let tunMask = prefixToSubnetMask(prefixLen)
         let tunNet = networkAddress(ip: tunIP, mask: tunMask)
         let mtu = Self.effectiveIOSUtunMTU(for: config.tunMTU)
-        let dnsServers = config.dns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : config.dns
+        let validDNS = config.dns.filter { isIPv4Literal($0) || isIPv6Literal($0) }
+        let dnsServers = validDNS.isEmpty ? ["1.1.1.1", "8.8.8.8"] : Array(validDNS.prefix(4))
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteOverride ?? serverHost)
         settings.mtu = NSNumber(value: mtu)
@@ -1550,7 +1584,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         if config.isDirectMode {
             ipv4.excludedRoutes = []
             settings.ipv4Settings = ipv4
-            // Do not claim IPv6 default route in Direct mode.
+            if !config.directIPv6BypassEnabled {
+                // Claim + refuse IPv6 in direct mode too, else AAAA
+                // traffic leaks native while rules say block/proxy.
+                let ipv6 = NEIPv6Settings(addresses: ["fd00:10:9::2"], networkPrefixLengths: [64])
+                ipv6.includedRoutes = [NEIPv6Route.default()]
+                var excludedV6: [NEIPv6Route] = [
+                    NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
+                    NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+                    NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+                ]
+                if isIPv6Literal(serverHost) {
+                    excludedV6.append(NEIPv6Route(destinationAddress: serverHost, networkPrefixLength: 128))
+                }
+                for host in peerHosts where isIPv6Literal(host) {
+                    excludedV6.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128))
+                }
+                ipv6.excludedRoutes = excludedV6
+                settings.ipv6Settings = ipv6
+            }
             let dns = NEDNSSettings(servers: [SplitRules.virtualDNSIP(for: config.tunAddr)])
             dns.matchDomains = [""]
             if !meshRoutes.isEmpty {
@@ -1625,12 +1677,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if includeBypassCIDRs {
                 // Add user-explicit direct CIDRs first so they are never dropped by route-budget caps,
                 // while carving out protected tunNet / Mesh / FakeIP routes.
+                // Route budget: user direct CIDRs capped too; the
+                // rest still classify in-tunnel (fail-closed).
                 for cidr in CustomRuleEngine.shared.directCIDRs {
-                    guard cidr.prefixLen >= 8 else { continue }
+                    guard cidr.prefixLen >= 8, excluded.count < 4000 else { continue }
                     appendCarvedExcluded(cidr)
                 }
                 for item in CustomRuleEngine.shared.customCIDRRules where item.action == "direct" {
-                    guard item.cidr.prefixLen >= 8 else { continue }
+                    guard item.cidr.prefixLen >= 8, excluded.count < 4000 else { continue }
                     appendCarvedExcluded(item.cidr)
                 }
                 // Exclude externally imported CN CIDRs up to a safe iOS route
@@ -1805,6 +1859,7 @@ private final class TunnelIPCServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
     /// `start`/`stop` run on NE lifecycle threads; guard the listener reference.
     private let listenerLock = OSAllocatedUnfairLock<NWListener?>(initialState: nil)
+    private let activeLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
 
     init(
         port: UInt16,
@@ -1858,9 +1913,34 @@ private final class TunnelIPCServer: @unchecked Sendable {
             return old
         }
         old?.cancel()
+        activeLock.withLock { $0.removeAll() }
     }
 
     private func handle(_ conn: NWConnection) {
+        let id = ObjectIdentifier(conn)
+        let admitted = activeLock.withLock { st -> Bool in
+            guard st.count < 8 else { return false }
+            st.insert(id)
+            return true
+        }
+        guard admitted else {
+            conn.cancel()
+            return
+        }
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.activeLock.withLock { $0.remove(id) }
+            default:
+                break
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            // Slow-loris bound: unfinished requests are dropped.
+            if self?.activeLock.withLock({ $0.contains(id) }) == true {
+                conn.cancel()
+            }
+        }
         conn.start(queue: queue)
         readFullRequest(conn: conn, buffer: Data())
     }
@@ -1885,13 +1965,23 @@ private final class TunnelIPCServer: @unchecked Sendable {
             if let headerEnd = acc.range(of: sep) {
                 let headerStr = String(data: acc[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
                 var contentLength = 0
+                var clSeen = false
+                var headerOK = headerStr.count <= 16384
                 for line in headerStr.components(separatedBy: "\r\n").dropFirst() {
                     if let colon = line.firstIndex(of: ":") {
                         let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                         if k == "content-length" {
-                            contentLength = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
+                            if clSeen { headerOK = false }
+                            clSeen = true
+                            contentLength = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? -1
+                        } else if k == "transfer-encoding" {
+                            headerOK = false
                         }
                     }
+                }
+                if !headerOK {
+                    conn.cancel()
+                    return
                 }
                 if contentLength < 0 || contentLength > 2_097_152 {
                     conn.cancel()
@@ -1937,12 +2027,18 @@ private final class TunnelIPCServer: @unchecked Sendable {
             return
         }
         let parts = requestLine.split(separator: " ")
-        let target = parts.count >= 2 ? String(parts[1]) : "/status"
+        let method = parts.first.map(String.init) ?? ""
+        guard method == "GET" || method == "POST" else {
+            self.sendResponse(conn: conn, status: "405 Method Not Allowed", contentType: "text/plain", body: Data("method".utf8))
+            return
+        }
+        let rawTarget = parts.count >= 2 ? String(parts[1]) : "/status"
+        let target = String(rawTarget.split(separator: "?", maxSplits: 1).first ?? "/status")
         let enc = JSONEncoder()
         do {
             if target == "/ping" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
-            } else if target.hasPrefix("/mesh-reconnect") {
+            } else if target == "/mesh-reconnect" {
                 self.idempotency.run(requestID: requestID, execute: { done in
                     self.onMeshReconnect?()
                     done((try? enc.encode(self.engine.telemetrySnapshot()))
@@ -1953,7 +2049,7 @@ private final class TunnelIPCServer: @unchecked Sendable {
                                       status: status == 200 ? "200 OK" : "\(status) Error",
                                       contentType: "application/json", body: data)
                 })
-            } else if target.hasPrefix("/switch") {
+            } else if target == "/switch" {
                 guard let jsonStr = String(data: body, encoding: .utf8), !jsonStr.isEmpty,
                       let onHotSwitch = self.onHotSwitch else {
                     self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data("missing body".utf8))
@@ -1979,16 +2075,16 @@ private final class TunnelIPCServer: @unchecked Sendable {
                                       contentType: status == 200 ? "application/json" : "text/plain",
                                       body: data)
                 })
-            } else if target.hasPrefix("/logs") {
+            } else if target == "/logs" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
-            } else if target.hasPrefix("/flows") {
+            } else if target == "/flows" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.flowsSnapshot()))
-            } else if target.hasPrefix("/route-trace") {
+            } else if target == "/route-trace" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(TunnelTraceLog.shared.snapshot()))
-            } else if target.hasPrefix("/names") {
+            } else if target == "/names" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.namesSnapshot()))
-            } else if target.hasPrefix("/try") {
-                let comps = URLComponents(string: "http://127.0.0.1\(target)")
+            } else if target == "/try" {
+                let comps = URLComponents(string: "http://127.0.0.1\(rawTarget)")
                 let domain = comps?.queryItems?.first(where: { $0.name == "d" })?.value ?? ""
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.tryDomain(domain)))
             } else {

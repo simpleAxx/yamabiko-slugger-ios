@@ -174,8 +174,10 @@ public final class MimicClientHandshake {
     /// Returns the upgraded phase-1 `TsubasaSession` once authenticated, `nil` if more packets are needed,
     /// or throws an authenticated refusal error (e.g. `TsubasaCryptoError.unsupportedVersion`).
     public func receive(_ datagram: Data) throws -> TsubasaSession? {
+        guard datagram.count <= 65_535 else { return nil }
         var added = false
         var off = 0
+        var packets = 0
         let total = datagram.count
         while off < total {
             let slice = Data(datagram[datagram.startIndex.advanced(by: off)..<datagram.endIndex])
@@ -200,6 +202,8 @@ public final class MimicClientHandshake {
             if end == 0 { break }
             added = true
             off += end
+            packets += 1
+            if packets >= 16 { break }
         }
         guard added else { return nil }
 
@@ -406,7 +410,11 @@ public final class MimicClientHandshake {
 
     private static func holdUnique(_ list: inout [Data], _ d: Data, bound: Int) {
         if list.contains(d) { return }
-        if list.count >= bound { list.removeFirst() }
+        // Keep the earliest packets: evicting oldest let a flood
+        // of well-formed junk push out the real Initial (H16).
+        // Byte ceiling as well as count.
+        guard d.count <= 4096, list.count < bound,
+              list.reduce(0, { $0 + $1.count }) + d.count <= 65_536 else { return }
         list.append(d)
     }
 

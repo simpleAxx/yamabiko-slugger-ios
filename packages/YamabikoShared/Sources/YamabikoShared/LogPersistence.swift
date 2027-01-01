@@ -43,7 +43,7 @@ public struct LogSettings: Codable, Equatable, Sendable {
         systemEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemEnabled) ?? true
         connectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .connectionEnabled) ?? true
         errorEnabled = try c.decodeIfPresent(Bool.self, forKey: .errorEnabled) ?? true
-        retentionDays = max(0, try c.decodeIfPresent(Int.self, forKey: .retentionDays) ?? 30)
+        retentionDays = min(3650, max(0, try c.decodeIfPresent(Int.self, forKey: .retentionDays) ?? 30))
     }
 }
 
@@ -93,12 +93,16 @@ public struct PersistedLogState: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        coreLines = try c.decodeIfPresent([String].self, forKey: .coreLines) ?? []
-        errorLines = try c.decodeIfPresent([String].self, forKey: .errorLines) ?? []
-        connectionLines = try c.decodeIfPresent([String].self, forKey: .connectionLines) ?? []
+        coreLines = Array((try c.decodeIfPresent([String].self, forKey: .coreLines) ?? [])
+            .suffix(2000).map { String($0.prefix(4096)) })
+        errorLines = Array((try c.decodeIfPresent([String].self, forKey: .errorLines) ?? [])
+            .suffix(1000).map { String($0.prefix(4096)) })
+        connectionLines = Array((try c.decodeIfPresent([String].self, forKey: .connectionLines) ?? [])
+            .suffix(1000).map { String($0.prefix(4096)) })
         lastFetchedCoreSeq = try c.decodeIfPresent(UInt64.self, forKey: .lastFetchedCoreSeq) ?? 0
         coreSessionClosed = try c.decodeIfPresent(Bool.self, forKey: .coreSessionClosed) ?? false
-        coreLineTimestamps = try c.decodeIfPresent([TimeInterval].self, forKey: .coreLineTimestamps) ?? []
+        coreLineTimestamps = Array((try c.decodeIfPresent([TimeInterval].self, forKey: .coreLineTimestamps) ?? [])
+            .suffix(2000).map { $0.isFinite ? $0 : 0 })
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -171,6 +175,7 @@ public enum LogHistory {
                                          separator: String,
                                          limit: Int = coreLineLimit,
                                          now: Date = Date()) -> PersistedLogState {
+        let snapshotLines = snapshotLines.suffix(2000).map { String($0.prefix(4096)) }
         var next = state
 
         // Extension restarted and has not logged anything yet. Forget the
@@ -214,7 +219,8 @@ public enum LogHistory {
         } else {
             let newCount = snapshotSeq - state.lastFetchedCoreSeq
             if newCount > UInt64(snapshotLines.count) {
-                lines.append(gapMarker(missingCount: Int(newCount) - snapshotLines.count))
+                let missing = newCount - UInt64(snapshotLines.count)
+                lines.append(gapMarker(missingCount: missing > UInt64(Int.max) ? Int.max : Int(missing)))
                 lines.append(contentsOf: snapshotLines)
             } else {
                 lines.append(contentsOf: snapshotLines.suffix(Int(newCount)))

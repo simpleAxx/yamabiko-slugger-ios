@@ -79,12 +79,16 @@ public final class FECBlock: @unchecked Sendable {
     private let syms: [UInt8] // k * e contiguous flat bytes: [u16 len | payload | zero pad]
 
     public init(sources: [Data]) {
-        let count = sources.count
+        // Defensive caps (theory): k/e feed UInt16 wire fields and a
+        // flat k*e allocation; an oversized block degrades to empty
+        // (no repairs) instead of trapping or allocating unboundedly.
+        let count = min(sources.count, 8192)
         var maxSym = 0
-        for s in sources {
-            let l = s.count + FECConstants.symLenHdr
+        for s in sources.prefix(count) {
+            let l = min(s.count, FECConstants.maxSymE - FECConstants.symLenHdr) + FECConstants.symLenHdr
             if l > maxSym { maxSym = l }
         }
+        if count * max(1, maxSym) > 16 * 1024 * 1024 { maxSym = 0 }
         self.k = count
         self.e = maxSym
         if count == 0 || maxSym == 0 {
@@ -94,9 +98,9 @@ public final class FECBlock: @unchecked Sendable {
         var flat = [UInt8](repeating: 0, count: count * maxSym)
         flat.withUnsafeMutableBufferPointer { dstBuf in
             guard let dstBase = dstBuf.baseAddress else { return }
-            for (i, s) in sources.enumerated() {
+            for (i, s) in sources.prefix(count).enumerated() {
                 let row = dstBase.advanced(by: i * maxSym)
-                let n = s.count
+                let n = min(s.count, maxSym - FECConstants.symLenHdr)
                 row[0] = UInt8(truncatingIfNeeded: n >> 8)
                 row[1] = UInt8(truncatingIfNeeded: n)
                 if n > 0 {
@@ -151,7 +155,8 @@ public final class FECBlock: @unchecked Sendable {
 /// Core missing-only `m x m` GF(256) echelon rank selection + Gauss-Jordan solver (`fec.go:873`).
 /// Allocates only `2 * m * m + m * e` bytes (e.g. ~41 KB for 10% loss on a 256-packet stripe!).
 func fecRebuildMissing(have: [Data?], repairs: [InternalRepairRow], e: Int) -> [Int: Data]? {
-    guard e >= FECConstants.symLenHdr else { return nil }
+    guard e >= FECConstants.symLenHdr, e <= FECConstants.maxSymE,
+          have.count <= 8192, repairs.count <= have.count + 64 else { return nil }
     let n = have.count
     var missing: [Int32] = []
     for i in 0..<n where have[i] == nil {
@@ -159,7 +164,7 @@ func fecRebuildMissing(have: [Data?], repairs: [InternalRepairRow], e: Int) -> [
     }
     let m = missing.count
     let numRepairs = repairs.count
-    if m == 0 || numRepairs < m {
+    if m == 0 || m > 2048 || numRepairs < m {
         return nil
     }
 
@@ -183,6 +188,7 @@ func fecRebuildMissing(have: [Data?], repairs: [InternalRepairRow], e: Int) -> [
     let bBytes = m * bStride
     let batchBytes = batchCap * payloadStride
     let totalWsBytes = aBytes + rcBytes + bBytes + batchBytes
+    guard totalWsBytes <= 32 * 1024 * 1024 else { return nil }
 
     var pickedIndices = [Int32](repeating: 0, count: m)
     var batchLens = [UInt16](repeating: 0, count: batchCap)
@@ -308,9 +314,11 @@ func fecRebuildMissing(have: [Data?], repairs: [InternalRepairRow], e: Int) -> [
 
 public enum FECMath {
     /// Residual source loss probability for generation of `k` sources + `r` repairs at erasure rate `p`.
-    public static func residualLoss(p: Double, k: Int, r: Int) -> Double {
+    public static func residualLoss(p rawP: Double, k rawK: Int, r: Int) -> Double {
+        let p = SafeNumeric.ratio(rawP)
+        let k = min(max(rawK, 0), 65_536)
         if k <= 0 || p <= 0 { return 0 }
-        let rr = max(0, r)
+        let rr = min(max(0, r), 65_536)
         if p >= 1 { return 1 }
         let n = k + rr
         let lp = log(p)
@@ -325,7 +333,8 @@ public enum FECMath {
                 s += exp(exponent) * Double(j)
             }
         }
-        return s / Double(n)
+        let out = s / Double(n)
+        return out.isFinite ? min(max(out, 0), 1) : 1
     }
 
     public static func repairsFor(p rawP: Double, k: Int, target rawTarget: Double, minR: Int, maxR: Int) -> Int {
@@ -382,18 +391,20 @@ public enum FECMath {
     public static func wilsonUpper(p rawP: Double, n: Int, z: Double = 1.645) -> Double {
         if n <= 0 { return SafeNumeric.ratio(rawP) }
         let p = SafeNumeric.ratio(rawP)
-        let nf = Double(n)
-        let z2 = z * z
+        let nf = Double(min(n, 1_000_000_000))
+        let zz = SafeNumeric.clamp(z, min: 0, max: 10, fallback: 1.645)
+        let z2 = zz * zz
         let centre = p + z2 / (2 * nf)
-        let margin = z * sqrt(p * (1 - p) / nf + z2 / (4 * nf * nf))
-        return min(1.0, (centre + margin) / (1 + z2 / nf))
+        let margin = zz * sqrt(p * (1 - p) / nf + z2 / (4 * nf * nf))
+        let out = (centre + margin) / (1 + z2 / nf)
+        return out.isFinite ? min(max(out, 0), 1) : 1
     }
 
     /// Negative-binomial repair count `fec.Enough(loss, clump, k, miss)` (`v313.05` `internal/fec/along.go`).
     /// Returns the smallest `r >= 0` such that the probability of needing more than `r` repairs
     /// to recover `k` sources under loss rate `loss` and burst clumpiness `clump >= 1` is `<= miss`.
     public static func enough(loss rawLoss: Double, clump rawClump: Double, k: Int, miss: Double) -> Int {
-        guard k > 0, rawLoss.isFinite, rawLoss > 0,
+        guard k > 0, k <= 65_536, rawLoss.isFinite, rawLoss > 0,
               miss.isFinite, miss > 0, miss < 1.0 else { return 0 }
         let loss = min(max(rawLoss, 0.0), 0.95)
         let clump = SafeNumeric.clamp(rawClump, min: 1, max: 1024, fallback: 1)
@@ -402,7 +413,7 @@ public enum FECMath {
         let denom = clump - 1.0 + loss
         guard denom > 0.0 else { return 0 }
         let shape = Double(k) * loss / denom
-        let maxR = max(k * 6, 512)
+        let maxR = min(max(k * 6, 512), 65_536)
 
         // Start in log-space when (1-q)^shape underflows Double, else direct recurrence.
         let logP0 = shape * log1p(-q)
@@ -473,9 +484,9 @@ public final class FECEncoder {
             keptBytes = 0
             return
         }
-        keepGens = gens
-        keepBytes = maxBytes
-        keepAge = maxAge
+        keepGens = min(gens, 4096)
+        keepBytes = min(max(0, maxBytes), 64 * 1024 * 1024)
+        keepAge = maxAge < .zero ? .zero : min(maxAge, .seconds(3600))
         trimKept()
     }
 
@@ -486,15 +497,24 @@ public final class FECEncoder {
     public func addSource(_ payload: Data) -> (gen: UInt32, idx: Int) {
         let g = gen
         let idx = cur.count
-        cur.append(payload)
+        // Generation cap: beyond maxGenK the peer rejects the index
+        // anyway; the source still travels as a normal frame, it is
+        // just not FEC-covered. Oversized payloads are truncated to
+        // the symbol ceiling so encodeRepair cannot overrun `e`.
+        guard idx < FECConstants.maxGenK else { return (g, idx) }
+        if payload.count > FECConstants.maxSymE - FECConstants.symLenHdr {
+            cur.append(payload.prefix(FECConstants.maxSymE - FECConstants.symLenHdr))
+        } else {
+            cur.append(payload)
+        }
         return (g, idx)
     }
 
     public func seal(repairs nRaw: Int) -> (metas: [RepairMeta], coded: [Data]) {
         let k = cur.count
         if k == 0 { return ([], []) }
-        let n = max(0, nRaw)
-        let e = symbolSize(cur)
+        let n = min(max(0, nRaw), k + 8)
+        let e = min(symbolSize(cur), FECConstants.maxSymE)
 
         var metas: [RepairMeta] = []
         var coded: [Data] = []
@@ -622,7 +642,7 @@ public final class FECEncoder {
             for i in 0..<k {
                 let f = coeffsScratch[i]
                 if f == 0 { continue }
-                let sLen = src[i].count
+                let sLen = min(src[i].count, max(0, e - FECConstants.symLenHdr))
                 if sLen > maxPayload { maxPayload = sLen }
                 dstBase[0] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen >> 8))
                 dstBase[1] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen))
@@ -635,7 +655,7 @@ public final class FECEncoder {
                 }
             }
         }
-        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed, r: r), c)
+        return (RepairMeta(gen: gen, k: UInt16(truncatingIfNeeded: k), e: UInt16(truncatingIfNeeded: e), seed: seed, mixed: mixed, r: r), c)
     }
 }
 
@@ -653,6 +673,8 @@ public final class FECDecoder {
         var bytesHeld: Int = 0
         var solved: Bool = false
         var recovered: Bool = false
+        var solveAttempts: Int = 0
+        var lastSolveTotal: Int = -1
         var counted: Bool = false
         var arrived: Int = 0
         var seen: [UInt64] = []
@@ -757,15 +779,18 @@ public final class FECDecoder {
     private let lossLock = OSAllocatedUnfairLock(initialState: LossStats())
 
     public init(maxGens: Int = 64, maxBytes: Int = 4 * 1024 * 1024) {
-        self.maxGens = maxGens > 0 ? maxGens : 64
-        self.maxBytes = maxBytes
+        self.maxGens = min(max(maxGens, 1), 4096)
+        // maxBytes <= 0 historically meant "unlimited"; keep that
+        // only as a large finite ceiling so a single generation can
+        // never grow without bound (audit M8).
+        self.maxBytes = maxBytes > 0 ? min(maxBytes, 256 * 1024 * 1024) : 64 * 1024 * 1024
     }
 
     public func setRetention(maxGens: Int, maxAge: Duration, maxBytes: Int? = nil) {
-        self.maxGens = maxGens > 0 ? maxGens : 64
-        self.maxAge = maxAge
+        self.maxGens = min(max(maxGens, 1), 4096)
+        self.maxAge = maxAge < .zero ? .zero : min(maxAge, .seconds(3600))
         if let mb = maxBytes {
-            self.maxBytes = mb
+            self.maxBytes = mb > 0 ? min(mb, 256 * 1024 * 1024) : 64 * 1024 * 1024
         }
         retireOld(now: .now)
     }
@@ -811,7 +836,7 @@ public final class FECDecoder {
             let g = order[i]
             if g < low { low = g }
         }
-        let span = UInt32(4 * maxGens)
+        let span = UInt32(min(4 * maxGens, 16_384))
         if newest &- low > span {
             low = newest &- span
         }
@@ -839,7 +864,8 @@ public final class FECDecoder {
     }
 
     public func addSource(gen: UInt32, idx: Int, payload: Data) -> [RecoveredSymbol] {
-        guard idx >= 0 && idx < FECConstants.maxGenK else { return [] }
+        guard idx >= 0 && idx < FECConstants.maxGenK,
+              payload.count <= FECConstants.maxSymE else { return [] }
         let now: ContinuousClock.Instant = .now
         sweep(now: now)
         guard let gs = openGen(gen, now: now) else {
@@ -996,7 +1022,7 @@ public final class FECDecoder {
     }
 
     private func retireOld(now: ContinuousClock.Instant, protecting: UInt32? = nil) {
-        let retiredCap = 4 * maxGens
+        let retiredCap = min(4 * maxGens, 16_384)
         while orderHead < order.count {
             let liveOrder = order.count - orderHead
             let old = order[orderHead]
@@ -1060,6 +1086,13 @@ public final class FECDecoder {
             return []
         }
 
+        // Rank-deficient rows must not trigger a full rebuild on
+        // every arrival: only re-solve when the symbol total grew,
+        // and cap attempts per generation (audit S11).
+        let total = gs.have.count + gs.repairs.count
+        guard total != gs.lastSolveTotal, gs.solveAttempts < 64 else { return [] }
+        gs.lastSolveTotal = total
+        gs.solveAttempts += 1
         var have = [Data?](repeating: nil, count: gs.k)
         for (idx, payload) in gs.have where idx < gs.k {
             have[idx] = payload

@@ -175,20 +175,20 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let tunMTU: Int
     private let ourMSS: Int
     private let virtualDNSIPLock: OSAllocatedUnfairLock<UInt32>
-    private let remoteDNSIP: UInt32
+    private var remoteDNSIP: UInt32
     private let openStream: @Sendable (String) throws -> any TCPStreamEndpoint
-    private let openDirect: DirectTCPDialer?
+    private var openDirect: DirectTCPDialer?
     private let openLane: LaneTCPDialer?
-    private let resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
-    private let enforceCustomRules: Bool
-    private let defaultDirect: Bool
+    private var resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?
+    private var enforceCustomRules: Bool
+    private var defaultDirect: Bool
     private let defaultAction: String
     private let hybridFastPath: Bool
     private let hasPlainHTTPRewrites: Bool
     private let logger: (@Sendable (String) -> Void)?
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let onByteCount: (@Sendable (UInt64, UInt64) -> Void)?
-    private let mitmEngine: MitMEngine?
+    private var mitmEngine: MitMEngine?
     private let tsEpoch: ContinuousClock.Instant = .now
 
     private enum TimerMode {
@@ -266,6 +266,30 @@ public final class LocalTCPBridge: @unchecked Sendable {
         virtualDNSIPLock.withLock { $0 = ip }
     }
 
+    /// Refresh policy closures/engine on reconnect/hotSwitch
+    /// without killing live flows (H8): previously an existing
+    /// bridge kept stale MitM/rules/dialers forever.
+    public func updatePolicy(
+        virtualDNSIP: UInt32,
+        remoteDNSIP: UInt32,
+        mitmEngine: MitMEngine?,
+        openDirect: DirectTCPDialer?,
+        resolveDomesticIPv4: (@Sendable (String) -> UInt32?)?,
+        enforceCustomRules: Bool,
+        defaultDirect: Bool
+    ) {
+        setVirtualDNSIP(virtualDNSIP)
+        bridgeQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.remoteDNSIP = remoteDNSIP
+            self.mitmEngine = mitmEngine
+            self.openDirect = openDirect
+            self.resolveDomesticIPv4 = resolveDomesticIPv4
+            self.enforceCustomRules = enforceCustomRules
+            self.defaultDirect = defaultDirect
+        }
+    }
+
     public var currentVirtualDNSIP: UInt32 {
         virtualDNSIPLock.withLock { $0 }
     }
@@ -341,11 +365,13 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 // `handleSYN` can fail it closed with RST instead of the
                 // 198.18.x.x packet leaking toward the proxy/tunnel. No key
                 // is registered — there is no flow to track.
-                let isUnmappedFakeIPSYN = isSYNOnly && !keys.contains(key)
+                // Any FakeIP SYN is captured (H5): mapped or not,
+                // cap full or streams unavailable, it must never
+                // passthrough to the tunnel with a 198.18 dst.
+                // handleSYN fails it closed when it cannot open.
+                let isFakeIPSYN = isSYNOnly && !keys.contains(key)
                     && FakeIPPool.isFakeIP(hdr.dstIP)
-                    && FakeIPPool.shared.lookupDomain(forIPv4: hdr.dstIP) == nil
-                    && CustomRuleEngine.shared.lookupDomain(forIPv4: hdr.dstIP) == nil
-                if isUnmappedFakeIPSYN {
+                if isFakeIPSYN {
                     cap.append(pkt)
                 } else if keys.contains(key) {
                     cap.append(pkt)
@@ -356,6 +382,11 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     }
                     if keys.count < Self.maxConnections {
                         keys.insert(key)
+                        cap.append(pkt)
+                    } else if enforceCustomRules
+                                && CustomRuleEngine.shared.shouldInterceptIPv4InFastPath(hdr.dstIP) {
+                        // Rule-relevant SYN at cap: capture so it
+                        // fails closed instead of bypassing rules.
                         cap.append(pkt)
                     } else {
                         pass.append(pkt)
@@ -382,7 +413,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 bridgeQueue.async { [weak self] in
                     guard let self else { return }
                     self.queuedInboundLock.withLock { $0 = max(0, $0 - capturedBytes) }
-                    self.processInboundFromOS(captured)
+                    self.processInboundFromOS(captured, allowNewStreams: allowNewStreams)
                 }
             }
         }
@@ -412,7 +443,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         return UInt32(truncatingIfNeeded: max(1, ms &+ 1))
     }
 
-    private func processInboundFromOS(_ packets: [Data]) {
+    private func processInboundFromOS(_ packets: [Data], allowNewStreams: Bool = true) {
         guard !stopped else { return }
         autoreleasepool {
             let now: ContinuousClock.Instant = .now
@@ -430,7 +461,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 let isSynOnly = (seg.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN
 
                 if isSynOnly {
-                    handleSYN(key: key, seg: seg, now: now, out: &toDeliver)
+                    handleSYN(key: key, seg: seg, now: now, allowNewStreams: allowNewStreams, out: &toDeliver)
                     continue
                 }
                 guard let conn = conns[key] else {
@@ -463,8 +494,14 @@ public final class LocalTCPBridge: @unchecked Sendable {
         }
     }
 
-    private func handleSYN(key: FlowKey, seg: ParsedTCP, now: ContinuousClock.Instant, out: inout [Data]) {
+    private func handleSYN(key: FlowKey, seg: ParsedTCP, now: ContinuousClock.Instant, allowNewStreams: Bool = true, out: inout [Data]) {
         if let existing = conns[key] {
+            if existing.state == .established && existing.rcvNxt != seg.seq &+ 1 {
+                // Duplicate SYN with a different ISN on a live
+                // flow: challenge ACK, do not kill the flow (H5).
+                out.append(buildSegment(conn: existing, seq: existing.sndNxt, flags: Self.flagACK, options: [], payload: Data(), now: now))
+                return
+            }
             if existing.state == .synReceived && existing.rcvNxt == seg.seq &+ 1 {
                 // Duplicate SYN: resend SYN-ACK
                 if existing.hasTxPending {
@@ -477,6 +514,15 @@ public final class LocalTCPBridge: @unchecked Sendable {
             tearDown(conn: existing, resetStream: true, reason: "stale-syn-reuse")
         }
 
+        if !allowNewStreams || conns.count >= Self.maxConnections {
+            activeKeysLock.withLock { _ = $0.remove(key) }
+            out.append(buildRawRST(
+                srcIP: key.dstIP, srcPort: key.dstPort,
+                dstIP: key.srcIP, dstPort: key.srcPort,
+                seq: 0, ack: seg.seq &+ 1, ackFlag: true
+            ))
+            return
+        }
         let vdns = virtualDNSIPLock.withLock { $0 }
         let targetIP = (vdns != 0 && key.dstIP == vdns && key.dstPort == 53)
             ? remoteDNSIP
@@ -613,7 +659,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 ))
                 return
             }
-        } else if (defaultDirect || customHit?.action == "direct" || (customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
+        } else if (defaultDirect || customHit?.action == "direct" || (enforceCustomRules && customHit == nil && !isFake && CustomRuleEngine.shared.isKnownDirectIPv4(targetIP))),
                   !wantsMitM, let openDirect {
             flowID = FlowTracker.shared.open(addr: effectiveAddr, host: resolvedHost, action: "direct")
             FlowTracker.shared.updateMeta(id: flowID, host: resolvedHost, action: "direct", ruleTag: customHit?.by ?? (defaultDirect ? "direct-mode" : "direct-ip"))

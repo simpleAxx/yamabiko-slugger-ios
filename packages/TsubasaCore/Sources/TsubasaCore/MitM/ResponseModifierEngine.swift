@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import JavaScriptCore
+import os
 
 public struct ParsedHTTPResponse: Sendable {
     public let statusLine: String
@@ -21,29 +22,41 @@ public enum HTTPResponseCodec {
         guard let headText = String(data: headData, encoding: .utf8) ?? String(data: headData, encoding: .isoLatin1) else {
             return nil
         }
+        guard headData.count <= 65_536 else { return nil }
         let lines = headText.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first else { return nil }
+        guard lines.count <= 200, let statusLine = lines.first,
+              !lines.contains(where: { $0.contains("\n") || $0.hasPrefix(" ") || $0.hasPrefix("\t") })
+        else { return nil }
         let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
-        guard parts.count >= 2, let code = Int(parts[1]) else { return nil }
+        guard parts.count >= 2, let code = Int(parts[1]), (100...599).contains(code) else { return nil }
 
         var headers: [(String, String)] = []
         var isChunked = false
         var contentEncoding = ""
         var contentLength: Int?
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else { return nil }
             let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard HTTPRewriteEngine.isValidHeaderName(k), v.count <= 8192 else { return nil }
             let low = k.lowercased()
-            if low == "transfer-encoding" && v.lowercased().contains("chunked") {
-                isChunked = true
+            if low == "transfer-encoding" {
+                // `chunked` must be the final coding, not a substring
+                // of some other token (R3 pseudo-chunked).
+                let tokens = v.lowercased().split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                if tokens.last == "chunked" { isChunked = true }
             } else if low == "content-encoding" {
                 contentEncoding = v.lowercased()
-            } else if low == "content-length", let n = Int(v), n >= 0 {
+            } else if low == "content-length" {
+                guard let n = Int(v), n >= 0 else { return nil }
+                if let prev = contentLength, prev != n { return nil }
                 contentLength = n
             }
             headers.append((k, v))
         }
+        // TE+CL: chunked framing wins, CL is ignored (RFC 9112).
+        if isChunked { contentLength = nil }
         return ParsedHTTPResponse(
             statusLine: statusLine,
             statusCode: code,
@@ -58,16 +71,57 @@ public enum HTTPResponseCodec {
     public static func isComplete(raw: Data) -> Bool {
         guard let parsed = parse(raw: raw) else { return false }
         if parsed.isChunked {
-            let endMarker = Data("0\r\n\r\n".utf8)
-            if parsed.rawBody.count >= endMarker.count && parsed.rawBody.suffix(endMarker.count) == endMarker {
-                return true
-            }
-            return parsed.rawBody.range(of: Data("\r\n0\r\n\r\n".utf8)) != nil
+            // Walk real chunk framing (incl. trailers): searching
+            // for the terminator bytes false-completes when they
+            // appear inside chunk data (R3).
+            return chunkedMessageEnd(parsed.rawBody) != nil
         }
         if let len = parsed.contentLength {
             return parsed.rawBody.count >= len
         }
         return false
+    }
+
+    /// Offset just past the terminating 0-chunk + trailers, or nil
+    /// if the chunked message is incomplete/malformed.
+    static func chunkedMessageEnd(_ data: Data) -> Int? {
+        let bytes = [UInt8](data)
+        var idx = 0
+        while idx < bytes.count {
+            var lineEnd = idx
+            while lineEnd + 1 < bytes.count && !(bytes[lineEnd] == 0x0D && bytes[lineEnd + 1] == 0x0A) {
+                lineEnd += 1
+                if lineEnd - idx > 1024 { return nil }
+            }
+            guard lineEnd + 1 < bytes.count else { return nil }
+            let sizePart = bytes[idx..<lineEnd].split(separator: 0x3B).first ?? []
+            let hex = sizePart.filter { $0 != 0x20 && $0 != 0x09 }
+            guard !hex.isEmpty, hex.count <= 8,
+                  hex.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0) }),
+                  let chunkLen = Int(String(decoding: hex, as: UTF8.self), radix: 16) else {
+                return nil
+            }
+            idx = lineEnd + 2
+            if chunkLen == 0 {
+                // Trailer section: header lines until an empty line.
+                while true {
+                    var tEnd = idx
+                    while tEnd + 1 < bytes.count && !(bytes[tEnd] == 0x0D && bytes[tEnd + 1] == 0x0A) {
+                        tEnd += 1
+                        if tEnd - idx > 8192 { return nil }
+                    }
+                    guard tEnd + 1 < bytes.count else { return nil }
+                    if tEnd == idx { return idx + 2 }
+                    idx = tEnd + 2
+                }
+            }
+            guard chunkLen <= bytes.count - idx - 2,
+                  bytes[idx + chunkLen] == 0x0D, bytes[idx + chunkLen + 1] == 0x0A else {
+                return nil
+            }
+            idx += chunkLen + 2
+        }
+        return nil
     }
 
     /// Strict chunked decoding (audit P0-10): the old parser accepted
@@ -175,13 +229,16 @@ public enum HTTPResponseCodec {
             let reason = HTTPURLResponse.localizedString(forStatusCode: statusCode).capitalized
             finalLine = "HTTP/1.1 \(statusCode) \(reason.isEmpty ? "OK" : reason)"
         }
-        var outLines = [finalLine]
-        for (k, v) in headers {
+        let safeStatus = min(max(statusCode, 100), 599)
+        var outLines = [HTTPRewriteEngine.sanitizedHeaderValue(finalLine)]
+        _ = safeStatus
+        for (k, v) in headers.prefix(200) {
             let low = k.lowercased()
             if low == "transfer-encoding" || low == "content-encoding" || low == "content-length" || low == "connection" {
                 continue
             }
-            outLines.append("\(k): \(v)")
+            guard HTTPRewriteEngine.isValidHeaderName(k) else { continue }
+            outLines.append("\(k): \(HTTPRewriteEngine.sanitizedHeaderValue(v))")
         }
         outLines.append("Content-Length: \(body.count)")
         outLines.append("Connection: close")
@@ -263,12 +320,15 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         scriptTimeout: TimeInterval = 1.5
     ) {
         self.logger = logger
-        self.scriptTimeout = min(10, max(0.05, scriptTimeout))
+        self.scriptTimeout = scriptTimeout.isFinite ? min(10, max(0.05, scriptTimeout)) : 1.5
         var br: [CompiledBodyRule] = []
-        for r in bodyRewrites where r.enabled {
-            guard let urlRx = try? NSRegularExpression(pattern: r.urlPattern) else { continue }
+        for r in bodyRewrites.prefix(512) where r.enabled {
+            guard HTTPRewriteEngine.isSafePattern(r.urlPattern),
+                  r.matchPattern.count <= 4096, r.replacement.count <= 65_536,
+                  let urlRx = try? NSRegularExpression(pattern: r.urlPattern) else { continue }
             let mode = r.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let mRx = (mode == "regex") ? (try? NSRegularExpression(pattern: r.matchPattern)) : nil
+            let mRx = (mode == "regex" && HTTPRewriteEngine.isSafePattern(r.matchPattern))
+                ? (try? NSRegularExpression(pattern: r.matchPattern)) : nil
             if mode == "regex" && mRx == nil { continue }
             br.append(CompiledBodyRule(
                 urlRegex: urlRx,
@@ -283,10 +343,15 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         var reqS: [CompiledScript] = []
         var respS: [CompiledScript] = []
         var scriptOrdinal = 0
-        for s in scripts where s.enabled {
+        for s in scripts.prefix(256) where s.enabled {
             let src = s.scriptContent.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !src.isEmpty, let urlRx = try? NSRegularExpression(pattern: s.pattern) else { continue }
             let t = s.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Unknown types (cron/event/typos) are not response
+            // scripts (R6); skip instead of misclassifying.
+            guard ["http-request", "request", "http-response", "response"].contains(t),
+                  !src.isEmpty, src.count <= 1_048_576, s.argument.count <= 65_536,
+                  HTTPRewriteEngine.isSafePattern(s.pattern),
+                  let urlRx = try? NSRegularExpression(pattern: s.pattern) else { continue }
             let group = s.storeGroup.trimmingCharacters(in: .whitespacesAndNewlines)
             let compiled = CompiledScript(
                 name: s.name,
@@ -412,7 +477,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
                 if let rx = rule.matchRegex, let text = String(data: curBody, encoding: .utf8) {
                     let tRange = NSRange(text.startIndex..., in: text)
                     let next = rx.stringByReplacingMatches(in: text, range: tRange, withTemplate: rule.replacement)
-                    if next != text {
+                    if next != text, next.utf8.count <= 4 * 1024 * 1024 {
                         curBody = Data(next.utf8)
                         modified = true
                     }
@@ -420,7 +485,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             case "replace":
                 if !rule.matchLiteral.isEmpty, let text = String(data: curBody, encoding: .utf8) {
                     let next = text.replacingOccurrences(of: rule.matchLiteral, with: rule.replacement)
-                    if next != text {
+                    if next != text, next.utf8.count <= 4 * 1024 * 1024 {
                         curBody = Data(next.utf8)
                         modified = true
                     }
@@ -453,7 +518,7 @@ public final class ResponseModifierEngine: @unchecked Sendable {
                     ]
                 ) else { continue }
 
-                if let newBody = result["body"] as? String {
+                if let newBody = result["body"] as? String, newBody.utf8.count <= 4 * 1024 * 1024 {
                     let nextData = Data(newBody.utf8)
                     if nextData != curBody {
                         curBody = nextData
@@ -466,7 +531,11 @@ public final class ResponseModifierEngine: @unchecked Sendable {
                     modified = true
                 }
                 if let newHdrs = result["headers"] as? [String: Any] {
-                    curHeaders = newHdrs.map { ($0.key, "\($0.value)") }
+                    curHeaders = newHdrs.prefix(200).compactMap { kv in
+                        HTTPRewriteEngine.isValidHeaderName(kv.key)
+                            ? (kv.key, HTTPRewriteEngine.sanitizedHeaderValue("\(kv.value)"))
+                            : nil
+                    }
                     modified = true
                 }
             }
@@ -570,16 +639,17 @@ public final class ResponseModifierEngine: @unchecked Sendable {
         let sem = DispatchSemaphore(value: 0)
         let timeout = scriptTimeout
 
+        let slots = executionSlots
         let q = DispatchQueue(label: "com.yamabiko.jsc.runner", qos: .userInitiated)
         q.async { [weak self] in
+            // Slot release is unconditional (R5): capturing the
+            // semaphore directly means an engine dealloc before the
+            // block runs cannot leak one of the four slots forever.
+            defer { slots.signal() }
             guard let self else {
                 sem.signal()
                 return
             }
-            // Slot is released only when the JS thread actually exits; a script
-            // that cannot be terminated therefore permanently consumes one of
-            // the bounded slots instead of leaking a thread per request.
-            defer { self.executionSlots.signal() }
             guard let ctx = JSContext() else {
                 sem.signal()
                 return
@@ -611,20 +681,26 @@ public final class ResponseModifierEngine: @unchecked Sendable {
             // a nil String? would bridge to `undefined`, so return NSNull,
             // which JavaScriptCore bridges to `null`.
             let readStore: @convention(block) (String) -> Any = { [weak self] key in
-                guard let self, !state.isExpired,
+                guard let self, !state.isExpired, !state.isFinished,
                       let value = self.storeRead(namespace: namespace, key: key) else {
                     return NSNull()
                 }
                 return value
             }
             let writeStore: @convention(block) (JSValue?, String) -> Bool = { [weak self] val, key in
-                guard let self, !state.isExpired else { return false }
+                // After $done the run is over: late store writes are
+                // dropped, not applied (R6).
+                guard let self, !state.isExpired, !state.isFinished else { return false }
                 if let val, !val.isNull, !val.isUndefined {
                     return self.storeWrite(namespace: namespace, value: val.toString() ?? "", key: key)
                 }
                 return self.storeWrite(namespace: namespace, value: nil, key: key)
             }
+            let logCounter = OSAllocatedUnfairLock(initialState: 0)
             let noopLog: @convention(block) (String) -> Void = { [weak self] msg in
+                // Console flood cap per run (R4).
+                let n = logCounter.withLock { c -> Int in c += 1; return c }
+                guard n <= 20 else { return }
                 self?.logger?("js[\(script.name)]: \(String(msg.prefix(160)))")
             }
             let noopPost: @convention(block) (JSValue?, JSValue?, JSValue?) -> Void = { _, _, _ in }
@@ -663,14 +739,15 @@ public final class ResponseModifierEngine: @unchecked Sendable {
     }
 
     static func pruneJSONPaths(data: Data, dotPaths: [String]) -> Data? {
-        guard let root = try? JSONSerialization.jsonObject(with: data, options: [.mutableContainers]) else {
+        guard data.count <= 4 * 1024 * 1024,
+              let root = try? JSONSerialization.jsonObject(with: data, options: [.mutableContainers]) else {
             return nil
         }
         var changed = false
         var mutableRoot: Any = root
-        for path in dotPaths {
+        for path in dotPaths.prefix(128) {
             let segments = path.split(separator: ".").map(String.init).filter { !$0.isEmpty }
-            guard !segments.isEmpty else { continue }
+            guard !segments.isEmpty, segments.count <= 32 else { continue }
             if deletePath(&mutableRoot, segments: segments, idx: 0) {
                 changed = true
             }

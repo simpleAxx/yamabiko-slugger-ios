@@ -40,10 +40,12 @@ public enum SubscriptionParser {
             res.status = statusHeader.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
         var seenNames: [String: Int] = [:]
+        var usedIDs = Set<String>()
+        let headerStatus = res.status
 
-        for rawLine in body.components(separatedBy: .newlines) {
+        for rawLine in body.prefix(4_194_304).components(separatedBy: .newlines).prefix(20000) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
+            if line.isEmpty || line.count > 8192 { continue }
 
             if line.hasPrefix("#") {
                 let directive = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
@@ -60,7 +62,11 @@ public enum SubscriptionParser {
                     case "autostart":
                         res.autostart = (val.lowercased() == "true" || val == "1" || val.lowercased() == "yes")
                     case "status":
-                        res.status = val.lowercased()
+                        // Header status is authoritative; a body
+                        // directive must not override it (I11).
+                        if headerStatus.isEmpty {
+                            res.status = String(val.prefix(128)).lowercased()
+                        }
                     case "message":
                         res.message = val
                     case "manifest-url", "manifest_url":
@@ -79,14 +85,33 @@ public enum SubscriptionParser {
                 if !res.tunAddr.isEmpty && node.tunAddr.isEmpty {
                     node.tunAddr = res.tunAddr
                 }
+                guard res.nodes.count < 1000 else { continue }
                 let baseName = node.name.isEmpty ? node.server : node.name
-                let count = seenNames[baseName, default: 0] + 1
+                var count = seenNames[baseName, default: 0] + 1
+                var candidateName = count > 1 ? "\(baseName)-\(count)" : baseName
+                var candidateID = "sub-\(candidateName)-\(node.server.replacingOccurrences(of: ":", with: "_"))"
+                while usedIDs.contains(candidateID) || seenNames[candidateName] != nil && candidateName != baseName {
+                    count += 1
+                    candidateName = "\(baseName)-\(count)"
+                    candidateID = "sub-\(candidateName)-\(node.server.replacingOccurrences(of: ":", with: "_"))"
+                }
                 seenNames[baseName] = count
-                node.name = count > 1 ? "\(baseName)-\(count)" : baseName
-                node.id = "sub-\(node.name)-\(node.server.replacingOccurrences(of: ":", with: "_"))"
+                if candidateName != baseName { seenNames[candidateName] = 1 }
+                node.name = candidateName
+                node.id = candidateID
+                usedIDs.insert(candidateID)
                 res.nodes.append(node)
             }
         }
+        // tun-addr directive applies to every node regardless of
+        // where it appeared in the body (I11).
+        if !res.tunAddr.isEmpty {
+            for i in res.nodes.indices where res.nodes[i].tunAddr.isEmpty {
+                res.nodes[i].tunAddr = res.tunAddr
+            }
+        }
+        res.message = String(res.message.prefix(512))
+        res.manifestURL = String(res.manifestURL.prefix(2048))
         return res
     }
 }

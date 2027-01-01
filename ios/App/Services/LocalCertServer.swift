@@ -14,6 +14,8 @@ final class LocalCertServer: @unchecked Sendable {
     private var listener: NWListener?
     private var payload = Data()
     private var stopWork: DispatchWorkItem?
+    private var token = ""
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
 
     func stop() {
         queue.async { [weak self] in
@@ -27,6 +29,9 @@ final class LocalCertServer: @unchecked Sendable {
         listener?.cancel()
         listener = nil
         payload = Data()
+        token = ""
+        for conn in connections.values { conn.cancel() }
+        connections.removeAll()
     }
 
     func start(mobileConfigXML: String) async throws -> URL {
@@ -42,6 +47,7 @@ final class LocalCertServer: @unchecked Sendable {
                 }
                 self.stopLocked()
                 self.payload = data
+                self.token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
                 do {
                     let params = NWParameters.tcp
                     params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
@@ -64,20 +70,21 @@ final class LocalCertServer: @unchecked Sendable {
                         self?.handle(connection: conn)
                     }
                     listener.stateUpdateHandler = { [weak self] state in
+                        guard let self, self.listener === listener else { return }
                         switch state {
                         case .ready:
                             guard let port = listener.port?.rawValue,
-                                  let url = URL(string: "http://127.0.0.1:\(port)/yamabiko-ca.mobileconfig") else {
-                                self?.stopLocked()
+                                  let url = URL(string: "http://127.0.0.1:\(port)/yamabiko-ca.mobileconfig?t=\(self.token)") else {
+                                self.stopLocked()
                                 resumeOnce(.failure(NSError(domain: "yamabiko.cert-server", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法获取本地服务端口"])))
                                 return
                             }
                             let work = DispatchWorkItem { [weak self] in self?.stopLocked() }
-                            self?.stopWork = work
-                            self?.queue.asyncAfter(deadline: .now() + 180, execute: work)
+                            self.stopWork = work
+                            self.queue.asyncAfter(deadline: .now() + 180, execute: work)
                             resumeOnce(.success(url))
                         case .failed(let err):
-                            self?.stopLocked()
+                            self.stopLocked()
                             resumeOnce(.failure(err))
                         default:
                             break
@@ -93,10 +100,37 @@ final class LocalCertServer: @unchecked Sendable {
     }
 
     private func handle(connection: NWConnection) {
+        guard connections.count < 4 else {
+            connection.cancel()
+            return
+        }
+        let id = ObjectIdentifier(connection)
+        connections[id] = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.connections.removeValue(forKey: id)
+            default:
+                break
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 15) { connection.cancel() }
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] _, _, _, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
             guard let self else {
                 connection.cancel()
+                return
+            }
+            let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let requestLine = request.components(separatedBy: "\r\n").first ?? ""
+            let parts = requestLine.split(separator: " ")
+            let expected = "/yamabiko-ca.mobileconfig?t=\(self.token)"
+            guard parts.count >= 2, parts[0] == "GET", String(parts[1]) == expected,
+                  !self.token.isEmpty else {
+                let deny = Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                connection.send(content: deny, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
                 return
             }
             let body = self.payload

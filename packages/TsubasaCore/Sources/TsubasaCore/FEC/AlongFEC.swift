@@ -161,7 +161,7 @@ public final class AlongSent {
         if !ring[idx].has {
             haveCount += 1
         }
-        ring[idx] = Slot(n: n, has: true, at: now, data: payload)
+        ring[idx] = Slot(n: n, has: true, at: now, data: payload.prefix(65_535))
         return n
     }
 
@@ -333,6 +333,7 @@ public final class AlongCame {
         payload: Data,
         now: ContinuousClock.Instant = .now
     ) -> (recovered: [Data], first: Bool, late: Duration) {
+        guard payload.count <= 65_535 else { return ([], false, .zero) }
         let at: UInt64
         if !started {
             started = true
@@ -410,7 +411,8 @@ public final class AlongCame {
         now: ContinuousClock.Instant = .now
     ) -> [Data] {
         let k = AlongHow.reach(how: how)
-        guard k >= 1, coded.count >= FECConstants.symLenHdr else { return [] }
+        guard k >= 1, coded.count >= FECConstants.symLenHdr, coded.count <= 65_537,
+              rows.count < 1024 else { return [] }
         let end = near(UInt32(last), bits: 16)
         guard end <= top &+ UInt64(Self.lackMost) else { return [] }
         if !started {
@@ -503,6 +505,9 @@ public final class AlongCame {
         maxCount: Int = 16,
         maxSpan: Int = 256
     ) -> (askedTo: UInt64, span: Int, count: Int)? {
+        let maxCount = min(max(maxCount, 0), 512)
+        let maxSpan = min(max(maxSpan, 1), 4096)
+        guard maxCount > 0 else { return nil }
         var firstMissing: UInt64 = 0
         var lastMissing: UInt64 = 0
         var cnt = 0

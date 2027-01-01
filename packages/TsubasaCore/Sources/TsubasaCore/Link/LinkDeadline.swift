@@ -34,6 +34,7 @@ enum DeadlineAlarm {
     ) -> Int {
         guard let deadline else { return capMs }
         let ms = durationSeconds(deadline - now) * 1000.0
+        if !ms.isFinite { return capMs }
         if ms <= Double(floorMs) { return floorMs }
         if ms >= Double(capMs) { return capMs }
         return Int(ms.rounded(.up))

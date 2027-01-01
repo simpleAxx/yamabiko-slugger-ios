@@ -151,20 +151,34 @@ public final class NEMemoryBudget: @unchecked Sendable {
 public enum SafeNumeric {
     /// Clamps to a finite range; NaN becomes `fallback`.
     public static func clamp(_ v: Double, min lo: Double, max hi: Double, fallback: Double = 0) -> Double {
-        if v.isNaN { return min(max(fallback, lo), hi) }
-        if v == .infinity { return hi }
-        if v == -.infinity { return lo }
-        return min(max(v, lo), hi)
+        // Defensive: swapped or non-finite bounds must not invert the
+        // range or leak NaN into a later Int conversion.
+        let loB = lo.isFinite ? lo : (lo > 0 ? Double.greatestFiniteMagnitude : -Double.greatestFiniteMagnitude)
+        let hiB = hi.isFinite ? hi : (hi > 0 ? Double.greatestFiniteMagnitude : -Double.greatestFiniteMagnitude)
+        let loC = min(loB, hiB), hiC = max(loB, hiB)
+        if v.isNaN { return min(max(fallback.isFinite ? fallback : 0, loC), hiC) }
+        if v == .infinity { return hiC }
+        if v == -.infinity { return loC }
+        return min(max(v, loC), hiC)
     }
 
     public static func int(_ v: Double, min lo: Int, max hi: Int, fallback: Int = 0) -> Int {
-        let c = clamp(v, min: Double(lo), max: Double(hi), fallback: Double(fallback))
-        return Int(c)
+        // Double(Int.max) rounds up to 2^63; converting that back traps.
+        let loC = min(lo, hi), hiC = max(lo, hi)
+        if loC > 4_500_000_000_000_000 { return loC }
+        if hiC < -4_500_000_000_000_000 { return hiC }
+        let c = clamp(v, min: max(Double(loC), -4.5e15), max: min(Double(hiC), 4.5e15),
+                      fallback: Double(min(max(fallback, loC), hiC)))
+        return min(max(Int(c), loC), hiC)
     }
 
     public static func int64(_ v: Double, min lo: Int64, max hi: Int64, fallback: Int64 = 0) -> Int64 {
-        let c = clamp(v, min: Double(lo), max: Double(hi), fallback: Double(fallback))
-        return Int64(c)
+        let loC = min(lo, hi), hiC = max(lo, hi)
+        if loC > 4_500_000_000_000_000 { return loC }
+        if hiC < -4_500_000_000_000_000 { return hiC }
+        let c = clamp(v, min: max(Double(loC), -4.5e15), max: min(Double(hiC), 4.5e15),
+                      fallback: Double(min(max(fallback, loC), hiC)))
+        return min(max(Int64(c), loC), hiC)
     }
 
     /// Loss/rate ratio clamped to [0, 1]; NaN reads as 0 loss.
