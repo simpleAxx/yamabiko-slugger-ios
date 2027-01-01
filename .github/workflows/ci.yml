@@ -30,6 +30,8 @@ jobs:
             ops/tsubasa-panel/db.py \
             ops/tsubasa-panel/agent/agent.py \
             scripts/update-rules.py
+      - name: Panel P0 regression tests
+        run: python3 -m unittest discover -s ops/tsubasa-panel/tests -v
       - name: Shell syntax check
         run: bash -n scripts/install-node.sh
       - name: Panel smoke test (boot + auth gates)

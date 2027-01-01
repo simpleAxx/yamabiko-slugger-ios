@@ -534,6 +534,14 @@ def init_db():
             _ensure_col("user_server_traffic", "last_prev_raw_down", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_up", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_down", "INTEGER DEFAULT 0")
+            _ensure_col("server_tasks", "attempts", "INTEGER DEFAULT 0")
+            # Idempotency ledger for agent final-traffic batches: a resent
+            # final report (lost response / replay) must not double-bill.
+            conn.execute("""CREATE TABLE IF NOT EXISTS processed_reports (
+                report_key TEXT PRIMARY KEY,
+                server_id INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )""")
             conn.execute("UPDATE users SET allow_mesh=1 WHERE lower(username)='admin' AND allow_mesh IS NULL")
             conn.execute("UPDATE users SET allow_mesh=0 WHERE lower(username)!='admin' AND allow_mesh IS NULL")
 

@@ -4,6 +4,8 @@ import base64
 import datetime as dt
 import fcntl
 import hashlib
+import ipaddress
+import secrets
 import hmac
 import urllib.parse
 import http.client
@@ -50,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.7"
+AGENT_VERSION = "2.8"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -140,8 +142,43 @@ def read_env_file(path):
     return res
 
 
+_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+_HOP_RE = re.compile(r"^(\d{1,5})-(\d{1,5})$")
+
+
+def valid_hop_range(v):
+    m = _HOP_RE.match(str(v or "").strip())
+    if not m:
+        return ""
+    a, b = int(m.group(1)), int(m.group(2))
+    if not (1 <= a <= b <= 65535):
+        return ""
+    return f"{a}-{b}"
+
+
+def valid_tun_addr(v):
+    v = str(v or "").strip()
+    try:
+        net = ipaddress.IPv4Network(v, strict=False)
+    except Exception:
+        return ""
+    if "/" not in v:
+        return ""
+    return f"{v.split('/')[0]}/{net.prefixlen}"
+
+
 def write_env_file(path, data):
-    lines = [f"{k}={v}" for k, v in data.items()]
+    # Reject newline/control injection into systemd EnvironmentFile values
+    # (a panel field must not be able to add e.g. LD_PRELOAD=...).
+    lines = []
+    for k, v in data.items():
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)):
+            raise ValueError(f"invalid env key {k!r}")
+        v = str(v)
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(f"invalid env value for {k}")
+        lines.append(f"{k}={v}")
     atomic_save_text(path, "\n".join(lines) + "\n", mode=0o600)
 
 
@@ -302,7 +339,22 @@ def detect_mesh_dir(env_path=TUN_ENV):
 def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir="", exit_out=""):
     lm = (look_mode or "").strip().lower()
     ln = (look_name or "").strip() or "www.cloudflare.com"
+    if not _HOSTNAME_RE.match(ln):
+        raise ValueError(f"invalid look_name {ln!r}")
     obfs = obfs if obfs in ("tls", "none", "off") else "tls"
+    port = int(port)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"invalid port {port}")
+    tun_addr = valid_tun_addr(tun_addr)
+    if not tun_addr:
+        raise ValueError("invalid tun_addr")
+    if tun_iface and not _IFACE_RE.match(str(tun_iface).strip()):
+        raise ValueError(f"invalid tun_iface {tun_iface!r}")
+    for _path in (peers_path, ctl_sock, mesh_dir):
+        if _path and (any(ord(c) <= 32 for c in str(_path)) or not str(_path).startswith("/")):
+            raise ValueError(f"invalid path {_path!r}")
+    if exit_out and not re.match(r"^[A-Za-z0-9._:>-]{1,120}$", str(exit_out).strip()):
+        raise ValueError("invalid exit_out")
     parts = [f"-mode server -listen :{port}"]
     # True TCP fallback (314.03): -transport auto listens on UDP and
     # fake-TCP (TCP headers) on the same port. Without it a client
@@ -357,6 +409,9 @@ def detect_obfs_prefix():
 
 
 def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
+    hop_range = valid_hop_range(hop_range)
+    if not hop_range or not _IFACE_RE.match(str(iface or "")):
+        raise ValueError("invalid iface/hop_range for nft")
     lines = [
         "table inet tsubasa_hop {",
         "    chain prerouting {",
@@ -379,7 +434,11 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_po
 def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
     hop_range = (hop_range or "").strip()
     iface, _ = resolve_iface(iface)
-    if not hop_range or hop_range.lower() == "none":
+    if hop_range and hop_range.lower() != "none" and not valid_hop_range(hop_range):
+        log(f"[PORTHOP] refusing invalid hop_range {hop_range!r}")
+        return False
+    hop_range = valid_hop_range(hop_range)
+    if not hop_range:
         if os.path.exists(PORTHOP_SVC):
             subprocess.run(["systemctl", "stop", "tsubasa-porthop.service"], check=False)
             subprocess.run(["systemctl", "disable", "tsubasa-porthop.service"], check=False)
@@ -1416,7 +1475,10 @@ def _resolve_proxy_ips(host):
     v4 = set()
     try:
         for res in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
-            v4.add(res[4][0])
+            try:
+                v4.add(str(ipaddress.IPv4Address(res[4][0])))
+            except Exception:
+                continue
     except Exception:
         pass
     return sorted(v4)
@@ -1560,7 +1622,10 @@ def sync_user_proxy_exits(server_cfg, user_proxy_exits):
         tun_addr = (item.get("tun_addr") or f"10.98.{(1 + pid % 250)}.1/24").strip()
         peers_toml = item.get("peers_toml") or ""
         proxy_cfg = item.get("proxy") or {}
-        if pid <= 0 or port <= 0 or fwd_port <= 0 or not peers_toml or not proxy_cfg.get("host"):
+        if pid <= 0 or not (1 <= port <= 65535) or not (1 <= fwd_port <= 65535) or not peers_toml or not proxy_cfg.get("host"):
+            continue
+        if not _IFACE_RE.match(tun_iface) or not valid_tun_addr(tun_addr):
+            log(f"[PEXIT] refusing invalid tun_iface/tun_addr for proxy #{pid}")
             continue
         active_pids.add(pid)
 
@@ -2199,7 +2264,29 @@ def api_post(panel_url, token, path, payload, timeout=15):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def run_once(conf, pending_final_main=None, pending_final_stage=None):
+def _save_pending_final(final_id, main_list, stage_list):
+    try:
+        ast = load_json(AGENT_STATE, {}) or {}
+        if final_id and (main_list or stage_list):
+            ast["pending_final"] = {"id": final_id, "main": main_list, "stage": stage_list}
+        else:
+            ast.pop("pending_final", None)
+        atomic_save_json(AGENT_STATE, ast)
+    except Exception as e:
+        log(f"[WARN] persist pending_final failed: {e}")
+
+
+def _load_pending_final():
+    try:
+        pf = (load_json(AGENT_STATE, {}) or {}).get("pending_final") or {}
+        if pf.get("id") and (pf.get("main") or pf.get("stage")):
+            return pf.get("main") or [], pf.get("stage") or [], str(pf["id"])
+    except Exception:
+        pass
+    return [], [], ""
+
+
+def run_once(conf, pending_final_main=None, pending_final_stage=None, pending_final_id=""):
     panel_url = conf["panel_url"]
     token = conf["agent_token"]
     ast = load_json(AGENT_STATE, {}) or {}
@@ -2270,14 +2357,21 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
         "stage_users": stage_users,
         "final_users": pending_final_main or [],
         "final_stage_users": pending_final_stage or [],
+        "final_id": pending_final_id or "",
         "active_flows": main_flows + stage_flows,
         "main_flows": main_flows,
         "stage_flows": stage_flows,
     }
 
     resp = api_post(panel_url, token, "/api/agent/heartbeat", payload)
+    # Previous final batch was accepted (panel dedupes by final_id if this
+    # response is a retry): clear the persisted copy.
+    if pending_final_id:
+        _save_pending_final("", [], [])
+        ast.pop("pending_final", None)
     new_final_main = []
     new_final_stage = []
+    new_final_id = ""
     if resp.get("quota_cfg"):
         ast["quota_cfg"] = resp["quota_cfg"]
     if resp.get("server_cfg"):
@@ -2296,6 +2390,9 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
         atomic_save_json(AGENT_STATE, ast)
     if resp.get("peers_toml") and resp.get("peers_hash"):
         new_final_main, new_final_stage = apply_peers(resp["peers_toml"], resp["peers_hash"])
+        if new_final_main or new_final_stage:
+            new_final_id = secrets.token_hex(16)
+            _save_pending_final(new_final_id, new_final_main, new_final_stage)
 
     need_restart_agent = False
     for task in (resp.get("tasks") or []):
@@ -2337,7 +2434,7 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None):
         log("[AGENT] restarting self after update...")
         os.execv(sys.executable, [sys.executable, AGENT_PY])
 
-    return new_final_main, new_final_stage
+    return new_final_main, new_final_stage, new_final_id
 
 
 def load_local_quota_conf():
@@ -2359,8 +2456,7 @@ def main():
         sys.exit(1)
 
     interval = int(conf.get("interval", 30))
-    pending_final_main = []
-    pending_final_stage = []
+    pending_final_main, pending_final_stage, pending_final_id = _load_pending_final()
     log(f"tsubasa-agent v{AGENT_VERSION} started -> {conf['panel_url']} (interval={interval}s)")
     try:
         _init_ast = load_json(AGENT_STATE, {}) or {}
@@ -2376,10 +2472,11 @@ def main():
 
     while True:
         try:
-            pending_final_main, pending_final_stage = run_once(
+            pending_final_main, pending_final_stage, pending_final_id = run_once(
                 conf,
                 pending_final_main=pending_final_main,
                 pending_final_stage=pending_final_stage,
+                pending_final_id=pending_final_id,
             )
         except urllib.error.HTTPError as e:
             log(f"[WARN] heartbeat HTTP {e.code}: {e.reason}")
