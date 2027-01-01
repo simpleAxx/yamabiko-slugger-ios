@@ -8,11 +8,16 @@ public struct MeshPlace: Equatable, Hashable, Sendable {
     public var addr: MeshAddrPort
     public var seen: Bool // reflexive NAT address as seen by peers
     public var near: Bool // LAN address behind the same router
+    /// Official `Place.Moves`: the router shows this node at another port
+    /// to each peer it sends to; the address is right, the port is one of
+    /// them and must not be treated as a stable dial target.
+    public var moves: Bool
 
-    public init(addr: MeshAddrPort, seen: Bool = false, near: Bool = false) {
+    public init(addr: MeshAddrPort, seen: Bool = false, near: Bool = false, moves: Bool = false) {
         self.addr = addr
         self.seen = seen
         self.near = near
+        self.moves = moves
     }
 }
 
@@ -125,7 +130,14 @@ public struct MeshRecord: Equatable, Sendable {
         for w in cappedWants {
             body.append(w.raw)
         }
-        let runsBytes = Data(runs.utf8.prefix(Self.maxRuns))
+        // Truncate on a UTF-8 scalar boundary: cutting mid-scalar made
+        // our own record unparseable (parse requires valid UTF-8), so
+        // `say` silently never produced a record.
+        var runsText = runs
+        while runsText.utf8.count > Self.maxRuns {
+            runsText.removeLast()
+        }
+        let runsBytes = Data(runsText.utf8)
         body.append(UInt8(runsBytes.count))
         body.append(runsBytes)
 
@@ -165,6 +177,7 @@ public struct MeshRecord: Equatable, Sendable {
             wants.append(wID)
         }
         let runsLen = Int(r.u8())
+        guard runsLen <= Self.maxRuns else { throw MeshError.cutShort }
         let runsData = r.take(runsLen)
         guard !r.bad,
               let nodeID = MeshID(data: nodeRaw),

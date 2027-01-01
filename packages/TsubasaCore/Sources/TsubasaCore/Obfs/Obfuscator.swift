@@ -219,6 +219,34 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
         return out
     }
 
+    /// Peeks the inner session ID (first 4 body bytes) without
+    /// unwrapping the whole datagram, so mesh demux can route by SID
+    /// instead of trying every session's full unwrap per packet.
+    public func peekSID(_ pkt: Data) -> UInt32? {
+        guard pkt.count >= Self.overhead + 4 else { return nil }
+        let head = Data(pkt[(pkt.startIndex + Self.overhead)..<(pkt.startIndex + Self.overhead + 4)])
+        var out = Data(count: 4)
+        let ok: Bool = pkt.withUnsafeBytes { srcRaw in
+            guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return head.withUnsafeBytes { headRaw in
+                guard let headPtr = headRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                return out.withUnsafeMutableBytes { dstRaw in
+                    guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                    return (try? aesCTRXOR(
+                        nonce: src.advanced(by: Self.prefixLen),
+                        src: headPtr,
+                        dst: dst,
+                        count: 4
+                    )) != nil
+                }
+            }
+        }
+        guard ok else { return nil }
+        let b = out.startIndex
+        return (UInt32(out[b]) << 24) | (UInt32(out[b + 1]) << 16)
+            | (UInt32(out[b + 2]) << 8) | UInt32(out[b + 3])
+    }
+
     /// Applies AES-256-CTR with big-endian counter (matching Go `cipher.NewCTR` with 12-byte nonce zero-padded to 16 bytes),
     /// pooling pre-expanded `CCCryptorRef` instances and resetting only the 16-byte IV per packet to avoid repeated key expansion.
     private func aesCTRXOR(

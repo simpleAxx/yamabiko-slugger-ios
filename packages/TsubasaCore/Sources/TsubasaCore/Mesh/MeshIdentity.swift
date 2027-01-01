@@ -106,6 +106,39 @@ public enum MeshError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Certificate serials are epoch seconds in a UInt32. Converting an
+/// out-of-range epoch (year 2106+, or a clock set far into the future)
+/// with `UInt32(...)` traps; clamp instead.
+public enum MeshSerial {
+    public static func clamped(_ date: Date) -> UInt32 {
+        let secs = date.timeIntervalSince1970
+        if !(secs > 0) { return 0 }
+        if secs >= Double(UInt32.max) { return UInt32.max }
+        return UInt32(secs)
+    }
+}
+
+/// Monotonic clock for runtime ages (session rx/tx, dial throttles,
+/// spoken-since, backoff). Wall-clock jumps (NTP/manual) previously
+/// pruned every session on a forward jump and froze keepalive/prune/
+/// throttle on a backward jump. Anchored once to wall time so values
+/// stay comparable with `Date`s handed to the map, then advanced only
+/// by `ContinuousClock` (which also counts device sleep).
+public enum MeshClock {
+    private struct Anchor: Sendable {
+        let wall: Date
+        let mono: ContinuousClock.Instant
+    }
+    private static let anchor = Anchor(wall: Date(), mono: .now)
+
+    public static func now() -> Date {
+        let elapsed = anchor.mono.duration(to: .now)
+        let secs = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1e18
+        return anchor.wall.addingTimeInterval(max(0, secs))
+    }
+}
+
 // MARK: - Network Address Primitives (IPv4 & IPv6, matching Go `net/netip`)
 
 public struct MeshIP: Hashable, Comparable, Sendable, CustomStringConvertible {
@@ -251,6 +284,16 @@ public struct MeshIP: Hashable, Comparable, Sendable, CustomStringConvertible {
             let b1 = (v >> 16) & 0xFF
             if b0 == 100 && (b1 & 0xC0) == 64 { return false } // 100.64.0.0/10
             if b0 == 0 { return false } // 0.0.0.0/8
+            if b0 == 198 && (b1 & 0xFE) == 18 { return false } // 198.18.0.0/15 benchmarking
+            if b0 >= 240 { return false } // 240.0.0.0/4 reserved (incl. broadcast)
+            // Documentation ranges are not dial targets either; treating
+            // them as public let a self-report aim handshakes/knocks (or
+            // an exit dial) at addresses that can only be local traps.
+            if (b0 == 192 && b1 == 0 && ((v >> 8) & 0xFF) == 2)      // 192.0.2.0/24
+                || (b0 == 198 && b1 == 51 && ((v >> 8) & 0xFF) == 100) // 198.51.100.0/24
+                || (b0 == 203 && b1 == 0 && ((v >> 8) & 0xFF) == 113) { // 203.0.113.0/24
+                return false
+            }
         }
         return true
     }
@@ -696,7 +739,8 @@ struct MeshWireReader {
                 out.append(MeshPlace(
                     addr: MeshAddrPort(ip: ip, port: port),
                     seen: (how & 1) != 0,
-                    near: (how & 2) != 0
+                    near: (how & 2) != 0,
+                    moves: (how & 4) != 0
                 ))
             }
         }
@@ -733,7 +777,7 @@ enum MeshWireWriter {
         for p in capped {
             appendAddr(&out, p.addr.ip)
             appendBE16(&out, p.addr.port)
-            let flags: UInt8 = (p.seen ? 1 : 0) | (p.near ? 2 : 0)
+            let flags: UInt8 = (p.seen ? 1 : 0) | (p.near ? 2 : 0) | (p.moves ? 4 : 0)
             out.append(flags)
         }
     }
