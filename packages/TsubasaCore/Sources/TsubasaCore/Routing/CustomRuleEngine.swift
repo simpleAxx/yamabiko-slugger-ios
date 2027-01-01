@@ -609,6 +609,10 @@ public final class CustomRuleEngine: @unchecked Sendable {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let act = Self.normalizeAction(r.action)
             guard !act.isEmpty else { continue }
+            // Framing/injection guard (D13) at apply time too: a
+            // value carrying newline/CR/field-separator is forged.
+            guard !val.contains("\n"), !val.contains("\r"),
+                  !val.contains("|") else { continue }
             if let spec = Self.laneSpec(of: act) { snap.laneSpecs.insert(spec) }
 
             switch kind {

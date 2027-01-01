@@ -67,7 +67,8 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             let tag: String
             if self.probeDirect {
                 // `no-resolve` IP rules still win over the probe verdict.
-                if let realIP, let ipHit = CustomRuleEngine.shared.matchIPv4(realIP) {
+                if let realIP, let ipHit = CustomRuleEngine.shared.matchIPv4(realIP),
+                   !(ipHit.by == "match" && ipHit.action == "proxy") {
                     action = ipHit.action
                     tag = "probe/\(ipHit.by)"
                 } else if let realIP, CustomRuleEngine.shared.isGeoIPCNIPv4(realIP) {

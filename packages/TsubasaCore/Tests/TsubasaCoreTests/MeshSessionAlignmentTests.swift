@@ -33,7 +33,7 @@ final class MeshSessionAlignmentTests: XCTestCase {
         // (official backward iteration over append order).
         let same: [(score: Int, createdAt: Date)] = [(2, t0), (2, t0)]
         XCTAssertEqual(MeshRuntime.bestCandidateIndex(candidates: same), 1)
-        XCTAssertNil(MeshRuntime.bestCandidateIndex(candidates: []))
+        XCTAssertNil(MeshRuntime.bestCandidateIndex(candidates: [(score: Int, createdAt: Date)]()))
     }
 
     // MARK: 2. shouldInitiate: official makes/reachedAt

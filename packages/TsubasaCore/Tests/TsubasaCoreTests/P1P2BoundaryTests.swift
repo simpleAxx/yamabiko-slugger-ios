@@ -63,10 +63,10 @@ final class P1P2BoundaryTests: XCTestCase {
 
     func testChunkedMessageEndWalksFraming() {
         // Terminator bytes inside chunk data must not end the message.
-        let body = Data("5\r\n0\r\n\r\nX\r\n0\r\n\r\n".utf8)
-        XCTAssertEqual(ResponseModifierEngine.chunkedMessageEnd(body), body.count)
-        XCTAssertNil(ResponseModifierEngine.chunkedMessageEnd(Data("5\r\nabc".utf8)))
-        XCTAssertNil(ResponseModifierEngine.chunkedMessageEnd(Data("zz\r\nabc\r\n".utf8)))
+        let body = Data("5\r\n0\r\n\r\n\r\n0\r\n\r\n".utf8)
+        XCTAssertEqual(HTTPResponseCodec.chunkedMessageEnd(body), body.count)
+        XCTAssertNil(HTTPResponseCodec.chunkedMessageEnd(Data("5\r\nabc".utf8)))
+        XCTAssertNil(HTTPResponseCodec.chunkedMessageEnd(Data("zz\r\nabc\r\n".utf8)))
     }
 
     func testHostnameNormalizeAndMatch() {

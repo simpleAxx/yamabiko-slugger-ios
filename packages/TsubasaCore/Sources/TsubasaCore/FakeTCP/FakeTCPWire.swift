@@ -105,8 +105,8 @@ public enum FakeTCPWire {
     public static func buildPacket(_ s: FakeTCPSegment) -> Data? {
         // TCP header is at most 60 bytes: options cap at 40,
         // truncated to a 4-byte boundary (theory).
-        let options = Array(s.options.prefix(40))
-        let options = Array(options.prefix((options.count / 4) * 4))
+        let cappedOptions = Array(s.options.prefix(40))
+        let options = Array(cappedOptions.prefix((cappedOptions.count / 4) * 4))
         let hdr = FakeTCPConstants.tcpHdrLen + options.count
         let total = FakeTCPConstants.ipv4HdrLen + hdr + s.payload.count
         guard total <= 0xFFFF, (hdr % 4) == 0 else { return nil }

@@ -56,7 +56,8 @@ public enum MeshWhereaboutsCodec {
     public static func seal(shared: Data, senderID: MeshID, places: [MeshPlace], now: Date) throws -> (signingKey: Curve25519.Signing.PrivateKey, word: Data) {
         let (edKey, aesKey) = try spot(shared: shared, of: senderID, day: day(of: now))
         var plain = Data()
-        let millis = UInt64(clamping: Int64(clamping: (now.timeIntervalSince1970 * 1000.0).rounded(.towardZero)))
+        let millisDouble = (now.timeIntervalSince1970 * 1000.0).rounded(.towardZero)
+        let millis = UInt64(clamping: Int64(min(max(millisDouble, 0), Double(Int64.max))))
         MeshWireWriter.appendBE64(&plain, millis)
         MeshWireWriter.appendPlaces(&plain, places)
         let nonce = AES.GCM.Nonce()

@@ -165,8 +165,9 @@ public enum SafeNumeric {
     public static func int(_ v: Double, min lo: Int, max hi: Int, fallback: Int = 0) -> Int {
         // Double(Int.max) rounds up to 2^63; converting that back traps.
         let loC = min(lo, hi), hiC = max(lo, hi)
-        if loC > 4_500_000_000_000_000 { return loC }
-        if hiC < -4_500_000_000_000_000 { return hiC }
+        if v.isNaN { return min(max(fallback, loC), hiC) }
+        if v >= Double(hiC) { return hiC }
+        if v <= Double(loC) { return loC }
         let c = clamp(v, min: max(Double(loC), -4.5e15), max: min(Double(hiC), 4.5e15),
                       fallback: Double(min(max(fallback, loC), hiC)))
         return min(max(Int(c), loC), hiC)
@@ -174,8 +175,9 @@ public enum SafeNumeric {
 
     public static func int64(_ v: Double, min lo: Int64, max hi: Int64, fallback: Int64 = 0) -> Int64 {
         let loC = min(lo, hi), hiC = max(lo, hi)
-        if loC > 4_500_000_000_000_000 { return loC }
-        if hiC < -4_500_000_000_000_000 { return hiC }
+        if v.isNaN { return min(max(fallback, loC), hiC) }
+        if v >= Double(hiC) { return hiC }
+        if v <= Double(loC) { return loC }
         let c = clamp(v, min: max(Double(loC), -4.5e15), max: min(Double(hiC), 4.5e15),
                       fallback: Double(min(max(fallback, loC), hiC)))
         return min(max(Int64(c), loC), hiC)
