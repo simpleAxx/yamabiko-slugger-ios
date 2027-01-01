@@ -1,24 +1,26 @@
 @echo off
 setlocal EnableDelayedExpansion
+chcp 65001 >nul
 cd /d "%~dp0"
+set "PS=%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 :menu
 echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$e=[char]27; $s=Get-Content -Raw '.state.json' | ConvertFrom-Json; $a=''; try { $a=(Invoke-RestMethod 'http://127.0.0.1:9301/status' -TimeoutSec 2).active } catch {}; Write-Host (\"$e[1;32mµ±Ç°»îÔ¾½Úµã£º$a$e[0m\"); Write-Host '¿ÉÓÃ½Úµã£º'; $i=0; foreach ($n in @($s.cachedNodes)) { $i++; if ($n.Name -eq $a) { Write-Host (\"$e[1;32m  [{0}] {1}  [µ±Ç°]$e[0m\" -f $i, $n.Name) } else { Write-Host (\"  [{0}] {1}\" -f $i, $n.Name) } }"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -Command "$e=[char]27; $s=Get-Content -Raw -Encoding UTF8 '.state.json' | ConvertFrom-Json; $a=''; try { $a=(Invoke-RestMethod 'http://127.0.0.1:9301/status' -TimeoutSec 2).active } catch {}; $clean={ param($t) ([string]$t -replace '[\x00-\x1F\x7F]','?') }; Write-Host ($e+'[1;32må½“å‰æ´»è·ƒèŠ‚ç‚¹ï¼š'+(& $clean $a)+$e+'[0m'); Write-Host 'å¯ç”¨èŠ‚ç‚¹ï¼š'; $i=0; foreach ($n in @($s.cachedNodes)) { $i++; $nm=& $clean $n.Name; if ($n.Name -eq $a) { Write-Host ($e+'[1;32m  [{0}] {1}  [å½“å‰]'+$e+'[0m' -f $i, $nm) } else { Write-Host ('  [{0}] {1}' -f $i, $nm) } }"
 echo.
 set "pick="
-set /p "pick=ÊäÈë±àºÅÇĞ»»½Úµã£¨Ö±½Ó»Ø³µÍË³ö£©£º"
+set /p "pick=è¾“å…¥ç¼–å·åˆ‡æ¢èŠ‚ç‚¹ï¼ˆç›´æ¥å›è½¦é€€å‡ºï¼‰ï¼š"
 if not defined pick goto done
 if "%pick%"=="" goto done
-echo %pick%| findstr /R "^[0-9][0-9]*$" >nul
+echo "%pick%"| findstr /R "^"[0-9][0-9]*"$" >nul
 if not errorlevel 1 goto doswitch
-echo ÎŞĞ§±àºÅ£¬ÇëÖØĞÂÊäÈë¡£
+echo æ— æ•ˆç¼–å·ï¼Œè¯·è¾“å…¥æ•°å­—ç¼–å·ã€‚
 goto menu
 :doswitch
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0manager.ps1" switch %pick%
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0manager.ps1" switch "%pick%"
 goto menu
 
 :done
-echo ÒÑÍË³ö¡£
+echo å·²é€€å‡ºã€‚
 endlocal
 exit /b 0

@@ -139,10 +139,30 @@ mod imp {
     }
 
     pub fn daemon_binary_path() -> Option<PathBuf> {
+        // The daemon is spawned (and, for service install, elevated):
+        // refuse a symlinked/reparse-point daemon or install dir so a
+        // planted link cannot redirect execution/elevation elsewhere.
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
+        for cand in [dir, exe.as_path()] {
+            let meta = std::fs::symlink_metadata(cand).ok()?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return None;
+            }
+        }
         let p = dir.join("yamabiko-daemon.exe");
-        if p.exists() { Some(p) } else { None }
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return None;
+        }
+        Some(p)
     }
 
     pub fn spawn_user_daemon(port: u16) -> Result<Child, String> {

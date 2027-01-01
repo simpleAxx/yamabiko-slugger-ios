@@ -114,11 +114,47 @@ mod imp {
         }
     }
 
+    fn known_program_files() -> Result<PathBuf, String> {
+        // Never trust the ProgramFiles environment variable for a
+        // LocalSystem service location: an elevated process may inherit
+        // a caller-controlled environment pointing at a user-writable
+        // directory. Ask the shell for the real Known Folder instead,
+        // and fail closed if that is unavailable.
+        use windows::core::PWSTR;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            SHGetKnownFolderPath, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT,
+        };
+        let pwstr: PWSTR = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)
+        }
+        .map_err(|e| format!("无法获取 ProgramFiles 已知文件夹，拒绝安装系统服务: {e}"))?;
+        let path = unsafe { pwstr.to_string() }
+            .map_err(|e| format!("ProgramFiles 已知文件夹路径无效，拒绝安装系统服务: {e}"))?;
+        unsafe { CoTaskMemFree(Some(pwstr.as_ptr() as *const core::ffi::c_void)) };
+        if path.trim().is_empty() {
+            return Err("ProgramFiles 已知文件夹为空，拒绝安装系统服务".into());
+        }
+        Ok(PathBuf::from(path))
+    }
+
     fn ensure_safe_service_dir() -> Result<PathBuf, String> {
-        let pf_raw = std::env::var("ProgramFiles")
-            .map_err(|_| "环境变量 ProgramFiles 未设置，拒绝安装系统服务".to_string())?;
-        let service_dir = resolve_service_dir_from(Some(&pf_raw))?;
-        let pf_base = PathBuf::from(pf_raw.trim().trim_end_matches(|c| c == '\\' || c == '/'));
+        let pf_base = known_program_files()?;
+        // Cross-check the environment value when present: a mismatch
+        // means the environment was tampered with; the Known Folder
+        // wins, but log-worthy divergence aborts the install.
+        if let Ok(env_pf) = std::env::var("ProgramFiles") {
+            let env_norm = env_pf.trim().trim_end_matches(|c| c == '\\' || c == '/');
+            let known_norm = pf_base.to_string_lossy();
+            let known_norm = known_norm.trim_end_matches('\\');
+            if !env_norm.eq_ignore_ascii_case(known_norm) {
+                return Err(format!(
+                    "ProgramFiles 环境变量 ({env_norm}) 与系统已知文件夹 ({known_norm}) 不一致，拒绝安装系统服务"
+                ));
+            }
+        }
+        let pf_str = pf_base.to_string_lossy().into_owned();
+        let service_dir = resolve_service_dir_from(Some(&pf_str))?;
         let pf_canon = std::fs::canonicalize(&pf_base)
             .map_err(|e| format!("无法规范化 ProgramFiles 路径: {e}"))?;
 
@@ -273,7 +309,10 @@ mod imp {
 
         let _ = std::fs::remove_file(control_token_path(true));
 
-        if let Ok(svc_dir) = resolve_service_dir_from(std::env::var("ProgramFiles").ok().as_deref()) {
+        let svc_dir_opt = known_program_files().ok().and_then(|pf| {
+            resolve_service_dir_from(Some(&pf.to_string_lossy())).ok()
+        });
+        if let Some(svc_dir) = svc_dir_opt {
             let cur_canon = std::env::current_exe()
                 .ok()
                 .and_then(|p| std::fs::canonicalize(p).ok());

@@ -28,16 +28,19 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.20"
+$ManagerVersion = "2.21"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
+# System32 absolute paths ONLY: a PATH lookup could be hijacked by a
+# user-writable directory placed ahead of System32 (worst case in the
+# elevated Mesh launch). Missing System32 curl just disables the curl
+# tier; the .NET tier remains.
 $script:CurlPath = Join-Path $env:WINDIR "System32\curl.exe"
-if (-not (Test-Path $script:CurlPath -PathType Leaf)) {
-    $script:CurlPath = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
-}
+if (-not (Test-Path $script:CurlPath -PathType Leaf)) { $script:CurlPath = "" }
 $script:PowerShellExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
-if (-not (Test-Path $script:PowerShellExe -PathType Leaf)) { $script:PowerShellExe = "powershell.exe" }
+$script:IcaclsExe = Join-Path $env:WINDIR "System32\icacls.exe"
+$script:WscriptExe = Join-Path $env:WINDIR "System32\wscript.exe"
 $StoppedFlagFile = Join-Path $BaseDir ".user-stopped"
 $script:ManagerMutex = $null
 $script:OwnerCache = @{}
@@ -55,6 +58,111 @@ function Assert-HttpsUrl {
         throw "$What 不得包含 userinfo，已拒绝"
     }
     return $uri
+}
+
+
+function Sanitize-LogText {
+    # Node names / cloud messages / exception text are attacker- or
+    # server-influenced: strip ANSI escapes and control characters so
+    # they cannot forge log lines or terminal output, and cap length.
+    param([AllowEmptyString()][string]$Text, [int]$MaxLen = 500)
+    if ($null -eq $Text) { return "" }
+    $clean = $Text -replace "`e\[[0-9;]*[A-Za-z]", ""
+    $clean = $clean -replace "[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", "?"
+    $clean = $clean.Replace("`r", " ").Replace("`n", " ")
+    if ($clean.Length -gt $MaxLen) { $clean = $clean.Substring(0, $MaxLen) + "..." }
+    return $clean
+}
+
+function Protect-PrivatePath {
+    # Credential-bearing files (config with node password + subscription
+    # token, state with cached nodes, mesh-client.toml) must not inherit
+    # a loose directory ACL: restrict to current user + SYSTEM +
+    # Administrators. Best-effort but logged; never throws.
+    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)
+    try {
+        if (-not (Test-Path $Path)) { return }
+        if (-not (Test-Path $script:IcaclsExe -PathType Leaf)) { return }
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $grant = if ($Directory) { "(OI)(CI)F" } else { "F" }
+        $argsList = @($Path, "/inheritance:r",
+            "/grant:r", "*${sid}:$grant",
+            "/grant:r", "*S-1-5-18:$grant",
+            "/grant:r", "*S-1-5-32-544:$grant")
+        & $script:IcaclsExe @argsList | Out-Null
+    } catch { }
+}
+
+function Write-PrivateTextFile {
+    # Atomic (unique tmp + replace) and ACL-restricted before the
+    # content lands at the destination name.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+          [System.Text.Encoding]$Encoding = $Utf8NoBom)
+    $tmp = "$Path.tmp.$PID." + [guid]::NewGuid().ToString("N")
+    [System.IO.File]::WriteAllText($tmp, $Text, $Encoding)
+    Protect-PrivatePath -Path $tmp
+    try {
+        if (Test-Path $Path -PathType Leaf) {
+            [System.IO.File]::Replace($tmp, $Path, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
+    } finally {
+        if (Test-Path $tmp -PathType Leaf) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    Protect-PrivatePath -Path $Path
+}
+
+function Protect-DpapiText {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    if ($Text.StartsWith("dpapi:v1:")) { return $Text }
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $enc = [System.Security.Cryptography.ProtectedData]::Protect(
+            $bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return "dpapi:v1:" + [Convert]::ToBase64String($enc)
+    } catch { return $Text }
+}
+
+function Unprotect-DpapiText {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text) -or -not $Text.StartsWith("dpapi:v1:")) { return $Text }
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $enc = [Convert]::FromBase64String($Text.Substring(9))
+        $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+            $enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch { return "" }
+}
+
+function Test-TunAddr {
+    param([AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $v = $Value.Trim()
+    if ($v.ToLowerInvariant() -eq "none") { return $true }
+    $addrPart = $v
+    if ($v.Contains("/")) {
+        $bits = $v.Split("/")
+        if ($bits.Count -ne 2) { return $false }
+        $addrPart = $bits[0]
+        $prefix = 0
+        if (-not [int]::TryParse($bits[1], [ref]$prefix)) { return $false }
+        $maxPrefix = if ($addrPart.Contains(":")) { 128 } else { 32 }
+        if ($prefix -lt 0 -or $prefix -gt $maxPrefix) { return $false }
+    }
+    $addr = $null
+    return [System.Net.IPAddress]::TryParse($addrPart, [ref]$addr)
+}
+
+function Test-HostName {
+    param([AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value.Length -gt 253) { return $false }
+    $addr = $null
+    if ([System.Net.IPAddress]::TryParse($Value.Trim().Trim("[]"), [ref]$addr)) { return $true }
+    return ($Value -match '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$')
 }
 
 function Test-ListenerOwner {
@@ -104,7 +212,8 @@ function Invoke-YamabikoControl {
         [switch]$Raw
     )
     if (-not $Path.StartsWith("/")) { $Path = "/$Path" }
-    $curlExe = if ($script:CurlPath) { $script:CurlPath } else { "curl.exe" }
+    $curlExe = $script:CurlPath
+    if (-not $curlExe) { throw "System32 curl.exe 不可用，拒绝调用控制接口" }
     $useUnix = (Test-Path $ControlSock -PathType Leaf)
     if (-not $useUnix) {
         $coreProc = Get-YamabikoProcess
@@ -186,6 +295,10 @@ function Get-State {
         badExeSha256         = ""
         meshScriptSha256     = ""
         meshExeSha256        = ""
+        cloudAutostartConsent = $null
+        cloudAllowMeshConsent = $null
+        pendingCloudAutostart = $null
+        pendingCloudAllowMesh = $null
     }
     foreach ($candidate in @($StateFile, "$StateFile.bak")) {
         if (-not (Test-Path $candidate -PathType Leaf)) { continue }
@@ -194,6 +307,11 @@ function Get-State {
             foreach ($k in $default.Keys) {
                 if ($null -eq $loaded.PSObject.Properties[$k]) {
                     $loaded | Add-Member -NotePropertyName $k -NotePropertyValue $default[$k]
+                }
+            }
+            foreach ($n in @($loaded.cachedNodes)) {
+                if ($n -and $n.PSObject.Properties["Password"]) {
+                    $n.Password = Unprotect-DpapiText -Text ([string]$n.Password)
                 }
             }
             return $loaded
@@ -212,12 +330,22 @@ function Get-State {
 
 function Save-State {
     param([Parameter(Mandatory)]$State)
-    $json = $State | ConvertTo-Json -Depth 4
+    # Encrypt cached node passwords at rest (DPAPI, current user) on a
+    # serialized copy so callers keep using plaintext in memory; the
+    # state file itself is also ACL-restricted below.
+    $diskState = ($State | ConvertTo-Json -Depth 6) | ConvertFrom-Json
+    foreach ($n in @($diskState.cachedNodes)) {
+        if ($n -and $n.PSObject.Properties["Password"] -and $n.Password) {
+            $n.Password = Protect-DpapiText -Text ([string]$n.Password)
+        }
+    }
+    $json = $diskState | ConvertTo-Json -Depth 6
     # Atomic write: unique tmp in the same directory, keep the previous
     # good state as .bak, then replace. A crash mid-write can no longer
     # truncate .state.json, and concurrent writers cannot share a tmp.
     $tmp = "$StateFile.tmp.$PID." + [guid]::NewGuid().ToString("N")
     [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
+    Protect-PrivatePath -Path $tmp
     try {
         if (Test-Path $StateFile -PathType Leaf) {
             try { Copy-Item -Path $StateFile -Destination "$StateFile.bak" -Force -ErrorAction Stop } catch { }
@@ -228,6 +356,8 @@ function Save-State {
     } finally {
         if (Test-Path $tmp -PathType Leaf) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
     }
+    Protect-PrivatePath -Path $StateFile
+    Protect-PrivatePath -Path "$StateFile.bak"
 }
 
 function Enter-ManagerMutex {
@@ -308,7 +438,7 @@ function Write-UpdateLog {
         if ((Test-Path $UpdateLogPath -PathType Leaf) -and ((Get-Item $UpdateLogPath).Length -gt 524288)) {
             Move-Item -Path $UpdateLogPath -Destination "$UpdateLogPath.1" -Force -ErrorAction SilentlyContinue
         }
-        $line = "[{0}] [manager {1}] {2}`r`n" -f (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"), $ManagerVersion, $Message
+        $line = "[{0}] [manager {1}] {2}`r`n" -f (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"), $ManagerVersion, (Sanitize-LogText -Text $Message -MaxLen 1000)
         if (-not (Test-Path $UpdateLogPath -PathType Leaf)) {
             [System.IO.File]::WriteAllText($UpdateLogPath, $line, $Utf8Bom)
         } else {
@@ -508,7 +638,8 @@ function Invoke-SilentProcess {
     param(
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$Arguments = @(),
-        [int]$TimeoutMs = 15000
+        [int]$TimeoutMs = 15000,
+        [string]$StdinText = ""
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
@@ -519,6 +650,7 @@ function Invoke-SilentProcess {
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    if ($StdinText) { $psi.RedirectStandardInput = $true }
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
@@ -526,6 +658,10 @@ function Invoke-SilentProcess {
     $proc.StartInfo = $psi
     if (-not $proc.Start()) {
         throw "Failed to start process: $FilePath"
+    }
+    if ($StdinText) {
+        $proc.StandardInput.Write($StdinText)
+        $proc.StandardInput.Close()
     }
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
@@ -696,7 +832,7 @@ function Write-Step {
     )
     if (-not $Silent) {
         $ts = (Get-Date).ToString("HH:mm:ss")
-        Write-Host "[$ts] $Message" -ForegroundColor $Color
+        Write-Host "[$ts] $(Sanitize-LogText -Text $Message)" -ForegroundColor $Color
     }
 }
 
@@ -737,9 +873,9 @@ function Get-DirectPublicIPv4 {
 
     $found = ""
     if ($script:CurlPath) {
-        foreach ($ep in @("https://myip.ipip.net/ip", "http://ip.3322.net", "https://ddns.oray.com/checkip")) {
+        foreach ($ep in @("https://myip.ipip.net/ip", "https://ddns.oray.com/checkip")) {
             try {
-                $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments @("-4", "--noproxy", "*", "-fsS", "--connect-timeout", "2", "--max-time", "3", $ep) -TimeoutMs 5000
+                $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments @("-4", "--noproxy", "*", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "3", "--max-filesize", "4096", "--connect-timeout", "2", "--max-time", "3", $ep) -TimeoutMs 5000
                 $out = if ($res.StdOut) { $res.StdOut } else { "" }
                 if ($res.ExitCode -eq 0 -and $out -match '\b(\d{1,3}(?:\.\d{1,3}){3})\b') {
                     $cand = $matches[1]
@@ -753,7 +889,7 @@ function Get-DirectPublicIPv4 {
     }
 
     if (-not $found) {
-        foreach ($ep in @("http://ip.3322.net", "https://ddns.oray.com/checkip")) {
+        foreach ($ep in @("https://ddns.oray.com/checkip")) {
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                 $req = [System.Net.HttpWebRequest]::Create($ep)
@@ -763,9 +899,9 @@ function Get-DirectPublicIPv4 {
                 $req.ReadWriteTimeout = 2500
                 $resp = $req.GetResponse()
                 try {
-                    $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-                    $txt = $sr.ReadToEnd()
-                    $sr.Close()
+                    $buf = New-Object byte[] 4096
+                    $nRead = $resp.GetResponseStream().Read($buf, 0, $buf.Length)
+                    $txt = [System.Text.Encoding]::UTF8.GetString($buf, 0, $nRead)
                     if ($txt -match '\b(\d{1,3}(?:\.\d{1,3}){3})\b') {
                         $cand = $matches[1]
                         if (Test-PublicIPv4 -Ip $cand) {
@@ -793,9 +929,62 @@ function Get-DirectPublicIPv4 {
 }
 
 function ConvertTo-TomlString {
-    param([string]$Value)
-    $escaped = $Value.Replace('\', '\\').Replace('"', '\"')
-    return '"' + $escaped + '"'
+    param([AllowEmptyString()][string]$Value)
+    # Escape backslash/quote AND every control character: a raw newline
+    # in a cloud-supplied field would otherwise break out of the string
+    # and inject arbitrary TOML keys into the core config.
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Value.ToCharArray()) {
+        switch ($ch) {
+            '\'  { [void]$sb.Append('\\') }
+            '"'  { [void]$sb.Append('\"') }
+            "`b" { [void]$sb.Append('\b') }
+            "`t" { [void]$sb.Append('\t') }
+            "`n" { [void]$sb.Append('\n') }
+            "`f" { [void]$sb.Append('\f') }
+            "`r" { [void]$sb.Append('\r') }
+            default {
+                if ([int]$ch -lt 0x20 -or [int]$ch -eq 0x7F) {
+                    [void]$sb.Append(('\u{0:X4}' -f [int]$ch))
+                } else {
+                    [void]$sb.Append($ch)
+                }
+            }
+        }
+    }
+    return '"' + $sb.ToString() + '"'
+}
+
+function ConvertFrom-TomlString {
+    param([AllowEmptyString()][string]$Value)
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $Value.Length) {
+        $ch = $Value[$i]
+        if ($ch -eq '\' -and ($i + 1) -lt $Value.Length) {
+            $n = $Value[$i + 1]
+            switch ($n) {
+                'n' { [void]$sb.Append("`n"); $i += 2 }
+                'r' { [void]$sb.Append("`r"); $i += 2 }
+                't' { [void]$sb.Append("`t"); $i += 2 }
+                'b' { [void]$sb.Append("`b"); $i += 2 }
+                'f' { [void]$sb.Append("`f"); $i += 2 }
+                'u' {
+                    if (($i + 5) -lt $Value.Length) {
+                        $hex = $Value.Substring($i + 2, 4)
+                        $code = 0
+                        if ([int]::TryParse($hex, [System.Globalization.NumberStyles]::HexNumber, $null, [ref]$code)) {
+                            [void]$sb.Append([char]$code); $i += 6
+                        } else { [void]$sb.Append($n); $i += 2 }
+                    } else { [void]$sb.Append($n); $i += 2 }
+                }
+                default { [void]$sb.Append($n); $i += 2 }
+            }
+        } else {
+            [void]$sb.Append($ch); $i++
+        }
+    }
+    return $sb.ToString()
 }
 
 function ConvertTo-OptionalBool {
@@ -839,12 +1028,16 @@ function Parse-TsubasaNode {
         [int]$Index = 0
     )
     try {
+        if ($RawUri.Length -gt 4096) { return $null }
         $u = New-Object System.Uri($RawUri)
         if ($u.Scheme -ne "tsubasa") { return $null }
-        if ([string]::IsNullOrWhiteSpace($u.Host) -or $u.Port -le 0) { return $null }
+        if ([string]::IsNullOrWhiteSpace($u.Host) -or $u.Port -lt 1 -or $u.Port -gt 65535) { return $null }
+        if (-not (Test-HostName -Value $u.Host)) { return $null }
 
         $pw = if ($u.UserInfo) { [uri]::UnescapeDataString($u.UserInfo) } else { "" }
+        if (-not $pw -or $pw.Length -gt 512 -or $pw -match "[\x00-\x1F\x7F]") { return $null }
         $frag = if ($u.Fragment) { [uri]::UnescapeDataString($u.Fragment.TrimStart('#')).Trim() } else { "" }
+        $frag = Sanitize-LogText -Text $frag -MaxLen 128
         if ([string]::IsNullOrWhiteSpace($frag)) {
             $frag = "node-$($Index + 1)"
         }
@@ -852,21 +1045,67 @@ function Parse-TsubasaNode {
         $frag = $frag.Replace('=', '-')
 
         $q = Parse-QueryString -Query $u.Query
+        # Field allowlists mirror the panel's normalize_client_cfg /
+        # App NodeConfig.parseImport. Unknown values reject the node
+        # instead of being written verbatim into the core TOML.
         $transport = if ($q.ContainsKey("transport") -and $q["transport"]) { $q["transport"].ToLowerInvariant() } else { "udp" }
+        if ($transport -notin @("auto", "udp", "tcp", "faketcp", "faketcp-auto")) { return $null }
         $obfs = if ($q.ContainsKey("obfs")) { $q["obfs"].ToLowerInvariant() } else { "" }
+        if ($obfs -notin @("", "none", "tls", "quic", "dtls", "off")) { return $null }
+        if ($obfs -eq "off") { $obfs = "none" }
         $look = if ($q.ContainsKey("look")) { $q["look"].ToLowerInvariant() } else { "" }
-        $sni = if ($q.ContainsKey("sni") -and $q["sni"]) { $q["sni"] } elseif ($q.ContainsKey("look_name") -and $q["look_name"]) { $q["look_name"] } else { "" }
+        if ($look -notin @("", "quic", "tls", "none")) { return $null }
+        if ($look -eq "none") { $look = "" }
+        $sni = if ($q.ContainsKey("sni") -and $q["sni"]) { $q["sni"].Trim() } elseif ($q.ContainsKey("look_name") -and $q["look_name"]) { $q["look_name"].Trim() } else { "" }
+        if ($sni -and -not (Test-HostName -Value $sni)) { return $null }
         if ($look -eq "quic" -and [string]::IsNullOrWhiteSpace($sni)) {
             $sni = "www.cloudflare.com"
         }
         $tunIp = if ($q.ContainsKey("ip") -and $q["ip"]) { $q["ip"].Trim() } else { "" }
-        if ($tunIp -and $tunIp.ToLowerInvariant() -ne "none" -and $tunIp -notmatch '/') {
-            $tunIp = "$tunIp/24"
+        if ($tunIp) {
+            if (-not (Test-TunAddr -Value $tunIp)) { return $null }
+            if ($tunIp.ToLowerInvariant() -ne "none" -and $tunIp -notmatch '/') {
+                $tunIp = "$tunIp/24"
+            }
+        }
+        # Panel-pushed client config (paths/hello/pq/ports/hop): parse,
+        # validate and carry through instead of silently dropping, so
+        # Windows behaves like the App for the same subscription.
+        $paths = 0
+        if ($q.ContainsKey("paths") -and $q["paths"]) {
+            if (-not [int]::TryParse($q["paths"], [ref]$paths) -or $paths -lt 1 -or $paths -gt 8) { return $null }
+        }
+        $hello = if ($q.ContainsKey("hello")) { $q["hello"].ToLowerInvariant() } else { "" }
+        if ($hello -notin @("", "browser", "legacy")) { return $null }
+        $pq = -1
+        if ($q.ContainsKey("pq") -and $q["pq"] -ne "") {
+            if (-not [int]::TryParse($q["pq"], [ref]$pq) -or $pq -notin @(0, 1)) { return $null }
+        }
+        $ports = ""
+        if ($q.ContainsKey("ports") -and $q["ports"]) {
+            if ($transport -in @("tcp", "faketcp")) { return $null }
+            $portNums = @()
+            foreach ($part in ($q["ports"] -split ",")) {
+                $pn = 0
+                if (-not [int]::TryParse($part.Trim(), [ref]$pn) -or $pn -lt 1 -or $pn -gt 65535) { return $null }
+                if ($portNums -contains $pn) { return $null }
+                $portNums += $pn
+            }
+            if ($portNums.Count -lt 1 -or $portNums.Count -gt 8) { return $null }
+            $ports = ($portNums -join ",")
+        }
+        $hop = if ($q.ContainsKey("hop")) { $q["hop"].ToLowerInvariant().Trim() } else { "" }
+        if ($hop -in @("off", "none")) { $hop = "" }
+        if ($hop) {
+            if ($hop -notmatch '^(\d{1,5})-(\d{1,5})$') { return $null }
+            $hopLo = [int]$matches[1]; $hopHi = [int]$matches[2]
+            if ($hopLo -lt 1 -or $hopHi -gt 65535 -or $hopLo -gt $hopHi) { return $null }
+            $hop = "$hopLo-$hopHi"
         }
 
         $hostPart = if ($u.Host.Contains(':') -and -not $u.Host.StartsWith('[')) { "[$($u.Host)]" } else { $u.Host }
         $addr = "${hostPart}:$($u.Port)"
-        $profileKey = Get-StringHash -Text ("$pw`n$transport`n$obfs`n$look`n$sni`n$tunIp")
+        $profileKey = Get-StringHash -Text ("$pw`n$transport`n$obfs`n$look`n$sni`n$tunIp`n$paths`n$hello`n$pq`n$ports`n$hop")
 
         return [PSCustomObject]@{
             Name       = $frag
@@ -879,6 +1118,11 @@ function Parse-TsubasaNode {
             Look       = $look
             Sni        = $sni
             TunAddr    = $tunIp
+            Paths      = $paths
+            Hello      = $hello
+            Pq         = $pq
+            Ports      = $ports
+            Hop        = $hop
             ProfileKey = $profileKey
         }
     } catch {
@@ -913,23 +1157,23 @@ function Read-TomlInfo {
         }
 
         if ($section -eq "subscription" -and $trimmed -match '^url\s*=\s*"((?:\\.|[^"\\])*)"') {
-            $info.SubscriptionUrl = $matches[1].Replace('\"', '"').Replace('\\', '\')
+            $info.SubscriptionUrl = (ConvertFrom-TomlString -Value $matches[1])
             continue
         }
 
         if ($section -eq "") {
             if ($trimmed -match '^active\s*=\s*"((?:\\.|[^"\\])*)"') {
-                $info.Active = $matches[1].Replace('\"', '"').Replace('\\', '\')
+                $info.Active = (ConvertFrom-TomlString -Value $matches[1])
             } elseif ($trimmed -match '^password\s*=\s*"((?:\\.|[^"\\])*)"') {
-                $info.Password = $matches[1].Replace('\"', '"').Replace('\\', '\')
+                $info.Password = (ConvertFrom-TomlString -Value $matches[1])
             } elseif ($trimmed -match '^tun-addr\s*=\s*"((?:\\.|[^"\\])*)"') {
-                $info.TunAddr = $matches[1].Replace('\"', '"').Replace('\\', '\')
+                $info.TunAddr = (ConvertFrom-TomlString -Value $matches[1])
             } elseif ($trimmed -match '^exits\s*=\s*\[(.*)\]\s*$') {
                 $inner = $matches[1]
                 $ms = [regex]::Matches($inner, '"((?:\\.|[^"\\])*)"')
                 $list = @()
                 foreach ($m in $ms) {
-                    $list += $m.Groups[1].Value.Replace('\"', '"').Replace('\\', '\')
+                    $list += (ConvertFrom-TomlString -Value $m.Groups[1].Value)
                 }
                 $info.Exits = $list
             }
@@ -986,8 +1230,24 @@ function Write-TomlForNode {
         $lines.Add("look-name = " + (ConvertTo-TomlString -Value $effectiveLookName))
     }
 
-    if ($SelectedNode.Transport -eq "udp") {
-        $lines.Add("paths = 4")
+    if ($SelectedNode.Transport -in @("udp", "auto", "faketcp-auto")) {
+        $nodePaths = 4
+        if ($SelectedNode.PSObject.Properties["Paths"] -and [int]$SelectedNode.Paths -ge 1 -and [int]$SelectedNode.Paths -le 8) {
+            $nodePaths = [int]$SelectedNode.Paths
+        }
+        $lines.Add("paths = $nodePaths")
+    }
+    if ($SelectedNode.PSObject.Properties["Hello"] -and $SelectedNode.Hello -in @("browser", "legacy")) {
+        $lines.Add("hello = " + (ConvertTo-TomlString -Value ([string]$SelectedNode.Hello)))
+    }
+    if ($SelectedNode.PSObject.Properties["Pq"] -and [int]$SelectedNode.Pq -in @(0, 1)) {
+        $lines.Add("pq = $([int]$SelectedNode.Pq)")
+    }
+    if ($SelectedNode.PSObject.Properties["Ports"] -and ([string]$SelectedNode.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $lines.Add("ports = " + (ConvertTo-TomlString -Value ([string]$SelectedNode.Ports)))
+    }
+    if ($SelectedNode.PSObject.Properties["Hop"] -and ([string]$SelectedNode.Hop) -match '^\d{1,5}-\d{1,5}$') {
+        $lines.Add("hop = " + (ConvertTo-TomlString -Value ([string]$SelectedNode.Hop)))
     }
 
     $lines.Add("")
@@ -1014,14 +1274,14 @@ function Write-TomlForNode {
     $lines.Add("url = " + (ConvertTo-TomlString -Value $SubscriptionUrl))
 
     $finalText = ($lines -join "`r`n") + "`r`n"
-    [System.IO.File]::WriteAllText($ConfigPath, $finalText, $Utf8NoBom)
+    Write-PrivateTextFile -Path $ConfigPath -Text $finalText -Encoding $Utf8NoBom
 }
 
 function Set-Autostart {
     param([bool]$Enabled)
     if ($Enabled) {
         $vbs = Ensure-SilentLauncher
-        $cmd = "wscript.exe //B //NoLogo `"$vbs`" start -Silent"
+        $cmd = "`"$script:WscriptExe`" //B //NoLogo `"$vbs`" start -Silent"
         New-ItemProperty -Path $RunRegPath -Name $RunRegName -Value $cmd -PropertyType String -Force | Out-Null
     } else {
         Remove-ItemProperty -Path $RunRegPath -Name $RunRegName -ErrorAction SilentlyContinue
@@ -1047,7 +1307,7 @@ function Register-CheckTask {
     # Zero-flash wscript.exe fallback task (>= 60m); fast 1-5m polling runs inside the zero-flash watch loop
     $taskMins = [Math]::Max(60, [Math]::Min(10080, $mins))
     try {
-        $actionObj = New-ScheduledTaskAction -Execute "wscript.exe" `
+        $actionObj = New-ScheduledTaskAction -Execute $script:WscriptExe `
             -Argument "//B //NoLogo `"$vbs`" check-update -Silent"
         $triggerObj = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($taskMins) `
             -RepetitionInterval (New-TimeSpan -Minutes $taskMins)
@@ -1152,7 +1412,7 @@ function Clear-LocalCredentials {
     $lines.Add("")
     $lines.Add("[subscription]")
     $lines.Add("url = " + (ConvertTo-TomlString -Value $SubscriptionUrl))
-    [System.IO.File]::WriteAllText($ConfigPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
+    Write-PrivateTextFile -Path $ConfigPath -Text (($lines -join "`r`n") + "`r`n") -Encoding $Utf8NoBom
 }
 
 function Unregister-CheckTask {
@@ -1307,7 +1567,8 @@ function Invoke-CurlHttpsBytes {
         [int]$TimeoutMs = 15000,
         [string]$IfNoneMatch = "",
         [hashtable]$HeadersMap = @{},
-        [string[]]$ProxyArgs = @()
+        [string[]]$ProxyArgs = @(),
+        [int64]$MaxBytes = 67108864
     )
     if (-not $script:CurlPath) {
         throw "curl.exe not available"
@@ -1325,24 +1586,33 @@ function Invoke-CurlHttpsBytes {
         $bodyTmp = [System.IO.Path]::GetTempFileName()
         try {
             $cArgs = @("-sS", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
-                       "--max-filesize", "67108864",
+                       "--max-filesize", [string]$MaxBytes,
                        "-D", $hdrTmp, "-o", $bodyTmp, "-w", "%{http_code}",
-                       "--connect-timeout", "5", "--max-time", [string]$maxSec)
+                       "--connect-timeout", "5", "--max-time", [string]$maxSec,
+                       "-K", "-")
             if ($ProxyArgs -and $ProxyArgs.Count -gt 0) {
                 $cArgs += $ProxyArgs
             }
-            $cArgs += @("-A", "yamabiko-manager/$ManagerVersion", "-H", "Cache-Control: no-cache")
+            # URL (carries the subscription token) and custom headers go
+            # through curl's stdin config, never the command line where
+            # any same-user process list could read them.
+            $cfgLines = New-Object System.Collections.Generic.List[string]
+            $esc = { param($v) ([string]$v).Replace('\', '\\').Replace('"', '\"') }
+            $cfgLines.Add('url = "' + (& $esc $currentUrl) + '"')
+            $cfgLines.Add('user-agent = "yamabiko-manager/' + $ManagerVersion + '"')
+            $cfgLines.Add('header = "Cache-Control: no-cache"')
             if (-not [string]::IsNullOrWhiteSpace($IfNoneMatch) -and $hop -eq 0) {
-                $cArgs += @("-H", "If-None-Match: $IfNoneMatch")
+                if ($IfNoneMatch -match "[\r\n]") { throw "ETag 含非法字符" }
+                $cfgLines.Add('header = "If-None-Match: ' + (& $esc $IfNoneMatch) + '"')
             }
             foreach ($hk in $currentHeaders.Keys) {
-                $hv = $currentHeaders[$hk]
-                if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
-                    $cArgs += @("-H", "${hk}: ${hv}")
+                $hv = [string]$currentHeaders[$hk]
+                if (-not [string]::IsNullOrWhiteSpace($hv)) {
+                    if ($hk -match "[\r\n:]" -or $hv -match "[\r\n]") { continue }
+                    $cfgLines.Add('header = "' + (& $esc "${hk}: ${hv}") + '"')
                 }
             }
-            $cArgs += $currentUrl
-            $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments $cArgs -TimeoutMs (($maxSec + 5) * 1000)
+            $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments $cArgs -TimeoutMs (($maxSec + 5) * 1000) -StdinText (($cfgLines -join "`n") + "`n")
             $codeStr = if ($res.StdOut) { $res.StdOut.Trim() } else { "" }
             if ($res.ExitCode -ne 0) {
                 throw "curl exited with code $($res.ExitCode)"
@@ -1381,7 +1651,7 @@ function Invoke-CurlHttpsBytes {
                 throw "curl HTTP status $codeStr"
             }
             $rawBytes = if (Test-Path $bodyTmp -PathType Leaf) { [System.IO.File]::ReadAllBytes($bodyTmp) } else { [byte[]]@() }
-            if ($rawBytes.Length -gt 67108864) { throw "下载内容超过 64MB 上限" }
+            if ($rawBytes.Length -gt $MaxBytes) { throw "下载内容超过上限 ($MaxBytes 字节)" }
             $etag = if ($headers.ContainsKey("etag")) { $headers["etag"] } else { "" }
             return [PSCustomObject]@{ NotModified = $false; RawBytes = $rawBytes; Headers = $headers; Etag = $etag }
         } finally {
@@ -1398,7 +1668,8 @@ function Invoke-DotNetHttpsBytes {
         [int]$TimeoutMs = 15000,
         [string]$IfNoneMatch = "",
         [hashtable]$HeadersMap = @{},
-        [switch]$BypassProxy
+        [switch]$BypassProxy,
+        [int64]$MaxBytes = 67108864
     )
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     # Manual redirect handling, same rules as the curl path: https only
@@ -1421,9 +1692,9 @@ function Invoke-DotNetHttpsBytes {
             $req.Headers.Add("If-None-Match", $IfNoneMatch)
         }
         foreach ($hk in $currentHeaders.Keys) {
-            $hv = $currentHeaders[$hk]
-            if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
-                $req.Headers.Add($hk, [string]$hv)
+            $hv = [string]$currentHeaders[$hk]
+            if (-not [string]::IsNullOrWhiteSpace($hv) -and $hk -notmatch "[\r\n:]" -and $hv -notmatch "[\r\n]") {
+                $req.Headers.Add($hk, $hv)
             }
         }
         $resp = $null
@@ -1463,7 +1734,7 @@ function Invoke-DotNetHttpsBytes {
             $total = 0
             while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $total += $read
-                if ($total -gt 67108864) { $ms.Dispose(); throw "下载内容超过 64MB 上限" }
+                if ($total -gt $MaxBytes) { $ms.Dispose(); throw "下载内容超过上限 ($MaxBytes 字节)" }
                 $ms.Write($buffer, 0, $read)
             }
             $rawBytes = $ms.ToArray()
@@ -1539,7 +1810,8 @@ function Download-HttpsBytes {
         [Parameter(Mandatory)][string]$Url,
         [int]$TimeoutMs = 15000,
         [string]$IfNoneMatch = "",
-        [switch]$IncludeClientHeaders
+        [switch]$IncludeClientHeaders,
+        [int64]$MaxBytes = 67108864
     )
     [void](Assert-HttpsUrl -Url $Url -What "下载地址")
     $headersMap = @{}
@@ -1571,7 +1843,7 @@ function Download-HttpsBytes {
     # Tier 1: Prefer existing local yamabiko SOCKS5 proxy (127.0.0.1:1081)
     if ($script:CurlPath -and (Test-LocalPort -HostName $SocksHost -Port $SocksPort)) {
         try {
-            return Invoke-CurlHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap -ProxyArgs @("--socks5-hostname", "${SocksHost}:${SocksPort}")
+            return Invoke-CurlHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap -ProxyArgs @("--socks5-hostname", "${SocksHost}:${SocksPort}") -MaxBytes $MaxBytes
         } catch {
             $lastErr = $_
         }
@@ -1589,7 +1861,7 @@ function Download-HttpsBytes {
     } catch { }
     if ($hasSysProxy) {
         try {
-            return Invoke-DotNetHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap
+            return Invoke-DotNetHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap -MaxBytes $MaxBytes
         } catch {
             $lastErr = $_
         }
@@ -1597,7 +1869,7 @@ function Download-HttpsBytes {
 
     # Tier 3: Direct fallback (bypass proxy)
     try {
-        return Invoke-DotNetHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap -BypassProxy
+        return Invoke-DotNetHttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -HeadersMap $headersMap -BypassProxy -MaxBytes $MaxBytes
     } catch {
         throw
     }
@@ -1608,9 +1880,10 @@ function Download-HttpsText {
         [Parameter(Mandatory)][string]$Url,
         [int]$TimeoutMs = 15000,
         [string]$IfNoneMatch = "",
-        [switch]$IncludeClientHeaders
+        [switch]$IncludeClientHeaders,
+        [int64]$MaxBytes = 67108864
     )
-    $dl = Download-HttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -IncludeClientHeaders:$IncludeClientHeaders
+    $dl = Download-HttpsBytes -Url $Url -TimeoutMs $TimeoutMs -IfNoneMatch $IfNoneMatch -IncludeClientHeaders:$IncludeClientHeaders -MaxBytes $MaxBytes
     if ($dl.NotModified) {
         return [PSCustomObject]@{
             NotModified = $true
@@ -1657,6 +1930,8 @@ function Resolve-SafeRelativePath {
         if ([string]::IsNullOrWhiteSpace($seg)) { return $null }
         if ($seg -ne $seg.TrimEnd('.', ' ')) { return $null }
         if ($seg -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') { return $null }
+        # 8.3 short names (MANAGE~1.PS1) alias protected files.
+        if ($seg -match '~\d') { return $null }
     }
 
     $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\') + '\'
@@ -1793,7 +2068,7 @@ function Sync-Manifest {
     )
 
     try {
-        $dl = Download-HttpsText -Url $ManifestUrl -TimeoutMs 15000 -IncludeClientHeaders
+        $dl = Download-HttpsText -Url $ManifestUrl -TimeoutMs 15000 -IncludeClientHeaders -MaxBytes 2097152
         if ([string]::IsNullOrWhiteSpace($dl.Body)) {
             throw "清单内容为空"
         }
@@ -1813,6 +2088,7 @@ function Sync-Manifest {
         # Process other files first, and manager.ps1 last so re-exec happens after everything is synced
         $regularFiles = @()
         $selfEntry = $null
+        $seenPaths = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($fe in $fileEntries) {
             if ($null -eq $fe -or [string]::IsNullOrWhiteSpace($fe.path) -or [string]::IsNullOrWhiteSpace($fe.url)) {
                 throw "清单存在无效的 files 项"
@@ -1820,6 +2096,9 @@ function Sync-Manifest {
             $resolved = Resolve-SafeRelativePath -RelPath ([string]$fe.path)
             if ($null -eq $resolved) {
                 throw "非法文件路径：$($fe.path)"
+            }
+            if (-not $seenPaths.Add($resolved.Relative)) {
+                throw "清单存在重复文件路径：$($resolved.Relative)"
             }
             [void](Assert-HttpsUrl -Url ([string]$fe.url) -What "文件下载地址 $($fe.path)")
             $feSha = if ($fe.sha256) { ([string]$fe.sha256).Trim().ToLowerInvariant() } else { "" }
@@ -1834,7 +2113,7 @@ function Sync-Manifest {
                 Url        = ([string]$fe.url).Trim()
                 Sha256     = $feSha
                 Version    = if ($fe.version) { ([string]$fe.version).Trim() } else { "" }
-                Generation = if ($fe.generation) { [int]$fe.generation } else { 0 }
+                Generation = if ($fe.generation -match '^\d{1,9}$') { [int]$fe.generation } else { 0 }
             }
             if ($item.Relative -ieq "manager.ps1") {
                 $selfEntry = $item
@@ -1845,6 +2124,14 @@ function Sync-Manifest {
 
         $newManaged = New-Object System.Collections.Generic.List[string]
         $errorsList = New-Object System.Collections.Generic.List[string]
+        # Two-phase apply: download+verify EVERY file into a staging
+        # dir first; only then move them into place. A mid-sync failure
+        # can no longer leave a mixed old/new file set.
+        $stageDir = Join-Path $BaseDir (".sync-stage.$PID." + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        Protect-PrivatePath -Path $stageDir -Directory
+        $staged = @()
+        $stageFailed = $false
 
         $allowedExts = @(".exe", ".ps1", ".bat", ".cmd", ".txt", ".md", ".json", ".toml", ".ico")
         foreach ($item in $regularFiles) {
@@ -1884,11 +2171,11 @@ function Sync-Manifest {
                 }
             }
 
-            $tmpPath = "$($item.Full).tmp.$PID." + [guid]::NewGuid().ToString("N")
+            $tmpPath = Join-Path $stageDir ([guid]::NewGuid().ToString("N") + $ext)
             try {
                 Write-Step "正在下载更新：$($item.Relative)..." "Yellow"
                 $dlTimeout = if ($item.Relative -ieq "yamabiko.exe") { 90000 } else { 30000 }
-                $fdl = Download-HttpsBytes -Url $item.Url -TimeoutMs $dlTimeout
+                $fdl = Download-HttpsBytes -Url $item.Url -TimeoutMs $dlTimeout -MaxBytes $(if ($item.Relative -ieq "yamabiko.exe") { 67108864 } else { 8388608 })
                 if ($fdl.RawBytes.Length -eq 0) {
                     throw "下载内容为空"
                 }
@@ -1909,11 +2196,6 @@ function Sync-Manifest {
                         $r1.Close(); $r2.Close()
                         if ($sameText) { continue }
                     }
-                }
-
-                $parentDir = Split-Path -Parent $item.Full
-                if (-not (Test-Path $parentDir)) {
-                    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
                 }
 
                 if ($ext -eq ".ps1") {
@@ -1951,35 +2233,103 @@ function Sync-Manifest {
                             throw "拒绝降级 yamabiko.exe：清单 $($item.Version) < 已装 $floorVer"
                         }
                     }
-                    Stop-YamabikoCore -KeepCheckTask
-                    Start-Sleep -Milliseconds 400
-                    if (-not (Rotate-FileBackup -Path $ExePath)) {
-                        throw "yamabiko.exe 备份失败，中止覆盖（保留旧版）"
+                    # Authenticode: a present-but-invalid signature is
+                    # fatal. Unsigned is currently expected (no code
+                    # signing certificate yet); the mandatory SHA256
+                    # pin above is the gate until signing lands.
+                    try {
+                        $sig = Get-AuthenticodeSignature -FilePath $tmpPath
+                        if ($sig.Status -notin @("Valid", "NotSigned")) {
+                            throw "yamabiko.exe 签名状态异常：$($sig.Status)"
+                        }
+                        if ($sig.Status -eq "NotSigned") {
+                            Write-UpdateLog -Message "yamabiko.exe 未签名（以清单 SHA256 钉扎为准）"
+                        }
+                    } catch {
+                        if ($_.Exception.Message -like "*签名状态异常*") { throw }
                     }
-                    Write-UpdateLog -Message "yamabiko.exe 更新前已备份（.bak/.bak2 保留最近 2 版）"
+                    # PE version resource (read without executing the
+                    # candidate) must not contradict the manifest.
+                    try {
+                        $fv = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($tmpPath).FileVersion
+                        if ($fv -and $item.Version -match '^\d+(\.\d+)+$' -and $fv -match '^\d+(\.\d+)+') {
+                            if ([version]$matches[0] -lt [version]$item.Version) {
+                                throw "yamabiko.exe 文件版本 $fv 低于清单版本 $($item.Version)，拒绝"
+                            }
+                        }
+                    } catch {
+                        if ($_.Exception.Message -like "*文件版本*") { throw }
+                    }
                 }
-
-                Move-Item -Path $tmpPath -Destination $item.Full -Force
-                if ($relLower -eq "tsubasa-mesh\start-mesh.ps1") {
-                    # Keep the elevation hash pin in step with a
-                    # legitimate manifest update of the Mesh script.
-                    try { $State.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($item.Full)) } catch { }
-                }
-                if ($isExeUpdate) {
-                    # Only claim updated/restart-needed after the move
-                    # actually succeeded.
-                    $result.RestartNeeded = $true
-                    $result.ExeUpdated = $true
-                    if ($item.Version -match '^\d+(\.\d+)+$') { $State.lastExeVersion = $item.Version }
-                }
-                $result.UpdatedCount++
+                $staged += [PSCustomObject]@{ Item = $item; Tmp = $tmpPath; RelLower = $relLower; IsExe = $isExeUpdate }
             } catch {
+                $stageFailed = $true
                 if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
                 $errorsList.Add("$($item.Relative): $($_.Exception.Message)")
                 Set-UpdateStatus -State $State -Status "error:verify-or-download $($item.Relative)" -IsFailure `
-                    -LogMessage "文件更新失败，保留旧版，下次巡检自动重试：$($item.Relative)：$($_.Exception.Message)"
+                    -LogMessage "文件更新失败，整批未应用、保留旧版，下次巡检自动重试：$($item.Relative)：$($_.Exception.Message)"
             }
         }
+
+        # Apply phase (skipped entirely if any file failed staging).
+        if (-not $stageFailed -and $staged.Count -gt 0) {
+            $applied = @()
+            try {
+                foreach ($stg in $staged) {
+                    $item = $stg.Item
+                    # Re-verify no junction/symlink appeared since staging.
+                    if ($null -eq (Resolve-SafeRelativePath -RelPath $item.Relative)) {
+                        throw "应用前路径复核失败（联接点/符号链接）：$($item.Relative)"
+                    }
+                    $parentDir = Split-Path -Parent $item.Full
+                    if (-not (Test-Path $parentDir)) {
+                        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+                    }
+                    if ($stg.IsExe) {
+                        Stop-YamabikoCore -KeepCheckTask
+                        Start-Sleep -Milliseconds 400
+                        if (-not (Rotate-FileBackup -Path $ExePath)) {
+                            throw "yamabiko.exe 备份失败，中止覆盖（保留旧版）"
+                        }
+                        Write-UpdateLog -Message "yamabiko.exe 更新前已备份（.bak/.bak2 保留最近 2 版）"
+                    }
+                    $rollbackCopy = ""
+                    if (Test-Path $item.Full -PathType Leaf) {
+                        $rollbackCopy = Join-Path $stageDir ("rollback-" + [guid]::NewGuid().ToString("N"))
+                        Copy-Item -Path $item.Full -Destination $rollbackCopy -Force -ErrorAction Stop
+                    }
+                    Move-Item -Path $stg.Tmp -Destination $item.Full -Force -ErrorAction Stop
+                    $applied += [PSCustomObject]@{ Item = $item; Rollback = $rollbackCopy; IsExe = $stg.IsExe }
+                    if ($stg.RelLower -eq "tsubasa-mesh\start-mesh.ps1") {
+                        try { $State.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($item.Full)) } catch { }
+                    }
+                    if ($stg.IsExe) {
+                        $result.RestartNeeded = $true
+                        $result.ExeUpdated = $true
+                        if ($item.Version -match '^\d+(\.\d+)+$') { $State.lastExeVersion = $item.Version }
+                    }
+                    $result.UpdatedCount++
+                }
+            } catch {
+                # Roll back already-applied files so the set stays coherent.
+                foreach ($ap in $applied) {
+                    try {
+                        if ($ap.Rollback -and (Test-Path $ap.Rollback -PathType Leaf)) {
+                            Copy-Item -Path $ap.Rollback -Destination $ap.Item.Full -Force -ErrorAction Stop
+                        } elseif (Test-Path $ap.Item.Full -PathType Leaf) {
+                            Remove-Item $ap.Item.Full -Force -ErrorAction Stop
+                        }
+                    } catch { }
+                }
+                $result.RestartNeeded = $false
+                $result.ExeUpdated = $false
+                $result.UpdatedCount = 0
+                $errorsList.Add("apply: $($_.Exception.Message)")
+                Set-UpdateStatus -State $State -Status "error:manifest-apply-rolled-back" -IsFailure `
+                    -LogMessage "清单应用失败，已回滚本批文件：$($_.Exception.Message)"
+            }
+        }
+        if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
 
         # Deletions: explicit delete[] + files previously managed that disappeared from files[]
         $prevManaged = if ($null -ne $State.managedFiles) { @($State.managedFiles) } else { @() }
@@ -2107,7 +2457,7 @@ function Update-SelfScript {
     $bakPath = Join-Path $BaseDir "manager.ps1.bak"
 
     try {
-        $dl = Download-HttpsText -Url $ScriptUrl -TimeoutMs 15000
+        $dl = Download-HttpsText -Url $ScriptUrl -TimeoutMs 15000 -MaxBytes 4194304
         $remoteText = $dl.Body
         if ([string]::IsNullOrWhiteSpace($remoteText) -or $remoteText.Length -lt 500) {
             throw "下载内容为空或过短"
@@ -2255,6 +2605,66 @@ function Invoke-UpdatedSelf {
     exit $LASTEXITCODE
 }
 
+
+function Resolve-CloudBoolDirective {
+    # Cloud directives that change local persistence/behaviour
+    # (autostart, allow-mesh) need local confirmation: they apply only
+    # when the user has confirmed that exact value on this machine
+    # (status action prompts), or when they match the current local
+    # state (no change). Otherwise the value is recorded as pending
+    # and NOT applied. Returns $true/$false to apply, or $null.
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][ValidateSet("Autostart", "AllowMesh")][string]$Kind,
+          $CloudValue, $CurrentValue)
+    if ($null -eq $CloudValue) { return $null }
+    $want = [bool]$CloudValue
+    $consentProp = "cloud${Kind}Consent"
+    $pendingProp = "pendingCloud${Kind}"
+    $consent = $State.$consentProp
+    if ($null -ne $consent -and [bool]$consent -eq $want) {
+        $State.$pendingProp = $null
+        return $want
+    }
+    if ($null -ne $CurrentValue -and [bool]$CurrentValue -eq $want) {
+        $State.$consentProp = $want
+        $State.$pendingProp = $null
+        return $want
+    }
+    if ($null -eq $State.$pendingProp -or [bool]$State.$pendingProp -ne $want) {
+        Write-UpdateLog -Message "云端请求修改 $Kind 为 $want，等待本地确认（运行 manager.ps1 status 确认），暂未应用"
+    }
+    $State.$pendingProp = $want
+    return $null
+}
+
+function Confirm-PendingCloudDirectives {
+    # Interactive (status action): ask the local user about pending
+    # cloud directives and record consent. Never called silently.
+    $state = Get-State
+    $changed = $false
+    foreach ($kind in @("Autostart", "AllowMesh")) {
+        $pending = $state."pendingCloud$kind"
+        if ($null -eq $pending) { continue }
+        $label = if ($kind -eq "Autostart") { "开机自启" } else { "Mesh 组网" }
+        $wantText = if ([bool]$pending) { "开启" } else { "关闭" }
+        $answer = Read-Host "云端请求将「$label」设为$wantText，是否允许？(y/N)"
+        if ($answer -match '^[yY]') {
+            $state."cloud${kind}Consent" = [bool]$pending
+            $state."pendingCloud$kind" = $null
+            if ($kind -eq "Autostart") {
+                Set-Autostart -Enabled ([bool]$pending)
+                $state.autostart = [bool]$pending
+            }
+            Write-Host "[OK] 已允许云端将「$label」设为$wantText。" -ForegroundColor Green
+        } else {
+            $state."cloud${kind}Consent" = -not [bool]$pending
+            $state."pendingCloud$kind" = $null
+            Write-Host "已拒绝，本地「$label」保持不变；云端再次下发相同值将不再询问。" -ForegroundColor Yellow
+        }
+        $changed = $true
+    }
+    if ($changed) { Save-State -State $state }
+}
+
 function Fetch-CloudConfig {
     param(
         [Parameter(Mandatory)][string]$Url,
@@ -2262,7 +2672,7 @@ function Fetch-CloudConfig {
     )
 
     [void](Assert-HttpsUrl -Url $Url -What "订阅地址")
-    $dl = Download-HttpsText -Url $Url -TimeoutMs 15000 -IfNoneMatch $IfNoneMatch -IncludeClientHeaders
+    $dl = Download-HttpsText -Url $Url -TimeoutMs 15000 -IfNoneMatch $IfNoneMatch -IncludeClientHeaders -MaxBytes 2097152
     if ($dl.NotModified) {
         return [PSCustomObject]@{
             NotModified = $true
@@ -2335,7 +2745,8 @@ function Fetch-CloudConfig {
             continue
         }
         if ($trimmed -match '^#\s*tun[-_]?addr\s*[:=]\s*(\S+)\s*$') {
-            $tunAddr = $matches[1].Trim()
+            $candTun = $matches[1].Trim()
+            if (Test-TunAddr -Value $candTun) { $tunAddr = $candTun }
             continue
         }
         if ($trimmed -match '^#\s*status\s*[:=]\s*(\S+)\s*$') {
@@ -2343,14 +2754,14 @@ function Fetch-CloudConfig {
             continue
         }
         if ($trimmed -match '^#\s*message\s*[:=]\s*(.+?)\s*$') {
-            $cloudMessage = $matches[1].Trim()
+            $cloudMessage = Sanitize-LogText -Text $matches[1].Trim() -MaxLen 300
             continue
         }
-        if ($trimmed -match '^#\s*check[-_]?interval[-_]?hours\s*[:=]\s*(\d+)\s*$') {
+        if ($trimmed -match '^#\s*check[-_]?interval[-_]?hours\s*[:=]\s*(\d{1,5})\s*$') {
             $checkIntervalHours = [int]$matches[1]
             continue
         }
-        if ($trimmed -match '^#\s*check[-_]?interval[-_]?minutes\s*[:=]\s*(\d+)\s*$') {
+        if ($trimmed -match '^#\s*check[-_]?interval[-_]?minutes\s*[:=]\s*(\d{1,5})\s*$') {
             $checkIntervalMinutes = [int]$matches[1]
             continue
         }
@@ -2409,10 +2820,10 @@ function Fetch-CloudConfig {
 function Get-DesiredCheckMinutes {
     param($Cloud)
     if ($Cloud -and $Cloud.CheckIntervalMinutes -gt 0) {
-        return [Math]::Max(1, [Math]::Min(10080, [int]$Cloud.CheckIntervalMinutes))
+        return [Math]::Max(5, [Math]::Min(10080, [int]$Cloud.CheckIntervalMinutes))
     }
     if ($Cloud -and $Cloud.CheckIntervalHours -gt 0) {
-        return [Math]::Max(1, [Math]::Min(10080, [int]$Cloud.CheckIntervalHours * 60))
+        return [Math]::Max(5, [Math]::Min(10080, [int]$Cloud.CheckIntervalHours * 60))
     }
     return 1440
 }
@@ -2464,7 +2875,7 @@ function Ensure-MeshCompanion {
     }
     try {
         Write-Step "未找到 Mesh 组网脚本，正在自动下载 tsubasa-mesh..." "Cyan"
-        $dl = Download-HttpsText -Url $manifestUrl -TimeoutMs 15000 -IncludeClientHeaders
+        $dl = Download-HttpsText -Url $manifestUrl -TimeoutMs 15000 -IncludeClientHeaders -MaxBytes 2097152
         $manifest = $dl.Body | ConvertFrom-Json
         $entry = $null
         foreach ($fe in @($manifest.files)) {
@@ -2477,7 +2888,7 @@ function Ensure-MeshCompanion {
         if (([string]$entry.sha256).Trim().ToLowerInvariant() -notmatch '^[0-9a-f]{64}$') {
             throw "Mesh 脚本缺少合法 SHA256 钉扎，已拒绝下载"
         }
-        $fdl = Download-HttpsBytes -Url ([string]$entry.url) -TimeoutMs 30000
+        $fdl = Download-HttpsBytes -Url ([string]$entry.url) -TimeoutMs 30000 -MaxBytes 1048576
         if ($fdl.RawBytes.Length -eq 0) { throw "下载内容为空" }
         if (-not (Test-HashMatchesFile -Bytes $fdl.RawBytes -ExpectedSha256 ([string]$entry.sha256) -Extension ".ps1")) {
             throw "SHA256 校验不匹配"
@@ -2487,7 +2898,7 @@ function Ensure-MeshCompanion {
         $sr = New-Object System.IO.StreamReader((New-Object System.IO.MemoryStream(,$fdl.RawBytes)), [System.Text.Encoding]::UTF8, $true)
         $txt = $sr.ReadToEnd(); $sr.Close()
         $winTxt = $txt.TrimStart([char]0xFEFF).Replace("`r`n", "`n").Replace("`r", "`n").Replace("`n", "`r`n")
-        $tmpPath = "$localScript.tmp"
+        $tmpPath = "$localScript.tmp.$PID." + [guid]::NewGuid().ToString("N")
         [System.IO.File]::WriteAllText($tmpPath, $winTxt, $Utf8Bom)
         $tokens = $null; $parseErrs = $null
         [System.Management.Automation.Language.Parser]::ParseFile($tmpPath, [ref]$tokens, [ref]$parseErrs) | Out-Null
@@ -2535,7 +2946,13 @@ function Test-MeshRunning {
 function Start-MeshCompanion {
     param([object]$Cloud = $null)
     if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
-        $script:CloudAllowMesh = [bool]$Cloud.AllowMesh
+        $stConsent = Get-State
+        $meshCurrent = if (Test-MeshRunning) { $true } else { $stConsent.cloudAllowMeshConsent }
+        $applyMesh = Resolve-CloudBoolDirective -State $stConsent -Kind AllowMesh -CloudValue $Cloud.AllowMesh -CurrentValue $meshCurrent
+        Save-State -State $stConsent
+        $script:CloudAllowMesh = ($null -ne $applyMesh -and [bool]$applyMesh)
+    } else {
+        try { $script:CloudAllowMesh = [bool](Get-State).cloudAllowMeshConsent } catch { }
     }
     if (-not $script:CloudAllowMesh) {
         return
@@ -2575,7 +2992,11 @@ function Start-MeshCompanion {
             $exeHash = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($ExePath))
             if ($stMesh.meshExeSha256 -and $exeHash -ne ([string]$stMesh.meshExeSha256).ToLowerInvariant() -and
                 -not ([string]$stMesh.lastManifestStatus -like "synced*")) {
-                Write-UpdateLog -Message "yamabiko.exe 哈希与上次记录不一致（可能为正常更新），已更新记录"
+                # Exe changed outside a manifest sync: do not elevate
+                # it for Mesh until a legitimate sync re-pins it.
+                Write-Step "提示：yamabiko.exe 与上次钉扎哈希不一致且非清单同步更新，拒绝提权启动 Mesh（不影响主代理）。" "Yellow"
+                Write-UpdateLog -Message "yamabiko.exe 哈希与钉扎不一致，拒绝 Mesh 提权"
+                return
             }
             if ($exeHash -ne ([string]$stMesh.meshExeSha256).ToLowerInvariant()) {
                 $stMesh.meshExeSha256 = $exeHash
@@ -2745,8 +3166,20 @@ function Connect-WithFailover {
         $ordered = $Candidates
     }
 
+    # Bound failover: at most 20 candidates and 3 minutes total, so a
+    # huge/abnormal node list cannot occupy the patrol for hours.
+    if ($ordered.Count -gt 20) { $ordered = @($ordered | Select-Object -First 20) }
+    $prevConfigText = ""
+    if (Test-Path $ConfigPath -PathType Leaf) {
+        try { $prevConfigText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) } catch { }
+    }
+    $failoverDeadline = (Get-Date).AddMinutes(3)
     $lastReason = ""
     for ($i = 0; $i -lt $ordered.Count; $i++) {
+        if ((Get-Date) -gt $failoverDeadline) {
+            $lastReason = "failover 总时长超过 3 分钟，已停止尝试剩余节点"
+            break
+        }
         $cand = $ordered[$i]
         $modeTag = if ($cand.Look -eq "quic") { " [QUIC拟态: $(if ($cand.Sni) { $cand.Sni } else { 'www.cloudflare.com' })]" } else { "" }
         Write-Step "正在连接节点：$($cand.Name)$modeTag ($($i + 1)/$($ordered.Count))..." "Cyan"
@@ -2779,6 +3212,15 @@ function Connect-WithFailover {
         $lastReason = "$($cand.Name)：$($conn.Reason)"
     }
 
+    # All candidates failed: restore the previous config instead of
+    # leaving the core configured for the last failing node.
+    if ($prevConfigText) {
+        try {
+            Write-PrivateTextFile -Path $ConfigPath -Text $prevConfigText -Encoding $Utf8NoBom
+            Stop-YamabikoCore -KeepCheckTask
+            [void](Start-YamabikoCore)
+        } catch { }
+    }
     return [PSCustomObject]@{
         Connected  = $false
         Active     = ""
@@ -2791,6 +3233,8 @@ function Start-Workflow {
     if (Test-Path $StoppedFlagFile -PathType Leaf) {
         Remove-Item $StoppedFlagFile -Force -ErrorAction SilentlyContinue
     }
+    Protect-PrivatePath -Path $ConfigPath
+    Protect-PrivatePath -Path $StateFile
     $state = Get-State
     $cfg = Read-TomlInfo
     $isManual = (-not $Silent)
@@ -2865,8 +3309,13 @@ function Start-Workflow {
 
     # Sync Windows autostart if the cloud provided an explicit directive
     if ($cloud -and $null -ne $cloud.Autostart) {
-        Set-Autostart -Enabled ([bool]$cloud.Autostart)
-        $state.autostart = [bool]$cloud.Autostart
+        $applyAuto = Resolve-CloudBoolDirective -State $state -Kind Autostart -CloudValue $cloud.Autostart -CurrentValue (Get-AutostartEnabled)
+        if ($null -ne $applyAuto) {
+            Set-Autostart -Enabled ([bool]$applyAuto)
+            $state.autostart = [bool]$applyAuto
+        } else {
+            $state.autostart = Get-AutostartEnabled
+        }
     } else {
         $state.autostart = Get-AutostartEnabled
     }
@@ -3127,8 +3576,13 @@ function Invoke-CheckUpdate {
         }
 
         if ($null -ne $cloud.Autostart) {
-            Set-Autostart -Enabled ([bool]$cloud.Autostart)
-            $state.autostart = [bool]$cloud.Autostart
+            $applyAuto = Resolve-CloudBoolDirective -State $state -Kind Autostart -CloudValue $cloud.Autostart -CurrentValue (Get-AutostartEnabled)
+            if ($null -ne $applyAuto) {
+                Set-Autostart -Enabled ([bool]$applyAuto)
+                $state.autostart = [bool]$applyAuto
+            } else {
+                $state.autostart = Get-AutostartEnabled
+            }
         } else {
             $state.autostart = Get-AutostartEnabled
         }
@@ -3207,12 +3661,18 @@ function Start-WatchLoop {
             if (((Get-Date) - $lastVersionCheck).TotalSeconds -ge 60) {
                 $lastVersionCheck = Get-Date
                 try {
-                    $diskText = [System.IO.File]::ReadAllText($ScriptPath, [System.Text.Encoding]::UTF8)
-                    $vm = [regex]::Match($diskText, '\$ManagerVersion\s*=\s*"(\d+)\.(\d+)"')
-                    if ($vm.Success) {
-                        $diskVer = [version]("$($vm.Groups[1].Value).$($vm.Groups[2].Value)")
-                        if ($diskVer -gt [version]$ManagerVersion) {
-                            Write-UpdateLog -Message "watchdog 检测到磁盘 manager $diskVer 高于自身 $ManagerVersion，移交新版 watchdog"
+                    # AST-parse the on-disk script for its literal
+                    # version (a regex could match a comment/string),
+                    # and also hand over when content changed at the
+                    # same version (hotfix) or version went backwards
+                    # (rollback), not only on a higher version.
+                    $diskCheck = Test-ScriptSelfTest -ScriptFile $ScriptPath
+                    if ($diskCheck.Ok) {
+                        $diskVer = [version]$diskCheck.Version
+                        $diskHash = Get-NormalizedScriptHash -Text ([System.IO.File]::ReadAllText($ScriptPath, [System.Text.Encoding]::UTF8))
+                        if (-not $script:WatchdogSelfHash) { $script:WatchdogSelfHash = $diskHash }
+                        if ($diskVer -ne [version]$ManagerVersion -or $diskHash -ne $script:WatchdogSelfHash) {
+                            Write-UpdateLog -Message "watchdog 检测到磁盘 manager $diskVer 与自身 $ManagerVersion 不一致（版本或内容变化），移交新 watchdog"
                             $wp = Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, "watch", "-Silent", "-SkipSelfUpdate")
                             Write-PidFile -Path $WatchPidFile -Proc $wp -ExeFullPath $ScriptPath
                             return
@@ -3306,6 +3766,8 @@ function Show-Status {
     Write-Host "客户端版本 : $(if ($vi.Version) { "yamabiko $($vi.Version) (gen $($vi.Generation)) / manager $ManagerVersion" } else { "manager $ManagerVersion" })"
     Write-Host "SOCKS5     : $SocksHost`:$SocksPort ($(if ($portOk) { '监听中' } else { '未监听' }))"
     Write-Host "开机启动   : $(if ($autostart) { '已开启 (HKCU Run)' } else { '未开启' })"
+    if ($null -ne $state.pendingCloudAutostart) { Write-Host "待确认     : 云端请求修改开机自启（未应用）" -ForegroundColor Yellow }
+    if ($null -ne $state.pendingCloudAllowMesh) { Write-Host "待确认     : 云端请求修改 Mesh 组网（未应用）" -ForegroundColor Yellow }
     Write-Host "最近同步   : $($state.lastCheck) | $($state.lastSyncStatus)"
     if ($state.lastScriptStatus) {
         $scText = if ($state.lastScriptUpdate) { "$($state.lastScriptStatus) ($($state.lastScriptUpdate))" } else { $state.lastScriptStatus }
@@ -3423,7 +3885,11 @@ function Switch-Exit {
             }
         } elseif ($matchedEntry -and $null -ne $matchedEntry.Node) {
             $targetNode = $matchedEntry.Node
-            Write-Host "正在跨协议切换至：$($targetNode.Name)$($matchedEntry.Tag)..." -ForegroundColor Cyan
+            Write-Host "正在跨协议切换至：$(Sanitize-LogText -Text ([string]$targetNode.Name))$($matchedEntry.Tag)..." -ForegroundColor Cyan
+            $prevCfgText = ""
+            if (Test-Path $ConfigPath -PathType Leaf) {
+                try { $prevCfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) } catch { }
+            }
             Write-TomlForNode -SelectedNode $targetNode -AllNodes $cached -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $state.tunAddr
             Stop-YamabikoCore -KeepCheckTask
             Start-Sleep -Milliseconds 350
@@ -3440,7 +3906,15 @@ function Switch-Exit {
                     if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) { Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag }
                     $switched = $true
                 } else {
-                    Write-Host "[ERROR] 切换失败：$($conn.Reason)" -ForegroundColor Red
+                    Write-Host "[ERROR] 切换失败：$(Sanitize-LogText -Text ([string]$conn.Reason))，正在恢复原配置..." -ForegroundColor Red
+                    if ($prevCfgText) {
+                        try {
+                            Write-PrivateTextFile -Path $ConfigPath -Text $prevCfgText -Encoding $Utf8NoBom
+                            Stop-YamabikoCore -KeepCheckTask
+                            Start-Sleep -Milliseconds 350
+                            [void](Start-YamabikoCore)
+                        } catch { }
+                    }
                     if (-not $interactive) { exit 1 }
                 }
             }
@@ -3530,6 +4004,7 @@ switch ($Action) {
         Start-WatchLoop
     }
     "status" {
+        Confirm-PendingCloudDirectives
         Show-Status
     }
     "selftest" {

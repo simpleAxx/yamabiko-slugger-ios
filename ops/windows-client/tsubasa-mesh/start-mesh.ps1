@@ -7,6 +7,14 @@ $MeshDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ParentDir = Split-Path -Parent $MeshDir
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function Say([string]$m) { if (-not $Quiet) { Write-Host $m } }
+function Protect-PrivateFile([string]$Path) {
+    try {
+        if (-not (Test-Path $Path -PathType Leaf)) { return }
+        $icacls = Join-Path $env:WINDIR "System32\icacls.exe"
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & $icacls $Path /inheritance:r /grant:r "*${sid}:F" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
+    } catch { }
+}
 
 function Test-MeshAlreadyRunning {
     # Only trust 9302 when the listener is a yamabiko.exe from this
@@ -70,7 +78,19 @@ try {
             throw "Mesh 邀请地址必须使用 https"
         }
         Say "正在获取 Mesh 组网邀请..."
-        $resp = Invoke-RestMethod -Uri $inviteUrl -TimeoutSec 20
+        # Invite URL carries the subscription slug: fetch via System32
+        # curl with the URL on stdin (not the process command line),
+        # https-only redirects and a 64KB cap.
+        $curlExe = Join-Path $env:WINDIR "System32\curl.exe"
+        if (Test-Path $curlExe -PathType Leaf) {
+            $escUrl = $inviteUrl.Replace('\', '\\').Replace('"', '\"')
+            $inviteJson = ('url = "' + $escUrl + '"' + "`n") |
+                & $curlExe -fsS --proto "=https" --proto-redir "=https" --max-redirs 3 --max-filesize 65536 --max-time 20 -K -
+            if ($LASTEXITCODE -ne 0) { throw "获取 Mesh 邀请失败 (curl exit $LASTEXITCODE)" }
+            $resp = ($inviteJson | Out-String) | ConvertFrom-Json
+        } else {
+            $resp = Invoke-RestMethod -Uri $inviteUrl -TimeoutSec 20 -MaximumRedirection 0
+        }
         if (-not $resp.invite) { throw "面板未返回 Mesh 邀请" }
         Say "正在加入 Mesh 组网..."
         & $exe mesh join $MeshDir $resp.invite
@@ -83,14 +103,35 @@ try {
         # corrupt non-ASCII node names/passwords in the copy.
         $lines += [System.IO.File]::ReadAllLines($mainCfg, [System.Text.Encoding]::UTF8)
     }
+    # Strip the subscription URL from the Mesh copy: the Mesh core
+    # does not need it, and every extra copy is another credential
+    # at rest. Node password stays (the core needs it) under ACL.
+    $filtered = @()
+    $inSub = $false
+    foreach ($ln in $lines) {
+        if ($ln -match '^\s*\[subscription\]\s*$') { $inSub = $true; continue }
+        if ($inSub -and $ln -match '^\s*\[') { $inSub = $false }
+        if ($inSub) { continue }
+        $filtered += $ln
+    }
+    $lines = $filtered
     $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"", "", "[control]", "listen = `"127.0.0.1:9302`"")
     [System.IO.File]::WriteAllText($cfgPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
     # mesh-client.toml carries node passwords + subscription URL:
     # restrict to Administrators + SYSTEM + the current user.
+    Protect-PrivateFile $cfgPath
+    Protect-PrivateFile (Join-Path $MeshDir "mesh.toml")
+    Protect-PrivateFile (Join-Path $MeshDir "mesh-name.txt")
+    # A present-but-invalid Authenticode signature is fatal (unsigned
+    # is currently expected; manager hash-pins gate elevation).
     try {
-        $icacls = Join-Path $env:WINDIR "System32\icacls.exe"
-        & $icacls $cfgPath /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" "$($env:USERDOMAIN)\$($env:USERNAME):F" | Out-Null
-    } catch { }
+        $sig = Get-AuthenticodeSignature -FilePath $exe
+        if ($sig.Status -notin @("Valid", "NotSigned")) {
+            throw "yamabiko.exe 签名状态异常：$($sig.Status)，拒绝启动 Mesh"
+        }
+    } catch {
+        if ($_.Exception.Message -like "*签名状态异常*") { throw }
+    }
     Say "正在启动 Mesh 组网..."
     $proc = Start-Process -FilePath $exe -ArgumentList @("-config", "`"$cfgPath`"") -WindowStyle Hidden -WorkingDirectory $MeshDir -PassThru
     $deadline = (Get-Date).AddSeconds(10)
