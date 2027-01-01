@@ -1364,6 +1364,7 @@ public final class StreamConn: @unchecked Sendable {
         var nextID: UInt64
         var peerWindow: UInt64 = StreamConfig.protocolInitialStreamWindow
         var closed: Bool = false
+        var endedThere: Bool = false
         var stats = StreamStats()
         var wakePending: Bool = false
         var pingPending: Bool = false
@@ -1637,6 +1638,8 @@ public final class StreamConn: @unchecked Sendable {
 
     public var isClient: Bool { cfg.client }
     public var isClosed: Bool { sharedLock.withLock { $0.closed } }
+    /// Official `Conn.EndedThere`: the far end ended this connection and said so (fGone).
+    public var endedThere: Bool { sharedLock.withLock { $0.endedThere } }
     public var openStreamCount: Int { sharedLock.withLock { $0.streams.count } }
     public var stats: StreamStats { sharedLock.withLock { $0.stats } }
 
@@ -2791,6 +2794,7 @@ public final class StreamConn: @unchecked Sendable {
 
             case .gone:
                 cfg.log?("stream: peer has no matching connection (GONE); closing")
+                sharedLock.withLock { $0.endedThere = true }
                 close()
                 return
 

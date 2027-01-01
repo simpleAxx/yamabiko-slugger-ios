@@ -1401,34 +1401,15 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(map.signed, signedAfterFirst, "tidy() must not loop re-signing revocations")
     }
 
-    func testMeshSessionScoringPrefersFreshRelayOverStaleDirect() {
-        let freshDirect = MeshRuntime.sessionPreferenceScore(
-            isDirect: true,
-            peerHasSaidHave: true,
-            lastRXAge: 2.0,
-            matchesInitiator: true
-        )
-        let freshRelay = MeshRuntime.sessionPreferenceScore(
-            isDirect: false,
-            peerHasSaidHave: true,
-            lastRXAge: 2.0,
-            matchesInitiator: true
-        )
-        let staleDirect = MeshRuntime.sessionPreferenceScore(
-            isDirect: true,
-            peerHasSaidHave: true,
-            lastRXAge: 20.0,
-            matchesInitiator: true
-        )
-        let staleRelay = MeshRuntime.sessionPreferenceScore(
-            isDirect: false,
-            peerHasSaidHave: true,
-            lastRXAge: 20.0,
-            matchesInitiator: true
-        )
+    func testMeshSessionScoringPrefersDirectOverRelayOfficialBest() {
+        let freshDirect = MeshRuntime.sessionPreferenceScore(isDirect: true, matchesInitiator: true)
+        let freshRelay = MeshRuntime.sessionPreferenceScore(isDirect: false, matchesInitiator: true)
+        let staleDirect = MeshRuntime.sessionPreferenceScore(isDirect: true, matchesInitiator: true)
+        let staleRelay = MeshRuntime.sessionPreferenceScore(isDirect: false, matchesInitiator: true)
         XCTAssertGreaterThan(freshDirect, freshRelay)
-        XCTAssertGreaterThan(freshRelay, staleDirect)
+        XCTAssertGreaterThan(staleDirect, freshRelay)
         XCTAssertGreaterThan(staleDirect, staleRelay)
+        XCTAssertEqual(freshDirect, staleDirect)
     }
 
     func testStreamConnTriggersGoneOnRunawayBackfillWithZeroOpenStreams() throws {
@@ -1889,26 +1870,11 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertNil(MeshWireHelpers.parseExitSpec(""))
         XCTAssertNil(MeshWireHelpers.parseExitSpec("bad name>jp-cloud"))
 
-        let freshDirect = MeshRuntime.sessionPreferenceScore(
-            isDirect: true,
-            peerHasSaidHave: true,
-            lastRXAge: 2.0,
-            matchesInitiator: true
-        )
-        let freshRelay = MeshRuntime.sessionPreferenceScore(
-            isDirect: false,
-            peerHasSaidHave: true,
-            lastRXAge: 2.0,
-            matchesInitiator: true
-        )
-        let staleDirect = MeshRuntime.sessionPreferenceScore(
-            isDirect: true,
-            peerHasSaidHave: true,
-            lastRXAge: 30.0,
-            matchesInitiator: true
-        )
+        let freshDirect = MeshRuntime.sessionPreferenceScore(isDirect: true, matchesInitiator: true)
+        let freshRelay = MeshRuntime.sessionPreferenceScore(isDirect: false, matchesInitiator: true)
+        let staleDirect = MeshRuntime.sessionPreferenceScore(isDirect: true, matchesInitiator: true)
         XCTAssertGreaterThan(freshDirect, freshRelay)
-        XCTAssertGreaterThan(freshRelay, staleDirect)
+        XCTAssertGreaterThan(staleDirect, freshRelay)
     }
 
     func testMeshPQFirstSayHaveDeferredUntilUpgraded() throws {

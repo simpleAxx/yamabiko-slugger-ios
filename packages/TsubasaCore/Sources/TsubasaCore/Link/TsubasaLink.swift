@@ -491,6 +491,11 @@ public final class TsubasaLink: @unchecked Sendable {
         pathSet.pickDirect()
     }
 
+    /// Official `Link.Direct` presence check, without pickDirect's turn side effect.
+    public func hasDirectPath() -> Bool {
+        pathSet.hasDirectPath()
+    }
+
     private var fecSourceHdr: Int {
         session.hasCapability(TsubasaCrypto.cap312) ? FrameCodec.fecDataShortHdr : FrameCodec.fecDataHdr
     }

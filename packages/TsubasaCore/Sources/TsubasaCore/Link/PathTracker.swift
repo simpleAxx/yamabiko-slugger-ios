@@ -431,7 +431,11 @@ public final class PathSet: @unchecked Sendable {
     }
 
     public func hasDirectPath() -> Bool {
-        pickDirect() != nil
+        // Non-mutating (pickDirect advances the round-robin turn): any open,
+        // non-dead, non-relayed path answers, mirroring official pickDirect's ok().
+        lock.withLock { st in
+            st.send.contains { $0.open && !$0.dead && !$0.byWay }
+        }
     }
 
     /// Records wall-clock arrival time on `path` so `questionTerms` can detect >1m sleep silence (`longSilence`).

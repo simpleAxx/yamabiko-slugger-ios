@@ -1057,6 +1057,10 @@ public final class MeshRuntime: @unchecked Sendable {
         var silentDoorRecoveryCount: Int = 0
         var lastDecodeErrorLogAt: Date = Date(timeIntervalSince1970: 0)
         var overHalf: [MeshID: UInt32] = [:]
+        /// The peer's talk half as last said on the spoken (best) session
+        /// (official `talksOn(with:theirs:)`): a half belongs to the peer
+        /// incarnation, not to whichever session happened to carry a have.
+        var peerHalves: [MeshID: UInt32] = [:]
         var lastTalkDropLogAt: Date = Date(timeIntervalSince1970: 0)
     }
 
@@ -1231,10 +1235,8 @@ public final class MeshRuntime: @unchecked Sendable {
                                 st.peerSessions.removeValue(forKey: pid)
                                 st.peerLastDeadAt[pid] = now
                                 st.map.down(pid, now: now)
-                                if let tb = st.talks.removeValue(forKey: pid) {
-                                    closeQueue.append(tb)
-                                    st.halves[pid] = UInt32.random(in: 1...UInt32.max)
-                                }
+                                // Talk is of no session (official goOn(nil)):
+                                // it and both halves survive session loss.
                             } else {
                                 st.peerSessions[pid] = kept
                             }
@@ -1253,21 +1255,11 @@ public final class MeshRuntime: @unchecked Sendable {
                     let fwPkt = StreamConn.farewell()
                     for (pid, tb) in st.talks {
                         if tb.conn.isClosed {
-                            st.talks.removeValue(forKey: pid)
-                            closeQueue.append(tb)
-                            if let sess = self.bestSessionLocked(&st, for: pid),
-                               let wire = try? sess.link.encodeStream(token: tb.token, packet: fwPkt, filler: true) {
-                                sendQueue.append((wire, sess))
+                            var wires: [(PeerSession, Data)] = []
+                            if let ended = self.talkEndedLocked(&st, for: pid, wires: &wires) {
+                                closeQueue.append(ended)
                             }
-                            let newHalf = UInt32.random(in: 1...UInt32.max)
-                            st.halves[pid] = newHalf
-                            let digest = st.map.digestFor(pid)
-                            for s in (st.peerSessions[pid] ?? []) where !s.link.isSilent {
-                                s.link.sayHave(digest: digest.raw, half: newHalf)
-                                for wire in s.link.tell() {
-                                    sendQueue.append((wire, s))
-                                }
-                            }
+                            for (sess, wire) in wires { sendQueue.append((wire, sess)) }
                         } else if (st.peerSessions[pid] ?? []).isEmpty {
                             continue
                         } else if tb.conn.openStreamCount > 0 {
@@ -1434,6 +1426,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
                 st.talks.removeAll()
                 st.besideTalks.removeAll()
+                st.overHalf.removeAll()
                 for pid in st.peerSessions.keys {
                     st.map.down(pid, now: now)
                     st.halves[pid] = UInt32.random(in: 1...UInt32.max)
@@ -2044,51 +2037,42 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    static func sessionPreferenceScore(
-        isDirect: Bool,
-        peerHasSaidHave: Bool,
-        lastRXAge: TimeInterval,
-        matchesInitiator: Bool
-    ) -> Int {
-        var score = 0
-        if lastRXAge < 12.0 { score += 16 }
-        if isDirect { score += 8 }
-        if peerHasSaidHave { score += 4 }
-        if matchesInitiator { score += 1 }
-        return score
+    /// Official `neighbour.best()` (`relay/mesh.go`): a session with a direct
+    /// path outranks one without (+2), and of like ones the last made by the
+    /// end whose it is to make wins (+1); ties go to the newest session
+    /// (iteration is newest-first with a strict greater-than). Freshness and
+    /// said-have deliberately carry no weight: both ends must pick the same
+    /// spoken session from the same session set, or have/talk halves are
+    /// said on a session the peer does not speak on and the talk token
+    /// never lines up.
+    static func sessionPreferenceScore(isDirect: Bool, matchesInitiator: Bool) -> Int {
+        (isDirect ? 2 : 0) + (matchesInitiator ? 1 : 0)
+    }
+
+    /// What a closed main talk means for the halves (official `Mesh.ended`):
+    /// ended there -> remember the peer half as over and let the sessions go,
+    /// without rotating our half; ended here -> rotate our half and say it
+    /// again, without marking the peer half over. Doing both (the old
+    /// rotateClosedTalk) blocked receiveTalk for the peer's unchanged half
+    /// forever and farewelled the peer's replacement talk.
+    enum TalkEndedAction: Equatable {
+        case peerHalfOver
+        case rotateOwnHalf
+    }
+
+    static func talkEndedAction(endedThere: Bool) -> TalkEndedAction {
+        endedThere ? .peerHalfOver : .rotateOwnHalf
     }
 
     private func bestSessionLocked(_ st: inout State, for peerID: MeshID, preferredRelay: MeshID? = nil) -> PeerSession? {
         guard let list = st.peerSessions[peerID], !list.isEmpty else { return nil }
-        if let preferredRelay {
-            var bestRelay: PeerSession?
-            var bestRelayScore = -1
-            let now = Date()
-            for s in list.reversed() where !s.link.isSilent && s.relayBy == preferredRelay {
-                let score = Self.sessionPreferenceScore(
-                    isDirect: false,
-                    peerHasSaidHave: s.peerHasSaidHave,
-                    lastRXAge: now.timeIntervalSince(s.lastRX),
-                    matchesInitiator: true
-                )
-                if score > bestRelayScore {
-                    bestRelayScore = score
-                    bestRelay = s
-                }
-            }
-            if let bestRelay {
-                return bestRelay
-            }
-        }
         let makes = shouldInitiateLocked(&st, peerID: peerID)
-        let now = Date()
         var best: PeerSession?
         var bestScore = -1
         for s in list.reversed() where !s.link.isSilent {
+            if let preferredRelay, s.relayBy != preferredRelay { continue }
             let score = Self.sessionPreferenceScore(
-                isDirect: s.isDirect,
-                peerHasSaidHave: s.peerHasSaidHave,
-                lastRXAge: now.timeIntervalSince(s.lastRX),
+                isDirect: s.link.hasDirectPath(),
                 matchesInitiator: s.mine == makes
             )
             if score > bestScore {
@@ -2096,7 +2080,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 best = s
             }
         }
-        return best ?? list.last
+        return best
     }
 
     private static func isPhysicalInterfaceName(_ name: String) -> Bool {
@@ -2285,25 +2269,11 @@ public final class MeshRuntime: @unchecked Sendable {
                 if alive.isEmpty {
                     st.peerSessions.removeValue(forKey: pid)
                     m.down(pid, now: now)
-                    if let tb = st.talks[pid], tb.conn.isClosed || (lostHardTimeout && tb.conn.openStreamCount == 0) || (!lostDead && tb.conn.openStreamCount == 0) {
-                        st.talks.removeValue(forKey: pid)
-                        w.expiredTalks.append(tb)
-                        st.halves[pid] = UInt32.random(in: 1...UInt32.max)
-                    } else if !lostDead || st.talks[pid]?.conn.openStreamCount == 0 {
-                        if let tb = st.talks.removeValue(forKey: pid) {
-                            w.expiredTalks.append(tb)
-                        }
-                        st.halves[pid] = UInt32.random(in: 1...UInt32.max)
-                    }
-                    let staleBesideKeys = st.besideTalks.keys.filter { bk in
-                        guard bk.peerID == pid, let tb = st.besideTalks[bk] else { return false }
-                        return tb.conn.isClosed || (lostHardTimeout && tb.conn.openStreamCount == 0) || (!lostDead && tb.conn.openStreamCount == 0)
-                    }
-                    for bk in staleBesideKeys {
-                        if let tb = st.besideTalks.removeValue(forKey: bk) {
-                            w.expiredTalks.append(tb)
-                        }
-                    }
+                    // Talk/beside talks survive session loss with both halves
+                    // unchanged (official goOn(nil)); closed talks are ended
+                    // in section 4 below. Deleting + rotating the half here
+                    // desynced the token from the peer on every churn.
+                    _ = lostHardTimeout
                 } else {
                     st.peerSessions[pid] = alive
                 }
@@ -2372,20 +2342,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     if kept.isEmpty {
                         st.peerSessions.removeValue(forKey: pid)
                         m.down(pid, now: now)
-                        if let tb = st.talks[pid], tb.conn.isClosed || tb.conn.openStreamCount == 0 {
-                            st.talks.removeValue(forKey: pid)
-                            w.expiredTalks.append(tb)
-                            st.halves[pid] = UInt32.random(in: 1...UInt32.max)
-                        }
-                        let staleBesideKeys = st.besideTalks.keys.filter { bk in
-                            guard bk.peerID == pid, let tb = st.besideTalks[bk] else { return false }
-                            return tb.conn.isClosed || tb.conn.openStreamCount == 0
-                        }
-                        for bk in staleBesideKeys {
-                            if let tb = st.besideTalks.removeValue(forKey: bk) {
-                                w.expiredTalks.append(tb)
-                            }
-                        }
+                        // Talks survive session loss (see prune above).
                     } else {
                         st.peerSessions[pid] = kept
                     }
@@ -2519,26 +2476,15 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
             }
 
-            // 4. iOS Jetsam closed talk cleanup + idle rest() (preserve healthy talkToken)
-            let fwPkt = StreamConn.farewell()
+            // 4. Closed talk cleanup (official Mesh.ended) + idle rest()
             for (pid, tb) in st.talks {
                 let isExit = st.isExitPeer(pid)
                 if tb.conn.isClosed {
-                    st.talks.removeValue(forKey: pid)
-                    w.expiredTalks.append(tb)
-                    if let sess = bestSessionLocked(&st, for: pid),
-                       let wire = try? sess.link.encodeStream(token: tb.token, packet: fwPkt, filler: true) {
-                        w.toSend.append((wire, sess))
+                    var wires: [(PeerSession, Data)] = []
+                    if let ended = talkEndedLocked(&st, for: pid, wires: &wires) {
+                        w.expiredTalks.append(ended)
                     }
-                    let newHalf = UInt32.random(in: 1...UInt32.max)
-                    st.halves[pid] = newHalf
-                    let digest = m.digestFor(pid)
-                    for s in (st.peerSessions[pid] ?? []) where !s.link.isSilent {
-                        s.link.sayHave(digest: digest.raw, half: newHalf)
-                        for wire in s.link.tell() {
-                            w.toSend.append((wire, s))
-                        }
-                    }
+                    for (sess, wire) in wires { w.toSend.append((wire, sess)) }
                 } else if !isExit && tb.conn.openStreamCount == 0 && now.timeIntervalSince(tb.lastActiveAt) >= Self.idleTalkReapSeconds {
                     tb.conn.rest()
                     tb.lastActiveAt = now
@@ -3142,11 +3088,22 @@ public final class MeshRuntime: @unchecked Sendable {
                     ps.peerHaveDigest = d
                     ps.peerHalf = peerHalf
                     ps.peerHasSaidHave = true
+                    st.map.have(from: ps.peerID, digest: d, now: now)
+                    let justEntered = !wasIn && st.map.isIn
+                    // Official heard()/have(): only the spoken (best) session's
+                    // have names the talk. A have on another session is stored
+                    // on that session (link.Had) for when it becomes spoken,
+                    // but must not tear down the talk or move the peer half:
+                    // a stale relay/old-incarnation session doing so was
+                    // killing the live talk and desyncing the token.
+                    let spoken = bestSessionLocked(&st, for: ps.peerID)
+                    guard spoken === ps || spoken == nil else {
+                        return (justEntered, prevDigest != d, nil, nil)
+                    }
                     if let over = st.overHalf[ps.peerID], over != peerHalf {
                         st.overHalf.removeValue(forKey: ps.peerID)
                     }
-                    st.map.have(from: ps.peerID, digest: d, now: now)
-                    let justEntered = !wasIn && st.map.isIn
+                    st.peerHalves[ps.peerID] = peerHalf
                     // If an existing talk has a mismatched token (peer restarted), tear it down so it re-establishes cleanly.
                     let expectedTok = MeshWireHelpers.talkToken(
                         selfID: st.map.selfID,
@@ -3203,36 +3160,33 @@ public final class MeshRuntime: @unchecked Sendable {
                 handleInboundVia(from: ps.peerID, node: node, how: how, datagram: dgram)
 
             case .stream(let token, let data):
-                if let conn = receiveTalk(for: ps.peerID, token: token, session: ps) {
+                let (talkConn, dropReason) = receiveTalk(for: ps.peerID, token: token, session: ps)
+                if let conn = talkConn {
                     let wasClosed = conn.isClosed
                     conn.receive(data, path: path)
                     if !wasClosed && conn.isClosed && !MeshWireHelpers.isBeside(token) {
-                        rotateClosedTalk(for: ps.peerID)
+                        talkEnded(for: ps.peerID)
                     }
                 } else if !StreamConn.isFarewell(data) {
-                    let (fwWire, shouldLog): (Data?, Bool) = stateLock.withLock { st in
-                        var logNow = false
-                        if now.timeIntervalSince(st.lastTalkDropLogAt) >= 5.0 {
-                            st.lastTalkDropLogAt = now
-                            logNow = true
-                        }
-                        let last = st.lastStaleFarewellAt[token] ?? Date(timeIntervalSince1970: 0)
-                        guard now.timeIntervalSince(last) >= 2.0 else { return (nil, logNow) }
-                        st.lastStaleFarewellAt[token] = now
-                        return (try? ps.link.encodeStream(token: token, packet: StreamConn.farewell(), filler: true), logNow)
+                    // Official said(): a packet for a talk that is over, or
+                    // whose name this end has yet to hear, is dropped
+                    // silently. Farewelling it killed the peer's replacement
+                    // talk (same token after a half rotation) and deadlocked
+                    // the pair into rx-drop/down=0.
+                    let shouldLog: Bool = stateLock.withLock { st in
+                        guard now.timeIntervalSince(st.lastTalkDropLogAt) >= 5.0 else { return false }
+                        st.lastTalkDropLogAt = now
+                        return true
                     }
                     if shouldLog {
-                        logger?("mesh-talk: rx drop peer=\(ps.peerID.hexString.prefix(6)) token=\(String(format: "%08x", token))")
-                    }
-                    if let fwWire {
-                        sendSealed(fwWire, on: ps)
+                        logger?("mesh-talk: rx drop peer=\(ps.peerID.hexString.prefix(6)) reason=\(dropReason ?? "unknown") sid=\(ps.link.id) mine=\(ps.mine) relay=\(ps.relayBy != nil)")
                     }
                 }
 
             case .data(let payload, _, _):
                 // CapDatagramPacket direct UDP stream datagram demux (`0x01 | token | streamID | payload`).
                 if let dg = DatagramPacketCodec.decode(payload),
-                   let conn = receiveTalk(for: ps.peerID, token: dg.token, session: ps) {
+                   let conn = receiveTalk(for: ps.peerID, token: dg.token, session: ps).conn {
                     conn.deliverDatagram(streamID: dg.streamID, payload: dg.payload)
                 }
 
@@ -3262,7 +3216,7 @@ public final class MeshRuntime: @unchecked Sendable {
         enum Lookup {
             case existing(TalkBox, staleSession: (PeerSession, Data)?, needRelayNudge: Bool)
             case create(TalkSpec, flushWires: [(PeerSession, Data)], needRelayNudge: Bool)
-            case unavailable(needRelayNudge: Bool)
+            case unavailable(needRelayNudge: Bool, wires: [(PeerSession, Data)] = [])
         }
         let effRelay = (viaRelay != nil && viaRelay != .zero) ? viaRelay : nil
         let lookup: Lookup = stateLock.withLock { st in
@@ -3282,7 +3236,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     for k in closedKeys { st.besideTalks.removeValue(forKey: k) }
                 }
                 let tok = MeshWireHelpers.besideToken(half: halfLocked(&st, for: peerID))
-                return .create(TalkSpec(peerID: peerID, token: tok, isClient: true, isBeside: true, isExit: true, relayBy: effRelay, peerHalf: sess.peerHalf, overhead: sess.link.streamOverhead()), flushWires: [], needRelayNudge: needNudge)
+                return .create(TalkSpec(peerID: peerID, token: tok, isClient: true, isBeside: true, isExit: true, relayBy: effRelay, peerHalf: st.peerHalves[peerID] ?? sess.peerHalf, overhead: sess.link.streamOverhead()), flushWires: [], needRelayNudge: needNudge)
             }
             var flushWires: [(PeerSession, Data)] = []
             if let existing = st.talks[peerID] {
@@ -3291,28 +3245,34 @@ public final class MeshRuntime: @unchecked Sendable {
                     let staleProbe = now.timeIntervalSince(sess.lastRX) > 6.0 ? (sess, sess.link.keepaliveOn(path: 0).wire) : nil
                     return .existing(existing, staleSession: staleProbe, needRelayNudge: false)
                 }
-                st.talks.removeValue(forKey: peerID)
-                let newHalf = UInt32.random(in: 1...UInt32.max)
-                st.halves[peerID] = newHalf
-                let digest = st.map.digestFor(peerID)
-                for s in (st.peerSessions[peerID] ?? []) where !s.link.isSilent {
-                    s.link.sayHave(digest: digest.raw, half: newHalf)
-                    for wire in s.link.tell() {
-                        flushWires.append((s, wire))
-                    }
+                // Official Mesh.ended: ended-there marks the peer half over
+                // and lets the sessions go (wait for the peer's new half);
+                // ended-here rotates our half and says it again.
+                let endedThere = existing.conn.endedThere
+                _ = talkEndedLocked(&st, for: peerID, wires: &flushWires)
+                if endedThere {
+                    return .unavailable(needRelayNudge: false, wires: flushWires)
                 }
             }
-            guard sess.peerHasSaidHave else { return .unavailable(needRelayNudge: false) }
+            guard let peerHalf = knownPeerHalfLocked(&st, for: peerID, session: sess) else {
+                return .unavailable(needRelayNudge: false, wires: flushWires)
+            }
+            // Official talksOn refuses a peer half that is over: no talk
+            // until the peer comes back with another half.
+            if st.overHalf[peerID] == peerHalf {
+                return .unavailable(needRelayNudge: false, wires: flushWires)
+            }
             let selfHalf = halfLocked(&st, for: peerID)
-            let tok = MeshWireHelpers.talkToken(selfID: st.map.selfID, peerID: peerID, selfHalf: selfHalf, peerHalf: sess.peerHalf)
+            let tok = MeshWireHelpers.talkToken(selfID: st.map.selfID, peerID: peerID, selfHalf: selfHalf, peerHalf: peerHalf)
             let isClient = st.map.selfID < peerID
             let isExit = st.isExitPeer(peerID)
-            return .create(TalkSpec(peerID: peerID, token: tok, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: sess.peerHalf, overhead: sess.link.streamOverhead()), flushWires: flushWires, needRelayNudge: false)
+            return .create(TalkSpec(peerID: peerID, token: tok, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: peerHalf, overhead: sess.link.streamOverhead()), flushWires: flushWires, needRelayNudge: false)
         }
 
         switch lookup {
-        case .unavailable(let needRelayNudge):
-            if needRelayNudge {
+        case .unavailable(let needRelayNudge, let wires):
+            for (sess, wire) in wires { sendSealed(wire, on: sess) }
+            if needRelayNudge || !wires.isEmpty {
                 ioQueue.async { [weak self] in self?.maintenanceTick() }
             }
             return nil
@@ -3335,18 +3295,20 @@ public final class MeshRuntime: @unchecked Sendable {
             }
             // Construct StreamConn OUTSIDE stateLock because StreamConn.init synchronously invokes config.path()!
             let candidate = buildTalk(spec: spec)
-            let (winner, won): (TalkBox, Bool) = stateLock.withLock { st in
+            let (winner, won, displaced): (TalkBox, Bool, TalkBox?) = stateLock.withLock { st in
                 if spec.isBeside {
                     let k = TalkKey(peerID: spec.peerID, token: spec.token)
-                    if let cur = st.besideTalks[k] { return (cur, false) }
+                    if let cur = st.besideTalks[k] { return (cur, false, nil) }
                     st.besideTalks[k] = candidate
-                    return (candidate, true)
+                    return (candidate, true, nil)
                 } else {
-                    if let cur = st.talks[spec.peerID], cur.token == spec.token { return (cur, false) }
+                    if let cur = st.talks[spec.peerID], cur.token == spec.token { return (cur, false, nil) }
+                    let old = st.talks[spec.peerID]
                     st.talks[spec.peerID] = candidate
-                    return (candidate, true)
+                    return (candidate, true, old)
                 }
             }
+            displaced?.conn.close()
             if won {
                 startAcceptLoop(for: winner)
             } else {
@@ -3356,11 +3318,68 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    private func receiveTalk(for peerID: MeshID, token: UInt32, session: PeerSession) -> StreamConn? {
+    /// The peer half that names the main talk: as last said on the spoken
+    /// session, falling back to this session's stored have only when no
+    /// spoken half is known yet. A half belongs to the peer incarnation,
+    /// not to the session that carried it.
+    private func knownPeerHalfLocked(_ st: inout State, for peerID: MeshID, session: PeerSession) -> UInt32? {
+        if session.peerHasSaidHave, bestSessionLocked(&st, for: peerID) === session {
+            st.peerHalves[peerID] = session.peerHalf
+            return session.peerHalf
+        }
+        if let known = st.peerHalves[peerID] { return known }
+        return session.peerHasSaidHave ? session.peerHalf : nil
+    }
+
+    /// Official `Mesh.ended` for a closed main talk (see TalkEndedAction).
+    /// Caller holds stateLock; wires are sent by the caller after unlocking.
+    @discardableResult
+    private func talkEndedLocked(_ st: inout State, for peerID: MeshID, wires: inout [(PeerSession, Data)]) -> TalkBox? {
+        guard let cur = st.talks[peerID], cur.conn.isClosed else { return nil }
+        st.talks.removeValue(forKey: peerID)
+        switch Self.talkEndedAction(endedThere: cur.conn.endedThere) {
+        case .peerHalfOver:
+            st.overHalf[peerID] = cur.peerHalf
+            // The peer ended it and lets every session of the two go
+            // (official link.Over on all): retire ours so maintenance
+            // re-dials and the peer returns with another half.
+            for s in st.peerSessions[peerID] ?? [] {
+                st.sessionsBySID.removeValue(forKey: s.link.id)
+                if let ko = keepOverWire(s, anew: true) { wires.append((s, ko)) }
+            }
+            st.peerSessions.removeValue(forKey: peerID)
+            st.map.down(peerID, now: Date())
+        case .rotateOwnHalf:
+            let newHalf = UInt32.random(in: 1...UInt32.max)
+            st.halves[peerID] = newHalf
+            let digest = st.map.digestFor(peerID)
+            for s in (st.peerSessions[peerID] ?? []) where !s.link.isSilent {
+                s.link.sayHave(digest: digest.raw, half: newHalf)
+                for wire in s.link.tell() {
+                    wires.append((s, wire))
+                }
+            }
+        }
+        return cur
+    }
+
+    private func talkEnded(for peerID: MeshID) {
+        var wires: [(PeerSession, Data)] = []
+        let ended = stateLock.withLock { st -> TalkBox? in
+            talkEndedLocked(&st, for: peerID, wires: &wires)
+        }
+        guard let ended else { return }
+        for (sess, wire) in wires { sendSealed(wire, on: sess) }
+        logger?("mesh-talk: ended peer=\(peerID.hexString.prefix(6)) endedThere=\(ended.conn.endedThere)")
+        ioQueue.async { [weak self] in self?.maintenanceTick() }
+        onMapChanged?()
+    }
+
+    private func receiveTalk(for peerID: MeshID, token: UInt32, session: PeerSession) -> (conn: StreamConn?, dropReason: String?) {
         enum Lookup {
             case existing(TalkBox)
-            case create(TalkSpec)
-            case unavailable
+            case create(TalkSpec, displaced: TalkBox?, wires: [(PeerSession, Data)])
+            case unavailable(String, wires: [(PeerSession, Data)])
         }
         let lookup: Lookup = stateLock.withLock { st in
             if MeshWireHelpers.isBeside(token) {
@@ -3372,60 +3391,75 @@ public final class MeshRuntime: @unchecked Sendable {
                     }
                     st.besideTalks.removeValue(forKey: k)
                 }
-                guard st.map.knows(peerID) else { return .unavailable }
-                return .create(TalkSpec(peerID: peerID, token: token, isClient: false, isBeside: true, isExit: false, relayBy: session.relayBy, peerHalf: session.peerHalf, overhead: session.link.streamOverhead()))
+                guard st.map.knows(peerID) else { return .unavailable("unknown-peer", wires: []) }
+                return .create(TalkSpec(peerID: peerID, token: token, isClient: false, isBeside: true, isExit: false, relayBy: session.relayBy, peerHalf: st.peerHalves[peerID] ?? session.peerHalf, overhead: session.link.streamOverhead()), displaced: nil, wires: [])
             }
+            guard st.map.knows(peerID) else { return .unavailable("unknown-peer", wires: []) }
             if let existing = st.talks[peerID], existing.token == token {
                 if !existing.conn.isClosed {
                     existing.lastActiveAt = Date()
                     return .existing(existing)
                 }
-                // Never recreate a new StreamConn with the exact same dead token (prevents GONE loop).
-                st.talks.removeValue(forKey: peerID)
-                st.overHalf[peerID] = existing.peerHalf
-                return .unavailable
+                var wires: [(PeerSession, Data)] = []
+                let endedThere = existing.conn.endedThere
+                _ = talkEndedLocked(&st, for: peerID, wires: &wires)
+                return .unavailable(endedThere ? "talk-ended-there" : "talk-ended-here", wires: wires)
             }
-            guard st.map.knows(peerID), session.peerHasSaidHave else { return .unavailable }
-            if let over = st.overHalf[peerID], over == session.peerHalf {
-                return .unavailable
+            guard let peerHalf = knownPeerHalfLocked(&st, for: peerID, session: session) else {
+                return .unavailable("no-peer-half", wires: [])
+            }
+            if st.overHalf[peerID] == peerHalf {
+                return .unavailable("peer-half-over", wires: [])
             }
             let expected = MeshWireHelpers.talkToken(
                 selfID: st.map.selfID,
                 peerID: peerID,
                 selfHalf: halfLocked(&st, for: peerID),
-                peerHalf: session.peerHalf
+                peerHalf: peerHalf
             )
-            guard token == expected else { return .unavailable }
+            guard token == expected else { return .unavailable("token-mismatch", wires: []) }
+            // Token names the current halves but the stored talk is from an
+            // older pair (stream beat the have that would have replaced it):
+            // replace it, as official talksOn/forget does.
+            let displaced = st.talks.removeValue(forKey: peerID)
             let isClient = st.map.selfID < peerID
             let isExit = st.isExitPeer(peerID)
-            return .create(TalkSpec(peerID: peerID, token: token, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: session.peerHalf, overhead: session.link.streamOverhead()))
+            return .create(TalkSpec(peerID: peerID, token: token, isClient: isClient, isBeside: false, isExit: isExit, relayBy: nil, peerHalf: peerHalf, overhead: session.link.streamOverhead()), displaced: displaced, wires: [])
         }
 
         switch lookup {
-        case .unavailable:
-            return nil
+        case .unavailable(let reason, let wires):
+            for (sess, wire) in wires { sendSealed(wire, on: sess) }
+            if !wires.isEmpty {
+                ioQueue.async { [weak self] in self?.maintenanceTick() }
+            }
+            return (nil, reason)
         case .existing(let box):
-            return box.conn
-        case .create(let spec):
+            return (box.conn, nil)
+        case .create(let spec, let displaced, let wires):
+            for (sess, wire) in wires { sendSealed(wire, on: sess) }
+            displaced?.conn.close()
             let candidate = buildTalk(spec: spec)
-            let (winner, won): (TalkBox, Bool) = stateLock.withLock { st in
+            let (winner, won, raced): (TalkBox, Bool, TalkBox?) = stateLock.withLock { st in
                 if spec.isBeside {
                     let k = TalkKey(peerID: spec.peerID, token: spec.token)
-                    if let cur = st.besideTalks[k] { return (cur, false) }
+                    if let cur = st.besideTalks[k] { return (cur, false, nil) }
                     st.besideTalks[k] = candidate
-                    return (candidate, true)
+                    return (candidate, true, nil)
                 } else {
-                    if let cur = st.talks[spec.peerID], cur.token == spec.token { return (cur, false) }
+                    if let cur = st.talks[spec.peerID], cur.token == spec.token { return (cur, false, nil) }
+                    let old = st.talks[spec.peerID]
                     st.talks[spec.peerID] = candidate
-                    return (candidate, true)
+                    return (candidate, true, old)
                 }
             }
+            raced?.conn.close()
             if won {
                 startAcceptLoop(for: winner)
             } else {
                 candidate.conn.close()
             }
-            return winner.conn
+            return (winner.conn, nil)
         }
     }
 
@@ -3503,29 +3537,6 @@ public final class MeshRuntime: @unchecked Sendable {
         )
         let conn = StreamConn(config: cfg)
         return TalkBox(peerID: peerID, token: token, isClient: isClient, isBeside: isBeside, isExitBudget: isExit, relayBy: relayBy, conn: conn, peerHalf: spec.peerHalf)
-    }
-
-    private func rotateClosedTalk(for peerID: MeshID) {
-        let toSend: [(PeerSession, Data)] = stateLock.withLock { st in
-            if let cur = st.talks[peerID], cur.conn.isClosed {
-                st.talks.removeValue(forKey: peerID)
-                st.overHalf[peerID] = cur.peerHalf
-            }
-            let newHalf = UInt32.random(in: 1...UInt32.max)
-            st.halves[peerID] = newHalf
-            let digest = st.map.digestFor(peerID)
-            var out: [(PeerSession, Data)] = []
-            for s in (st.peerSessions[peerID] ?? []) where !s.link.isSilent {
-                s.link.sayHave(digest: digest.raw, half: newHalf)
-                for wire in s.link.tell() {
-                    out.append((s, wire))
-                }
-            }
-            return out
-        }
-        for (sess, wire) in toSend {
-            sendSealed(wire, on: sess)
-        }
     }
 
     private func sendTalkPacket(peerID: MeshID, token: UInt32, on path: UInt8? = nil, packet: Data, filler: Bool, relayBy: MeshID? = nil) -> Bool {
