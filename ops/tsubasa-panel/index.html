@@ -1,106 +1,208 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-theme-choice="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tsubasa 统一管理面板</title>
+<script>
+// Apply the saved theme before first paint (UI preference only, localStorage).
+(function () {
+  var choice = "auto";
+  try { choice = localStorage.getItem("tsubasa-panel-theme") || "auto"; } catch (e) {}
+  if (["auto", "light", "dark"].indexOf(choice) < 0) choice = "auto";
+  var dark = choice === "dark" || (choice === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.themeChoice = choice;
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+})();
+</script>
 <style>
-:root {
-  --bg: #0f141c; --card: #161d28; --card2: #1c2533; --border: #2a3548;
-  --text: #e6edf5; --muted: #8b9bb4; --accent: #3b82f6; --accent-h: #2563eb;
-  --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --purple: #a855f7;
+/* Direction A — precision instrument dashboard.
+   Surfaces: dark #0B0F17 / #131A26, light #F4F6F9 / #FFFFFF.
+   Cobalt accent #3B82F6; semantic ok/warn/err/violet shared across themes. */
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0B0F17; --card: #131A26; --card2: #1A2333; --inset: #0E141F;
+  --border: #243145; --text: #E6EDF5; --muted: #8B9BB4;
+  --accent: #3B82F6; --accent-h: #2563EB;
+  --ok: #10B981; --warn: #F59E0B; --err: #EF4444; --purple: #8B5CF6;
+  --shadow: 0 18px 44px rgba(0,0,0,.42); --shadow-sm: 0 4px 14px rgba(0,0,0,.28);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F4F6F9; --card: #FFFFFF; --card2: #E8EDF3; --inset: #F4F6F9;
+  --border: #D9E1EC; --text: #142033; --muted: #64748B;
+  --accent: #3B82F6; --accent-h: #2563EB;
+  --ok: #10B981; --warn: #F59E0B; --err: #EF4444; --purple: #8B5CF6;
+  --shadow: 0 18px 44px rgba(20,32,51,.16); --shadow-sm: 0 4px 14px rgba(20,32,51,.10);
 }
 * { box-sizing: border-box; }
-body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; transition: background-color .18s, color .18s; }
 .hidden { display: none !important; }
 button, input, select, textarea { font: inherit; color: var(--text); }
-input, select, textarea { background: #0c1118; border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; outline: none; width: 100%; }
-input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+input, select, textarea { background: var(--inset); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-height: 36px; outline: none; width: 100%; transition: border-color .15s, box-shadow .15s; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+input::placeholder, textarea::placeholder { color: var(--muted); }
 textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
-.btn { background: var(--accent); border: none; border-radius: 6px; padding: 7px 13px; color: #fff; cursor: pointer; font-weight: 500; transition: .15s; white-space: nowrap; }
+.btn { background: var(--accent); border: 1px solid transparent; border-radius: 8px; padding: 7px 13px; min-height: 34px; color: #fff; cursor: pointer; font-weight: 550; transition: background-color .15s, border-color .15s, filter .15s; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
 .btn:hover { background: var(--accent-h); }
-.btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 5px; }
-.btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.btn-sm { padding: 4px 10px; min-height: 30px; font-size: 12px; border-radius: 7px; }
+.btn-ghost { background: transparent; border-color: var(--border); color: var(--text); }
 .btn-ghost:hover { background: var(--card2); }
-.btn-ok { background: #16a34a; } .btn-ok:hover { background: #15803d; }
-.btn-warn { background: #d97706; } .btn-warn:hover { background: #b45309; }
-.btn-err { background: #dc2626; } .btn-err:hover { background: #b91c1c; }
+.btn-ok { background: color-mix(in srgb, var(--ok) 76%, #000); } .btn-ok:hover { background: color-mix(in srgb, var(--ok) 66%, #000); }
+.btn-warn { background: color-mix(in srgb, var(--warn) 78%, #000); } .btn-warn:hover { background: color-mix(in srgb, var(--warn) 68%, #000); }
+.btn-err { background: color-mix(in srgb, var(--err) 82%, #000); } .btn-err:hover { background: color-mix(in srgb, var(--err) 72%, #000); }
+.btn-danger-ghost { background: transparent; border-color: color-mix(in srgb, var(--err) 45%, var(--border)); color: color-mix(in srgb, var(--err) 78%, var(--text)); }
+.btn-danger-ghost:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
+
+/* Theme segmented control */
+.theme-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 99px; background: var(--card2); }
+.theme-seg button { border: 0; background: transparent; color: var(--muted); border-radius: 99px; padding: 3px 9px; min-height: 24px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.theme-seg button:hover { color: var(--text); }
+.theme-seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
 
 /* Login */
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
-.login-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 28px; width: 100%; max-width: 360px; box-shadow: 0 20px 50px rgba(0,0,0,.4); }
-.login-box h1 { margin: 0 0 6px; font-size: 20px; }
+.login-box { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 28px; width: 100%; max-width: 360px; box-shadow: var(--shadow); }
+.login-box h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: -.01em; }
 .login-box p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+.login-theme { display: flex; justify-content: center; margin-top: 16px; }
 
 /* Layout */
-.topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 0 20px; display: flex; align-items: center; justify-content: space-between; height: 54px; position: sticky; top: 0; z-index: 20; }
-.brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
-.brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); display: inline-block; }
-.tabs { display: flex; gap: 4px; overflow-x: auto; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: var(--card); }
-.tab { padding: 8px 14px; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); white-space: nowrap; border-bottom: 2px solid transparent; }
-.tab:hover { color: var(--text); }
-.tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.topbar { background: color-mix(in srgb, var(--card) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 54px; position: sticky; top: 0; z-index: 30; }
+.topbar-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); display: inline-block; box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 18%, transparent); }
+.tabs { display: flex; gap: 4px; overflow-x: auto; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: var(--card); scrollbar-width: thin; }
+.tab { padding: 8px 14px; border-radius: 8px 8px 0 0; cursor: pointer; color: var(--muted); white-space: nowrap; border-bottom: 2px solid transparent; }
+.tab:hover { color: var(--text); background: var(--card2); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
 .container { max-width: 1280px; margin: 0 auto; padding: 20px; }
 
 .grid { display: grid; gap: 14px; }
 .grid-4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 16px; box-shadow: var(--shadow-sm); }
+.card + .card { margin-top: 14px; }
+.grid > .card + .card { margin-top: 0; }
+.filter-card + .card, .emergency-card + .card, .pending-card + .card { margin-top: 0; }
 .card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.kpi-val { font-size: 26px; font-weight: 700; margin: 4px 0; }
+.kpi-val { font-size: 26px; font-weight: 750; margin: 4px 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .kpi-sub { color: var(--muted); font-size: 12px; }
 
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
-.table-wrap { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; }
+.table-wrap { overflow-x: auto; border-radius: 10px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
-th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+th { color: var(--muted); font-weight: 550; white-space: nowrap; font-size: 12px; }
+tbody tr:hover td, table tr:hover td { background: color-mix(in srgb, var(--accent) 4%, transparent); }
 tr:last-child td { border-bottom: none; }
-.actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.actions { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+.row-actions { flex-wrap: nowrap; }
+.action-more { min-width: 34px; padding-left: 6px; padding-right: 6px; font-weight: 700; letter-spacing: 1px; }
+.action-menu { position: fixed; z-index: 70; min-width: 208px; max-width: min(280px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: 6px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
+.action-menu .menu-item { display: flex; width: 100%; align-items: center; justify-content: flex-start; gap: 8px; border: 0; background: transparent; color: var(--text); text-align: left; padding: 8px 10px; min-height: 34px; border-radius: 8px; cursor: pointer; font-size: 13px; white-space: nowrap; }
+.action-menu .menu-item:hover, .action-menu .menu-item:focus-visible { background: var(--card2); }
+.action-menu .menu-item.is-warn { color: color-mix(in srgb, var(--warn) 80%, var(--text)); }
+.action-menu .menu-item.is-ok { color: color-mix(in srgb, var(--ok) 80%, var(--text)); }
+.action-menu .menu-item.is-danger { color: color-mix(in srgb, var(--err) 84%, var(--text)); }
+.action-menu .menu-item.is-danger:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
+.menu-sep { height: 1px; background: var(--border); margin: 5px 4px; }
 
-.badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; }
-.b-ok { background: rgba(34,197,94,.16); color: #4ade80; }
-.b-warn { background: rgba(245,158,11,.16); color: #fbbf24; }
-.b-err { background: rgba(239,68,68,.16); color: #f87171; }
-.b-info { background: rgba(59,130,246,.16); color: #60a5fa; }
-.b-purp { background: rgba(168,85,247,.16); color: #c084fc; }
-.b-mute { background: rgba(139,155,180,.15); color: var(--muted); }
+/* Search / filter */
+.filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+.filter-bar .filter-search { flex: 1 1 220px; max-width: 380px; }
+.filter-bar select { width: auto; flex: 0 1 180px; }
+.filter-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-left: auto; white-space: nowrap; }
+.filter-empty { padding: 18px 12px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 10px; margin-top: 10px; }
+.filter-card { padding: 10px 14px; margin-bottom: 14px; }
+.filter-card .filter-bar { margin: 0; }
 
-.bar { height: 7px; background: #0c1118; border-radius: 99px; overflow: hidden; margin-top: 4px; min-width: 90px; }
+.badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 650; white-space: nowrap; border: 1px solid transparent; font-variant-numeric: tabular-nums; }
+.b-ok { background: color-mix(in srgb, var(--ok) 15%, transparent); border-color: color-mix(in srgb, var(--ok) 32%, transparent); color: color-mix(in srgb, var(--ok) 74%, var(--text)); }
+.b-warn { background: color-mix(in srgb, var(--warn) 15%, transparent); border-color: color-mix(in srgb, var(--warn) 34%, transparent); color: color-mix(in srgb, var(--warn) 76%, var(--text)); }
+.b-err { background: color-mix(in srgb, var(--err) 14%, transparent); border-color: color-mix(in srgb, var(--err) 32%, transparent); color: color-mix(in srgb, var(--err) 80%, var(--text)); }
+.b-info { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); color: color-mix(in srgb, var(--accent) 78%, var(--text)); }
+.b-purp { background: color-mix(in srgb, var(--purple) 15%, transparent); border-color: color-mix(in srgb, var(--purple) 34%, transparent); color: color-mix(in srgb, var(--purple) 78%, var(--text)); }
+.b-mute { background: color-mix(in srgb, var(--muted) 13%, transparent); border-color: color-mix(in srgb, var(--muted) 26%, transparent); color: var(--muted); }
+
+.bar { height: 7px; background: var(--card2); border-radius: 99px; overflow: hidden; margin-top: 4px; min-width: 90px; }
 .bar > div { height: 100%; background: var(--accent); border-radius: 99px; }
 .bar.warn > div { background: var(--warn); }
 .bar.err > div { background: var(--err); }
-.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
-.alert { padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; border: 1px solid; }
-.alert-warn { background: rgba(245,158,11,.1); border-color: rgba(245,158,11,.35); color: #fcd34d; }
-.alert-info { background: rgba(59,130,246,.1); border-color: rgba(59,130,246,.35); color: #93c5fd; }
+.alert { padding: 10px 12px; border-radius: 10px; margin-bottom: 12px; font-size: 13px; border: 1px solid; }
+.alert-warn { background: color-mix(in srgb, var(--warn) 11%, transparent); border-color: color-mix(in srgb, var(--warn) 38%, transparent); color: color-mix(in srgb, var(--warn) 80%, var(--text)); }
+.alert-info { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 36%, transparent); color: color-mix(in srgb, var(--accent) 80%, var(--text)); }
+.alert-err { background: color-mix(in srgb, var(--err) 10%, transparent); border-color: color-mix(in srgb, var(--err) 38%, transparent); color: color-mix(in srgb, var(--err) 82%, var(--text)); }
+.text-ok { color: color-mix(in srgb, var(--ok) 78%, var(--text)); }
+.text-warn { color: color-mix(in srgb, var(--warn) 80%, var(--text)); }
+.text-err { color: color-mix(in srgb, var(--err) 82%, var(--text)); }
+.text-purp { color: color-mix(in srgb, var(--purple) 80%, var(--text)); }
 
-/* Modal */
-.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
-.modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto; padding: 20px; }
-.modal h3 { margin: 0 0 14px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+/* Modal + segmented editing */
+.modal-bg { position: fixed; inset: 0; background: rgba(3,6,12,.62); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+.modal { background: var(--card); border: 1px solid var(--border); border-radius: 16px; width: 100%; max-width: 680px; max-height: 90vh; overflow-y: auto; padding: 20px; box-shadow: var(--shadow); scroll-behavior: smooth; }
+.modal h3 { margin: 0 0 14px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.segment-nav { position: sticky; top: -20px; z-index: 3; display: flex; gap: 2px; overflow-x: auto; padding: 8px 2px; margin: -6px 0 8px; background: var(--card); border-bottom: 1px solid var(--border); scrollbar-width: thin; }
+.segment-nav button { flex: 0 0 auto; border: 1px solid transparent; background: var(--card2); color: var(--muted); border-radius: 99px; padding: 5px 12px; min-height: 30px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.segment-nav button:hover { color: var(--text); }
+.segment-nav button.active { background: var(--accent); color: #fff; font-weight: 650; }
+.form-section { padding: 14px 0 4px; border-top: 1px solid var(--border); scroll-margin-top: 58px; }
+.form-section:first-of-type { border-top: 0; padding-top: 2px; }
+.form-section-title { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 12px; font-weight: 700; letter-spacing: .06em; color: var(--muted); }
+.form-section-title::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
 .form-group { margin-bottom: 10px; }
 .form-group label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal-foot { position: sticky; bottom: -20px; display: flex; justify-content: flex-end; gap: 8px; margin: 14px -20px -20px; padding: 12px 20px; background: var(--card); border-top: 1px solid var(--border); flex-wrap: wrap; }
 .copy-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .copy-row input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
-.toast { position: fixed; right: 20px; bottom: 20px; background: #1f2937; border: 1px solid var(--border); padding: 10px 16px; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.45); z-index: 100; font-size: 13px; }
-pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-all; }
+pre.logbox { background: var(--inset); border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-size: 12px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-all; }
 .checkbox-list { display: flex; flex-wrap: wrap; gap: 8px; }
-.checkbox-list label { display: inline-flex; align-items: center; gap: 5px; background: var(--card2); padding: 5px 10px; border-radius: 6px; cursor: pointer; margin: 0; color: var(--text); font-size: 12px; }
-.checkbox-list input { width: auto; }
-.modal input[type="checkbox"] { width: auto; flex: 0 0 auto; margin: 0; accent-color: var(--accent); }
-.esw-users-box { max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #0c1118; padding: 4px 8px; }
-.esw-user-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 6px; border-bottom: 1px solid rgba(42,53,72,.55); cursor: pointer; margin: 0; color: var(--text); font-size: 13px; }
+.checkbox-list label { display: inline-flex; align-items: center; gap: 5px; background: var(--card2); padding: 5px 10px; border-radius: 7px; cursor: pointer; margin: 0; color: var(--text); font-size: 12px; }
+.checkbox-list input { width: auto; min-height: 0; }
+.modal input[type="checkbox"] { width: auto; min-height: 0; flex: 0 0 auto; margin: 0; accent-color: var(--accent); }
+.esw-users-box { max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); padding: 4px 8px; }
+.esw-user-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 6px; border-bottom: 1px solid var(--border); cursor: pointer; margin: 0; color: var(--text); font-size: 13px; }
 .esw-user-row:last-child { border-bottom: none; }
-.esw-user-row:hover { background: rgba(59,130,246,.08); border-radius: 6px; }
+.esw-user-row:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: 6px; }
 .esw-user-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .esw-check-inline { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--text); margin: 0; }
-@media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } .container { padding: 12px; } .topbar { padding: 0 12px; height: auto; min-height: 54px; flex-wrap: wrap; gap: 6px; padding-top: 8px; padding-bottom: 8px; } .tabs { padding: 8px 12px 0; } .toast { left: 12px; right: 12px; } .modal { padding: 16px; } }
+
+/* Danger confirmation (separate layer: never destroys an open edit form) */
+.confirm-bg { z-index: 90; }
+.confirm-box { max-width: 440px; }
+.confirm-icon { width: 38px; height: 38px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; flex: 0 0 auto; background: color-mix(in srgb, var(--err) 14%, transparent); color: color-mix(in srgb, var(--err) 84%, var(--text)); border: 1px solid color-mix(in srgb, var(--err) 36%, transparent); }
+.confirm-box.is-warn .confirm-icon { background: color-mix(in srgb, var(--warn) 14%, transparent); color: color-mix(in srgb, var(--warn) 80%, var(--text)); border-color: color-mix(in srgb, var(--warn) 38%, transparent); }
+.confirm-head { display: flex; gap: 12px; align-items: flex-start; }
+.confirm-head h3 { margin: 6px 0 0; }
+.confirm-msg { color: var(--muted); line-height: 1.65; margin: 14px 0 4px; white-space: pre-wrap; word-break: break-word; }
+
+/* Semantic toast */
+.toast { position: fixed; right: 20px; bottom: 20px; max-width: min(420px, calc(100vw - 24px)); display: flex; align-items: flex-start; gap: 9px; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); padding: 11px 14px; border-radius: 12px; box-shadow: var(--shadow); z-index: 120; font-size: 13px; line-height: 1.5; }
+.toast-icon { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; font-size: 12px; font-weight: 800; color: #fff; background: var(--accent); margin-top: 1px; }
+.toast-ok { border-left-color: var(--ok); } .toast-ok .toast-icon { background: var(--ok); }
+.toast-warn { border-left-color: var(--warn); } .toast-warn .toast-icon { background: var(--warn); color: #231600; }
+.toast-err { border-left-color: var(--err); } .toast-err .toast-icon { background: var(--err); }
+.toast-info { border-left-color: var(--accent); }
+
+@media (max-width: 640px) {
+  .form-row { grid-template-columns: 1fr; }
+  .container { padding: 12px; }
+  .topbar { padding: 8px 12px; }
+  .brand { font-size: 14px; }
+  .tabs { padding: 8px 12px 0; }
+  .toast { left: 12px; right: 12px; }
+  .modal { padding: 16px; }
+  .modal-foot { margin-left: -16px; margin-right: -16px; margin-bottom: -16px; padding-left: 16px; padding-right: 16px; bottom: -16px; }
+  .segment-nav { top: -16px; }
+  .filter-bar .filter-search { max-width: none; }
+  .filter-count { margin-left: 0; }
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
 </style>
 </head>
 <body>
@@ -115,13 +217,23 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
       <input id="loginPw" type="password" autocomplete="current-password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
     <button class="btn" style="width:100%" onclick="doLogin()">登录</button>
+    <div class="login-theme"><div class="theme-seg" role="group" aria-label="主题切换">
+        <button type="button" data-theme-choice="auto" onclick="setThemeChoice('auto')">自动</button>
+        <button type="button" data-theme-choice="light" onclick="setThemeChoice('light')">浅色</button>
+        <button type="button" data-theme-choice="dark" onclick="setThemeChoice('dark')">深色</button>
+      </div></div>
   </div>
 </div>
 
 <div id="appView" class="hidden">
   <div class="topbar">
     <div class="brand"><span class="brand-dot"></span> Tsubasa 统一管理面板 <span class="badge b-info mono">/233</span></div>
-    <div style="display:flex;gap:8px;align-items:center">
+    <div class="topbar-actions">
+      <div class="theme-seg" role="group" aria-label="主题切换">
+        <button type="button" data-theme-choice="auto" onclick="setThemeChoice('auto')">自动</button>
+        <button type="button" data-theme-choice="light" onclick="setThemeChoice('light')">浅色</button>
+        <button type="button" data-theme-choice="dark" onclick="setThemeChoice('dark')">深色</button>
+      </div>
       <span id="wsBadge" class="badge b-mute" title="WebSocket 实时推送状态">连接中</span>
       <button class="btn btn-ghost btn-sm" onclick="refreshAll()">刷新</button>
       <button class="btn btn-ghost btn-sm" onclick="doLogout()">退出</button>
@@ -166,6 +278,16 @@ pre.logbox { background: #0a0e14; border: 1px solid var(--border); border-radius
 <div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal()">
   <div class="modal" id="modalBox" role="dialog" aria-modal="true"></div>
 </div>
+<div id="confirmBg" class="modal-bg confirm-bg hidden" onclick="if(event.target===this)resolveConfirm(false)">
+  <div class="modal confirm-box" id="confirmBox" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMsg">
+    <div class="confirm-head"><span class="confirm-icon" id="confirmIcon">!</span><h3 id="confirmTitle">确认操作</h3></div>
+    <p class="confirm-msg" id="confirmMsg"></p>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="confirmCancel" onclick="resolveConfirm(false)">取消</button>
+      <button class="btn btn-err" id="confirmOk" onclick="resolveConfirm(true)">确认</button>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <script>
@@ -186,11 +308,208 @@ function fmtGB(bytes) {
   if (b >= 1e6) return (b / 1e6).toFixed(2) + " MB";
   return (b / 1e3).toFixed(1) + " KB";
 }
-function toast(msg) {
+// ---- Theme (UI preference only; no API involved) ----
+function syncThemeSeg() {
+  const choice = document.documentElement.dataset.themeChoice || "auto";
+  document.querySelectorAll("[data-theme-choice]").forEach(btn => {
+    if (btn.tagName !== "BUTTON") return;
+    const on = btn.dataset.themeChoice === choice;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+function applyThemeChoice(choice) {
+  if (!["auto", "light", "dark"].includes(choice)) choice = "auto";
+  const dark = choice === "dark" || (choice === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.themeChoice = choice;
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  syncThemeSeg();
+}
+function setThemeChoice(choice) {
+  try { localStorage.setItem("tsubasa-panel-theme", choice); } catch (e) {}
+  applyThemeChoice(choice);
+}
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const onScheme = () => { if (document.documentElement.dataset.themeChoice === "auto") applyThemeChoice("auto"); };
+  if (mq.addEventListener) mq.addEventListener("change", onScheme);
+  else if (mq.addListener) mq.addListener(onScheme);
+}
+syncThemeSeg();
+
+// ---- Client-side search / filter (filters already-rendered rows; no API) ----
+const uiFilters = {};
+function filterState(scope) {
+  if (!uiFilters[scope]) uiFilters[scope] = { q: "", value: "all" };
+  return uiFilters[scope];
+}
+function filterBar(scope, placeholder, options) {
+  const st = filterState(scope);
+  const opts = (options || []).map(([v, label]) =>
+    `<option value="${esc(v)}" ${st.value === v ? "selected" : ""}>${esc(label)}</option>`).join("");
+  return `<div class="filter-bar">
+    <input class="filter-search" type="search" data-filter-scope="${esc(scope)}" data-filter-kind="q"
+      placeholder="${esc(placeholder)}" value="${esc(st.q)}" aria-label="${esc(placeholder)}"
+      oninput="applyFilter('${esc(scope)}')">
+    ${opts ? `<select data-filter-scope="${esc(scope)}" data-filter-kind="value" aria-label="筛选状态" onchange="applyFilter('${esc(scope)}')">${opts}</select>` : ""}
+    <button type="button" class="btn btn-sm btn-ghost" onclick="clearFilter('${esc(scope)}')">清除</button>
+    <span class="filter-count" data-filter-count="${esc(scope)}"></span>
+  </div>`;
+}
+function filterEmpty(scope, text) {
+  return `<div class="filter-empty hidden" data-filter-empty="${esc(scope)}">${esc(text || "没有符合搜索 / 筛选条件的结果")}</div>`;
+}
+function applyFilter(scope) {
+  const st = filterState(scope);
+  document.querySelectorAll(`[data-filter-scope="${scope}"]`).forEach(el => {
+    if (el.dataset.filterKind === "q") st.q = el.value || "";
+    if (el.dataset.filterKind === "value") st.value = el.value || "all";
+  });
+  const tokens = String(st.q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0, total = 0, lastVisible = true;
+  document.querySelectorAll(`[data-filter-row="${scope}"], [data-filter-child="${scope}"]`).forEach(row => {
+    if (row.dataset.filterChild === scope) {
+      row.classList.toggle("hidden", !lastVisible);
+      return;
+    }
+    total++;
+    const hay = String(row.dataset.search || "").toLowerCase();
+    const valueOk = !st.value || st.value === "all" || String(row.dataset.filterValue || "").split(/\s+/).includes(st.value);
+    lastVisible = valueOk && tokens.every(t => hay.includes(t));
+    row.classList.toggle("hidden", !lastVisible);
+    if (lastVisible) shown++;
+  });
+  document.querySelectorAll(`[data-filter-count="${scope}"]`).forEach(el => {
+    el.textContent = total ? `显示 ${shown} / ${total}` : "";
+  });
+  document.querySelectorAll(`[data-filter-empty="${scope}"]`).forEach(el => {
+    el.classList.toggle("hidden", !(total > 0 && shown === 0));
+  });
+}
+function clearFilter(scope) {
+  const st = filterState(scope);
+  st.q = ""; st.value = "all";
+  document.querySelectorAll(`[data-filter-scope="${scope}"]`).forEach(el => {
+    el.value = el.dataset.filterKind === "value" ? "all" : "";
+  });
+  applyFilter(scope);
+}
+function applyAllFilters() {
+  const scopes = new Set();
+  document.querySelectorAll("[data-filter-scope]").forEach(el => scopes.add(el.dataset.filterScope));
+  scopes.forEach(applyFilter);
+}
+
+// ---- Row action menu: 2 frequent actions inline, the rest under "···" ----
+let _openMenuBtn = null;
+function closeActionMenus() {
+  document.querySelectorAll(".action-menu:not(.hidden)").forEach(m => m.classList.add("hidden"));
+  if (_openMenuBtn) _openMenuBtn.setAttribute("aria-expanded", "false");
+  _openMenuBtn = null;
+}
+function toggleActionMenu(ev, btn) {
+  ev.stopPropagation();
+  const menu = btn.parentElement.querySelector(".action-menu");
+  if (!menu) return;
+  const wasOpen = !menu.classList.contains("hidden");
+  closeActionMenus();
+  if (wasOpen) return;
+  menu.classList.remove("hidden");
+  btn.setAttribute("aria-expanded", "true");
+  _openMenuBtn = btn;
+  const r = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  let left = Math.min(r.right - mw, window.innerWidth - mw - 8);
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  const first = menu.querySelector(".menu-item");
+  if (first) first.focus({ preventScroll: true });
+}
+document.addEventListener("click", ev => {
+  if (ev.target.closest && ev.target.closest(".action-menu")) {
+    setTimeout(closeActionMenus, 0);
+    return;
+  }
+  if (!(ev.target.closest && ev.target.closest(".action-more"))) closeActionMenus();
+});
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Escape") {
+    if (!document.getElementById("confirmBg").classList.contains("hidden")) resolveConfirm(false);
+    else closeActionMenus();
+  }
+});
+window.addEventListener("resize", closeActionMenus);
+document.addEventListener("scroll", ev => {
+  if (ev.target && ev.target.closest && ev.target.closest(".action-menu")) return;
+  closeActionMenus();
+}, true);
+
+// ---- Danger / warning second confirmation (custom layer, Promise-based) ----
+let _confirmResolve = null;
+let _confirmReturnFocus = null;
+function confirmAction(opts) {
+  const o = typeof opts === "string" ? { message: opts } : (opts || {});
+  const tone = o.tone === "warn" ? "warn" : "danger";
+  if (_confirmResolve) resolveConfirm(false);
+  _confirmReturnFocus = document.activeElement;
+  const box = document.getElementById("confirmBox");
+  box.classList.toggle("is-warn", tone === "warn");
+  document.getElementById("confirmTitle").textContent = o.title || (tone === "warn" ? "请确认操作" : "危险操作确认");
+  document.getElementById("confirmMsg").textContent = o.message || "";
+  document.getElementById("confirmIcon").textContent = "!";
+  const ok = document.getElementById("confirmOk");
+  ok.textContent = o.confirmText || "确认执行";
+  ok.className = "btn " + (tone === "warn" ? "btn-warn" : "btn-err");
+  document.getElementById("confirmCancel").textContent = o.cancelText || "取消";
+  document.getElementById("confirmBg").classList.remove("hidden");
+  // Default focus stays on Cancel so Enter never confirms a dangerous action.
+  document.getElementById("confirmCancel").focus({ preventScroll: true });
+  return new Promise(resolve => { _confirmResolve = resolve; });
+}
+function confirmDanger(title, message, confirmText) {
+  return confirmAction({ title, message, confirmText, tone: "danger" });
+}
+function confirmWarn(title, message, confirmText) {
+  return confirmAction({ title, message, confirmText, tone: "warn" });
+}
+function resolveConfirm(value) {
+  document.getElementById("confirmBg").classList.add("hidden");
+  const resolve = _confirmResolve;
+  _confirmResolve = null;
+  if (_confirmReturnFocus && _confirmReturnFocus.focus) {
+    try { _confirmReturnFocus.focus({ preventScroll: true }); } catch (e) {}
+  }
+  _confirmReturnFocus = null;
+  if (resolve) resolve(!!value);
+}
+async function confirmSendTask(sid, ttype, title, message, confirmText, tone) {
+  const ok = tone === "warn"
+    ? await confirmWarn(title, message, confirmText)
+    : await confirmDanger(title, message, confirmText);
+  if (ok) await sendTask(sid, ttype);
+}
+
+// ---- Semantic toast: ok / warn / err / info ----
+function toast(msg, type) {
+  const text = String(msg ?? "");
+  let kind = { success: "ok", error: "err", warning: "warn" }[type] || type;
+  if (!["ok", "warn", "err", "info"].includes(kind)) {
+    if (/(失败|错误|请选择|请输入|至少|未登录|超时|无效|不能|请检查|复制失败)/.test(text)) kind = "err";
+    else if (/(正在|请稍候|打包)/.test(text)) kind = "info";
+    else if (/(^已|成功|已复制|完成|生效)/.test(text)) kind = "ok";
+    else kind = "info";
+  }
   const el = document.getElementById("toast");
-  el.textContent = msg; el.classList.remove("hidden");
+  const icon = { ok: "✓", warn: "!", err: "×", info: "i" }[kind];
+  el.className = "toast toast-" + kind;
+  el.setAttribute("role", kind === "err" ? "alert" : "status");
+  el.setAttribute("aria-live", kind === "err" ? "assertive" : "polite");
+  el.innerHTML = `<span class="toast-icon" aria-hidden="true">${icon}</span><span>${esc(text)}</span>`;
   clearTimeout(window._tt);
-  window._tt = setTimeout(() => el.classList.add("hidden"), 2800);
+  window._tt = setTimeout(() => el.classList.add("hidden"), kind === "err" ? 4600 : kind === "warn" ? 3600 : 2800);
 }
 window._clip = {};
 window._clipSeq = 0;
@@ -251,7 +570,7 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
   })();
-  if (dedupeKey) { _apiInflight.set(dedupeKey, run); run.finally(() => _apiInflight.delete(dedupeKey)); }
+  if (dedupeKey) { _apiInflight.set(dedupeKey, run); run.then(() => _apiInflight.delete(dedupeKey), () => _apiInflight.delete(dedupeKey)); }
   return run;
 }
 function showLogin() {
@@ -265,10 +584,52 @@ function showApp() {
   connectPanelWs();
 }
 function openModal(html) {
-  document.getElementById("modalBox").innerHTML = html;
+  closeActionMenus();
+  const box = document.getElementById("modalBox");
+  box.innerHTML = html;
+  box.scrollTop = 0;
+  // Segmented editing: build a sticky jump-nav from .form-section blocks.
+  const sections = Array.from(box.querySelectorAll(".form-section"));
+  if (sections.length > 1) {
+    const nav = document.createElement("div");
+    nav.className = "segment-nav";
+    nav.setAttribute("role", "tablist");
+    nav.setAttribute("aria-label", "编辑分段");
+    sections.forEach((sec, i) => {
+      if (!sec.id) sec.id = "form-section-" + i;
+      const title = sec.dataset.sectionTitle || ("分段 " + (i + 1));
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = title;
+      b.className = i === 0 ? "active" : "";
+      b.setAttribute("aria-selected", i === 0 ? "true" : "false");
+      b.onclick = () => {
+        nav.querySelectorAll("button").forEach(x => { x.classList.remove("active"); x.setAttribute("aria-selected", "false"); });
+        b.classList.add("active");
+        b.setAttribute("aria-selected", "true");
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+      nav.appendChild(b);
+    });
+    const h3 = box.querySelector("h3");
+    if (h3 && h3.nextSibling) box.insertBefore(nav, h3.nextSibling);
+    else if (h3) box.appendChild(nav);
+    else box.insertBefore(nav, box.firstChild);
+    box.onscroll = () => {
+      let active = 0;
+      sections.forEach((sec, i) => { if (sec.offsetTop - box.scrollTop <= 90) active = i; });
+      nav.querySelectorAll("button").forEach((b, i) => {
+        b.classList.toggle("active", i === active);
+        b.setAttribute("aria-selected", i === active ? "true" : "false");
+      });
+    };
+  } else {
+    box.onscroll = null;
+  }
   document.getElementById("modalBg").classList.remove("hidden");
 }
 function closeModal() {
+  closeActionMenus();
   document.getElementById("modalBg").classList.add("hidden");
 }
 async function doLogin() {
@@ -341,6 +702,7 @@ function renderTab(t, preserveScroll = false) {
   else if (t === "mesh") renderMesh();
   else if (t === "machines") renderMachines();
   else if (t === "audit") renderAudit();
+  applyAllFilters();
   if (preserveScroll && pane) {
     const newWraps = pane.querySelectorAll(".table-wrap");
     savedWraps.forEach((s, i) => {
@@ -396,16 +758,18 @@ function renderDash() {
     <div class="grid grid-2">
       <div class="card">
         <h3>节点概览</h3>
+        ${filterBar("dash", "搜索节点 / 地址 / 状态 / 版本", [["all","全部状态"],["online","在线"],["offline","离线"],["locked","超额锁定"]])}
         <div class="table-wrap"><table>
           <tr><th>节点</th><th>状态</th><th>版本</th><th>流量</th></tr>
           ${(d.servers || []).map(s => `
-            <tr>
+            <tr data-filter-row="dash" data-filter-value="${s.quota_locked ? "locked" : s.online ? "online" : "offline"}" data-search="${esc([s.name, s.ipv4, s.ipv6, s.port, s.version, s.service_status, s.quota_locked ? "超额锁定 locked" : s.online ? "在线 online" : "离线 offline"].join(" "))}">
               <td><b>${esc(s.name)}</b><div class="muted mono">${esc(s.ipv4 || s.ipv6)}:${s.port}</div></td>
               <td>${s.quota_locked ? '<span class="badge b-err">超额锁定</span>' : (s.online ? `<span class="badge b-ok">在线 (${esc(s.service_status)})</span>` : '<span class="badge b-mute">离线</span>')}</td>
               <td class="mono">${esc(s.version || "-")} ${s.generation ? `<span class="badge b-info">gen ${s.generation}</span>` : ""}</td>
               <td>${pctBar(s.used_bytes, s.quota_limit_gb)}</td>
             </tr>`).join("") || '<tr><td colspan="4" class="muted">暂无节点</td></tr>'}
         </table></div>
+        ${filterEmpty("dash")}
       </div>
       <div class="card">
         <h3>客户端代数分布</h3>
@@ -436,10 +800,11 @@ function renderServers() {
           <button class="btn" onclick="openServerModal()">+ 新增节点</button>
         </div>
       </div>
+      ${filterBar("servers", "搜索节点 / IP / 分组 / 版本 / 状态", [["all","全部状态"],["online","在线"],["offline","离线"],["locked","超额锁定"],["disabled","已下架"]])}
       <div class="table-wrap"><table>
         <tr><th>节点 / 地址</th><th>状态</th><th>版本 / 协议</th><th>端口 / 跳跃 / 混淆</th><th>流量限额</th><th>会话</th><th>操作</th></tr>
         ${cache.servers.map(s => `
-          <tr>
+          <tr data-filter-row="servers" data-filter-value="${s.quota_locked ? "locked" : s.online ? "online" : "offline"}${s.enabled ? "" : " disabled"}" data-search="${esc([s.name, s.group_tag, s.ipv4, s.ipv6, s.port, s.version, s.service_status, s.obfs_prefix, s.look_mode, s.quota_locked ? "超额锁定 locked" : s.online ? "在线 online" : "离线 offline", s.enabled ? "启用" : "已下架 disabled"].join(" "))}">
             <td>
               <b>${esc(s.name)}</b> ${s.group_tag ? `<span class="badge b-purp">${esc(s.group_tag)}</span>` : ""} ${s.enabled ? "" : '<span class="badge b-mute">已下架</span>'}
               <div class="muted mono">
@@ -457,22 +822,29 @@ function renderServers() {
             <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted">${esc(s.quota_mode)} · 每月${s.quota_reset_day}日</div></td>
             <td class="mono">${s.active_sessions}<div class="muted">流:${s.active_flows}</div></td>
             <td>
-              <div class="actions">
-                <button class="btn btn-sm btn-ghost" onclick="showInstallCmd(${s.id})">接入命令</button>
-                <button class="btn btn-sm btn-warn" onclick="openEmergencySwitchModal(${s.id})">⚡ 迁移</button>
-                <button class="btn btn-sm btn-ghost" onclick="openServerModal(${s.id})">编辑</button>
-                <button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'restart')">重启</button>
-                <button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'reload_peers')">重载用户</button>
+              <div class="actions row-actions">
+                <button class="btn btn-sm" onclick="openServerModal(${s.id})">编辑</button>
                 <button class="btn btn-sm btn-ghost" onclick="viewServerLogs(${s.id})">日志</button>
-                ${s.service_status === 'active'
-                  ? `<button class="btn btn-sm btn-warn" onclick="sendTask(${s.id},'stop')">停止</button>`
-                  : `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'start')">启动</button>`}
-                ${s.quota_locked ? `<button class="btn btn-sm btn-ok" onclick="sendTask(${s.id},'quota_unlock')">解锁</button>` : ""}
-                <button class="btn btn-sm btn-err" onclick="deleteServer(${s.id}, ${arg(s.name)})">删</button>
+                <span class="action-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost action-more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(s.name)} 更多操作" onclick="toggleActionMenu(event,this)">···</button>
+                  <span class="action-menu hidden" role="menu">
+                    <button type="button" class="menu-item" role="menuitem" onclick="showInstallCmd(${s.id})">接入命令</button>
+                    <button type="button" class="menu-item is-warn" role="menuitem" onclick="openEmergencySwitchModal(${s.id})">⚡ 紧急迁移</button>
+                    <button type="button" class="menu-item" role="menuitem" onclick="confirmSendTask(${s.id},'restart','重启节点',${arg("确定重启节点「" + s.name + "」？重启期间该节点连接会短暂中断。")},'确认重启','warn')">重启</button>
+                    <button type="button" class="menu-item" role="menuitem" onclick="sendTask(${s.id},'reload_peers')">重载用户</button>
+                    ${s.service_status === 'active'
+                      ? `<button type="button" class="menu-item is-warn" role="menuitem" onclick="confirmSendTask(${s.id},'stop','停止节点',${arg("确定停止节点「" + s.name + "」？停止后该节点将不再提供服务，直到手动启动。")},'确认停止')">停止</button>`
+                      : `<button type="button" class="menu-item is-ok" role="menuitem" onclick="sendTask(${s.id},'start')">启动</button>`}
+                    ${s.quota_locked ? `<button type="button" class="menu-item is-ok" role="menuitem" onclick="sendTask(${s.id},'quota_unlock')">解锁配额</button>` : ""}
+                    <span class="menu-sep"></span>
+                    <button type="button" class="menu-item is-danger" role="menuitem" onclick="deleteServer(${s.id}, ${arg(s.name)})">删除节点</button>
+                  </span>
+                </span>
               </div>
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无节点，点击右上角新增节点</td></tr>'}
       </table></div>
+      ${filterEmpty("servers")}
     </div>
     <div class="card" style="margin-top:14px">
       <div class="toolbar">
@@ -481,10 +853,11 @@ function renderServers() {
           <button class="btn btn-sm" onclick="openProxyModal()">+ 新增自定义代理</button>
         </div>
       </div>
+      ${filterBar("proxies", "搜索代理名称 / 协议 / 地址 / 备注", [["all","全部状态"],["enabled","启用"],["disabled","禁用"]])}
       <div class="table-wrap"><table>
         <tr><th>名称</th><th>协议</th><th>地址 / 端口</th><th>认证</th><th>状态</th><th>备注</th><th>操作</th></tr>
         ${(cache.proxies || []).map(p => `
-          <tr>
+          <tr data-filter-row="proxies" data-filter-value="${p.enabled ? "enabled" : "disabled"}" data-search="${esc([p.name, p.protocol, p.host, p.port, p.username, p.notes, p.enabled ? "启用 enabled" : "禁用 disabled"].join(" "))}">
             <td><b>${esc(p.name)}</b></td>
             <td><span class="badge ${p.protocol==='http'?'b-info':'b-purp'}">${esc((p.protocol||'socks5').toUpperCase())}</span></td>
             <td class="mono">${esc(p.host)}:${p.port}</td>
@@ -492,13 +865,14 @@ function renderServers() {
             <td>${p.enabled ? '<span class="badge b-ok">启用</span>' : '<span class="badge b-mute">禁用</span>'}</td>
             <td class="muted">${esc(p.notes || '')}</td>
             <td>
-              <div class="actions">
-                <button class="btn btn-sm btn-ghost" onclick="openProxyModal(${p.id})">编辑</button>
-                <button class="btn btn-sm btn-err" onclick="deleteProxy(${p.id}, ${arg(p.name)})">删</button>
+              <div class="actions row-actions">
+                <button class="btn btn-sm" onclick="openProxyModal(${p.id})">编辑</button>
+                <button class="btn btn-sm btn-danger-ghost" onclick="deleteProxy(${p.id}, ${arg(p.name)})">删除</button>
               </div>
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无自定义出口代理。添加后可在任意节点的「编辑 → 出口转发」中选用。</td></tr>'}
       </table></div>
+      ${filterEmpty("proxies")}
     </div>`;
 }
 
@@ -516,6 +890,7 @@ function openProxyModal(id = null) {
   const p = id ? (cache.proxies || []).find(x => x.id === id) : { name:"", protocol:"socks5", host:"", port:1080, username:"", password:"", enabled:1, notes:"" };
   openModal(`
     <h3>${id ? "编辑自定义代理" : "新增自定义代理"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <section class="form-section" data-section-title="连接信息"><div class="form-section-title">连接信息</div>
     <div class="form-group">
       <label>快捷粘贴 URI（可选，自动解析 socks5://user:pass@host:port 或 http://...）</label>
       <input id="px_uri" placeholder="socks5://user:pass@1.2.3.4:1080" oninput="parseProxyURIInput()">
@@ -528,6 +903,8 @@ function openProxyModal(id = null) {
       <div class="form-group"><label>主机 / IP</label><input id="px_host" value="${esc(p.host)}"></div>
       <div class="form-group"><label>端口</label><input id="px_port" type="number" value="${p.port}"></div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="认证与状态"><div class="form-section-title">认证与状态</div>
     <div class="form-row">
       <div class="form-group"><label>用户名（可选）</label><input id="px_user" value="${esc(p.username || '')}"></div>
       <div class="form-group"><label>密码（可选）</label><input id="px_pass" type="password" value="${esc(p.password || '')}"></div>
@@ -536,6 +913,7 @@ function openProxyModal(id = null) {
       <div class="form-group"><label>启用状态</label><select id="px_en"><option value="1" ${p.enabled?'selected':''}>启用</option><option value="0" ${!p.enabled?'selected':''}>禁用</option></select></div>
       <div class="form-group"><label>备注</label><input id="px_notes" value="${esc(p.notes || '')}"></div>
     </div>
+    </section>
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="px_save_btn" onclick="saveProxy(${id || 'null'})">保存</button>
@@ -576,7 +954,7 @@ async function saveProxy(id) {
   } catch (e) { if (btn) btn.disabled = false; toast("失败: " + e.message); }
 }
 async function deleteProxy(id, name) {
-  if (!confirm(`确定删除自定义代理 "${name}"？引用它的节点将自动恢复为本机直出。`)) return;
+  if (!await confirmDanger("删除自定义代理", `确定删除自定义代理「${name}」？引用它的节点将自动恢复为本机直出。`, "确认删除")) return;
   try {
     await api("/proxies/" + id, { method: "DELETE" });
     toast("已删除自定义代理"); await refreshAll();
@@ -603,6 +981,7 @@ function openServerModal(id = null) {
   };
   openModal(`
     <h3>${id ? "编辑节点" : "新增节点"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <section class="form-section" data-section-title="基本与地址"><div class="form-section-title">基本与地址</div>
     <div class="form-row">
       <div class="form-group"><label>节点名称</label><input id="sv_name" value="${esc(s.name)}"></div>
       <div class="form-group"><label>分组标签</label><input id="sv_tag" value="${esc(s.group_tag)}" placeholder="如 JP / HK / 备用"></div>
@@ -615,6 +994,8 @@ function openServerModal(id = null) {
       <div class="form-group"><label>全局下发 IPv4</label><select id="sv_ev4"><option value="1" ${s.enable_ipv4!==0?'selected':''}>启用</option><option value="0" ${s.enable_ipv4===0?'selected':''}>禁用 IPv4</option></select></div>
       <div class="form-group"><label>全局下发 IPv6</label><select id="sv_ev6"><option value="1" ${s.enable_ipv6!==0?'selected':''}>启用</option><option value="0" ${s.enable_ipv6===0?'selected':''}>禁用 IPv6</option></select></div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="传输与拟态"><div class="form-section-title">传输与拟态</div>
     <div class="form-row">
       <div class="form-group"><label>监听端口 (UDP)</label><input id="sv_port" type="number" value="${s.port}"></div>
       <div class="form-group"><label>UDP 端口跳跃范围（留空关闭）</label><input id="sv_hop" value="${esc(s.hop_range)}"></div>
@@ -671,6 +1052,8 @@ function openServerModal(id = null) {
         </div>
       </div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="网络与出口"><div class="form-section-title">网络与出口</div>
     <div class="form-row">
       <div class="form-group"><label>监控网卡 / TUN 网段</label>
         <div style="display:flex;gap:6px"><input id="sv_iface" value="${esc(s.interface)}" placeholder="eth0"><input id="sv_tun" value="${esc(s.tun_addr)}"></div>
@@ -705,6 +1088,8 @@ function openServerModal(id = null) {
         </select>
       </div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="配额与状态"><div class="form-section-title">配额与状态</div>
     <div class="form-row">
       <div class="form-group"><label>每月限额 GB (0=不限额)</label><input id="sv_lim" type="number" value="${s.quota_limit_gb}"></div>
       <div class="form-group"><label>计费方向 / 重置日 (1-28)</label>
@@ -719,6 +1104,7 @@ function openServerModal(id = null) {
       <div class="form-group"><label>在订阅中启用</label><select id="sv_en"><option value="1" ${s.enabled?'selected':''}>启用</option><option value="0" ${!s.enabled?'selected':''}>维护下架</option></select></div>
     </div>
     <div class="form-group"><label>备注</label><input id="sv_notes" value="${esc(s.notes)}"></div>
+    </section>
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="sv_save_btn" onclick="saveServer(${id || 'null'})">保存</button>
@@ -800,8 +1186,10 @@ async function viewServerLogs(sid) {
   openModal(`<h3>节点任务与日志 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3><p class="muted">新日志任务已入队，约 30 秒后重新打开即可看到最新日志。</p>${rows || '<div class="muted">暂无任务</div>'}`);
 }
 async function deleteServer(id, name) {
-  if (!confirm(`确定删除节点 "${name}"？`)) return;
-  await api("/servers/" + id, { method: "DELETE" }); toast("已删除节点"); await refreshAll();
+  if (!await confirmDanger("删除节点", `确定删除节点「${name}」？该节点的面板配置将被移除，用户订阅将不再下发此节点。`, "确认删除")) return;
+  try {
+    await api("/servers/" + id, { method: "DELETE" }); toast("已删除节点"); await refreshAll();
+  } catch (e) { toast("删除失败: " + e.message, "err"); }
 }
 
 function renderUsers() {
@@ -811,6 +1199,7 @@ function renderUsers() {
         <h3 style="margin:0">多用户管理（热重载 -peers，不影响他人）</h3>
         <button class="btn" onclick="openUserModal()">+ 新增用户</button>
       </div>
+      ${filterBar("users", "搜索用户 / TUN IP / 通道 / 版本 / 状态", [["all","全部状态"],["active","正常"],["online","在线"],["disabled","已禁用/过期"],["exceeded","超额熔断"],["canary","canary 通道"]])}
       <div class="table-wrap"><table>
         <tr><th>用户名 / 内网 IP</th><th>状态</th><th>通道 / 客户端版本</th><th>本周期流量</th><th>到期</th><th>操作</th></tr>
         ${cache.users.map(u => {
@@ -833,7 +1222,7 @@ function renderUsers() {
           const neCnt = Object.keys(u.node_exits || {}).length;
           const neBadge = neCnt > 0 ? `<span class="badge b-info" style="margin-top:2px">单节点出口×${neCnt}</span> ` : "";
           return `
-          <tr>
+          <tr data-filter-row="users" data-filter-value="${u.quota_exceeded ? "exceeded" : u.active ? "active" : "disabled"}${u.active_sessions > 0 ? " online" : ""}${u.channel === "canary" ? " canary" : ""}" data-search="${esc([u.username, u.tun_ip, u.channel, u.last_client_version, prefLabel, u.quota_exceeded ? "超额熔断 exceeded" : u.active ? "正常 active" : "已禁用 过期 disabled", u.active_sessions > 0 ? "在线 online" : ""].join(" "))}">
             <td>
               <b>${esc(u.username)}</b>
               <div class="muted mono">TUN: ${esc(u.tun_ip)}</div>
@@ -849,19 +1238,25 @@ function renderUsers() {
             <td>${pctBar(u.quota_used_bytes, u.quota_limit_gb)}<div class="muted">每月${u.quota_reset_day}日重置</div></td>
             <td class="mono muted">${esc(u.expires_at || "永久")}</td>
             <td>
-              <div class="actions">
+              <div class="actions row-actions">
                 <button class="btn btn-sm" onclick="showUserLinks(${u.id})">链接与订阅</button>
-                <button class="btn btn-sm btn-ok" onclick="downloadUserZip(${u.id},${arg(u.username)})">导出安装包</button>
-                <button class="btn btn-sm btn-ghost" onclick="openUserDevicesModal(${u.id})">设备与轮换</button>
                 <button class="btn btn-sm btn-ghost" onclick="openUserModal(${u.id})">编辑</button>
-                <button class="btn btn-sm btn-ghost" onclick="resetUserTraffic(${u.id},${arg(u.username)})">清零</button>
-                <button class="btn btn-sm btn-warn" onclick="toggleUser(${u.id}, ${u.enabled ? 'false' : 'true'})">${u.enabled ? '禁用' : '启用'}</button>
-                ${u.username !== 'admin' ? `<button class="btn btn-sm btn-err" onclick="deleteUser(${u.id},${arg(u.username)})">删</button>` : ""}
+                <span class="action-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost action-more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(u.username)} 更多操作" onclick="toggleActionMenu(event,this)">···</button>
+                  <span class="action-menu hidden" role="menu">
+                    <button type="button" class="menu-item" role="menuitem" onclick="downloadUserZip(${u.id},${arg(u.username)})">导出安装包</button>
+                    <button type="button" class="menu-item" role="menuitem" onclick="openUserDevicesModal(${u.id})">设备与轮换</button>
+                    <button type="button" class="menu-item" role="menuitem" onclick="resetUserTraffic(${u.id},${arg(u.username)})">清零本周期流量</button>
+                    <button type="button" class="menu-item ${u.enabled ? "is-warn" : "is-ok"}" role="menuitem" onclick="toggleUser(${u.id}, ${u.enabled ? 'false' : 'true'}, ${arg(u.username)})">${u.enabled ? '禁用用户' : '启用用户'}</button>
+                    ${u.username !== 'admin' ? `<span class="menu-sep"></span><button type="button" class="menu-item is-danger" role="menuitem" onclick="deleteUser(${u.id},${arg(u.username)})">删除用户</button>` : ""}
+                  </span>
+                </span>
               </div>
             </td>
           </tr>`;
         }).join("") || '<tr><td colspan="6" class="muted">暂无用户</td></tr>'}
       </table></div>
+      ${filterEmpty("users")}
     </div>`;
 }
 
@@ -933,6 +1328,7 @@ function openUserModal(id = null) {
     </div>`).join("");
   openModal(`
     <h3>${id ? "编辑用户 · " + esc(u.username) : "新增用户"} <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
+    <section class="form-section" data-section-title="基本与通道"><div class="form-section-title">基本与通道</div>
     <div class="form-row">
       <div class="form-group"><label>用户名（字母/数字/._-）</label><input id="u_name" value="${esc(u.username)}" ${id ? "disabled" : ""}></div>
       <div class="form-group"><label>连接密码（新建留空自动生成）</label><input id="u_pw" value="${esc(u.password)}"></div>
@@ -957,6 +1353,8 @@ function openUserModal(id = null) {
         </select>
       </div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="配额与安全"><div class="form-section-title">配额与安全</div>
     <div class="form-row">
       <div class="form-group"><label>每月流量限额 GB (0=不限额)</label><input id="u_lim" type="number" value="${u.quota_limit_gb}"></div>
       <div class="form-group"><label>每月重置日 (1-28) / 到期日</label>
@@ -974,7 +1372,11 @@ function openUserModal(id = null) {
         <select id="u_rot">${rotOpts.map(([v, lbl]) => `<option value="${v}" ${rotCur===v?'selected':''}>${esc(lbl)}</option>`).join("")}</select>
       </div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="节点权限"><div class="form-section-title">节点权限</div>
     <div class="form-group"><label>可用节点（全不选 = 默认允许全部节点）</label><div class="checkbox-list">${srvChecks || '<span class="muted">暂无节点</span>'}</div></div>
+    </section>
+    <section class="form-section" data-section-title="出口与备注"><div class="form-section-title">出口与备注</div>
     <div class="form-row">
       <div class="form-group"><label>用户全局出口策略</label>
         <select id="u_exit_mode" onchange="toggleUserExitUI()">
@@ -998,6 +1400,7 @@ function openUserModal(id = null) {
     <div class="form-group"><label>单节点独立出口覆盖（优先于用户全局与节点默认）</label><div style="background:var(--card2);padding:8px 12px;border-radius:6px">${nodeExitRows || '<span class="muted">暂无节点</span>'}</div></div>
     <div class="form-group"><label>单独禁用指定节点的 IPv4 / IPv6（仅影响此用户）</label><div style="background:var(--card2);padding:8px 12px;border-radius:6px">${epChecks || '<span class="muted">暂无节点</span>'}</div></div>
     <div class="form-group"><label>备注</label><input id="u_notes" value="${esc(u.notes)}"></div>
+    </section>
     <div class="modal-foot">
       ${id ? `<button class="btn btn-warn" style="margin-right:auto" onclick="resetUserCreds(${id})">重置密码与订阅Token</button>` : ""}
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
@@ -1054,22 +1457,29 @@ async function saveUser(id) {
     closeModal(); toast("已保存用户（节点 Agent 将在 30 秒内热重载生效）"); await refreshAll();
   } catch (e) { if (btn) btn.disabled = false; toast("失败: " + e.message); }
 }
-async function toggleUser(id, en) {
-  await api("/users/" + id, { method: "PUT", body: JSON.stringify({ enabled: en }) });
-  toast(en ? "已启用用户" : "已禁用用户"); await refreshAll();
+async function toggleUser(id, en, username) {
+  if (!en && !await confirmDanger("禁用用户", `确定禁用用户「${username || id}」？禁用后该用户订阅将不再下发节点，在线连接会被热重载踢下线。`, "确认禁用")) return;
+  try {
+    await api("/users/" + id, { method: "PUT", body: JSON.stringify({ enabled: en }) });
+    toast(en ? "已启用用户" : "已禁用用户"); await refreshAll();
+  } catch (e) { toast("操作失败: " + e.message, "err"); }
 }
 async function resetUserCreds(id) {
-  if (!confirm("重置后该用户旧密码与旧订阅链接将立即失效，确定吗？")) return;
+  if (!await confirmDanger("重置密码与订阅 Token", "重置后该用户旧密码与旧订阅链接将立即失效，已连接设备需要使用新凭据重新拉取。确定重置吗？", "确认重置")) return;
   await api(`/users/${id}/reset_creds`, { method: "POST", body: JSON.stringify({ password: true, sub_token: true }) });
   closeModal(); toast("已重置凭据"); await refreshAll();
 }
 async function resetUserTraffic(id, name) {
-  if (!confirm(`确定清零用户 "${name}" 本周期流量？`)) return;
-  await api(`/users/${id}/reset_traffic`, { method: "POST" }); toast("已清零流量"); await refreshAll();
+  if (!await confirmDanger("清零用户流量", `确定清零用户「${name}」本周期流量？清零后配额统计将重新累计。`, "确认清零")) return;
+  try {
+    await api(`/users/${id}/reset_traffic`, { method: "POST" }); toast("已清零流量"); await refreshAll();
+  } catch (e) { toast("清零失败: " + e.message, "err"); }
 }
 async function deleteUser(id, name) {
-  if (!confirm(`确定删除用户 "${name}"？`)) return;
-  await api("/users/" + id, { method: "DELETE" }); toast("已删除用户"); await refreshAll();
+  if (!await confirmDanger("删除用户", `确定删除用户「${name}」？该用户的凭据、订阅与设备绑定将一并失效。`, "确认删除")) return;
+  try {
+    await api("/users/" + id, { method: "DELETE" }); toast("已删除用户"); await refreshAll();
+  } catch (e) { toast("删除失败: " + e.message, "err"); }
 }
 function openUserDevicesModal(id) {
   const u = cache.users.find(x => x.id === id);
@@ -1080,7 +1490,7 @@ function openUserDevicesModal(id) {
     return `<tr>
       <td class="mono">${esc(d.host || "-")}</td>
       <td class="mono muted">${esc((d.id || "").slice(0, 16))}… <button class="btn btn-sm btn-ghost" style="padding:1px 5px" onclick="copyClip('${dk}','已复制设备ID')">复制</button></td>
-      <td><div class="mono">${d.manager_version ? `manager <b>${esc(d.manager_version)}</b>` : '<span class="muted">未上报</span>'}</div>${d.client_version ? `<div class="muted mono" style="font-size:11px">yamabiko ${esc(d.client_version)}</div>` : ""}${d.update_status ? `<div class="mono" style="font-size:11px;color:${/^(error|rollback)/.test(d.update_status) ? "#f87171" : "#94a3b8"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</div>` : ""}</td>
+      <td><div class="mono">${d.manager_version ? `manager <b>${esc(d.manager_version)}</b>` : '<span class="muted">未上报</span>'}</div>${d.client_version ? `<div class="muted mono" style="font-size:11px">yamabiko ${esc(d.client_version)}</div>` : ""}${d.update_status ? `<div class="mono" style="font-size:11px;color:${/^(error|rollback)/.test(d.update_status) ? "var(--err)" : "var(--muted)"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</div>` : ""}</td>
       <td>${(d.active_server_name || d.active_node) ? `<div><b>${esc(d.active_server_name || d.active_node)}</b> ${renderFamilyBadge(d.active_family, "reported")}</div>` : '<span class="muted">待上报</span>'}</td>
       <td>${d.display_ip ? `<div class="mono">${esc(d.display_ip)}</div>${d.ip_region ? `<div class="muted" style="font-size:11px">${esc(d.ip_region)}</div>` : ""}` : '<span class="muted">待上报真实 IPv4</span>'}</td>
       <td class="mono muted">${esc((d.bound_at || "").slice(5, 16).replace("T", " "))}</td>
@@ -1095,7 +1505,7 @@ function openUserDevicesModal(id) {
       允许设备数：<b>${u.max_devices > 0 ? u.max_devices + " 台" : "不限"}</b> ·
       自动轮换：<b>${u.pw_rotate_hours > 0 ? "每 " + u.pw_rotate_hours + " 小时" : "关闭"}</b> ·
       上次轮换：<span class="mono">${esc((u.pw_rotated_at || "-").replace("T", " "))}</span>
-      ${u.has_prev_password ? `<br><span style="color:#fcd34d">当前旧密码处于宽限期，截止 ${esc((u.prev_password_until || "").replace("T", " "))}（绑定设备全部同步后也会提前过期踢掉旧副本）</span>` : ""}
+      ${u.has_prev_password ? `<br><span class="text-warn">当前旧密码处于宽限期，截止 ${esc((u.prev_password_until || "").replace("T", " "))}（绑定设备全部同步后也会提前过期踢掉旧副本）</span>` : ""}
     </div>
     <div class="table-wrap" style="margin-bottom:12px"><table>
       <tr><th>主机名</th><th>设备指纹</th><th>客户端版本</th><th>入站节点 / 协议</th><th>真实 IPv4 / 归属地</th><th>绑定时间</th><th>最近拉取</th><th>操作</th></tr>
@@ -1109,7 +1519,7 @@ function openUserDevicesModal(id) {
 }
 async function unbindDevice(id, deviceId) {
   const tip = deviceId ? "确定解绑该设备并立即更换连接密码（踢掉旧设备）？" : "确定解绑全部设备并立即更换连接密码（踢掉旧设备）？";
-  if (!confirm(tip)) return;
+  if (!await confirmDanger(deviceId ? "解绑设备" : "解绑全部设备", tip, "确认解绑")) return;
   try {
     await api(`/users/${id}/unbind_devices`, { method: "POST", body: JSON.stringify({ device_id: deviceId, rotate_password: true }) });
     toast("已解绑并立即轮换密码（30秒内热重载生效）");
@@ -1119,7 +1529,9 @@ async function unbindDevice(id, deviceId) {
 }
 async function rotateUserPw(id, graceHours) {
   const tip = graceHours === 0 ? "立即轮换且不保留宽限期，旧密码设备将在 30 秒内断连，确定？" : `将生成新密码并保留旧密码 ${graceHours} 小时宽限期（已绑定设备自动续连），确定？`;
-  if (!confirm(tip)) return;
+  if (!await (graceHours === 0
+    ? confirmDanger("立即轮换密码", tip, "确认立即轮换")
+    : confirmWarn("平滑轮换密码", tip, "确认轮换"))) return;
   try {
     await api(`/users/${id}/rotate_password`, { method: "POST", body: JSON.stringify({ grace_hours: graceHours }) });
     toast(graceHours === 0 ? "已立即轮换密码" : `已轮换密码（旧密码保留 ${graceHours}h 宽限）`);
@@ -1170,17 +1582,18 @@ async function showUserLinks(id) {
 function renderTraffic() {
   const tr = cache.traffic; if (!tr) return;
   document.getElementById("tab-traffic").innerHTML = `
+    <div class="card filter-card">${filterBar("traffic", "搜索节点 / 用户 / 周期 / 类型", [["all","全部类型"],["server","节点账单"],["user","用户排行"],["breakdown","用户 × 节点"],["history","历史归档"]])}</div>
     <div class="grid grid-2" style="margin-bottom:14px">
       <div class="card">
         <h3>节点整机账单流量</h3>
         <div class="table-wrap"><table>
           <tr><th>节点</th><th>周期</th><th>已用 / 限额</th><th>操作</th></tr>
           ${(tr.servers || []).map(s => `
-            <tr>
+            <tr data-filter-row="traffic" data-filter-value="server" data-search="${esc([s.name, s.quota_cycle_key, "节点账单 server"].join(" "))}">
               <td><b>${esc(s.name)}</b></td>
               <td class="mono muted">${esc(s.quota_cycle_key || "-")} (每月${s.quota_reset_day}日)</td>
               <td>${pctBar(s.used_bytes, s.quota_limit_gb)}<div class="muted mono">rx:${fmtGB(s.quota_rx)} / tx:${fmtGB(s.quota_tx)}</div>${s.upgrade?.stage_status === 'active' ? `<div style="margin-top:3px"><span class="badge b-warn">新端口 :${s.upgrade.stage_port} 流量 ${fmtGB((s.upgrade.stage_bytes_up||0)+(s.upgrade.stage_bytes_down||0))}</span></div>` : ""}</td>
-              <td><button class="btn btn-sm btn-ghost" onclick="sendTask(${s.id},'quota_reset')">清零</button></td>
+              <td><button class="btn btn-sm btn-ghost" onclick="confirmSendTask(${s.id},'quota_reset','清零节点流量',${arg("确定清零节点「" + s.name + "」本周期账单流量？清零后配额统计将重新累计。")},'确认清零')">清零</button></td>
             </tr>`).join("") || '<tr><td colspan="4" class="muted">暂无数据</td></tr>'}
         </table></div>
       </div>
@@ -1189,7 +1602,7 @@ function renderTraffic() {
         <div class="table-wrap"><table>
           <tr><th>用户</th><th>本周期已用 / 限额</th><th>状态</th></tr>
           ${(tr.users || []).map(u => `
-            <tr>
+            <tr data-filter-row="traffic" data-filter-value="user" data-search="${esc([u.username, u.quota_exceeded ? "超额熔断" : "正常", "用户排行 user"].join(" "))}">
               <td><b>${esc(u.username)}</b></td>
               <td>${pctBar(u.quota_used_bytes, u.quota_limit_gb)}</td>
               <td>${u.quota_exceeded ? '<span class="badge b-err">超额熔断</span>' : '<span class="badge b-ok">正常</span>'}</td>
@@ -1205,14 +1618,14 @@ function renderTraffic() {
           ${(tr.breakdown || []).map(b => {
             const sb = Number(b.stage_bytes_up || 0) + Number(b.stage_bytes_down || 0);
             const ss = Number(b.stage_sessions || 0);
-            return `<tr>
+            return `<tr data-filter-row="traffic" data-filter-value="breakdown" data-search="${esc([b.username, b.server_name, b.cycle_key, b.inbound_family, "明细 breakdown"].join(" "))}">
               <td>${esc(b.username)}</td>
               <td>${esc(b.server_name)} ${renderFamilyBadge(b.inbound_family, b.inbound_source)}</td>
               <td class="mono muted">${esc(b.cycle_key)}</td>
               <td class="mono">${fmtGB(b.bytes_up)}</td>
               <td class="mono">${fmtGB(b.bytes_down)}</td>
               <td class="mono">${sb > 0 ? `<span class="badge b-warn">${fmtGB(sb)}</span>` : '<span class="muted">-</span>'}</td>
-              <td class="mono">${b.sessions}${ss > 0 ? ` / <b style="color:#fbbf24">${ss}</b>` : ""}</td>
+              <td class="mono">${b.sessions}${ss > 0 ? ` / <b class="text-warn">${ss}</b>` : ""}</td>
             </tr>`;
           }).join("") || '<tr><td colspan="7" class="muted">暂无明细</td></tr>'}
         </table></div>
@@ -1221,10 +1634,11 @@ function renderTraffic() {
         <h3>历史周期归档</h3>
         <div class="table-wrap"><table>
           <tr><th>类型</th><th>名称</th><th>周期</th><th>rx</th><th>tx</th></tr>
-          ${(tr.history || []).map(h => `<tr><td><span class="badge b-mute">${esc(h.entity_type)}</span></td><td>${esc(h.entity_name)}</td><td class="mono">${esc(h.cycle_key)}</td><td class="mono">${fmtGB(h.bytes_rx)}</td><td class="mono">${fmtGB(h.bytes_tx)}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">暂无归档</td></tr>'}
+          ${(tr.history || []).map(h => `<tr data-filter-row="traffic" data-filter-value="history" data-search="${esc([h.entity_type, h.entity_name, h.cycle_key, "历史归档 history"].join(" "))}"><td><span class="badge b-mute">${esc(h.entity_type)}</span></td><td>${esc(h.entity_name)}</td><td class="mono">${esc(h.cycle_key)}</td><td class="mono">${fmtGB(h.bytes_rx)}</td><td class="mono">${fmtGB(h.bytes_tx)}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">暂无归档</td></tr>'}
         </table></div>
       </div>
-    </div>`;
+    </div>
+    ${filterEmpty("traffic")}`;
 }
 
 function renderUpgrade() {
@@ -1245,6 +1659,7 @@ function renderUpgrade() {
     </div>
     <div class="card">
       <h3>各节点版本与升级操作</h3>
+      ${filterBar("upgrade", "搜索节点 / 版本 / 兼容性状态", [["all","全部状态"],["latest","已是最新"],["same","同代可升级"],["major","跨代需双端口"],["staging","双端口并行中"]])}
       <div class="table-wrap"><table>
         <tr><th>节点</th><th>当前版本</th><th>兼容性判断</th><th>双端口状态与流量</th><th>升级操作</th></tr>
         ${cache.servers.map(s => {
@@ -1258,7 +1673,7 @@ function renderUpgrade() {
           const stageTotal = stageUp + stageDown;
           const isStaging = upg.stage_status === 'active';
           const migRow = isStaging && mig ? `
-            <tr style="background:rgba(245,158,11,.05)">
+            <tr data-filter-child="upgrade" style="background:color-mix(in srgb, var(--warn) 6%, transparent)">
               <td colspan="5" style="padding:10px 14px">
                 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
                   <div>
@@ -1285,21 +1700,30 @@ function renderUpgrade() {
               </td>
             </tr>` : "";
           return `
-          <tr>
+          <tr data-filter-row="upgrade" data-filter-value="${upToDate ? "latest" : isMajor ? "major" : "same"}${isStaging ? " staging" : ""}" data-search="${esc([s.name, s.port, s.version, s.generation, upToDate ? "已是最新 latest" : isMajor ? "跨代 双端口 major" : "同代可升级 same", isStaging ? "并行中 staging" : ""].join(" "))}">
             <td><b>${esc(s.name)}</b><div class="muted mono">主端口 :${s.port}</div></td>
             <td class="mono">${esc(s.version || "-")} (gen ${s.generation || 0})</td>
             <td>${upToDate ? '<span class="badge b-ok">已是最新</span>' : isMajor ? `<span class="badge b-err">跨代 ${s.generation}→${latestGen}（需双端口）</span>` : '<span class="badge b-warn">同代可升级</span>'}</td>
             <td>${isStaging ? `<span class="badge b-warn">并行中 :${upg.stage_port} (${esc(upg.stage_version)})</span><div class="muted mono" style="margin-top:3px">新端口 ${fmtGB(stageTotal)} · 会话 ${upg.stage_sessions || 0}</div>` : '<span class="muted">无</span>'}</td>
             <td>
-              <div class="actions">
-                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="sendTask(${s.id},'upgrade_same_gen',{version:${arg(latestVer)}})">同代升级到 ${esc(latestVer)}</button>` : ""}
+              <div class="actions row-actions">
+                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="confirmUpgradeSameGen(${s.id}, ${arg(latestVer)}, ${arg(s.name)})">同代升级到 ${esc(latestVer)}</button>` : ""}
                 <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, ${arg(latestVer)}, ${arg(s.hop_range || "")})">启动双端口灰度</button>
-                ${isStaging ? `<button class="btn btn-sm btn-ok" onclick="if(confirm('立即关闭旧端口 :${s.port} 并保留新端口 :${upg.stage_port}？已切换用户不受影响。'))sendTask(${s.id},'close_old_port')">关旧端口(留新)</button><button class="btn btn-sm btn-ghost" onclick="if(confirm('确认将新版本切回原主端口 :${s.port} 并关闭临时端口 :${upg.stage_port}？'))sendTask(${s.id},'finalize_major_upgrade')">切回原端口</button><button class="btn btn-sm btn-err" onclick="sendTask(${s.id},'abort_major_upgrade')">中止清理</button>` : ""}
+                ${isStaging ? `<span class="action-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost action-more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(s.name)} 升级更多操作" onclick="toggleActionMenu(event,this)">···</button>
+                  <span class="action-menu hidden" role="menu">
+                    <button type="button" class="menu-item is-ok" role="menuitem" onclick="confirmSendTask(${s.id},'close_old_port','关闭旧端口',${arg("立即关闭旧端口 :" + s.port + " 并保留新端口 :" + upg.stage_port + "？已切换用户不受影响，未切换用户将无法再经旧端口连接。")},'确认关旧端口')">关旧端口（留新）</button>
+                    <button type="button" class="menu-item" role="menuitem" onclick="confirmSendTask(${s.id},'finalize_major_upgrade','切回原主端口',${arg("确认将新版本切回原主端口 :" + s.port + " 并关闭临时端口 :" + upg.stage_port + "？")},'确认切回','warn')">切回原端口</button>
+                    <span class="menu-sep"></span>
+                    <button type="button" class="menu-item is-danger" role="menuitem" onclick="confirmSendTask(${s.id},'abort_major_upgrade','中止双端口升级',${arg("确定中止节点「" + s.name + "」的双端口升级并清理临时端口 :" + upg.stage_port + "？已切换到新端口的用户可能需要重新拉取订阅。")},'确认中止清理')">中止清理</button>
+                  </span>
+                </span>` : ""}
               </div>
             </td>
           </tr>${migRow}`;
         }).join("") || '<tr><td colspan="5" class="muted">暂无节点</td></tr>'}
       </table></div>
+      ${filterEmpty("upgrade")}
     </div>`;
 }
 function openStageModal(sid, defPort, defVer, hopRange = "") {
@@ -1318,10 +1742,23 @@ function openStageModal(sid, defPort, defVer, hopRange = "") {
     <p class="muted">将在新端口并行启动目标版本实例并自动放行 nftables 端口跳跃规则。面板独立统计新旧端口流量，并自动记录每位用户的切换状态。</p>
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
-      <button class="btn btn-warn" onclick="sendTask(${sid},'stage_major_upgrade',{version:document.getElementById('stg_ver').value,stage_port:Number(document.getElementById('stg_port').value),auto_close_old_port:document.getElementById('stg_autoclose').checked});closeModal()">立即启动</button>
+      <button class="btn btn-warn" onclick="confirmStageUpgrade(${sid})">立即启动</button>
     </div>`);
 }
+async function confirmUpgradeSameGen(sid, version, name) {
+  if (!await confirmWarn("同代升级节点", `确定将节点「${name}」原地升级到 v${version}？升级含 SHA256 校验与自动回滚，期间连接可能短暂中断。`, "确认升级")) return;
+  await sendTask(sid, "upgrade_same_gen", { version });
+}
+async function confirmStageUpgrade(sid) {
+  const version = document.getElementById("stg_ver").value;
+  const stagePort = Number(document.getElementById("stg_port").value);
+  const autoClose = document.getElementById("stg_autoclose").checked;
+  if (!await confirmWarn("启动双端口灰度升级", `确定在新端口 :${stagePort} 并行启动 v${version}？面板将独立统计新旧端口流量${autoClose ? "，并在全员切换后自动关闭旧端口" : ""}。`, "确认启动灰度")) return;
+  await sendTask(sid, "stage_major_upgrade", { version, stage_port: stagePort, auto_close_old_port: autoClose });
+  closeModal();
+}
 async function toggleAutoCloseOldPort(sid, enabled) {
+  if (enabled && !await confirmWarn("开启自动关闭旧端口", "开启后，当该节点全部活跃用户切换完毕且旧端口 0 会话时，面板将自动关闭旧端口并保留新端口。确定开启吗？", "确认开启")) return;
   try {
     await api(`/servers/${sid}/upgrade_config`, { method: "POST", body: JSON.stringify({ auto_close_old_port: enabled }) });
     toast(enabled ? "已开启自动关闭旧端口" : "已关闭自动关闭旧端口");
@@ -1336,10 +1773,10 @@ function renderReleases() {
     `<span class="badge b-purp" style="margin-right:6px">${esc(u.username)} · yamabiko ${esc(u.last_client_version || "-")} / mgr ${esc(u.last_manager_version || "-")}</span>`
   ).join("") || '<span class="muted">暂无 canary 通道用户（请在用户管理中将管理员切为 canary）</span>';
   const pendingHtml = (cs.pending_files || []).length > 0
-    ? `<div class="card" style="margin-bottom:14px;border:1px solid rgba(168,85,247,.55);background:rgba(168,85,247,.08)">
+    ? `<div class="card pending-card" style="margin-bottom:14px;border:1px solid color-mix(in srgb, var(--purple) 55%, transparent);background:color-mix(in srgb, var(--purple) 8%, transparent)">
          <div class="toolbar" style="margin-bottom:8px">
            <div>
-             <b style="color:#c084fc">🧪 有 ${cs.pending_files.length} 个新版正在管理员灰度验证中</b>
+             <b class="text-purp">🧪 有 ${cs.pending_files.length} 个新版正在管理员灰度验证中</b>
              <div class="muted" style="font-size:12px;margin-top:2px">验证管理员客户端正常运行后，点击右侧按钮一键推送至所有正式用户（静默自动升级）。</div>
            </div>
            <button class="btn btn-ok" onclick="promoteAllCanary()">🚀 一键全量推送至正式版 (stable)</button>
@@ -1350,7 +1787,7 @@ function renderReleases() {
            ${cs.pending_files.map(pf => `<tr>
              <td class="mono"><b>${esc(pf.rel_path)}</b></td>
              <td class="mono muted">${esc(pf.stable_version || "无")} ${pf.stable_generation ? `(gen ${pf.stable_generation})` : ""}</td>
-             <td class="mono" style="color:#4ade80">${esc(pf.canary_version || "-")} ${pf.canary_generation ? `(gen ${pf.canary_generation})` : ""}</td>
+             <td class="mono text-ok">${esc(pf.canary_version || "-")} ${pf.canary_generation ? `(gen ${pf.canary_generation})` : ""}</td>
              <td class="mono">${fmtGB(pf.size)}</td>
              <td class="mono muted">${esc((pf.updated_at || "").slice(5, 19).replace("T", " "))}</td>
            </tr>`).join("")}
@@ -1370,10 +1807,11 @@ function renderReleases() {
           <button class="btn" onclick="openUploadModal()">+ 上传文件</button>
         </div>
       </div>
+      ${filterBar("releases", "搜索文件路径 / 通道 / 版本", [["all","全部通道"],["stable","stable"],["canary","canary"]])}
       <div class="table-wrap"><table>
         <tr><th>通道</th><th>相对路径</th><th>版本 / 代数</th><th>大小</th><th>SHA256</th><th>更新时间</th><th>操作</th></tr>
         ${(rel.files || []).map(f => `
-          <tr>
+          <tr data-filter-row="releases" data-filter-value="${esc(f.channel)}" data-search="${esc([f.channel, f.rel_path, f.version, f.generation, f.sha256].join(" "))}">
             <td><span class="badge ${f.channel==='canary'?'b-purp':'b-info'}">${esc(f.channel)}</span></td>
             <td class="mono"><b>${esc(f.rel_path)}</b></td>
             <td class="mono">${esc(f.version || "-")} ${f.generation ? `(gen ${f.generation})` : ""}</td>
@@ -1381,13 +1819,14 @@ function renderReleases() {
             <td class="mono muted">${esc(f.sha256.slice(0, 14))}…</td>
             <td class="muted mono">${esc((f.updated_at||"").slice(5,19).replace("T"," "))}</td>
             <td>
-              <div class="actions">
+              <div class="actions row-actions">
                 ${f.channel === 'canary' ? `<button class="btn btn-sm btn-ok" onclick="promoteFile(${arg(f.rel_path)})">晋升 stable</button>` : ""}
-                <button class="btn btn-sm btn-err" onclick="deleteFile(${f.id})">删</button>
+                <button class="btn btn-sm btn-danger-ghost" onclick="deleteFile(${f.id}, ${arg(f.rel_path)})">删除</button>
               </div>
             </td>
           </tr>`).join("") || '<tr><td colspan="7" class="muted">暂无文件</td></tr>'}
       </table></div>
+      ${filterEmpty("releases")}
     </div>
     <div class="card">
       <div class="toolbar">
@@ -1395,7 +1834,7 @@ function renderReleases() {
         <div style="display:flex;gap:6px"><input id="del_rel" placeholder="如 Start-Yamabiko.bat" style="width:220px"><button class="btn btn-sm" onclick="addDeleteRule()">添加</button></div>
       </div>
       <div class="checkbox-list">
-        ${(rel.deletes || []).map(d => `<span class="badge b-warn" style="padding:5px 10px">${esc(d)} <a href="javascript:void(0)" style="color:#fff;margin-left:6px" onclick="removeDeleteRule(${arg(d)})">×</a></span>`).join("") || '<span class="muted">无</span>'}
+        ${(rel.deletes || []).map(d => `<span class="badge b-warn" style="padding:5px 10px">${esc(d)} <a href="javascript:void(0)" style="color:inherit;margin-left:6px" onclick="removeDeleteRule(${arg(d)})">×</a></span>`).join("") || '<span class="muted">无</span>'}
       </div>
     </div>`;
 }
@@ -1439,12 +1878,12 @@ async function pullYamabiko(ch) {
   } catch (e) { toast("拉取失败: " + e.message); }
 }
 async function promoteFile(rel) {
-  if (!confirm(`确定将 "${rel}" 推送到正式版 (stable) 并对所有用户生效？`)) return;
+  if (!await confirmWarn("晋升正式版", `确定将「${rel}」推送到正式版 (stable) 并对所有用户生效？所有正式用户将在后台静默自动升级。`, "确认晋升 stable")) return;
   await api("/releases/promote", { method: "POST", body: JSON.stringify({ rel_path: rel }) });
   toast("已推送至正式版 (stable)"); await refreshAll();
 }
 async function promoteAllCanary() {
-  if (!confirm("确认管理员测试已正常运行？即将把所有待发布灰度文件一键全量推送至正式版 (stable)，所有用户将在后台静默自动升级。")) return;
+  if (!await confirmWarn("一键全量推送", "确认管理员测试已正常运行？即将把所有待发布灰度文件一键全量推送至正式版 (stable)，所有用户将在后台静默自动升级。", "确认全量推送")) return;
   try {
     const r = await api("/releases/promote_all", { method: "POST" });
     toast(`已全量推送 ${r.count || 0} 个文件至正式版`);
@@ -1453,9 +1892,11 @@ async function promoteAllCanary() {
     toast("全量推送失败: " + e.message, "err");
   }
 }
-async function deleteFile(id) {
-  if (!confirm("确定删除该分发文件？")) return;
-  await api("/releases/" + id, { method: "DELETE" }); toast("已删除"); await refreshAll();
+async function deleteFile(id, rel) {
+  if (!await confirmDanger("删除分发文件", `确定删除分发文件「${rel || id}」？删除后 manifest 将不再下发该文件。`, "确认删除")) return;
+  try {
+    await api("/releases/" + id, { method: "DELETE" }); toast("已删除"); await refreshAll();
+  } catch (e) { toast("删除失败: " + e.message, "err"); }
 }
 async function addDeleteRule() {
   const rel = document.getElementById("del_rel").value.trim(); if (!rel) return;
@@ -1463,8 +1904,11 @@ async function addDeleteRule() {
   toast("已添加"); await refreshAll();
 }
 async function removeDeleteRule(rel) {
-  await api("/releases/deletes?rel_path=" + encodeURIComponent(rel), { method: "DELETE" });
-  await refreshAll();
+  if (!await confirmWarn("移除待清理规则", `确定将「${rel}」移出待清理旧文件列表 (manifest.delete)？客户端将不再自动删除该旧文件。`, "确认移除")) return;
+  try {
+    await api("/releases/deletes?rel_path=" + encodeURIComponent(rel), { method: "DELETE" });
+    toast("已移除待清理规则"); await refreshAll();
+  } catch (e) { toast("移除失败: " + e.message, "err"); }
 }
 
 function renderAudit() {
@@ -1477,15 +1921,18 @@ function renderAudit() {
       </div>
       <div class="card">
         <h3>最近审计日志</h3>
+        ${filterBar("audit", "搜索动作 / 目标 / 详情")}
         <div class="table-wrap"><table>
           <tr><th>时间</th><th>动作</th><th>目标</th><th>详情</th></tr>
-          ${(cache.audit || []).slice(0, 40).map(a => `<tr><td class="mono muted">${esc((a.created_at||"").slice(5,19).replace("T"," "))}</td><td class="mono">${esc(a.action)}</td><td>${esc(a.target)}</td><td class="muted mono">${esc(a.detail)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">暂无记录</td></tr>'}
+          ${(cache.audit || []).slice(0, 40).map(a => `<tr data-filter-row="audit" data-search="${esc([a.created_at, a.action, a.target, a.detail].join(" "))}"><td class="mono muted">${esc((a.created_at||"").slice(5,19).replace("T"," "))}</td><td class="mono">${esc(a.action)}</td><td>${esc(a.target)}</td><td class="muted mono">${esc(a.detail)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">暂无记录</td></tr>'}
         </table></div>
       </div>
     </div>`;
 }
 async function changeAdminPw() {
   const pw = document.getElementById("new_admin_pw").value;
+  if (!pw || pw.length < 8) { toast("新密码至少 8 位", "err"); return; }
+  if (!await confirmWarn("修改管理员密码", "确定更新管理员密码？更新后当前登录将失效，需要使用新密码重新登录。", "确认更新密码")) return;
   try {
     await api("/settings/password", { method: "POST", body: JSON.stringify({ new_password: pw }) });
     toast("密码已更新，请重新登录"); showLogin();
@@ -1499,20 +1946,21 @@ async function changeAdminPw() {
 
 function renderMachines() {
   const m = cache.machines || { devices: [], mesh_nodes: [], online_count: 0 };
-  const devRows = (m.devices || []).map(d => `<tr>
+  const devRows = (m.devices || []).map(d => `<tr data-filter-row="machines" data-filter-value="${d.online ? "online" : "offline"}" data-search="${esc([d.host, d.device_id, d.username, d.tun_ip, d.manager_version, d.client_version, d.update_status, d.online ? "在线 online" : "离线 offline"].join(" "))}">
     <td>${d.online ? '<span class="badge b-ok">在线</span>' : '<span class="badge b-mute">离线</span>'}</td>
     <td><b>${esc(d.host || "-")}</b><div class="muted">${esc(d.device_id)}</div></td>
     <td>${esc(d.username)}${d.user_enabled ? "" : ' <span class="badge b-warn">已禁用</span>'}</td>
     <td>${esc(d.tun_ip)}</td>
-    <td class="mono">${d.manager_version ? "manager "+esc(d.manager_version) : "未上报"}${d.client_version ? "<br><span class=\"muted\">yamabiko "+esc(d.client_version)+"</span>" : ""}${d.update_status ? `<br><span style="color:${/^(error|rollback)/.test(d.update_status) ? "#f87171" : "#94a3b8"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</span>` : ""}</td>
+    <td class="mono">${d.manager_version ? "manager "+esc(d.manager_version) : "未上报"}${d.client_version ? "<br><span class=\"muted\">yamabiko "+esc(d.client_version)+"</span>" : ""}${d.update_status ? `<br><span style="color:${/^(error|rollback)/.test(d.update_status) ? "var(--err)" : "var(--muted)"}">更新 ${esc(d.update_status)}${d.update_status_at ? " · "+esc(d.update_status_at.slice(5,16)) : ""}</span>` : ""}</td>
     <td>${esc(d.last_seen || "-")}</td>
     <td>${fmtGB(d.quota_used_bytes)}${d.quota_limit_gb ? " / " + d.quota_limit_gb + " GB" : ""}</td>
   </tr>`).join("") || '<tr><td colspan="6" class="muted">暂无设备</td></tr>';
-  const meshRows = (m.mesh_nodes || []).map(n => `<tr>
+  const meshRows = (m.mesh_nodes || []).map(n => `<tr data-filter-row="machines" data-filter-value="mesh" data-search="${esc([n.name, n.ip, n.addr, n.rights, n.runs, n.addrs, "mesh"].join(" "))}">
     <td><b>${esc(n.name || "-")}</b></td><td>${esc(n.ip || n.addr || "-")}</td>
     <td>${esc(n.rights || "-")}</td><td>${esc(n.runs || n.addrs || "-")}</td>
   </tr>`).join("") || '<tr><td colspan="4" class="muted">Mesh 未初始化或无节点</td></tr>';
   document.getElementById("tab-machines").innerHTML = `
+    <div class="card filter-card">${filterBar("machines", "搜索设备 / 用户 / IP / 版本", [["all","全部"],["online","在线设备"],["offline","离线设备"],["mesh","Mesh 节点"]])}</div>
     <div class="card"><h3>机器/设备（在线 ${m.online_count || 0} / 共 ${(m.devices || []).length}）</h3>
     <div class="table-wrap"><table><thead><tr><th>状态</th><th>设备</th><th>用户</th><th>TUN IP</th><th>版本</th><th>最后在线</th><th>本周期流量</th></tr></thead>
     <tbody>${devRows}</tbody></table></div></div>
@@ -1528,20 +1976,20 @@ function renderMesh() {
   const nodeRows = nodes.map(n => {
     const isOut = (n.rights || "") === "out";
     return `
-    <tr>
+    <tr data-filter-row="mesh" data-filter-value="node${isOut ? " out" : ""}" data-search="${esc([n.name, n.ip, n.rights, n.addrs, n.runs, isOut ? "已失效 已踢出 out" : "节点 node"].join(" "))}">
       <td><b>${esc(n.name)}</b><div class="muted mono" style="font-size:12px">${esc(n.name)}.internal</div></td>
       <td class="mono">${esc(n.ip || "-")}</td>
       <td>${isOut ? '<span class="badge b-err">已失效 / 已踢出</span>' : `<span class="badge b-info">${esc(n.rights || "-")}</span>`}</td>
       <td class="mono muted" style="font-size:12px">${esc(n.addrs || "-")}</td>
       <td class="mono muted" style="font-size:12px">${esc(n.runs || "-")}</td>
-      <td>${isOut ? `<button class="btn btn-sm btn-warn" onclick="deleteMeshRecord(${arg(n.name)})">删除记录</button>` : (n.name !== "de-oracle" ? `<button class="btn btn-sm btn-err" onclick="revokeMeshNode(${arg(n.name)})">踢出</button>` : '<span class="badge b-ok">主控</span>')}</td>
+      <td>${isOut ? `<button class="btn btn-sm btn-danger-ghost" onclick="deleteMeshRecord(${arg(n.name)})">删除记录</button>` : (n.name !== "de-oracle" ? `<button class="btn btn-sm btn-danger-ghost" onclick="revokeMeshNode(${arg(n.name)})">踢出</button>` : '<span class="badge b-ok">主控</span>')}</td>
     </tr>
   `; }).join("") || '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">暂无 Mesh 节点</td></tr>';
 
   const userRows = users.map(u => {
     const allowed = Number(u.allow_mesh) === 1;
     return `
-      <tr>
+      <tr data-filter-row="mesh" data-filter-value="user ${allowed ? "allowed" : "denied"}" data-search="${esc([u.username, allowed ? "已开启 allowed" : "未开启 denied", "用户 user"].join(" "))}">
         <td><b>${esc(u.username)}</b></td>
         <td>${allowed ? '<span class="badge b-ok">已开启</span>' : '<span class="badge b-mute">未开启（默认）</span>'}</td>
         <td>
@@ -1562,6 +2010,7 @@ function renderMesh() {
         </div>
         <button class="btn btn-sm btn-ghost" onclick="refreshAll()">刷新拓扑</button>
       </div>
+      ${filterBar("mesh", "搜索 Mesh 节点 / 用户 / IP / 权限", [["all","全部"],["node","Mesh 节点"],["user","用户权限"],["allowed","已开启组网"],["out","已失效/已踢出"]])}
       <div class="table-wrap"><table>
         <tr><th>节点名 / 域名</th><th>Mesh 内网 IP</th><th>权限</th><th>可达地址</th><th>运行版本</th><th>操作</th></tr>
         ${nodeRows}
@@ -1587,6 +2036,7 @@ function renderMesh() {
 }
 
 async function toggleUserMesh(uid, allow) {
+  if (!allow && !await confirmWarn("关闭 Mesh 组网权限", "确定关闭该用户的 Mesh 组网权限？该用户将无法再生成或获取一次性入网邀请码。", "确认关闭")) return;
   try {
     await api("/users/" + uid, { method: "PUT", body: JSON.stringify({ allow_mesh: allow }) });
     toast(allow ? "已开启该用户的 Mesh 组网权限" : "已关闭该用户的 Mesh 组网权限");
@@ -1630,7 +2080,7 @@ async function generateMeshShare() {
 }
 
 async function revokeMeshNode(name) {
-  if (!confirm(`确定将节点「${name}」踢出 Mesh 网络吗？`)) return;
+  if (!await confirmDanger("踢出 Mesh 节点", `确定将节点「${name}」踢出 Mesh 网络吗？该节点身份将被吊销，无法再以旧身份入网。`, "确认踢出")) return;
   try {
     await api("/mesh/revoke", { method: "POST", body: JSON.stringify({ machine: name }) });
     toast("已踢出节点 " + name);
@@ -1641,7 +2091,7 @@ async function revokeMeshNode(name) {
 }
 
 async function deleteMeshRecord(name) {
-  if (!confirm(`从面板列表删除「${name}」的失效/被踢出记录？\n\n只清理已撤销的旧记录，不影响同名在线设备；Mesh 协议会保留签名吊销凭据以防旧身份重放。`)) return;
+  if (!await confirmDanger("删除 Mesh 失效记录", `从面板列表删除「${name}」的失效/被踢出记录？\n\n只清理已撤销的旧记录，不影响同名在线设备；Mesh 协议会保留签名吊销凭据以防旧身份重放。`, "确认删除记录")) return;
   try {
     const r = await api("/mesh/delete", { method: "POST", body: JSON.stringify({ machine: name }) });
     toast(`已清理 ${name} 的 ${r.deleted || 0} 条失效记录`);
@@ -1657,10 +2107,10 @@ function renderEmergencyBanner() {
   if (!list.length) return "";
   const actLabel = { keep_backup: "保留源节点热备", drain_kick: "已踢离源节点", disable_source: "源节点已下架" };
   return list.map(sw => `
-    <div class="card" style="margin-bottom:14px;border:1px solid #d97706;background:rgba(217,119,6,.10)">
+    <div class="card emergency-card" style="margin-bottom:14px;border:1px solid color-mix(in srgb, var(--warn) 60%, transparent);background:color-mix(in srgb, var(--warn) 10%, transparent)">
       <div class="toolbar" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">
         <div>
-          <b style="color:#fbbf24">⚡ 紧急切换生效中：${esc(sw.from_server_name)} → ${esc(sw.to_server_name)}</b>
+          <b class="text-warn">⚡ 紧急切换生效中：${esc(sw.from_server_name)} → ${esc(sw.to_server_name)}</b>
           <span class="badge b-warn" style="margin-left:6px">${esc(sw.target_endpoint || "")}</span>
           <span class="badge b-info" style="margin-left:4px">${esc(actLabel[sw.source_action] || sw.source_action || "")}</span>
         </div>
@@ -1733,6 +2183,7 @@ function openEmergencySwitchModal(presetFromId = null) {
   openModal(`
     <h3>⚡ 紧急更换节点 <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></h3>
     <p class="muted" style="margin-top:0">一键将受影响用户的首选与权限迁移到备用节点，并临时缩短客户端巡检间隔；维护完成后可一键还原。</p>
+    <section class="form-section" data-section-title="切换路径"><div class="form-section-title">切换路径</div>
     <div class="form-row">
       <div class="form-group" style="margin-bottom:0"><label>源节点（需迁出）</label><select id="esw_from" onchange="refreshEmergencyModalChoices()">${fromOpts}</select></div>
       <div class="form-group" style="margin-bottom:0"><label>目标节点（接管）</label><select id="esw_to"></select></div>
@@ -1754,6 +2205,8 @@ function openEmergencySwitchModal(presetFromId = null) {
         </select>
       </div>
     </div>
+    </section>
+    <section class="form-section" data-section-title="影响与策略"><div class="form-section-title">影响与策略</div>
     <div class="form-group"><label>源节点处理策略</label>
       <select id="esw_action">
         <option value="keep_backup" selected>保留源节点作为热备（推荐，不踢现有连接，新拉取切目标节点）</option>
@@ -1772,6 +2225,7 @@ function openEmergencySwitchModal(presetFromId = null) {
       </label>
     </div>
     <div class="form-group"><label>备注 / 原因（可选）</label><input id="esw_reason" placeholder="例如：宿主机 19:10 维护重启 / 线路波动"></div>
+    </section>
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn btn-warn" id="esw_go_btn" onclick="executeEmergencySwitch()">⚡ 立即切换</button>
@@ -1794,7 +2248,7 @@ async function executeEmergencySwitch() {
   if (!from_server_id || !to_server_id) { toast("请选择有效的源节点和目标节点", "err"); return; }
   if (!user_ids.length && source_action !== "disable_source") { toast("请至少勾选一名受影响用户", "err"); return; }
   const actionHint = source_action === "keep_backup" ? "保留源节点热备" : (source_action === "drain_kick" ? "强制踢离源节点" : "全局下架源节点");
-  if (!confirm(`确定执行紧急切换？（${actionHint}，影响 ${user_ids.length} 名用户）`)) return;
+  if (!await confirmWarn("执行紧急切换", `确定执行紧急切换？（${actionHint}，影响 ${user_ids.length} 名用户）切换后受影响用户的首选与权限将立即变更。`, "确认立即切换")) return;
   if (btn) btn.disabled = true;
   try {
     const res = await api("/emergency_switch", {
@@ -1812,7 +2266,7 @@ async function executeEmergencySwitch() {
 }
 
 async function rollbackEmergencySwitch(id) {
-  if (!confirm("确定一键恢复该次紧急切换前的所有用户权限、首选节点与节点排序/状态？")) return;
+  if (!await confirmWarn("恢复紧急切换前配置", "确定一键恢复该次紧急切换前的所有用户权限、首选节点与节点排序/状态？", "确认恢复")) return;
   try {
     await api(`/emergency_switch/${encodeURIComponent(id)}/rollback`, { method: "POST" });
     toast("已恢复原配置并下发节点重载");
@@ -1823,7 +2277,7 @@ async function rollbackEmergencySwitch(id) {
 }
 
 async function dismissEmergencySwitch(id) {
-  if (!confirm("确定结束维护状态并保留当前节点配置？")) return;
+  if (!await confirmWarn("结束维护状态", "确定结束维护状态并保留当前节点配置？结束后将不再提供一键恢复入口。", "确认结束维护")) return;
   try {
     await api(`/emergency_switch/${encodeURIComponent(id)}/dismiss`, { method: "POST" });
     toast("已结束维护状态（保留当前配置）");
