@@ -583,6 +583,9 @@ def _init_db_locked():
             _ensure_col("servers", "client_hello", "TEXT DEFAULT ''")
             _ensure_col("servers", "client_pq", "INTEGER DEFAULT -1")
             _ensure_col("servers", "client_ports", "TEXT DEFAULT ''")
+            # Extra UDP ports nft-redirected to the main port (dual-port
+            # migration, e.g. 443 -> 16100) without restarting the tun.
+            _ensure_col("servers", "extra_udp_ports", "TEXT DEFAULT ''")
             _ensure_col("servers", "outbound_policy", "TEXT DEFAULT 'auto'")
             _ensure_col("servers", "exit_mode", "TEXT DEFAULT 'direct'")
             _ensure_col("servers", "exit_mesh_node", "TEXT DEFAULT ''")

@@ -995,7 +995,7 @@ function outboundPolicyBadge(pol) {
 function openServerModal(id = null) {
   const s = id ? cache.servers.find(x => x.id === id) : {
     name:"", ipv4:"", ipv6:"", enable_ipv4:1, enable_ipv6:1, port:16100, hop_range:"", obfs_prefix:"tls", look_mode:"quic", look_name:"",
-    client_paths:2, client_transport:"auto", client_hello:"browser", client_pq:1, client_ports:"",
+    client_paths:2, client_transport:"auto", client_hello:"browser", client_pq:1, client_ports:"", extra_udp_ports:"",
     tun_addr:"10.9.0.1/24", interface:"eth0", outbound_policy:"auto", enabled:1, sort_order:100,
     quota_limit_gb:1000, quota_mode:"both", quota_reset_day:1, quota_units:1000, group_tag:"", notes:""
   };
@@ -1056,7 +1056,8 @@ function openServerModal(id = null) {
       </div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>多端口 ports（留空不下发，逗号分隔 ≤8）</label><input id="sv_client_ports" value="${esc(s.client_ports || '')}" placeholder="如 443,8443"></div>
+      <div class="form-group"><label>多端口 ports（留空不下发，逗号分隔 ≤8）</label><input id="sv_client_ports" value="${esc(s.client_ports || '')}" placeholder="如 443,16100"><div class="muted" style="font-size:11px;margin-top:3px">双端口迁移：先在右侧加 443 重定向并验证，再下发 ports=443,16100；旧客户端仍走主端口，不断连。</div></div>
+      <div class="form-group"><label>额外 UDP 重定向端口（服务端 nft 转发到主端口，≤4）</label><input id="sv_extra_udp_ports" value="${esc(s.extra_udp_ports || '')}" placeholder="如 443"><div class="muted" style="font-size:11px;margin-top:3px">仅 UDP；心跳同步 nft，不重启节点。端口已被其他程序占用 UDP 时 agent 会跳过。</div></div>
       <div class="form-group"><label>hello / 抗量子 pq（订阅下发）</label>
         <div style="display:flex;gap:6px">
           <select id="sv_client_hello">
@@ -1163,6 +1164,7 @@ async function saveServer(id) {
     client_paths: Number(document.getElementById("sv_client_paths").value),
     client_transport: document.getElementById("sv_client_transport").value,
     client_ports: document.getElementById("sv_client_ports").value.trim(),
+    extra_udp_ports: document.getElementById("sv_extra_udp_ports").value.trim(),
     client_hello: document.getElementById("sv_client_hello").value,
     client_pq: Number(document.getElementById("sv_client_pq").value),
     interface: document.getElementById("sv_iface").value,

@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.11"
+AGENT_VERSION = "2.12"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -411,9 +411,47 @@ def detect_obfs_prefix():
     return "tls"
 
 
-def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
+def parse_extra_udp_ports(raw, main_port=0, stage_port=0):
+    """Extra UDP ports nft-redirected to the main port (dual-port
+    migration, e.g. 443 -> 16100). Returns a sorted list of ints."""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    else:
+        parts = [x.strip() for x in str(raw or "").replace("，", ",").split(",")]
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        try:
+            n = int(part)
+        except ValueError:
+            continue
+        if 1 <= n <= 65535 and n != int(main_port or 0) and n != int(stage_port or 0) and n not in out:
+            out.append(n)
+    return sorted(out)[:4]
+
+
+def udp_port_vacant(port):
+    """True when no program holds this UDP port. A redirect must never
+    hijack another service's UDP traffic."""
+    import socket as _socket
+    for family, addr in ((_socket.AF_INET, ("0.0.0.0", port)), (_socket.AF_INET6, ("::", port))):
+        s = None
+        try:
+            s = _socket.socket(family, _socket.SOCK_DGRAM)
+            s.bind(addr)
+        except OSError:
+            return False
+        finally:
+            if s is not None:
+                s.close()
+    return True
+
+
+def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None, extra_ports=None):
     hop_range = valid_hop_range(hop_range)
-    if not hop_range or not _IFACE_RE.match(str(iface or "")):
+    extra = parse_extra_udp_ports(extra_ports, main_port, stage_port)
+    if (not hop_range and not extra) or not _IFACE_RE.match(str(iface or "")):
         raise ValueError("invalid iface/hop_range for nft")
     lines = [
         "table inet tsubasa_hop {",
@@ -426,7 +464,10 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_po
     if excl:
         pset = ", ".join(str(p) for p in excl)
         lines.append(f'        iifname "{iface}" udp dport {{ {pset} }} return')
-    lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
+    for ep in extra:
+        lines.append(f'        iifname "{iface}" udp dport {ep} counter redirect to :{int(main_port)}')
+    if hop_range:
+        lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
     lines.extend([
         "    }",
         "}",
@@ -434,27 +475,33 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_po
     return "\n".join(lines) + "\n"
 
 
-def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
+def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None, extra_ports=None):
     hop_range = (hop_range or "").strip()
     iface, _ = resolve_iface(iface)
     if hop_range and hop_range.lower() != "none" and not valid_hop_range(hop_range):
         log(f"[PORTHOP] refusing invalid hop_range {hop_range!r}")
         return False
     hop_range = valid_hop_range(hop_range)
-    if not hop_range:
+    extra = []
+    for ep in parse_extra_udp_ports(extra_ports, main_port, stage_port):
+        if udp_port_vacant(ep):
+            extra.append(ep)
+        else:
+            log(f"[PORTHOP] extra UDP port {ep} is held by another program; not redirecting it")
+    if not hop_range and not extra:
         if os.path.exists(PORTHOP_SVC):
             subprocess.run(["systemctl", "stop", "tsubasa-porthop.service"], check=False)
             subprocess.run(["systemctl", "disable", "tsubasa-porthop.service"], check=False)
         return False
 
-    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0), exclude_ports=exclude_ports)
+    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0), exclude_ports=exclude_ports, extra_ports=extra)
     file_changed = (not os.path.exists(PORTHOP_NFT)) or open(PORTHOP_NFT, "r", encoding="utf-8").read() != nft_txt
     if file_changed:
         atomic_save_text(PORTHOP_NFT, nft_txt, mode=0o644)
 
     hop_unit = (
         "[Unit]\n"
-        f"Description=Tsubasa UDP Port Hopping ({hop_range} -> {int(main_port)})\n"
+        f"Description=Tsubasa UDP Port Hopping ({hop_range or '-'} extra={extra} -> {int(main_port)})\n"
         "After=network-online.target tsubasa-tun.service\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
@@ -489,11 +536,13 @@ def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=No
                 need_live_apply = True
         elif f"redirect to :{int(main_port)}" not in live_out:
             need_live_apply = True
+        elif any(f"udp dport {ep} " not in live_out for ep in extra):
+            need_live_apply = True
 
     if need_live_apply and not os.path.exists(QUOTA_LOCK):
         subprocess.run(["systemctl", "enable", "tsubasa-porthop.service"], check=False)
         subprocess.run(["sh", "-c", f"nft delete table inet tsubasa_hop 2>/dev/null || true; nft -f {PORTHOP_NFT}"], check=False)
-        log(f"[PORTHOP] synced nftables ({iface}, hop={hop_range} -> :{main_port}, bypass_stage={stage_port or 0})")
+        log(f"[PORTHOP] synced nftables ({iface}, hop={hop_range} extra={extra} -> :{main_port}, bypass_stage={stage_port or 0})")
         return True
     return False
 
@@ -2523,8 +2572,14 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None, pending_fi
         sc = resp["server_cfg"]
         u_pexits = resp.get("user_proxy_exits") or []
         excl_ports = resp.get("pexit_reserved_ports") or []
-        if (sc.get("hop_range") or "") and (excl_ports or (stage_status == "active" and stage_port > 0)):
-            sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port, exclude_ports=excl_ports)
+        extra_udp = sc.get("extra_udp_ports") or ""
+        # Legacy hop redirect may still carry traffic even when the panel
+        # hop_range is empty (env kept the old range); never let adding an
+        # extra port silently drop it.
+        hop_for_nft = sc.get("hop_range") or read_env_file(TUN_ENV).get("YAMABIKO_HOP") or ""
+        if hop_for_nft or extra_udp or ast.get("extra_udp_ports"):
+            sync_porthop_nft(resolved_iface, hop_for_nft, int(sc.get("port") or main_port), stage_port=stage_port, exclude_ports=excl_ports, extra_ports=extra_udp)
+            ast["extra_udp_ports"] = extra_udp
         sync_outbound_policy(sc.get("outbound_policy") or "auto", allow_restart=True)
         sync_proxy_exit(sc.get("exit_mode") or "direct", sc.get("exit_proxy"), user_proxy_exits=u_pexits)
         sync_user_proxy_exits(sc, u_pexits)

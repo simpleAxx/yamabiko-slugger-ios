@@ -3338,6 +3338,19 @@ def validate_server_fields(b, cur=None):
     hop = valid_hop_range(pick("hop_range", "" if creating else "15000-15999"))
     if hop is None:
         return None, "hop_range 非法（应为 起-止 端口范围或 none）"
+    extra_raw = str(pick("extra_udp_ports", "") or "").strip()
+    extra_ports = ""
+    if extra_raw:
+        parts = [x.strip() for x in extra_raw.replace("，", ",").split(",") if x.strip()]
+        try:
+            nums = [int(x) for x in parts]
+        except ValueError:
+            return None, "额外 UDP 端口必须是逗号分隔的端口号"
+        if not nums or len(nums) > 4 or len(set(nums)) != len(nums) or any(n < 1 or n > 65535 for n in nums):
+            return None, "额外 UDP 端口需 1-4 个不重复的 1-65535 端口"
+        if port in nums:
+            return None, "额外 UDP 端口不能与主端口相同"
+        extra_ports = ",".join(str(n) for n in nums)
     obfs = str(pick("obfs_prefix", "tls") or "tls").strip().lower()
     if obfs not in ("tls", "none", "off"):
         return None, "obfs_prefix 必须是 tls/none/off"
@@ -3380,6 +3393,7 @@ def validate_server_fields(b, cur=None):
         return None, "group_tag/notes 非法"
     return {
         "name": name, "ipv4": ipv4, "ipv6": ipv6, "port": port, "hop_range": hop,
+        "extra_udp_ports": extra_ports,
         "obfs_prefix": obfs, "look_mode": look_mode, "look_name": look_name,
         "tun_addr": tun_addr, "interface": iface, "quota_limit_gb": quota,
         "quota_mode": qmode, "quota_units": qunits, "sort_order": sort_order,
@@ -4632,6 +4646,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "server_cfg": {
                             "port": int(srv["port"] or 15300),
                             "hop_range": srv["hop_range"] or "",
+                            "extra_udp_ports": (srv["extra_udp_ports"] if "extra_udp_ports" in srv.keys() else "") or "",
                             "interface": srv["interface"] or "eth0",
                             "tun_addr": srv["tun_addr"] or "10.9.0.1/24",
                             "obfs_prefix": srv["obfs_prefix"] or "tls",
@@ -4960,15 +4975,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": ccfg_err})
                     tok = secrets.token_urlsafe(32)
                     cur = conn.execute(
-                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, client_paths, client_transport, client_hello, client_pq, client_ports, tun_addr, interface, outbound_policy,
+                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, client_paths, client_transport, client_hello, client_pq, client_ports, extra_udp_ports, tun_addr, interface, outbound_policy,
                            enabled, sort_order, quota_limit_gb, quota_mode, quota_reset_day, quota_units, group_tag, notes, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             name, db.encrypt_field("servers.agent_token", tok),
                             sv["ipv4"], sv["ipv6"], sv["enable_ipv4"], sv["enable_ipv6"],
                             sv["port"], sv["hop_range"], sv["obfs_prefix"],
                             sv["look_mode"], sv["look_name"],
-                            ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
+                            ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"], sv["extra_udp_ports"],
                             sv["tun_addr"], sv["interface"],
                             normalize_outbound_policy(b.get("outbound_policy")),
                             sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
@@ -5025,7 +5040,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if ccfg_err:
                             return self.send_json(400, {"error": ccfg_err})
                         conn.execute(
-                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, client_paths=?, client_transport=?, client_hello=?, client_pq=?, client_ports=?, tun_addr=?, interface=?, outbound_policy=?,
+                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, client_paths=?, client_transport=?, client_hello=?, client_pq=?, client_ports=?, extra_udp_ports=?, tun_addr=?, interface=?, outbound_policy=?,
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?,
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
@@ -5033,7 +5048,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 sv["name"], sv["ipv4"], sv["ipv6"],
                                 sv["enable_ipv4"], sv["enable_ipv6"],
                                 new_port, new_hop, new_obfs, new_lm, new_ln,
-                                ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
+                                ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"], sv["extra_udp_ports"],
                                 new_tun, new_iface, new_out,
                                 new_emode, new_emesh, new_epid,
                                 sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
