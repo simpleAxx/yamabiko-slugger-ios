@@ -672,7 +672,26 @@ final class VPNManager {
             if let msg = built.error { showToast(msg, kind: .error) }
             return false
         }
-        guard let payloadData = try? JSONEncoder().encode(tunnelCfg) else { return false }
+        // Audit P0-12: hot switch must carry the same rules/MitM
+        // payloads a fresh connect sends; previously only the node
+        // config went over and the fingerprints below were marked
+        // applied while the extension kept the old rules/MitM.
+        // nil in the envelope is authoritative clear/disable. If a
+        // payload cannot be encoded, fail the switch (caller falls
+        // back to a full connect) instead of faking the apply.
+        let mitmCore = buildMergedMitMConfig()
+        var mitmZ: String?
+        if mitmCore.isActive {
+            guard let encoded = mitmCore.encodeCompressed() else { return false }
+            mitmZ = encoded
+        }
+        guard let rulesZ = encodeCustomRulesFittingBudget(baseConfig: [:]) else {
+            return false
+        }
+        let envelope = HotSwitchEnvelope(config: tunnelCfg,
+                                         customRulesZ: rulesZ,
+                                         mitmConfigZ: mitmZ)
+        guard let payloadData = try? JSONEncoder().encode(envelope) else { return false }
         let b64 = payloadData.base64EncodedString()
         let res = await queryTunnelIPC(cmd: "switch:\(b64)", timeoutSeconds: 25.0)
         lastHotSwitchRolledBack = (res.error ?? "").contains("rolled-back") || (res.data.flatMap { String(data: $0, encoding: .utf8) } ?? "").contains("rolled-back")
@@ -682,12 +701,14 @@ final class VPNManager {
         }
         config.activeID = node.id
         saveConfig()
-        // The tunnel now runs the current rules/modules/MitM config;
-        // without this the 「应用并重连」 buttons stay lit after a
-        // hot switch that already applied them.
-        appliedRulesFingerprint = currentRulesFingerprint
-        appliedModulesFingerprint = modulesFingerprint
-        appliedMitMFingerprint = mitmFingerprint
+        // Only mark rules/modules/MitM applied when the extension
+        // confirms it applied the envelope payloads (P0-12);
+        // otherwise the 「应用并重连」 buttons stay lit, truthfully.
+        if snap.hotSwitchApplied == true {
+            appliedRulesFingerprint = currentRulesFingerprint
+            appliedModulesFingerprint = modulesFingerprint
+            appliedMitMFingerprint = mitmFingerprint
+        }
         resetMetricsBuffers()
         telemetry = snap
         problem = nil
@@ -3413,6 +3434,14 @@ final class VPNManager {
         // channel is preferred, the other is always tried as
         // immediate fallback on failure.
         let session = manager?.connection as? NETunnelProviderSession
+        // Audit P0-13: side-effect commands carry a request ID,
+        // identical across the XPC/loopback fallback of this call
+        // and fresh per call; the extension dedupes on it, so a
+        // lost response no longer re-executes switch/mesh-reconnect
+        // on the other channel.
+        let requestID: String? = TunnelIPCIdempotencyStore.isSideEffectCommand(cmd)
+            ? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            : nil
         let order = ipcChannelPolicy.order(cmd: cmd,
                                            hasSession: session != nil,
                                            hasLoopbackToken: !currentIPCToken.isEmpty,
@@ -3425,7 +3454,15 @@ final class VPNManager {
             case .xpc:
                 guard let session else { continue }
                 xpcAttempted = true
-                let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: timeoutSeconds)
+                var wireCmd = cmd
+                if let requestID {
+                    if cmd == "mesh:reconnect" {
+                        wireCmd = "mesh:reconnect:\(requestID)"
+                    } else if cmd.hasPrefix("switch:") {
+                        wireCmd = "switch:\(requestID):\(cmd.dropFirst(7))"
+                    }
+                }
+                let xpc = await sendProviderMessage(session: session, payload: Data(wireCmd.utf8), timeoutSeconds: timeoutSeconds)
                 if let data = xpc.data {
                     ipcChannelPolicy.recordXPCSuccess()
                     ipcChannel = "xpc"
@@ -3435,7 +3472,7 @@ final class VPNManager {
                 xpcErr = xpc.error ?? "nil"
                 ipcChannelPolicy.recordXPCFailure(now: Date())
             case .loopback:
-                let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken, timeoutSeconds: timeoutSeconds)
+                let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken, requestID: requestID, timeoutSeconds: timeoutSeconds)
                 if let data = lb.data {
                     ipcChannel = "loopback"
                     ipcTransportNote = xpcAttempted
@@ -3450,7 +3487,7 @@ final class VPNManager {
         return (nil, "XPC: \(xpcErr) | Loopback: \(lbErr)", "none")
     }
 
-    private func fetchLoopbackIPC(cmd: String, token: String, timeoutSeconds: Double = 2.0) async -> (data: Data?, error: String?) {
+    private func fetchLoopbackIPC(cmd: String, token: String, requestID: String? = nil, timeoutSeconds: Double = 2.0) async -> (data: Data?, error: String?) {
         let url: URL?
         var method = "GET"
         var bodyData: Data?
@@ -3488,6 +3525,9 @@ final class VPNManager {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         req.httpMethod = method
         req.setValue(token, forHTTPHeaderField: "X-IPC-Token")
+        if let requestID {
+            req.setValue(requestID, forHTTPHeaderField: "X-IPC-Request-ID")
+        }
         if let bodyData {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = bodyData

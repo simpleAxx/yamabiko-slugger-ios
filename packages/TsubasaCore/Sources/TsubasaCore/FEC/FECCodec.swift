@@ -328,7 +328,9 @@ public enum FECMath {
         return s / Double(n)
     }
 
-    public static func repairsFor(p: Double, k: Int, target: Double, minR: Int, maxR: Int) -> Int {
+    public static func repairsFor(p rawP: Double, k: Int, target rawTarget: Double, minR: Int, maxR: Int) -> Int {
+        let p = SafeNumeric.ratio(rawP)
+        let target = SafeNumeric.clamp(rawTarget, min: 1e-9, max: 0.5, fallback: 0.001)
         let hiBound = max(0, maxR)
         let loBound = max(0, min(minR, hiBound))
         var lo = loBound
@@ -366,7 +368,8 @@ public enum FECMath {
     /// the same ask is a far smaller share. Clean path (loss 0 over a
     /// real sample) asks 0 -- official calm semantics for fec-min 0; a
     /// forced floor of 1 only applies while loss is actually measured.
-    public static func cappedAsk(r: Int, k: Int, loss: Double, symbols: Int, floorR: Int) -> Int {
+    public static func cappedAsk(r: Int, k: Int, loss rawLoss: Double, symbols: Int, floorR: Int) -> Int {
+        let loss = SafeNumeric.ratio(rawLoss)
         if loss <= 0 && symbols >= 64 { return 0 }
         let kk = max(1, k)
         let share = min(1.0, max(0.25, loss * 12.0))
@@ -377,8 +380,8 @@ public enum FECMath {
     }
 
     public static func wilsonUpper(p rawP: Double, n: Int, z: Double = 1.645) -> Double {
-        if n <= 0 { return rawP }
-        let p = min(1.0, max(0.0, rawP))
+        if n <= 0 { return SafeNumeric.ratio(rawP) }
+        let p = SafeNumeric.ratio(rawP)
         let nf = Double(n)
         let z2 = z * z
         let centre = p + z2 / (2 * nf)
@@ -390,9 +393,10 @@ public enum FECMath {
     /// Returns the smallest `r >= 0` such that the probability of needing more than `r` repairs
     /// to recover `k` sources under loss rate `loss` and burst clumpiness `clump >= 1` is `<= miss`.
     public static func enough(loss rawLoss: Double, clump rawClump: Double, k: Int, miss: Double) -> Int {
-        guard k > 0, rawLoss > 0, miss > 0, miss < 1.0 else { return 0 }
+        guard k > 0, rawLoss.isFinite, rawLoss > 0,
+              miss.isFinite, miss > 0, miss < 1.0 else { return 0 }
         let loss = min(max(rawLoss, 0.0), 0.95)
-        let clump = max(1.0, rawClump)
+        let clump = SafeNumeric.clamp(rawClump, min: 1, max: 1024, fallback: 1)
         let q = 1.0 - (1.0 - loss) / clump
         guard q > 0.0, q < 1.0 else { return 0 }
         let denom = clump - 1.0 + loss
@@ -720,8 +724,8 @@ public final class FECDecoder {
 
     /// RTT-adaptive late grace: `clamp(2.5 * RTT, 200ms, 1s)`.
     public func setLateGrace(rttSeconds: Double) {
-        guard rttSeconds > 0 else { return }
-        let ms = min(max(200.0, 2.5 * rttSeconds * 1000.0), 1000.0)
+        guard rttSeconds.isFinite, rttSeconds > 0 else { return }
+        let ms = SafeNumeric.clamp(2.5 * rttSeconds * 1000.0, min: 200, max: 1000, fallback: 200)
         lateGrace = .milliseconds(Int(ms))
     }
 
@@ -734,6 +738,7 @@ public final class FECDecoder {
     private var maxBytes: Int
     private var heldBytes: Int = 0
     private var maxAge: Duration = .zero
+    private let budgetOwner = "fec-\(UUID().uuidString)"
 
     private var retired: [UInt32: RetiredGen] = [:]
     private var retiredList: [UInt32] = []
@@ -853,9 +858,18 @@ public final class FECDecoder {
         if !gs.delivered.contains(idx) {
             gs.arrive(idx)
             let stored = Data(payload)
-            gs.have[idx] = stored
-            gs.bytesHeld += stored.count
-            heldBytes += stored.count
+            // Audit P0-7 (M8): the current generation is not exempt
+            // from maxBytes. Deliver the source (it is already
+            // here) but only retain it for solving if it fits;
+            // retire older generations first to make room.
+            if maxBytes > 0 && heldBytes + stored.count > maxBytes {
+                retireOld(now: now, protecting: gen)
+            }
+            if maxBytes <= 0 || heldBytes + stored.count <= maxBytes {
+                gs.have[idx] = stored
+                gs.bytesHeld += stored.count
+                heldBytes += stored.count
+            }
             gs.delivered.insert(idx)
             out.append(RecoveredSymbol(gen: gen, idx: idx, payload: stored, reconstructed: false))
         }
@@ -878,6 +892,13 @@ public final class FECDecoder {
         if gs.known && (k != gs.k || e != gs.e) { return [] }
         if gs.repairIDs.contains(m.seed) { return [] }
         if gs.repairs.count >= k + 8 { return [] }
+        // Audit M8: reject repairs that would push held bytes past
+        // maxBytes (after retiring older generations), including
+        // when this is the only live generation.
+        if maxBytes > 0 && heldBytes + e > maxBytes {
+            retireOld(now: now, protecting: m.gen)
+            if heldBytes + e > maxBytes { return [] }
+        }
 
         if !gs.known {
             observeK(k)
@@ -916,7 +937,7 @@ public final class FECDecoder {
             newest = g
             seenAny = true
         }
-        retireOld(now: now)
+        retireOld(now: now, protecting: g)
         return gs
     }
 
@@ -974,14 +995,17 @@ public final class FECDecoder {
         }
     }
 
-    private func retireOld(now: ContinuousClock.Instant) {
+    private func retireOld(now: ContinuousClock.Instant, protecting: UInt32? = nil) {
         let retiredCap = 4 * maxGens
         while orderHead < order.count {
             let liveOrder = order.count - orderHead
             let old = order[orderHead]
+            if old == protecting { break }
             let gs = gens[old]
             let stale = maxAge > .zero && gs != nil && (now - gs!.opened) > maxAge
-            let overBytes = maxBytes > 0 && heldBytes > maxBytes && liveOrder > 1
+            // Audit M8: overBytes no longer requires a second live
+            // generation — a single generation may not exceed the cap.
+            let overBytes = maxBytes > 0 && heldBytes > maxBytes
             if liveOrder <= maxGens && !stale && !overBytes {
                 break
             }
@@ -1008,6 +1032,8 @@ public final class FECDecoder {
             retiredList.removeFirst(retiredHead)
             retiredHead = 0
         }
+        NEMemoryBudget.shared.setAccounted(
+            category: .fecRepair, owner: budgetOwner, bytes: heldBytes)
     }
 
     private func makeRetired(_ gs: GenState?) -> RetiredGen {

@@ -74,6 +74,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var pressureResetItem: DispatchWorkItem?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
     /// Coalesced path-change action (PathChangePolicy A debounce): both
@@ -86,6 +87,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeSettingsIncludeFakeIP = false
     private var activeSettingsIncludeBypass = true
     private var configuredFakeIPEnabled = false
+    /// Currently applied rules/MitM payloads, so a hotSwitch that
+    /// replaces them can roll back if the engine start fails
+    /// (audit P0-12). `activeMitMConfig` is the CA-resolved config
+    /// actually handed to the engine.
+    private var activeCustomPayload: CustomRulePayload?
+    private var activeMitMConfig: MitMConfig?
+    /// Shared by XPC and loopback transports: duplicate side-effect
+    /// requests (channel fallback) execute once (audit P0-13).
+    private let ipcIdempotency = TunnelIPCIdempotencyStore()
     private var lastMeshInviteURL = ""
     private var lastMeshDeviceName = "iphone"
     private var meshSettingsRefreshItem: DispatchWorkItem?
@@ -168,6 +178,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             CustomRuleEngine.shared.reset()
         }
         configuredFakeIPEnabled = customPayload.fakeIPEnabled
+        activeCustomPayload = customPayload
         // Domain-probe verdicts persist in the App Group container when the
         // entitlement exists, else this extension's private container (the
         // extension cannot write providerConfiguration back; an optional
@@ -221,9 +232,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if decodedMitM.expectsKeychainCAKey && !keyResolved {
                 engine.logExternal("mitm: CA key unavailable from shared keychain, HTTPS decryption disabled")
             }
+            activeMitMConfig = mitmCfg
             engine.setMitMConfig(mitmCfg)
             engine.logExternal("mitm: hostnames=\(mitmCfg.hostnames.count) rewrites=\(mitmCfg.rewrites.count) body=\(mitmCfg.bodyRewrites.count) scripts=\(mitmCfg.scripts.count)")
         } else {
+            activeMitMConfig = nil
             engine.setMitMConfig(nil)
         }
         FlowTracker.shared.reset()
@@ -242,6 +255,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 port: 19876,
                 token: ipcToken,
                 engine: engine,
+                idempotency: ipcIdempotency,
                 onMeshReconnect: { [weak self] in
                     self?.goMeshBackend.reconnectNow()
                 },
@@ -476,10 +490,38 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         completion: @escaping (Result<TelemetrySnapshot, Error>) -> Void
     ) {
         guard let data = configJSON.data(using: .utf8),
-              let newConfig = try? decoder.decode(TunnelConfig.self, from: data) else {
+              let decoded = HotSwitchEnvelope.decode(from: data) else {
             completion(.failure(makeError(code: 2001, message: "无效的热切换配置")))
             return
         }
+        let newConfig = decoded.config
+        // Audit P0-12: an envelope is authoritative for rules/MitM
+        // (nil = clear). Decode both payloads up front; any failure
+        // aborts the switch with the old config still running —
+        // never a partial apply reported as success. A legacy plain
+        // TunnelConfig keeps the old rules/MitM and cannot claim
+        // they were applied.
+        var envelopePayload: CustomRulePayload?
+        var envelopeMitM: MitMConfig?
+        if let envelope = decoded.envelope {
+            if let rulesZ = envelope.customRulesZ {
+                guard let payload = CustomRulePayload.decodeCompressed(rulesZ) else {
+                    completion(.failure(makeError(code: 2006, message: "热切换规则数据无效，未应用")))
+                    return
+                }
+                envelopePayload = payload
+            } else {
+                envelopePayload = CustomRulePayload()
+            }
+            if let mitmZ = envelope.mitmConfigZ {
+                guard let mitm = MitMConfig.decodeCompressed(mitmZ) else {
+                    completion(.failure(makeError(code: 2007, message: "热切换 MitM 数据无效，未应用")))
+                    return
+                }
+                envelopeMitM = mitm
+            }
+        }
+        let envelopeApplied = decoded.envelope != nil
         let endpoint: ServerEndpoint?
         if newConfig.standaloneProxy != nil || newConfig.isDirectMode {
             endpoint = ServerEndpoint.parse(newConfig.server)
@@ -547,6 +589,49 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
 
+            // Audit P0-12: apply envelope rules/MitM before any
+            // lane/FakeIP/direct-dialer decision reads them. Prev
+            // state is kept for rollback if the engine start fails.
+            let prevPayload = self.activeCustomPayload
+            let prevMitM = self.activeMitMConfig
+            let prevFakeIPEnabled = self.configuredFakeIPEnabled
+            var appliedMitM: MitMConfig?
+            if envelopeApplied, let payload = envelopePayload {
+                CustomRuleEngine.shared.apply(payload: payload)
+                self.configuredFakeIPEnabled = payload.fakeIPEnabled
+                if let decodedMitM = envelopeMitM {
+                    let (mitmCfg, keyResolved) = decodedMitM.resolvingCAKey(
+                        sharedStore: decodedMitM.expectsKeychainCAKey ? MitMCAKeychain.sharedStore() : nil
+                    )
+                    if decodedMitM.expectsKeychainCAKey && !keyResolved {
+                        self.engine.logExternal("mitm: CA key unavailable from shared keychain, HTTPS decryption disabled")
+                    }
+                    appliedMitM = mitmCfg
+                }
+                self.engine.setMitMConfig(appliedMitM)
+                self.engine.logExternal("tunnel: hotSwitch rules=\(CustomRuleEngine.shared.rulesCount) geosite=\(CustomRuleEngine.shared.geositeCategoryCount)cat mitm=\(appliedMitM != nil) fakeipConfigured=\(payload.fakeIPEnabled)")
+            }
+            let rollbackRulesMitM: () -> Void = { [weak self] in
+                guard let self, envelopeApplied else { return }
+                if let prevPayload {
+                    CustomRuleEngine.shared.apply(payload: prevPayload)
+                } else {
+                    CustomRuleEngine.shared.reset()
+                }
+                self.configuredFakeIPEnabled = prevFakeIPEnabled
+                self.activeCustomPayload = prevPayload
+                self.activeMitMConfig = prevMitM
+                self.engine.setMitMConfig(prevMitM)
+                let prevUseFakeIP = (prevConfig?.standaloneProxy != nil)
+                    || !(prevConfig?.meshExitSpec.isEmpty ?? true)
+                    || CustomRuleEngine.shared.hasLaneRules
+                    || (((prevConfig?.isRuleMode ?? false) || (prevConfig?.isDirectMode ?? false)) && prevFakeIPEnabled)
+                FakeIPPool.shared.reset()
+                FakeIPPool.shared.configure(enabled: prevUseFakeIP,
+                                            filterPatterns: prevPayload?.fakeIPFilter ?? [])
+                self.engine.logExternal("tunnel: hotSwitch rules/MitM rolled back")
+            }
+
             let isStandalone = (newConfig.standaloneProxy != nil)
             let needsMeshExit = !newConfig.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules
             if newConfig.isRuleMode || newConfig.isDirectMode || isStandalone || needsMeshExit {
@@ -560,6 +645,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let useFakeIP = isStandalone || needsMeshExit || ((newConfig.isRuleMode || newConfig.isDirectMode) && self.configuredFakeIPEnabled)
             let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
+            if envelopeApplied, let payload = envelopePayload {
+                FakeIPPool.shared.reset()
+                FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: payload.fakeIPFilter)
+            }
             if prevConfig?.standaloneProxy != newConfig.standaloneProxy || prevConfig?.meshExitSpec != newConfig.meshExitSpec || self.activeSettingsIncludeFakeIP != useFakeIP {
                 needSettingsUpdate = true
             }
@@ -675,6 +764,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // Roll back to previous healthy config instead of
                     // leaving a dead session (engine.start stop()ed it).
                     if let prevConfig, prevConfig.server != engineConfig.server {
+                        rollbackRulesMitM()
                         do {
                             try self.engine.start(config: prevConfig) { [weak self] packets in
                                 guard let self else { return }
@@ -691,13 +781,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                             self.engine.logExternal("tunnel: hotSwitch rollback failed: \(error.localizedDescription)")
                         }
                     }
+                    if !(prevConfig != nil && prevConfig!.server != engineConfig.server) {
+                        rollbackRulesMitM()
+                    }
                     completion(.failure(error))
                     return
+                }
+                if envelopeApplied {
+                    self.activeCustomPayload = envelopePayload
+                    self.activeMitMConfig = appliedMitM
                 }
                 self.activeSettingsConfig = engineConfig
                 self.activeSettingsServerHost = newHost
                 self.activeSettingsPeerHosts = updatedPeers
-                completion(.success(self.engine.telemetrySnapshot()))
+                var snap = self.engine.telemetrySnapshot()
+                snap.hotSwitchApplied = envelopeApplied
+                completion(.success(snap))
             }
 
             if needSettingsUpdate {
@@ -930,29 +1029,53 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 if cmd == "ping" {
                     completionHandler(Data("pong".utf8))
-                } else if cmd == "mesh:reconnect" {
-                    self.goMeshBackend.reconnectNow()
-                    completionHandler(try enc.encode(self.engine.telemetrySnapshot()))
+                } else if cmd == "mesh:reconnect" || cmd.hasPrefix("mesh:reconnect:") {
+                    // Audit P0-13: `mesh:reconnect:<request-id>` —
+                    // a channel-fallback duplicate replays instead
+                    // of reconnecting twice.
+                    let requestID = cmd.hasPrefix("mesh:reconnect:")
+                        ? String(cmd.dropFirst("mesh:reconnect:".count)) : nil
+                    self.ipcIdempotency.run(requestID: requestID, execute: { done in
+                        self.goMeshBackend.reconnectNow()
+                        done((try? enc.encode(self.engine.telemetrySnapshot()))
+                            ?? Data("{\"ipc_encode_error\":\"encode failed\"}".utf8), 200)
+                    }, completion: { data, _ in
+                        completionHandler(data)
+                    })
                 } else if cmd.hasPrefix("switch:") {
-                    let b64 = String(raw.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard let decoded = Data(base64Encoded: b64),
+                    // `switch:<request-id>:<b64>` (new) or legacy
+                    // `switch:<b64>` (base64 contains no colon).
+                    var rest = String(raw.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    var requestID: String?
+                    if let colon = rest.firstIndex(of: ":") {
+                        let candidate = String(rest[..<colon]).lowercased()
+                        if TunnelIPCIdempotencyStore.isValidRequestID(candidate) {
+                            requestID = candidate
+                            rest = String(rest[rest.index(after: colon)...])
+                        }
+                    }
+                    guard let decoded = Data(base64Encoded: rest),
                           let jsonStr = String(data: decoded, encoding: .utf8) else {
                         completionHandler(Data("{\"ipc_encode_error\":\"invalid switch base64\"}".utf8))
                         return
                     }
-                    self.hotSwitchTunnel(configJSON: jsonStr) { result in
-                        switch result {
-                        case .success(let snap):
-                            if let data = try? enc.encode(snap) {
-                                completionHandler(data)
-                            } else {
-                                completionHandler(Data("{\"ipc_encode_error\":\"encode failed\"}".utf8))
+                    self.ipcIdempotency.run(requestID: requestID, execute: { done in
+                        self.hotSwitchTunnel(configJSON: jsonStr) { result in
+                            switch result {
+                            case .success(let snap):
+                                if let data = try? enc.encode(snap) {
+                                    done(data, 200)
+                                } else {
+                                    done(Data("{\"ipc_encode_error\":\"encode failed\"}".utf8), 500)
+                                }
+                            case .failure(let err):
+                                let escaped = err.localizedDescription.replacingOccurrences(of: "\"", with: "'")
+                                done(Data("{\"ipc_encode_error\":\"\(escaped)\"}".utf8), 500)
                             }
-                        case .failure(let err):
-                            let escaped = err.localizedDescription.replacingOccurrences(of: "\"", with: "'")
-                            completionHandler(Data("{\"ipc_encode_error\":\"\(escaped)\"}".utf8))
                         }
-                    }
+                    }, completion: { data, _ in
+                        completionHandler(data)
+                    })
                 } else if cmd == "logs" {
                     completionHandler(try enc.encode(self.engine.logsSnapshot()))
                 } else if cmd == "flows" {
@@ -1064,6 +1187,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard !stopping else { return }
             let isCritical = src.data.contains(.critical)
             self.logger.warning("memory pressure (\(isCritical ? "critical" : "warning", privacy: .public)) -> trimming caches & idle buffers")
+            // Audit P0-7: derate the global budget so new buffer
+            // admission sheds first; auto-restore after 120 s
+            // without a further pressure event (DispatchSource has
+            // no "normal" event).
+            NEMemoryBudget.shared.setPressureLevel(isCritical ? 2 : 1)
+            self.pressureResetItem?.cancel()
+            let reset = DispatchWorkItem {
+                NEMemoryBudget.shared.setPressureLevel(0)
+            }
+            self.pressureResetItem = reset
+            self.tunnelQueue.asyncAfter(deadline: .now() + 120, execute: reset)
             self.dnsInterceptorLock.withLock { $0 }?.clearCache()
             self.engine.trimMemory(aggressive: isCritical)
         }
@@ -1665,6 +1799,7 @@ private final class TunnelIPCServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
     private let engine: TsubasaEngine
+    private let idempotency: TunnelIPCIdempotencyStore
     private let onMeshReconnect: (@Sendable () -> Void)?
     private let onHotSwitch: (@Sendable (String, @escaping (Result<TelemetrySnapshot, Error>) -> Void) -> Void)?
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.ipc-http", qos: .utility)
@@ -1675,12 +1810,14 @@ private final class TunnelIPCServer: @unchecked Sendable {
         port: UInt16,
         token: String,
         engine: TsubasaEngine,
+        idempotency: TunnelIPCIdempotencyStore = TunnelIPCIdempotencyStore(),
         onMeshReconnect: (@Sendable () -> Void)? = nil,
         onHotSwitch: (@Sendable (String, @escaping (Result<TelemetrySnapshot, Error>) -> Void) -> Void)? = nil
     ) {
         self.port = port
         self.token = token
         self.engine = engine
+        self.idempotency = idempotency
         self.onMeshReconnect = onMeshReconnect
         self.onHotSwitch = onHotSwitch
     }
@@ -1738,7 +1875,9 @@ private final class TunnelIPCServer: @unchecked Sendable {
             if let data, !data.isEmpty {
                 acc.append(data)
             }
-            if acc.count > 131_072 {
+            // Hot-switch envelopes carry compressed rules/MitM
+            // (audit P0-12): cap raised from 128 KiB, still bounded.
+            if acc.count > 2_097_152 {
                 conn.cancel()
                 return
             }
@@ -1754,9 +1893,14 @@ private final class TunnelIPCServer: @unchecked Sendable {
                         }
                     }
                 }
+                if contentLength < 0 || contentLength > 2_097_152 {
+                    conn.cancel()
+                    return
+                }
                 let bodyLen = acc.count - headerEnd.upperBound
                 if bodyLen >= contentLength || isComplete || error != nil {
-                    self.dispatchHTTP(conn: conn, headerStr: headerStr, body: Data(acc[headerEnd.upperBound...]))
+                    let body = Data(acc[headerEnd.upperBound...].prefix(contentLength))
+                    self.dispatchHTTP(conn: conn, headerStr: headerStr, body: body)
                     return
                 }
             }
@@ -1775,13 +1919,16 @@ private final class TunnelIPCServer: @unchecked Sendable {
             return
         }
         var suppliedToken = ""
+        var requestID: String?
         for line in lines.dropFirst() {
             if line.isEmpty { break }
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if k == "x-ipc-token" {
-                    suppliedToken = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    break
+                    suppliedToken = v
+                } else if k == "x-ipc-request-id" {
+                    requestID = v.lowercased()
                 }
             }
         }
@@ -1796,30 +1943,42 @@ private final class TunnelIPCServer: @unchecked Sendable {
             if target == "/ping" {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "text/plain", body: Data("pong".utf8))
             } else if target.hasPrefix("/mesh-reconnect") {
-                self.onMeshReconnect?()
-                self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.telemetrySnapshot()))
+                self.idempotency.run(requestID: requestID, execute: { done in
+                    self.onMeshReconnect?()
+                    done((try? enc.encode(self.engine.telemetrySnapshot()))
+                        ?? Data("encode error".utf8), 200)
+                }, completion: { [weak self] data, status in
+                    guard let self else { conn.cancel(); return }
+                    self.sendResponse(conn: conn,
+                                      status: status == 200 ? "200 OK" : "\(status) Error",
+                                      contentType: "application/json", body: data)
+                })
             } else if target.hasPrefix("/switch") {
                 guard let jsonStr = String(data: body, encoding: .utf8), !jsonStr.isEmpty,
                       let onHotSwitch = self.onHotSwitch else {
                     self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data("missing body".utf8))
                     return
                 }
-                onHotSwitch(jsonStr) { [weak self] result in
-                    guard let self else {
-                        conn.cancel()
-                        return
-                    }
-                    switch result {
-                    case .success(let snap):
-                        if let respData = try? enc.encode(snap) {
-                            self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: respData)
-                        } else {
-                            self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data("encode error".utf8))
+                self.idempotency.run(requestID: requestID, execute: { done in
+                    onHotSwitch(jsonStr) { result in
+                        switch result {
+                        case .success(let snap):
+                            if let respData = try? enc.encode(snap) {
+                                done(respData, 200)
+                            } else {
+                                done(Data("encode error".utf8), 500)
+                            }
+                        case .failure(let err):
+                            done(Data(err.localizedDescription.utf8), 500)
                         }
-                    case .failure(let err):
-                        self.sendResponse(conn: conn, status: "500 Internal Server Error", contentType: "text/plain", body: Data(err.localizedDescription.utf8))
                     }
-                }
+                }, completion: { [weak self] data, status in
+                    guard let self else { conn.cancel(); return }
+                    self.sendResponse(conn: conn,
+                                      status: status == 200 ? "200 OK" : "\(status) Error",
+                                      contentType: status == 200 ? "application/json" : "text/plain",
+                                      body: data)
+                })
             } else if target.hasPrefix("/logs") {
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json", body: try enc.encode(self.engine.logsSnapshot()))
             } else if target.hasPrefix("/flows") {

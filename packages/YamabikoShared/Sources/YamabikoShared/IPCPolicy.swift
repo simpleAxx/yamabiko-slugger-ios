@@ -18,7 +18,9 @@ import Foundation
 /// command (never with side-effect commands such as `switch:` or
 /// `mesh:reconnect`); a successful probe switches preference back to
 /// XPC. If the preferred channel fails, the other channel is always
-/// tried immediately as fallback.
+/// tried immediately as fallback — safe for side-effect commands
+/// because each call carries a request ID (same across its fallback)
+/// and the extension dedupes/replays on it (audit P0-13).
 public enum TunnelIPCChannel: String, Equatable, Sendable {
     case xpc
     case loopback

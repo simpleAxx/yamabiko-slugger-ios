@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-import Compression
 import Darwin
 import Foundation
 import JavaScriptCore
@@ -71,47 +70,68 @@ public enum HTTPResponseCodec {
         return false
     }
 
-    public static func decodeChunked(_ data: Data) -> Data {
+    /// Strict chunked decoding (audit P0-10): the old parser accepted
+    /// `Int("-1", radix: 16)`, let `idx + chunkLen` overflow, and
+    /// silently truncated on missing CRLF — a negative length made
+    /// the append range trap. Any malformed framing now returns
+    /// empty (fail closed: the body is not modified or trusted),
+    /// and the decoded size is capped.
+    public static func decodeChunked(_ data: Data, maxOutput: Int = 8 * 1024 * 1024) -> Data {
         let bytes = [UInt8](data)
         var out = Data()
-        out.reserveCapacity(bytes.count)
+        out.reserveCapacity(min(bytes.count, maxOutput))
         var idx = 0
         while idx < bytes.count {
             var lineEnd = idx
             while lineEnd + 1 < bytes.count && !(bytes[lineEnd] == 0x0D && bytes[lineEnd + 1] == 0x0A) {
                 lineEnd += 1
+                if lineEnd - idx > 1024 { return Data() }
             }
-            guard lineEnd + 1 < bytes.count else { break }
-            let sizeStr = String(bytes: bytes[idx..<lineEnd], encoding: .ascii)?
-                .split(separator: ";").first?
-                .trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkLen = Int(sizeStr, radix: 16) else { break }
+            guard lineEnd + 1 < bytes.count else { return Data() }
+            let sizePart = bytes[idx..<lineEnd].split(separator: 0x3B).first ?? []
+            let hex = sizePart.filter { $0 != 0x20 && $0 != 0x09 }
+            guard !hex.isEmpty, hex.count <= 8,
+                  hex.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0) }),
+                  let chunkLen = Int(String(decoding: hex, as: UTF8.self), radix: 16),
+                  chunkLen >= 0 else {
+                return Data()
+            }
             idx = lineEnd + 2
-            if chunkLen == 0 { break }
-            let chunkEnd = min(bytes.count, idx + chunkLen)
-            out.append(contentsOf: bytes[idx..<chunkEnd])
-            idx = chunkEnd
-            if idx + 1 < bytes.count && bytes[idx] == 0x0D && bytes[idx + 1] == 0x0A {
-                idx += 2
+            if chunkLen == 0 { return out }
+            guard chunkLen <= maxOutput - out.count,
+                  chunkLen <= bytes.count - idx else {
+                return Data()
             }
+            let chunkEnd = idx + chunkLen
+            // Chunk data must be followed by CRLF.
+            guard chunkEnd + 2 <= bytes.count,
+                  bytes[chunkEnd] == 0x0D, bytes[chunkEnd + 1] == 0x0A else {
+                return Data()
+            }
+            out.append(contentsOf: bytes[idx..<chunkEnd])
+            idx = chunkEnd + 2
         }
-        return out
+        // Ran out of input without the terminating 0-chunk.
+        return Data()
     }
 
     public static func decompressBody(_ data: Data, encoding: String) -> Data {
         guard !data.isEmpty else { return data }
         let enc = encoding.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Audit P0-9: bounded inflate only. A compression bomb (or a
+        // merely huge body) fails closed to the original bytes, so
+        // the modifier leaves it untouched instead of Jetsam-ing.
         if enc == "gzip" || enc == "x-gzip" {
-            if let stripped = stripGzipHeader(data), let inflated = inflateRawDeflate(stripped) {
+            if let stripped = stripGzipHeader(data),
+               let inflated = BoundedDecompression.inflate(
+                   stripped, maxOutput: BoundedDecompression.maxBodyBytes) {
                 return inflated
             }
             return data
         }
         if enc == "deflate" {
-            if let z = try? (data as NSData).decompressed(using: .zlib) as Data {
-                return z
-            }
-            if let inflated = inflateRawDeflate(data) {
+            if let inflated = BoundedDecompression.inflate(
+                data, maxOutput: BoundedDecompression.maxBodyBytes) {
                 return inflated
             }
             return data
@@ -144,64 +164,6 @@ public enum HTTPResponseCodec {
         }
         guard idx < bytes.count - 8 else { return nil }
         return Data(bytes[idx..<(bytes.count - 8)])
-    }
-
-    private static func inflateRawDeflate(_ data: Data) -> Data? {
-        if #available(iOS 13.0, macOS 10.15, *) {
-            do {
-                let pageSize = 32_768
-                var decompressed = Data()
-                let filter = try OutputFilter(.decompress, using: .zlib) { chunk in
-                    if let chunk { decompressed.append(chunk) }
-                }
-                var offset = 0
-                while offset < data.count {
-                    let end = min(offset + pageSize, data.count)
-                    try filter.write(data[offset..<end])
-                    offset = end
-                }
-                try filter.finalize()
-                if !decompressed.isEmpty {
-                    return decompressed
-                }
-            } catch {
-                // Fall through to compression_stream below
-            }
-        }
-        let dstCapacity = max(65_536, data.count * 6)
-        var out = Data()
-        let ok = data.withUnsafeBytes { srcRaw -> Bool in
-            guard let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-            let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-            let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-            defer { dummyDst.deallocate(); dummySrc.deallocate() }
-            var stream = compression_stream(dst_ptr: dummyDst, dst_size: 0, src_ptr: dummySrc, src_size: 0, state: nil)
-            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-                return false
-            }
-            defer { compression_stream_destroy(&stream) }
-            stream.src_ptr = srcBase
-            stream.src_size = data.count
-            let bufSize = min(65_536, dstCapacity)
-            let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
-            defer { buf.deallocate() }
-            while true {
-                stream.dst_ptr = buf
-                stream.dst_size = bufSize
-                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                let produced = bufSize - stream.dst_size
-                if produced > 0 {
-                    out.append(buf, count: produced)
-                }
-                if status == COMPRESSION_STATUS_END {
-                    return true
-                }
-                if status == COMPRESSION_STATUS_ERROR || out.count > 4 * 1024 * 1024 {
-                    return false
-                }
-            }
-        }
-        return ok ? out : nil
     }
 
     public static func rebuild(statusCode: Int, statusLine: String, headers: [(String, String)], body: Data) -> Data {

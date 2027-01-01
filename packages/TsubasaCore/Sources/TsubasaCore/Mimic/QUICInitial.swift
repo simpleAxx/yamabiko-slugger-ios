@@ -279,6 +279,7 @@ public struct QUICFrame: Sendable {
         var i = 0
         var out: [QUICFrame] = []
         while i < b.count {
+            guard out.count <= 4096 else { throw MimicError.badFrame }
             guard let (t, tn) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }
             i += tn
             var f = QUICFrame(type: t)
@@ -303,14 +304,21 @@ public struct QUICFrame: Sendable {
                 }
             case QUICFrameType.crypto:
                 guard let (off, n1) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }; i += n1
-                guard let (len, n2) = QUICVarint.read(b, at: i), len <= UInt64(b.count - i) else { throw MimicError.badFrame }; i += n2
+                // Audit P0-10: the length check must run *after*
+                // stepping over the length varint itself — checking
+                // against `b.count - i` before `i += n2` let a length
+                // that exactly covered the varint bytes slice past
+                // the end of the buffer and trap.
+                guard let (len, n2) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }; i += n2
+                guard len <= UInt64(b.count - i) else { throw MimicError.badFrame }
                 f.offset = off
                 f.data = Data(b[i..<(i + Int(len))])
                 i += Int(len)
             case QUICFrameType.connectionClose:
                 guard let (_, n1) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }; i += n1
                 guard let (_, n2) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }; i += n2
-                guard let (len, n3) = QUICVarint.read(b, at: i), len <= UInt64(b.count - i) else { throw MimicError.badFrame }; i += n3
+                guard let (len, n3) = QUICVarint.read(b, at: i) else { throw MimicError.badFrame }; i += n3
+                guard len <= UInt64(b.count - i) else { throw MimicError.badFrame }
                 i += Int(len)
             default:
                 throw MimicError.badFrame

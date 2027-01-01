@@ -239,8 +239,9 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
     }
 
     public static func decodeCompressed(_ b64: String) -> CustomRulePayload? {
-        guard let compressed = Data(base64Encoded: b64),
-              let raw = try? (compressed as NSData).decompressed(using: .zlib) as Data,
+        // Audit P0-9: bounded inflate — a crafted payload must not
+        // expand without limit inside the extension.
+        guard let raw = BoundedDecompression.decodeBase64Zlib(b64),
               let text = String(data: raw, encoding: .utf8) else {
             return nil
         }
@@ -251,6 +252,7 @@ public struct CustomRulePayload: Codable, Equatable, Sendable {
             return nil
         }
 
+        guard lines.count <= 200_002 else { return nil }
         var rules: [CustomRuleEntry] = []
         rules.reserveCapacity(max(0, lines.count - 2))
         for line in lines.dropFirst(2) {
@@ -505,6 +507,46 @@ public final class CustomRuleEngine: @unchecked Sendable {
     public func reset() {
         lock.withLock { $0 = Snapshot() }
         tracker.withLock { $0 = TrackerState() }
+        publishBudget()
+    }
+
+    /// Estimated resident bytes of the rule snapshot, published to
+    /// the NE global budget (audit P0-7) so stream/bridge admission
+    /// shrinks by what rules/geosite/geoip actually hold instead of
+    /// assuming the whole Jetsam ceiling is free. Estimate, not an
+    /// exact heap walk: per-entry overhead + string bytes.
+    public var estimatedResidentBytes: Int {
+        lock.withLock { snap in
+            var bytes = 0
+            for (k, hit) in snap.exactMap {
+                bytes += 96 + k.utf8.count + hit.action.utf8.count + hit.by.utf8.count
+            }
+            for (k, hit) in snap.suffixMap {
+                bytes += 96 + k.utf8.count + hit.action.utf8.count + hit.by.utf8.count
+            }
+            for kw in snap.keywords {
+                bytes += 96 + kw.kw.utf8.count + kw.action.utf8.count + kw.by.utf8.count
+            }
+            bytes += snap.ipRules.count * 128
+            bytes += snap.geositeRules.count * 96
+            bytes += (snap.directCIDRs.count + snap.directCIDR6.count) * 32
+            bytes += snap.geoipCNCIDRs.count * 24
+                + (snap.geoipCNStarts.count + snap.geoipCNEnds.count) * 4
+            for matcher in snap.geositeMatchers.values {
+                // suffix/full sets duplicate the category strings.
+                bytes += matcher.data.entryCount * 80
+            }
+            return bytes
+        }
+    }
+
+    private func publishBudget() {
+        // Only the shared engine represents process-resident rules;
+        // test instances must not pollute the ledger.
+        guard self === Self.shared else { return }
+        NEMemoryBudget.shared.setAccounted(
+            category: .rules, owner: "custom-rules",
+            bytes: estimatedResidentBytes)
     }
 
     public func apply(payload: CustomRulePayload) {
@@ -633,6 +675,7 @@ public final class CustomRuleEngine: @unchecked Sendable {
 
         let finalSnap = snap
         lock.withLock { $0 = finalSnap }
+        publishBudget()
     }
 
     public var directCIDRs: [IPv4CIDR] {

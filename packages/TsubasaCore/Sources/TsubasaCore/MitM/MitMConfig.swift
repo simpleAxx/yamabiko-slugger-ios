@@ -204,11 +204,20 @@ public struct MitMConfig: Codable, Equatable, Sendable {
     }
 
     public static func decodeCompressed(_ b64: String) -> MitMConfig? {
-        guard let compressed = Data(base64Encoded: b64),
-              let raw = try? (compressed as NSData).decompressed(using: .zlib) as Data else {
+        guard let raw = BoundedDecompression.decodeBase64Zlib(b64),
+              let cfg = try? JSONDecoder().decode(MitMConfig.self, from: raw) else {
             return nil
         }
-        return try? JSONDecoder().decode(MitMConfig.self, from: raw)
+        // Entry-count ceilings so a decoded config cannot itself
+        // become the memory problem (audit P0-9).
+        guard cfg.hostnames.count <= 4096,
+              cfg.rewrites.count <= 1024,
+              cfg.bodyRewrites.count <= 1024,
+              cfg.scripts.count <= 512,
+              cfg.scripts.allSatisfy({ $0.scriptContent.count <= 1_048_576 }) else {
+            return nil
+        }
+        return cfg
     }
 }
 

@@ -220,8 +220,10 @@ func durationSeconds(_ d: Duration) -> Double {
 
 @inline(__always)
 func streamDurationFromSeconds(_ s: Double) -> Duration {
-    let ns = Int64(max(0.0, s) * 1_000_000_000.0)
-    return .nanoseconds(ns)
+    // Audit P0-10: Int64(NaN / infinity / huge) traps. Clamp to a
+    // finite, sane scheduling horizon first.
+    let clamped = SafeNumeric.seconds(s, cap: 3600)
+    return .nanoseconds(Int64(clamped * 1_000_000_000.0))
 }
 
 struct StreamWireFrame: Sendable {
@@ -419,7 +421,7 @@ enum StreamWireCodec {
         uncut: Bool = false
     ) {
         var typ = StreamFrameType.repair.rawValue
-        var kField = UInt64(k)
+        var kField = UInt64(max(0, k))
         if brief {
             typ = StreamFrameType.briefRepair.rawValue
             kField = (kField << 1) | (uncut ? 1 : 0)
@@ -463,7 +465,7 @@ enum StreamWireCodec {
 
     static func appendMember(_ out: inout [UInt8], index: Int, off: UInt64, brief: Bool = false) {
         out.append(brief ? StreamFrameType.briefMember.rawValue : StreamFrameType.member.rawValue)
-        appendUvarint(&out, UInt64(index))
+        appendUvarint(&out, UInt64(max(0, index)))
         appendUvarint(&out, off)
     }
 
@@ -512,7 +514,12 @@ enum StreamWireCodec {
 
     static func appendOpen(_ out: inout [UInt8], id: UInt64, addr: String) {
         let utf8 = Array(addr.utf8)
-        let n = min(utf8.count, 255)
+        var n = min(utf8.count, 255)
+        // Never split a multi-byte UTF-8 sequence at the 255 cap:
+        // the peer would decode the address as empty/garbled.
+        while n > 0, n < utf8.count, (utf8[n] & 0xC0) == 0x80 {
+            n -= 1
+        }
         out.append(StreamFrameType.open.rawValue)
         appendUvarint(&out, id)
         out.append(UInt8(n))
@@ -606,6 +613,9 @@ enum StreamWireCodec {
     ) -> Bool {
         let srcBase = source.startIndex + sourceOffset
         while r.remaining > 0 && !r.failed {
+            // A packet is at most a few KiB; thousands of 1-byte
+            // frames are a CPU/memory amplification attempt.
+            if out.count > 8192 { return false }
             let rawType = r.readByte()
             if r.failed { return false }
             if StreamFrameType.isReportByte(rawType) != reports {
@@ -750,8 +760,13 @@ enum StreamWireCodec {
                 }
                 f.seed = r.readBE32()
                 let rawLen = r.readUv()
-                let take = Int(min(rawLen, 1 << 16))
-                guard let coded = r.readBytes(take) else { return false }
+                // Audit P0-10: truncating an over-long repair to
+                // 64 KiB left the surplus bytes to be parsed as
+                // further frames (desync). Reject the packet.
+                if r.failed || rawLen > 65_536 || rawLen > UInt64(r.remaining) {
+                    return false
+                }
+                guard let coded = r.readBytes(Int(rawLen)) else { return false }
                 f.data = coded
 
             case .last, .lastRepair:
@@ -776,9 +791,25 @@ struct StreamByteQueue {
 
     mutating func push(_ data: Data) {
         guard !data.isEmpty else { return }
+        // Audit P0-7: coalesce tiny pushes into the tail chunk so a
+        // peer drip-feeding 1-byte writes cannot grow the chunk
+        // array (and its per-chunk overhead) without bound. The
+        // tail chunk is only mutated when it is not the head chunk
+        // being read from, and only up to ~4 KiB to avoid O(n^2)
+        // copying on the hot path.
+        if data.count < 4096, let last = chunks.last,
+           chunks.count - 1 > headChunk || headOffset == 0,
+           last.count + data.count <= 4096 {
+            chunks[chunks.count - 1].append(data)
+            count += data.count
+            return
+        }
         chunks.append(data)
         count += data.count
     }
+
+    /// Number of live chunks (diagnostics/tests).
+    var chunkCount: Int { chunks.count - headChunk }
 
     mutating func read(maxBytes: Int) -> Data {
         guard count > 0, maxBytes > 0 else { return Data() }

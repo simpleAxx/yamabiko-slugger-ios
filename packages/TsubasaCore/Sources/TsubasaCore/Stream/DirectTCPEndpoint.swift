@@ -8,17 +8,30 @@ public typealias DirectTCPDialer = @Sendable (String) -> any TCPStreamEndpoint
 /// Pure-Swift direct TCP endpoint backed by `Network.framework` (`NWConnection`).
 /// Inside iOS `NEPacketTunnelProvider`, extension-originated `NWConnection` sockets
 /// automatically bypass `utun` and egress via the active physical interface (Wi-Fi / Cellular).
+///
+/// Audit P0-8 (M5): both directions are now bounded with real
+/// backpressure. Inbound pauses `receive` at a 512 KiB buffer
+/// (resuming at the 256 KiB low-water mark) instead of appending
+/// without limit behind a slow reader; outbound goes through a
+/// bounded sequential write queue whose pending+in-flight bytes are
+/// exactly what `availableWriteCapacity` reports, and partial
+/// acceptance is returned honestly instead of handing everything to
+/// `NWConnection`'s unbounded internal queue and claiming success.
 public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
+    static let bufferCap = 512 * 1024
+    static let bufferLowWater = 256 * 1024
+
     private let conn: NWConnection
+    private let writeQueue: NWConnectionWriteQueue
     private let queue = DispatchQueue(label: "com.yamabiko.direct.tcp", qos: .userInitiated)
     private let lock = NSLock()
+    private let budgetOwner = "direct-\(UUID().uuidString)"
 
-    private var started = false
     private var ready = false
     private var closed = false
     private var writeClosed = false
-    private var pendingOut = Data()
-    private var inBuf = Data()
+    private var inBuf = BoundedByteQueue(cap: DirectTCPEndpoint.bufferCap)
+    private var receiving = false
     private var inEOF = false
     private var inErr: StreamError?
     private var observer: (@Sendable () -> Void)?
@@ -27,8 +40,26 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         let (hostStr, portNum) = Self.splitHostPort(addr)
         let nwPort = NWEndpoint.Port(rawValue: portNum) ?? .https
         let params = NWParameters.tcp
-        self.conn = NWConnection(host: NWEndpoint.Host(hostStr), port: nwPort, using: params)
+        let conn = NWConnection(host: NWEndpoint.Host(hostStr), port: nwPort, using: params)
+        self.conn = conn
+        self.writeQueue = NWConnectionWriteQueue(conn: conn, cap: Self.bufferCap)
+        writeQueue.setOnError { [weak self] in
+            self?.finishWithError(.closed)
+        }
         startConnection()
+    }
+
+    deinit {
+        NEMemoryBudget.shared.release(category: .mitmDirect, owner: budgetOwner)
+    }
+
+    private func publishBudget() {
+        lock.lock()
+        let bytes = inBuf.count
+        lock.unlock()
+        NEMemoryBudget.shared.setAccounted(
+            category: .mitmDirect, owner: budgetOwner,
+            bytes: bytes + writeQueue.pendingCount)
     }
 
     private func startConnection() {
@@ -38,48 +69,50 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             case .ready:
                 self.lock.lock()
                 self.ready = true
-                let toSend = self.pendingOut
-                self.pendingOut.removeAll(keepingCapacity: false)
-                let sendEOF = self.writeClosed
-                let isClosed = self.closed
                 self.lock.unlock()
-                if isClosed { return }
-                if !toSend.isEmpty {
-                    self.conn.send(content: toSend, completion: .contentProcessed { _ in })
-                }
-                if sendEOF {
-                    self.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-                }
                 self.pumpReceive()
-            case .failed:
-                self.finishWithError(.closed)
-            case .cancelled:
+            case .failed, .cancelled:
                 self.finishWithError(.closed)
             default:
                 break
             }
         }
-        lock.lock()
-        started = true
-        lock.unlock()
         conn.start(queue: queue)
     }
 
+    /// Issues one receive if the inbound buffer has room. The
+    /// `receiving` flag guarantees a single outstanding receive;
+    /// when the buffer is full we simply stop asking the kernel
+    /// for more, which closes the TCP window toward the peer.
     private func pumpReceive() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, isComplete, error in
+        lock.lock()
+        guard ready, !closed, !inEOF, inErr == nil, !receiving,
+              inBuf.count < Self.bufferCap else {
+            lock.unlock()
+            return
+        }
+        receiving = true
+        let room = Self.bufferCap - inBuf.count
+        lock.unlock()
+
+        conn.receive(minimumIncompleteLength: 1,
+                     maximumLength: min(32768, room)) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data, !data.isEmpty {
-                self.lock.lock()
-                if !self.closed {
-                    self.inBuf.append(data)
-                    let obs = self.observer
-                    self.lock.unlock()
-                    obs?()
-                } else {
-                    self.lock.unlock()
-                    return
-                }
+            var obs: (@Sendable () -> Void)?
+            self.lock.lock()
+            self.receiving = false
+            if let data, !data.isEmpty, !self.closed {
+                // Room was reserved by maximumLength; append cannot
+                // exceed the cap, but take the accepted count
+                // seriously anyway.
+                _ = self.inBuf.append(data)
+                obs = self.observer
             }
+            let isClosed = self.closed
+            self.lock.unlock()
+            if isClosed { return }
+            self.publishBudget()
+            obs?()
             if isComplete {
                 self.finishEOF()
                 return
@@ -110,9 +143,10 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
 
     public var availableWriteCapacity: Int {
         lock.lock()
-        defer { lock.unlock() }
-        if closed || writeClosed { return 0 }
-        return max(0, 512 * 1024 - pendingOut.count)
+        let dead = closed || writeClosed
+        lock.unlock()
+        if dead { return 0 }
+        return writeQueue.room
     }
 
     public func setEventObserver(_ handler: (@Sendable () -> Void)?) {
@@ -128,36 +162,21 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     public func writeNonBlocking(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
         lock.lock()
-        if closed {
-            lock.unlock()
-            return -1
-        }
-        if writeClosed {
-            lock.unlock()
-            return data.count
-        }
-        if !ready {
-            let room = max(0, 512 * 1024 - pendingOut.count)
-            let take = min(room, data.count)
-            if take > 0 {
-                pendingOut.append(data.prefix(take))
-            }
-            lock.unlock()
-            return take
-        }
+        let dead = closed || writeClosed
         lock.unlock()
-        conn.send(content: data, completion: .contentProcessed { _ in })
-        return data.count
+        // Audit P0-8: never pretend bytes were accepted after
+        // closeWrite/close — the caller must see the failure.
+        if dead { return -1 }
+        let accepted = writeQueue.enqueue(data)
+        publishBudget()
+        return accepted
     }
 
     public func readChunkAndState(maxBytes: Int = 32768) -> TsubasaStream.ReadAndStateResult {
         lock.lock()
         let result: TsubasaStream.NonBlockingReadResult
         if !inBuf.isEmpty {
-            let take = min(maxBytes, inBuf.count)
-            let chunk = Data(inBuf.prefix(take))
-            inBuf.removeFirst(take)
-            result = .data(chunk)
+            result = .data(inBuf.pop(maxBytes: maxBytes))
         } else if inEOF {
             result = .eof
         } else if let err = inErr {
@@ -166,9 +185,15 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             result = .wouldBlock
         }
         let rem = inBuf.count
-        let cap = (closed || writeClosed) ? 0 : max(0, 512 * 1024 - pendingOut.count)
+        let dead = closed || writeClosed
+        let resume = rem <= Self.bufferLowWater
         lock.unlock()
-        return TsubasaStream.ReadAndStateResult(result: result, remainingReadBytes: rem, availableWriteCapacity: cap)
+        if resume { pumpReceive() }
+        publishBudget()
+        return TsubasaStream.ReadAndStateResult(
+            result: result,
+            remainingReadBytes: rem,
+            availableWriteCapacity: dead ? 0 : writeQueue.room)
     }
 
     public func closeWrite() {
@@ -178,11 +203,9 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
             return
         }
         writeClosed = true
-        let isReady = ready
         lock.unlock()
-        if isReady {
-            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-        }
+        // FIN goes out only after queued bytes drain, in order.
+        writeQueue.closeWhenDrained()
     }
 
     public func close() {
@@ -198,8 +221,10 @@ public final class DirectTCPEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         let wasClosed = closed
         closed = true
         observer = nil
-        pendingOut.removeAll(keepingCapacity: false)
+        inBuf.clear()
         lock.unlock()
+        writeQueue.cancel()
+        NEMemoryBudget.shared.release(category: .mitmDirect, owner: budgetOwner)
         if !wasClosed {
             conn.cancel()
         }

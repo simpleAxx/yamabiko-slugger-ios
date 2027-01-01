@@ -437,6 +437,8 @@ public enum FrameCodec {
     /// The number nearest to `by` whose last `bits` bits are those of `low`
     /// (official `frame.Near`), wrapping as Go's unsigned arithmetic does.
     public static func near(by: UInt64, low: UInt64, bits: Int) -> UInt64 {
+        // Audit P0-10: bits outside 1...63 trapped the shift.
+        let bits = max(1, min(63, bits))
         let half = UInt64(1) << UInt64(bits - 1)
         return by &- half &+ ((low &- by &+ half) & (2 &* half &- 1))
     }
@@ -945,7 +947,10 @@ public enum FrameCodec {
             f.fecK = UInt16(plain[base + 3]) &+ 1
             f.fecIdx = UInt16(plain[base + 4])
             let codedLen = count - fecRepairShortHdr
-            f.fecE = UInt16(truncatingIfNeeded: codedLen)
+            // Audit P0-10: fecE must describe the data actually
+            // carried; truncating it desynced decoder expectations.
+            guard codedLen <= 0xFFFF else { throw FrameError.outOfBounds }
+            f.fecE = UInt16(codedLen)
             f.data = Data(plain[(base + fecRepairShortHdr)..<(base + count)])
             return f
 

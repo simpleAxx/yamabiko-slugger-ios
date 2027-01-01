@@ -36,6 +36,13 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         let srcIP: UInt32
         let srcPort: UInt16
         let txID: UInt16
+        /// Audit P0-11 (D2): the question is part of the identity.
+        /// Two concurrent queries from the same socket tuple with
+        /// the same TXID but different qnames used to overwrite each
+        /// other's pending entry, cross-delivering (and caching)
+        /// the wrong answer.
+        let qname: String
+        let qtype: UInt16
     }
 
     private final class PendingQuery: @unchecked Sendable {
@@ -361,13 +368,23 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
-        // Cache hit?
+        // Audit P0-11 (D1): rules are evaluated BEFORE the cache.
+        // A domain cached as a real IP and later changed to
+        // block/lane/proxy/MitM/probe kept returning the stale real
+        // IP for the cache TTL, bypassing the new rule entirely.
+        let customHit = CustomRuleEngine.shared.matchDomain(question.qname)
         let cKey = CacheKey(qname: question.qname, qtype: question.qtype)
         let now: ContinuousClock.Instant = .now
         // Probe-sorted domains always answer FakeIP immediately; a stale cached
         // real-IP answer (e.g. from the pre-probe race) must not short-circuit.
         let probeReg = question.qtype == 1 ? probeRegistrableDomain(for: question.qname) : nil
-        if probeReg == nil, !selectiveFakeIPForFastPath || shouldFakeIPForMitM?(question.qname) != true {
+        let fakeIPWouldApply = question.qtype == 1
+            && ((selectiveFakeIPForFastPath
+                    && (shouldFakeIPForMitM?(question.qname) == true
+                        || customHit.flatMap { CustomRuleEngine.laneSpec(of: $0.action) } != nil))
+                || (fakeIPEnabled && !selectiveFakeIPForFastPath
+                    && !FakeIPPool.shared.matchesFilter(question.qname)))
+        if customHit == nil, probeReg == nil, !fakeIPWouldApply {
             if let cached = stateLock.withLock({ $0.cache[cKey] }), cached.expiresAt > now {
                 var resp = cached.dnsPayload
                 if resp.count >= 2 {
@@ -384,8 +401,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
         }
 
-        // Evaluate ordered custom rules first (block) before FakeIP allocation.
-        let customHit = CustomRuleEngine.shared.matchDomain(question.qname)
+        // Ordered custom rules (block) before FakeIP allocation.
         if customHit?.action == "block" {
             CustomRuleEngine.shared.recordDecision(domain: question.qname, verdict: "block", by: customHit?.by ?? "block")
             if let nxResp = Self.buildNXDomainResponse(for: dns) {
@@ -567,7 +583,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
         }
 
-        let key = PendingKey(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID)
+        let key = PendingKey(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                             qname: question.qname, qtype: question.qtype)
 
         // Strict Privacy DNS mode: all unmatched domains go exclusively through encrypted tunnel DNS.
         if strictPrivacyDNS {
@@ -844,17 +861,30 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         dnsPayload: Data,
         waitForDomestic: Bool
     ) -> PendingQuery {
-        let key = PendingKey(srcIP: srcIP, srcPort: srcPort, txID: txID)
-        let pq = PendingQuery(key: key, qname: qname, qtype: qtype)
-        pq.domesticFinished = !waitForDomestic
-
-        stateLock.withLock { st in
-            // Prune stale pending entries (> 6s)
+        let key = PendingKey(srcIP: srcIP, srcPort: srcPort, txID: txID,
+                             qname: qname, qtype: qtype)
+        let pq: PendingQuery = stateLock.withLock { st in
+            // Prune stale pending entries (> 6s) and enforce a hard
+            // cap (audit D3): a query flood must not grow this map
+            // (each entry can buffer a full response) without limit.
             if st.pending.count > 128 {
                 let cutoff: ContinuousClock.Instant = .now - .seconds(6)
                 st.pending = st.pending.filter { $0.value.createdAt > cutoff }
             }
-            st.pending[key] = pq
+            // Identical retransmission reuses the in-flight entry so
+            // the domestic race's identity check keeps working and
+            // the answer is delivered exactly once.
+            if let existing = st.pending[key], !existing.resolved {
+                return existing
+            }
+            if st.pending.count >= 512,
+               let oldest = st.pending.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                st.pending.removeValue(forKey: oldest)
+            }
+            let fresh = PendingQuery(key: key, qname: qname, qtype: qtype)
+            fresh.domesticFinished = !waitForDomestic
+            st.pending[key] = fresh
+            return fresh
         }
 
         let rewritten = Self.buildIPv4UDP(
@@ -886,17 +916,43 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         guard isRemoteReply, let parsed = parseIPv4UDP(pkt), parsed.payload.count >= 12 else { return nil }
         let dns = parsed.payload
         let txID = (UInt16(dns[dns.startIndex]) << 8) | UInt16(dns[dns.startIndex + 1])
-        let key = PendingKey(srcIP: parsed.dstIP, srcPort: parsed.dstPort, txID: txID)
+        // Audit P0-11 (D2): match on the full question, not just the
+        // socket tuple + TXID. A reply whose question does not match
+        // a pending query is dropped, never delivered or cached
+        // under another query's name.
+        let replyQuestion = Self.parseDNSQuestion(dns)
 
         enum Decision {
             case notOurs
             case dropDuplicate
-            case deliverNow(qname: String, qtype: UInt16)
-            case deferBriefly(PendingQuery)
+            case deliverNow(key: PendingKey, qname: String, qtype: UInt16)
+            case deferBriefly(key: PendingKey, PendingQuery)
         }
 
         let dec: Decision = stateLock.withLock { st in
-            guard let pq = st.pending[key] else { return .notOurs }
+            let key: PendingKey?
+            if let rq = replyQuestion {
+                let exact = PendingKey(srcIP: parsed.dstIP, srcPort: parsed.dstPort,
+                                       txID: txID, qname: rq.qname, qtype: rq.qtype)
+                key = st.pending[exact] != nil ? exact : nil
+            } else {
+                // Question-less reply: only usable when exactly one
+                // pending query shares the tuple (legacy forward of
+                // an unparseable query).
+                let candidates = st.pending.keys.filter {
+                    $0.srcIP == parsed.dstIP && $0.srcPort == parsed.dstPort && $0.txID == txID
+                }
+                key = candidates.count == 1 ? candidates[0] : nil
+            }
+            guard let key, let pq = st.pending[key] else {
+                // Tuple matches a pending query but the question
+                // does not: forged/mismatched reply — drop it
+                // instead of passing it to the app.
+                let tupleKnown = st.pending.keys.contains {
+                    $0.srcIP == parsed.dstIP && $0.srcPort == parsed.dstPort && $0.txID == txID
+                }
+                return tupleKnown ? .dropDuplicate : .notOurs
+            }
             if pq.resolved {
                 st.pending.removeValue(forKey: key)
                 return .dropDuplicate
@@ -904,11 +960,11 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             if pq.domesticFinished {
                 pq.resolved = true
                 st.pending.removeValue(forKey: key)
-                return .deliverNow(qname: pq.qname, qtype: pq.qtype)
+                return .deliverNow(key: key, qname: pq.qname, qtype: pq.qtype)
             }
             // Rare case: tunnel answered before domestic DNS -> hold briefly (60ms) so fast domestic CN IP can win.
             pq.bufferedRemoteDNS = dns
-            return .deferBriefly(pq)
+            return .deferBriefly(key: key, pq)
         }
 
         switch dec {
@@ -916,7 +972,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return nil
         case .dropDuplicate:
             return .some(nil)
-        case .deliverNow(let qname, let qtype):
+        case .deliverNow(_, let qname, let qtype):
             if !qname.isEmpty {
                 cacheResponse(qname: qname, qtype: qtype, resp: dns)
             }
@@ -926,7 +982,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 payload: dns
             )
             return .some(rewritten)
-        case .deferBriefly(let pq):
+        case .deferBriefly(let key, let pq):
             dnsQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
                 guard let self else { return }
                 let toSend: (Data, String, UInt16)? = self.stateLock.withLock { st in
@@ -1258,6 +1314,22 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         return nil
     }
 
+    /// Validates that `response` actually answers `query`: TXID,
+    /// QR=1, same opcode, and an identical question (qname+qtype).
+    /// Audit P0-11 (D4): checking only the 16-bit TXID let any LAN
+    /// host that guessed/observed it poison Smart-DNS decisions.
+    static func isValidDNSResponse(query: Data, response: Data) -> Bool {
+        guard query.count >= 12, response.count >= 12 else { return false }
+        let q = query.startIndex, r = response.startIndex
+        guard response[r] == query[q], response[r + 1] == query[q + 1] else { return false }
+        guard (response[r + 2] & 0x80) != 0 else { return false } // QR=1
+        guard (response[r + 2] & 0x78) == (query[q + 2] & 0x78) else { return false } // opcode
+        guard let qq = parseDNSQuestion(query), let rq = parseDNSQuestion(response) else {
+            return false
+        }
+        return qq.qname == rq.qname && qq.qtype == rq.qtype
+    }
+
     private func queryUDPOnce(query: Data, serverHostOrder: UInt32, timeoutMs: Int32) -> Data? {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }
@@ -1271,26 +1343,50 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         remote.sin_port = UInt16(53).bigEndian
         remote.sin_addr = in_addr(s_addr: serverHostOrder.bigEndian)
 
-        let sent = query.withUnsafeBytes { raw in
-            withUnsafePointer(to: &remote) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
+        // Audit P0-11 (D4): connect() the UDP socket so the kernel
+        // only delivers datagrams from the queried server, and
+        // still verify the source address + full question below
+        // (defense in depth against spoofed sources).
+        let connected = withUnsafePointer(to: &remote) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
+        }
+        guard connected == 0 else { return nil }
+
+        let sent = query.withUnsafeBytes { raw in
+            Darwin.send(fd, raw.baseAddress, raw.count, 0)
         }
         guard sent == query.count else { return nil }
 
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        guard Darwin.poll(&pfd, 1, timeoutMs) > 0 else { return nil }
+        let deadline: ContinuousClock.Instant = .now + .milliseconds(Int(max(1, timeoutMs)))
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let remaining = deadline - ContinuousClock.Instant.now
+            let remainingMs = Int(remaining.components.seconds * 1000
+                + remaining.components.attoseconds / 1_000_000_000_000_000)
+            guard remainingMs > 0 else { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard Darwin.poll(&pfd, 1, Int32(remainingMs)) > 0 else { return nil }
 
-        var buf = [UInt8](repeating: 0, count: 1232)
-        let n = buf.withUnsafeMutableBytes { raw in
-            Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+            var src = sockaddr_in()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = buf.withUnsafeMutableBytes { raw in
+                withUnsafeMutablePointer(to: &src) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(fd, raw.baseAddress, raw.count, 0, sa, &srcLen)
+                    }
+                }
+            }
+            // A forged/mismatched datagram must not end the wait:
+            // keep listening for the genuine reply until deadline.
+            guard n >= 12, n < buf.count else { continue }
+            guard src.sin_addr.s_addr == serverHostOrder.bigEndian,
+                  src.sin_port == UInt16(53).bigEndian else { continue }
+            let resp = Data(bytes: buf, count: n)
+            guard Self.isValidDNSResponse(query: query, response: resp) else { continue }
+            return resp
         }
-        guard n >= 12 else { return nil }
-        // Verify TXID matches request
-        guard buf[0] == query[query.startIndex] && buf[1] == query[query.startIndex + 1] else { return nil }
-        return Data(bytes: buf, count: n)
     }
 
     /// Immediately drops cached DNS replies (called under iOS memory pressure).
@@ -1299,11 +1395,18 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             st.cache.removeAll(keepingCapacity: false)
             st.domesticIPCache.removeAll(keepingCapacity: false)
         }
+        NEMemoryBudget.shared.release(category: .dns, owner: "dns-cache")
     }
 
     private func cacheResponse(qname: String, qtype: UInt16, resp: Data) {
         // Never cache truncated UDP responses (TC=1, bit 1 of byte 2); clients retry over TCP:53.
-        guard resp.count >= 12, (resp[resp.startIndex + 2] & 0x02) == 0 else { return }
+        guard resp.count >= 12, resp.count <= 65_536,
+              (resp[resp.startIndex + 2] & 0x02) == 0 else { return }
+        // The cached answer must answer the question it is filed
+        // under (audit D2 cache poisoning), and be a response.
+        guard (resp[resp.startIndex + 2] & 0x80) != 0,
+              let rq = Self.parseDNSQuestion(resp),
+              rq.qname == qname.lowercased(), rq.qtype == qtype else { return }
         let (rcode, ips) = Self.extractARecords(from: resp)
         guard rcode == 0 else { return }
         if qtype == 1 && !ips.isEmpty {
@@ -1315,12 +1418,23 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 : (isDom ? "direct" : "proxy")
             CustomRuleEngine.shared.recordDecision(domain: qname, verdict: effVerdict, by: verdict.matchedBy, ipv4s: ips)
         }
-        let ttl = max(30, min(300, Self.extractMinTTL(from: resp)))
+        // TTL=0 means "do not cache" — do not stretch it to 30 s.
+        let rawTTL = Self.extractMinTTL(from: resp)
+        guard rawTTL > 0 else { return }
+        let ttl = max(5, min(300, rawTTL))
         let key = CacheKey(qname: qname, qtype: qtype)
         let exp: ContinuousClock.Instant = .now + .seconds(ttl)
         stateLock.withLock { st in
-            if st.cache.count >= 512 { st.cache.removeAll() }
+            // Count *and* byte ceilings (audit P0-7): 512 entries of
+            // up-to-64 KiB answers would otherwise be ~32 MiB.
+            let totalBytes = st.cache.values.reduce(0) { $0 + $1.dnsPayload.count }
+            if st.cache.count >= 512 || totalBytes + resp.count > 1_048_576 {
+                st.cache.removeAll()
+            }
             st.cache[key] = CacheEntry(dnsPayload: resp, expiresAt: exp)
+            let bytes = st.cache.values.reduce(0) { $0 + $1.dnsPayload.count }
+            NEMemoryBudget.shared.setAccounted(
+                category: .dns, owner: "dns-cache", bytes: bytes)
         }
     }
 
@@ -1339,18 +1453,24 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 idx += 1
                 break
             }
-            if (len & 0xC0) != 0 { return nil } // unexpected compression in question
+            if (len & 0xC0) != 0 || len > 63 { return nil } // compression / oversized label
             idx += 1
             guard idx + len <= bytes.count else { return nil }
-            if let s = String(bytes: bytes[idx..<(idx + len)], encoding: .utf8) {
-                labels.append(s.lowercased())
+            // A non-UTF-8 label used to be silently dropped, joining
+            // the remaining labels into a *different* qname that
+            // rules/cache then matched against. Reject instead.
+            guard let s = String(bytes: bytes[idx..<(idx + len)], encoding: .utf8) else {
+                return nil
             }
+            labels.append(s.lowercased())
             idx += len
             if labels.count > 64 { return nil }
         }
         guard idx + 4 <= bytes.count else { return nil }
+        let qname = labels.joined(separator: ".")
+        guard qname.count <= 253 else { return nil }
         let qtype = (UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1])
-        return (labels.joined(separator: "."), qtype)
+        return (qname, qtype)
     }
 
     public static func extractARecords(from dns: Data) -> (rcode: Int, ips: [UInt32]) {
