@@ -144,8 +144,11 @@ check("exe update stops and restarts mesh",
 check("backups live in backups folder",
       "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
       and '"backups"' in MGR)
-check("manager version bumped to 2.24",
-      '$ManagerVersion = "2.24"' in MGR)
+check("manager version bumped to 2.25",
+      '$ManagerVersion = "2.25"' in MGR)
+check("empty sni rotates site pool, never refilled",
+      "www.cloudflare.com" not in MGR
+      and "if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni))" in MGR)
 # Mesh keep-alive: periodic rounds must relaunch a dead Mesh on their
 # own (ASU 2027-01-01: config fixed by sync, Mesh stayed down because
 # only the start flow ever invoked Start-MeshCompanion).

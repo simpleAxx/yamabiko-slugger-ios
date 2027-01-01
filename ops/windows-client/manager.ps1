@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.24"
+$ManagerVersion = "2.25"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -900,9 +900,8 @@ function Parse-TsubasaNode {
         $obfs = if ($q.ContainsKey("obfs")) { $q["obfs"].ToLowerInvariant() } else { "" }
         $look = if ($q.ContainsKey("look")) { $q["look"].ToLowerInvariant() } else { "" }
         $sni = if ($q.ContainsKey("sni") -and $q["sni"]) { $q["sni"] } elseif ($q.ContainsKey("look_name") -and $q["look_name"]) { $q["look_name"] } else { "" }
-        if ($look -eq "quic" -and [string]::IsNullOrWhiteSpace($sni)) {
-            $sni = "www.cloudflare.com"
-        }
+        # Empty sni with look=quic is meaningful: core rotates its
+        # built-in site pool. Never refill a fixed domain.
         $tunIp = if ($q.ContainsKey("ip") -and $q["ip"]) { $q["ip"].Trim() } else { "" }
         if ($tunIp -and $tunIp.ToLowerInvariant() -ne "none" -and $tunIp -notmatch '/') {
             $tunIp = "$tunIp/24"
@@ -1025,9 +1024,10 @@ function Write-TomlForNode {
     }
 
     if ($SelectedNode.Look -eq "quic") {
-        $effectiveLookName = if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni)) { $SelectedNode.Sni } else { "www.cloudflare.com" }
         $lines.Add('look = "quic"')
-        $lines.Add("look-name = " + (ConvertTo-TomlString -Value $effectiveLookName))
+        if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni)) {
+            $lines.Add("look-name = " + (ConvertTo-TomlString -Value $SelectedNode.Sni))
+        }
     }
 
     if ($SelectedNode.Transport -eq "udp") {
@@ -3042,7 +3042,7 @@ function Connect-WithFailover {
     $lastReason = ""
     for ($i = 0; $i -lt $ordered.Count; $i++) {
         $cand = $ordered[$i]
-        $modeTag = if ($cand.Look -eq "quic") { " [QUIC拟态: $(if ($cand.Sni) { $cand.Sni } else { 'www.cloudflare.com' })]" } else { "" }
+        $modeTag = if ($cand.Look -eq "quic") { " [QUIC拟态: $(if ($cand.Sni) { $cand.Sni } else { '自动轮换' })]" } else { "" }
         Write-Step "正在连接节点：$($cand.Name)$modeTag ($($i + 1)/$($ordered.Count))..." "Cyan"
         if ($cand.Look -eq "quic") {
             $vi = Get-YamabikoVersionInfo
@@ -3676,7 +3676,7 @@ function Switch-Exit {
         $displayItems = @()
         if ($cached.Count -gt 0) {
             foreach ($n in $cached) {
-                $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { 'www.cloudflare.com' })]" } else { "" }
+                $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { '自动轮换' })]" } else { "" }
                 $displayItems += [PSCustomObject]@{ Name = [string]$n.Name; Tag = $tag; Node = $n }
             }
         } elseif ($runtimeExits.Count -gt 0) {
