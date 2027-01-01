@@ -7,6 +7,13 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
     case shortPacket
     case notInit
     case authFailed
+    /// Packet is sealed under a key phase this session has not installed yet
+    /// (phase 1 before the PQ ciphertext completed, or phase 0 after it was
+    /// dropped). Distinct from `authFailed`: the AEAD open was never tried,
+    /// so this says nothing about whether the session keys match — during a
+    /// two-step PQ upgrade the peer legitimately upgrades first and its
+    /// phase-1 packets arrive while we still lack phase-1 keys.
+    case phaseNotReady
     case staleTimestamp
     case replayDuplicate
     case replayTooOld
@@ -24,6 +31,7 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
         case .shortPacket: return "crypto: short packet"
         case .notInit: return "crypto: not a handshake-init"
         case .authFailed: return "crypto: authentication failed"
+        case .phaseNotReady: return "crypto: packet under a key phase not yet installed (PQ upgrade pending)"
         case .staleTimestamp: return "crypto: stale handshake timestamp"
         case .replayDuplicate: return "crypto: replayed packet"
         case .replayTooOld: return "crypto: packet counter older than replay window"
@@ -681,7 +689,11 @@ public final class TsubasaSession: @unchecked Sendable {
             return (k, nxt)
         }
         guard let recvKey = recvKeyOpt else {
-            throw TsubasaCryptoError.authFailed
+            // No keys for this phase yet (peer upgraded to phase 1 before our
+            // PQ ciphertext completed). Not an authentication failure: the
+            // packet was never opened, so callers must not count it as proof
+            // the session keys diverged.
+            throw TsubasaCryptoError.phaseNotReady
         }
 
         let ctr: UInt64

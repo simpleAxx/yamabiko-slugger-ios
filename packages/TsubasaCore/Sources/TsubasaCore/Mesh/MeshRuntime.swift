@@ -657,8 +657,18 @@ public final class MeshDoor: @unchecked Sendable {
 /// the keys still match — e.g. six duplicated datagrams on a lossy path must
 /// never retire a healthy session. Short / wrong-session packets are stray
 /// traffic that says nothing about this session's keys either.
+///
+/// `.phaseNotReady` is the two-step PQ upgrade race (Build 100): we dialed
+/// plain and sent the KEM key, the peer collected it and upgraded to phase 1
+/// immediately, but the ciphertext symbols back to us are still incomplete,
+/// so every phase-1 packet hits a missing phase-1 key. That is the upgrade
+/// working as designed, not key divergence — counting it retired the session
+/// in ~1 s, far inside the official 8 s PQ recovery window, and the
+/// re-handshake looped forever. It must never count toward retirement; the
+/// fix is to drive `pqTick()` (kemHave) so the ciphertext completes.
 enum MeshDecodeFailureKind: String, Equatable, Sendable {
     case authFailed
+    case phaseNotReady
     case replayDuplicate
     case replayTooOld
     case firstKeys
@@ -670,6 +680,7 @@ enum MeshDecodeFailureKind: String, Equatable, Sendable {
         if let e = error as? TsubasaCryptoError {
             switch e {
             case .authFailed: return .authFailed
+            case .phaseNotReady: return .phaseNotReady
             case .replayDuplicate: return .replayDuplicate
             case .replayTooOld: return .replayTooOld
             case .shortPacket: return .shortPacket
@@ -689,7 +700,7 @@ enum MeshDecodeFailureKind: String, Equatable, Sendable {
         switch self {
         case .replayDuplicate, .replayTooOld, .firstKeys:
             return true
-        case .authFailed, .shortPacket, .wrongSession, .other:
+        case .authFailed, .phaseNotReady, .shortPacket, .wrongSession, .other:
             return false
         }
     }
@@ -707,6 +718,7 @@ struct MeshDecodeFailureTracker: Equatable, Sendable {
 
     private(set) var consecutiveAuthFailures = 0
     private(set) var authFailedTotal = 0
+    private(set) var phaseNotReadyTotal = 0
     private(set) var replayTotal = 0
     private(set) var firstKeysTotal = 0
     private(set) var otherTotal = 0
@@ -718,6 +730,12 @@ struct MeshDecodeFailureTracker: Equatable, Sendable {
         case .authFailed:
             authFailedTotal += 1
             consecutiveAuthFailures += 1
+        case .phaseNotReady:
+            // Peer upgraded ahead of us mid-PQ-exchange: neither advances nor
+            // resets the auth streak (the packet was never opened, so it
+            // proves nothing either way). Recovery is pqTick/kemHave plus
+            // the 8 s pending timeout, not retirement.
+            phaseNotReadyTotal += 1
         case .replayDuplicate, .replayTooOld:
             replayTotal += 1
             consecutiveAuthFailures = 0
@@ -737,8 +755,48 @@ struct MeshDecodeFailureTracker: Equatable, Sendable {
     /// Compact `key=value` diagnostics for decode-failure / retirement logs.
     var diagnostic: String {
         "authStreak=\(consecutiveAuthFailures)/\(Self.retireThreshold)"
-            + " authTotal=\(authFailedTotal) replayTotal=\(replayTotal)"
+            + " authTotal=\(authFailedTotal) phaseNotReadyTotal=\(phaseNotReadyTotal) replayTotal=\(replayTotal)"
             + " firstKeysTotal=\(firstKeysTotal) otherTotal=\(otherTotal)"
+    }
+}
+
+/// Pure decision logic for driving a mesh session's two-step PQ upgrade
+/// (Build 100). `completeOutboundSession` fires the KEM key first flight via
+/// `pqInitiate()`, but nothing used to drive `pqTick()` afterwards, so lost
+/// ciphertext symbols were never re-requested (kemHave) and the upgrade
+/// stalled until auth-failure retirement looped the re-handshake. The tunnel
+/// path drives `pqTick()` on a `pqWaitSeconds` cadence with an 8 s timeout
+/// (`TsubasaLink.pqTimeoutSeconds`); mesh now does the same from
+/// `maintenanceTick`, plus an immediate throttled tick when a phase-1 packet
+/// arrives before our phase-1 keys exist.
+enum MeshPQRecovery {
+    /// Official PQ recovery window: a session still PQ-pending after this
+    /// long (or with a PQ error) is retired and re-dialed.
+    static let pendingTimeout: TimeInterval = TsubasaLink.pqTimeoutSeconds
+
+    enum Action: Equatable, Sendable {
+        case none
+        case tick
+        case retire
+    }
+
+    static func action(isPQPending: Bool, hasError: Bool, age: TimeInterval) -> Action {
+        guard isPQPending else { return .none }
+        if hasError || age >= pendingTimeout { return .retire }
+        return .tick
+    }
+
+    /// Minimum spacing between `pqTick()` flights for one session, mirroring
+    /// the tunnel's RTT-based wait so event-driven ticks (maintenance runs
+    /// off many triggers, and every undecodable phase-1 packet asks for one)
+    /// cannot flood the peer with kemHave frames.
+    static func tickInterval(rttSeconds: Double) -> TimeInterval {
+        TsubasaLink.pqWaitSeconds(rttSeconds: rttSeconds)
+    }
+
+    static func shouldTick(lastTickAt: Date?, now: Date, rttSeconds: Double) -> Bool {
+        guard let lastTickAt else { return true }
+        return now.timeIntervalSince(lastTickAt) >= tickInterval(rttSeconds: rttSeconds)
     }
 }
 
@@ -799,6 +857,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var lastKnockAt: Date = Date(timeIntervalSince1970: 0)
         private let livenessLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
         private let decodeFailureLock = OSAllocatedUnfairLock(initialState: MeshDecodeFailureTracker())
+        private let pqTickLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
         var isDirect: Bool { relayBy == nil }
 
         /// Consecutive *auth* failures on this session (see
@@ -819,6 +878,19 @@ public final class MeshRuntime: @unchecked Sendable {
 
         func noteDecodeSuccess() {
             decodeFailureLock.withLock { $0.noteSuccess() }
+        }
+
+        /// Claims the right to send one `pqTick()` flight now, throttled to
+        /// the tunnel's RTT-based cadence (see `MeshPQRecovery`). Both the
+        /// 1 Hz maintenance tick and undecodable phase-1 packets ask; only
+        /// the first inside each interval actually sends.
+        func claimPQTick(now: Date = Date()) -> Bool {
+            let rtt = max(link.minRTTSeconds(), link.handshakeRTTSeconds())
+            return pqTickLock.withLock { last in
+                guard MeshPQRecovery.shouldTick(lastTickAt: last, now: now, rttSeconds: rtt) else { return false }
+                last = now
+                return true
+            }
         }
 
         func markTX(now: Date = Date()) {
@@ -2157,6 +2229,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var dhtLeavePeers: [MeshID] = []
         var shouldKeepMap: MeshMap? = nil
         var expiredTalks: [TalkBox] = []
+        var pqLogs: [String] = []
     }
 
     private func maintenanceTick() {
@@ -2233,6 +2306,46 @@ public final class MeshRuntime: @unchecked Sendable {
                     }
                 } else {
                     st.peerSessions[pid] = alive
+                }
+            }
+
+            // 1a. Drive two-step PQ upgrades (Build 100): pqInitiate() only sent the KEM key
+            // first flight; without periodic pqTick() the kemHave re-requests that recover
+            // lost ciphertext symbols never happened, the peer upgraded to phase 1 alone,
+            // and its packets auth-failed us into a re-handshake loop. pqTick() is a no-op
+            // for the responder side (only the initiator drives), so tick every pending
+            // session. Pending past the official 8 s window, or with a PQ error, retires
+            // here so section 3 below re-dials in the same tick. No keepOver on retire:
+            // still PQ-pending means phase-0-sealed, which the peer drops as firstKeys.
+            for (pid, list) in st.peerSessions {
+                var alive: [PeerSession] = []
+                var retiredAny = false
+                for s in list {
+                    let age = now.timeIntervalSince(s.createdAt)
+                    switch MeshPQRecovery.action(isPQPending: s.link.isPQPending, hasError: s.link.pqError() != nil, age: age) {
+                    case .none:
+                        alive.append(s)
+                    case .tick:
+                        alive.append(s)
+                        if s.claimPQTick(now: now) {
+                            for pkt in s.link.pqTick() {
+                                w.toSend.append((pkt, s))
+                            }
+                        }
+                    case .retire:
+                        retiredAny = true
+                        st.sessionsBySID.removeValue(forKey: s.link.id)
+                        let reason = s.link.pqError() != nil ? "pqError" : "pqPendingTimeout"
+                        w.pqLogs.append("mesh-link: retired PQ-pending session peer=\(pid.hexString.prefix(8)) sid=\(s.link.id) reason=\(reason) mine=\(s.mine) age=\(Int(age))s, will re-handshake")
+                    }
+                }
+                if retiredAny {
+                    if alive.isEmpty {
+                        st.peerSessions.removeValue(forKey: pid)
+                        m.down(pid, now: now)
+                    } else {
+                        st.peerSessions[pid] = alive
+                    }
                 }
             }
 
@@ -2455,6 +2568,9 @@ public final class MeshRuntime: @unchecked Sendable {
             return w
         }
 
+        for line in work.pqLogs {
+            logger?(line)
+        }
         if let bindIface = work.rebindDoorMode {
             door.rebindAfterNetworkChange(bindInterface: bindIface)
             stateLock.withLock { st in
@@ -2580,6 +2696,19 @@ public final class MeshRuntime: @unchecked Sendable {
             // Bare handshake inside TypeVia (`ViaToMaker = 0` from initiator -> relay -> responder).
             sendVia(relayID: relayBy, targetID: peerID, how: 0, bareDatagram: hello)
         }
+    }
+
+    /// keepOver wire for retiring/rejecting a session, or nil when sending one
+    /// would be pointless: while a session is still PQ-pending and un-upgraded,
+    /// keepOver seals under phase-0 keys and the peer — which expects KEM
+    /// frames until the upgrade completes — drops it as `firstKeys`. Sending
+    /// it anyway only looked like a farewell in our logs while the peer kept
+    /// a zombie session (suspected in the win-asu talk down=0 reports), so
+    /// skip it and let the peer's own timeout / our re-handshake replace it.
+    /// Once upgraded (or on a plain non-PQ session) keepOver decodes normally.
+    private func keepOverWire(_ sess: PeerSession, anew: Bool) -> Data? {
+        guard !sess.link.isPQPending else { return nil }
+        return sess.link.encodeKeepOver(anew: anew)
     }
 
     private func sendSealed(_ wire: Data, on sess: PeerSession) {
@@ -2745,7 +2874,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
                 if hasHealthyCanonical {
                     st.pendingDials.removeValue(forKey: DialKey(peerID: pending.peerID, isRelay: false, target: pending.targetAddr, relayBy: nil))
-                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                    return ([], keepOverWire(ps, anew: false).map { [(ps, $0)] } ?? [], nil, false)
                 }
                 st.pendingDials = st.pendingDials.filter {
                     $0.key.peerID != pending.peerID || st.isForcedRelaySession(pending.peerID, relayBy: $0.key.relayBy)
@@ -2758,7 +2887,7 @@ public final class MeshRuntime: @unchecked Sendable {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
-                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                        if let ko = keepOverWire(old, anew: false) { retiring.append((old, ko)) }
                     }
                 }
                 st.peerSessions[pending.peerID] = kept
@@ -2767,7 +2896,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 let isForcedExitRelay = st.isForcedRelaySession(pending.peerID, relayBy: relayBy)
                 let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
                 if hasFreshDirect && !isForcedExitRelay {
-                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                    return ([], keepOverWire(ps, anew: false).map { [(ps, $0)] } ?? [], nil, false)
                 }
                 var kept: [PeerSession] = []
                 for old in prev {
@@ -2775,7 +2904,7 @@ public final class MeshRuntime: @unchecked Sendable {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
-                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                        if let ko = keepOverWire(old, anew: false) { retiring.append((old, ko)) }
                     }
                 }
                 kept.append(ps)
@@ -2790,6 +2919,7 @@ public final class MeshRuntime: @unchecked Sendable {
         }
         for (oldSess, koWire) in retireWires { sendSealed(koWire, on: oldSess) }
         guard accepted else { return }
+        logger?("mesh-link: session established peer=\(pending.peerID.hexString.prefix(8)) sid=\(link.id) mine=true pqPending=\(link.isPQPending) relay=\(relayBy != nil)")
         if !pqFrames.isEmpty {
             for f in pqFrames { sendSealed(f, on: ps) }
         } else {
@@ -2822,7 +2952,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     $0.isDirect && !$0.link.isSilent && !$0.link.isPQPending && $0.peerHasSaidHave && now.timeIntervalSince($0.lastRX) <= 12.0 && $0.mine == makes
                 }
                 if hasHealthyCanonical {
-                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                    return ([], keepOverWire(ps, anew: false).map { [(ps, $0)] } ?? [], nil, false)
                 }
                 st.pendingDials = st.pendingDials.filter {
                     $0.key.peerID != peerID || st.isForcedRelaySession(peerID, relayBy: $0.key.relayBy)
@@ -2835,7 +2965,7 @@ public final class MeshRuntime: @unchecked Sendable {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
-                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                        if let ko = keepOverWire(old, anew: false) { retiring.append((old, ko)) }
                     }
                 }
                 st.peerSessions[peerID] = kept
@@ -2843,7 +2973,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 let isForcedExitRelay = st.isForcedRelaySession(peerID, relayBy: relayBy)
                 let hasFreshDirect = prev.contains { $0.isDirect && !$0.link.isSilent && now.timeIntervalSince($0.lastRX) <= 20.0 }
                 if hasFreshDirect && !isForcedExitRelay {
-                    return ([], [(ps, ps.link.encodeKeepOver(anew: false))], nil, false)
+                    return ([], keepOverWire(ps, anew: false).map { [(ps, $0)] } ?? [], nil, false)
                 }
                 var kept: [PeerSession] = []
                 for old in prev {
@@ -2851,7 +2981,7 @@ public final class MeshRuntime: @unchecked Sendable {
                         kept.append(old)
                     } else {
                         st.sessionsBySID.removeValue(forKey: old.link.id)
-                        retiring.append((old, old.link.encodeKeepOver(anew: false)))
+                        if let ko = keepOverWire(old, anew: false) { retiring.append((old, ko)) }
                     }
                 }
                 kept.append(ps)
@@ -2866,6 +2996,7 @@ public final class MeshRuntime: @unchecked Sendable {
         }
         for (oldSess, koWire) in retireWires { sendSealed(koWire, on: oldSess) }
         guard accepted else { return }
+        logger?("mesh-link: session established peer=\(peerID.hexString.prefix(8)) sid=\(link.id) mine=false pqPending=\(link.isPQPending) relay=\(relayBy != nil)")
         for w in initWires { sendSealed(w, on: ps) }
         talkToWake?.conn.astray()
         onMapChanged?()
@@ -2881,12 +3012,21 @@ public final class MeshRuntime: @unchecked Sendable {
             events = decoded.events
         } catch {
             // Only authFailed counts toward retirement: replay/firstKeys are
-            // thrown after a successful AEAD open (keys still match), and
+            // thrown after a successful AEAD open (keys still match),
+            // phaseNotReady means the peer upgraded to phase 1 before our PQ
+            // ciphertext completed (never opened, proves nothing), and
             // short/wrong-session packets are stray traffic. Counting every
             // decode error let six duplicated datagrams retire a healthy
             // session and force a needless re-handshake.
             let kind = MeshDecodeFailureKind.classify(error)
             let (tracker, shouldRetire) = ps.noteDecodeFailure(kind)
+            // Peer is already sending phase-1 traffic while our upgrade is
+            // still pending: immediately re-request the missing ciphertext
+            // symbols (kemHave via pqTick, throttled) instead of waiting for
+            // the next 1 Hz maintenance tick.
+            if (kind == .phaseNotReady || kind == .authFailed), ps.link.isPQPending, ps.claimPQTick() {
+                for w in ps.link.pqTick() { sendSealed(w, on: ps) }
+            }
             let shouldLog = stateLock.withLock { st -> Bool in
                 let now = Date()
                 guard now.timeIntervalSince(st.lastDecodeErrorLogAt) >= 1.0 else { return false }
@@ -2894,7 +3034,8 @@ public final class MeshRuntime: @unchecked Sendable {
                 return true
             }
             if shouldLog {
-                logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) kind=\(kind.rawValue) \(tracker.diagnostic): \(error.localizedDescription)")
+                let age = Int(Date().timeIntervalSince(ps.createdAt))
+                logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) kind=\(kind.rawValue) pqPending=\(ps.link.isPQPending) upgraded=\(ps.link.isSecured) mine=\(ps.mine) age=\(age)s \(tracker.diagnostic): \(error.localizedDescription)")
             }
             // A few auth failures can be stray/corrupt packets, but a run of
             // them means this session's keys no longer match the peer's: it
@@ -2918,7 +3059,16 @@ public final class MeshRuntime: @unchecked Sendable {
                     return true
                 }
                 if retired {
-                    logger?("mesh-link: retired undecodable session peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) reason=consecutiveAuthFailed \(tracker.diagnostic), will re-handshake")
+                    // Tell the peer to drop its side too (anew: we will
+                    // re-handshake) — but only when the session had upgraded
+                    // / is not PQ-pending, else the phase-0 keepOver is
+                    // dropped by the peer as firstKeys (see keepOverWire).
+                    var keepOverSent = false
+                    if let ko = keepOverWire(ps, anew: true) {
+                        sendSealed(ko, on: ps)
+                        keepOverSent = true
+                    }
+                    logger?("mesh-link: retired undecodable session peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) reason=consecutiveAuthFailed keepOver=\(keepOverSent) \(tracker.diagnostic), will re-handshake")
                     ioQueue.async { [weak self] in self?.maintenanceTick() }
                 }
             }
@@ -2933,6 +3083,7 @@ public final class MeshRuntime: @unchecked Sendable {
             $0.silentDoorRecoveryCount = 0
         }
         if wasPQPending && !ps.link.isPQPending {
+            logger?("mesh-link: pq complete peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) mine=\(ps.mine) age=\(Int(now.timeIntervalSince(ps.createdAt)))s")
             for w in ps.link.tell() { sendSealed(w, on: ps) }
         }
 
