@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.8"
+AGENT_VERSION = "2.9"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -680,7 +680,7 @@ def update_local_quota(quota_cfg):
         st["stopped_by_quota"] = True
         if not st.get("locked_at"):
             st["locked_at"] = now.isoformat(timespec="seconds")
-        atomic_save_text(QUOTA_LOCK, f"quota exceeded at {st['locked_at']}\n", mode=0o644)
+        atomic_save_text(QUOTA_LOCK, f"quota exceeded at {st['locked_at']}\n", mode=0o600)
         if need_stop:
             subprocess.run(["systemctl", "stop", "tsubasa-porthop.service", "tsubasa-tun.service", "tsubasa-tun-next.service"], check=False)
             log(f"[QUOTA] limit exceeded ({used}/{limit_bytes}), locked and stopped services")
@@ -699,7 +699,7 @@ def update_local_quota(quota_cfg):
                 subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
             log("[QUOTA] usage below limit, unlocked and started")
 
-    atomic_save_json(QUOTA_STATE, st, mode=0o644)
+    atomic_save_json(QUOTA_STATE, st, mode=0o600)
     # Keep /etc/tsubasa/quota.conf aligned with panel settings
     qconf_txt = (
         f"INTERFACE={iface}\n"
@@ -710,7 +710,7 @@ def update_local_quota(quota_cfg):
         f'SERVICES="tsubasa-tun.service tsubasa-porthop.service"\n'
     )
     if (not os.path.exists(QUOTA_CONF)) or open(QUOTA_CONF, "r", encoding="utf-8").read() != qconf_txt:
-        atomic_save_text(QUOTA_CONF, qconf_txt, mode=0o644)
+        atomic_save_text(QUOTA_CONF, qconf_txt, mode=0o600)
     return st, iface
 
 
@@ -744,9 +744,21 @@ def collect_instance_metrics(sock_path):
 
 
 def apply_peers(peers_toml, peers_hash):
+    # Recompute: a wrong hash from the panel must not make us skip a real
+    # update forever or reload the same file every heartbeat.
+    actual = hashlib.sha256((peers_toml or "").encode("utf-8")).hexdigest()
+    if not peers_hash or not hmac.compare_digest(actual, str(peers_hash).lower()):
+        log("[PEERS] peers_hash mismatch (panel bug or MITM); refusing to apply")
+        return [], []
     ast = load_json(AGENT_STATE, {}) or {}
     if ast.get("peers_hash") == peers_hash and os.path.exists(PEERS_PATH):
-        return [], []
+        # Also verify the on-disk file still matches (tamper/drift).
+        try:
+            with open(PEERS_PATH, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() == actual:
+                    return [], []
+        except OSError:
+            pass
     atomic_save_text(PEERS_PATH, peers_toml, mode=0o600)
     final_main = []
     final_stage = []
@@ -848,7 +860,7 @@ def download_tsubasa_release(version_tag, dest_path):
     else:
         req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "tsubasa-agent/1.0"})
         with urllib.request.urlopen(req, timeout=20) as resp:
-            tag = json.loads(resp.read().decode("utf-8"))["tag_name"]
+            tag = json.loads(resp.read(1024 * 1024).decode("utf-8"))["tag_name"]
     ver = tag.lstrip("v")
     asset = f"tsubasa-{ver}-linux-{arch}.tar.gz"
     url = f"https://github.com/{REPO}/releases/download/{tag}/{asset}"
@@ -857,11 +869,11 @@ def download_tsubasa_release(version_tag, dest_path):
     tmpdir = tempfile.mkdtemp(prefix="tsb_dl_")
     try:
         arc = os.path.join(tmpdir, asset)
-        subprocess.run(["curl", "-fsSL", "--max-time", "120", url, "-o", arc], check=True)
+        subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", "--max-filesize", str(200 * 1024 * 1024), url, "-o", arc], check=True)
         # Integrity check is mandatory (fail closed): previously a failed
         # SHA256SUMS download silently skipped verification entirely.
         sums_p = os.path.join(tmpdir, "SHA256SUMS")
-        subprocess.run(["curl", "-fsSL", "--max-time", "15", sums_url, "-o", sums_p], check=True)
+        subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "--max-filesize", str(1024 * 1024), sums_url, "-o", sums_p], check=True)
         expected = ""
         with open(sums_p, "r", encoding="utf-8") as sf:
             for line in sf:
@@ -876,7 +888,15 @@ def download_tsubasa_release(version_tag, dest_path):
                 h.update(chunk)
         if h.hexdigest() != expected:
             raise RuntimeError(f"SHA256 mismatch: expected {expected}, got {h.hexdigest()}")
-        subprocess.run(["tar", "-xzf", arc, "-C", tmpdir], check=True)
+        # Safe extraction: reject absolute/parent paths and links.
+        import tarfile
+        with tarfile.open(arc, "r:gz") as tf:
+            for m in tf.getmembers():
+                if m.name.startswith("/") or ".." in m.name.split("/") or m.issym() or m.islnk():
+                    raise RuntimeError(f"unsafe tar member: {m.name}")
+                if m.size > 200 * 1024 * 1024:
+                    raise RuntimeError("tar member too large")
+            tf.extractall(tmpdir, filter="data")
         found = ""
         for root, _, files in os.walk(tmpdir):
             if "tsubasa-tun" in files:
@@ -1393,6 +1413,8 @@ class OutboundProxyForwarder:
         ur, uw = await asyncio.wait_for(asyncio.open_connection(p["host"], int(p["port"])), timeout=10)
         user = (p.get("username") or "").encode("utf-8")
         pw = (p.get("password") or "").encode("utf-8")
+        if len(user) > 255 or len(pw) > 255:
+            raise RuntimeError("SOCKS5 username/password exceeds 255 bytes")
         if user:
             uw.write(b"\x05\x02\x00\x02")
         else:
@@ -1454,6 +1476,17 @@ class OutboundProxyForwarder:
             if not p or not dst_ip or dst_port <= 0:
                 writer.close()
                 return
+            try:
+                _dst = ipaddress.ip_address(dst_ip)
+            except ValueError:
+                writer.close()
+                return
+            if not _dst.is_global:
+                # Redirected tun traffic targets public addresses; a
+                # loopback/private dst means a local process is trying to
+                # borrow the proxy credentials, or SSRF into the LAN.
+                writer.close()
+                return
             if (p.get("protocol") or "socks5").lower() == "http":
                 ur, uw = await self._dial_http(p, dst_ip, dst_port)
             else:
@@ -1472,16 +1505,26 @@ _PROXY_EXIT = OutboundProxyForwarder(PROXY_EXIT_PORT)
 
 
 def _resolve_proxy_ips(host):
+    """IPs to add to the nft bypass set. A DNS name resolving to private/
+    reserved addresses must not punch LAN holes in the bypass set; an
+    admin-configured literal private IP is honoured as-is."""
+    host = (host or "").strip().strip("[]")
+    try:
+        return [str(ipaddress.IPv4Address(host))]
+    except Exception:
+        pass
     v4 = set()
     try:
         for res in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
             try:
-                v4.add(str(ipaddress.IPv4Address(res[4][0])))
+                ip = ipaddress.IPv4Address(res[4][0])
             except Exception:
                 continue
+            if ip.is_global:
+                v4.add(str(ip))
     except Exception:
         pass
-    return sorted(v4)
+    return sorted(v4)[:16]
 
 
 _USER_PROXY_FORWARDERS = {}
@@ -1877,8 +1920,13 @@ def execute_task(task):
         return (code == 200), f"reload -> {code}: {body}"
 
     if ttype == "fetch_logs":
-        lines = int(payload.get("lines", 80))
-        r = subprocess.run(["journalctl", "-u", "tsubasa-tun.service", "-n", str(lines), "--no-pager"], capture_output=True, text=True)
+        try:
+            lines = int(payload.get("lines", 80))
+        except (TypeError, ValueError):
+            lines = 80
+        lines = max(1, min(500, lines))
+        r = subprocess.run(["journalctl", "-u", "tsubasa-tun.service", "-n", str(lines), "--no-pager"],
+                           capture_output=True, text=True, timeout=20)
         return True, (r.stdout or r.stderr)[-3500:]
 
     if ttype == "quota_reset":
@@ -1895,7 +1943,7 @@ def execute_task(task):
         st["lock_unknown_usage"] = False
         st["locked_at"] = ""
         st["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
-        atomic_save_json(QUOTA_STATE, st, mode=0o644)
+        atomic_save_json(QUOTA_STATE, st, mode=0o600)
         if os.path.exists(QUOTA_LOCK):
             os.unlink(QUOTA_LOCK)
         subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
@@ -1910,7 +1958,7 @@ def execute_task(task):
         st["stopped_by_quota"] = False
         st["lock_unknown_usage"] = False
         st["locked_at"] = ""
-        atomic_save_json(QUOTA_STATE, st, mode=0o644)
+        atomic_save_json(QUOTA_STATE, st, mode=0o600)
         subprocess.run(["systemctl", "start", "tsubasa-tun.service"], check=False)
         return True, "已解除锁定并启动服务"
 
@@ -2247,7 +2295,14 @@ def execute_task(task):
     return False, f"未知任务类型: {ttype}"
 
 
+def _require_https_panel(panel_url):
+    parsed = urllib.parse.urlparse(panel_url or "")
+    if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("panel_url 非 HTTPS，已拒绝（agent token/peers 密码/任务不得明文传输）")
+
+
 def api_post(panel_url, token, path, payload, timeout=15):
+    _require_https_panel(panel_url)
     url = panel_url.rstrip("/") + path
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -2261,7 +2316,10 @@ def api_post(panel_url, token, path, payload, timeout=15):
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError("panel response too large")
+    return json.loads(raw.decode("utf-8"))
 
 
 def _save_pending_final(final_id, main_list, stage_list):

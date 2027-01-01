@@ -514,8 +514,13 @@ function toast(msg, type) {
 window._clip = {};
 window._clipSeq = 0;
 function regClip(val) {
+  // Clipboard payloads (install cmds, sub links) expire after 60s and are
+  // cleared on modal close instead of living in memory forever.
   const k = "c" + (++window._clipSeq);
   window._clip[k] = String(val ?? "");
+  setTimeout(() => { delete window._clip[k]; }, 60000);
+  const keys = Object.keys(window._clip);
+  if (keys.length > 20) for (const old of keys.slice(0, keys.length - 20)) delete window._clip[old];
   return k;
 }
 function copyClip(k, label = "已复制") {
@@ -630,7 +635,22 @@ function openModal(html) {
 }
 function closeModal() {
   closeActionMenus();
+  window._clip = {};
   document.getElementById("modalBg").classList.add("hidden");
+}
+async function revealUserPw(id) {
+  try {
+    const r = await api(`/users/${id}/secrets`);
+    const el = document.getElementById("u_pw");
+    if (el) { el.type = "text"; el.value = r.password || ""; }
+  } catch (e) { toast("失败: " + e.message, "err"); }
+}
+async function revealProxyPw(id) {
+  try {
+    const r = await api(`/proxies/${id}/secret`);
+    const el = document.getElementById("px_pass");
+    if (el) { el.type = "text"; el.value = r.password || ""; }
+  } catch (e) { toast("失败: " + e.message, "err"); }
 }
 async function doLogin() {
   const pw = document.getElementById("loginPw").value;
@@ -907,7 +927,7 @@ function openProxyModal(id = null) {
     <section class="form-section" data-section-title="认证与状态"><div class="form-section-title">认证与状态</div>
     <div class="form-row">
       <div class="form-group"><label>用户名（可选）</label><input id="px_user" value="${esc(p.username || '')}"></div>
-      <div class="form-group"><label>密码（可选）</label><input id="px_pass" type="password" value="${esc(p.password || '')}"></div>
+      <div class="form-group"><label>密码（可选${id ? "，留空不改" : ""}）</label><div style="display:flex;gap:6px"><input id="px_pass" type="password" autocomplete="new-password" value="" placeholder="${id && p.has_password ? "••••••••（留空不改）" : ""}" style="flex:1">${id ? `<button type="button" class="btn btn-sm btn-ghost" onclick="revealProxyPw(${id})">显示</button>` : ""}</div></div>
     </div>
     <div class="form-row">
       <div class="form-group"><label>启用状态</label><select id="px_en"><option value="1" ${p.enabled?'selected':''}>启用</option><option value="0" ${!p.enabled?'selected':''}>禁用</option></select></div>
@@ -1331,7 +1351,7 @@ function openUserModal(id = null) {
     <section class="form-section" data-section-title="基本与通道"><div class="form-section-title">基本与通道</div>
     <div class="form-row">
       <div class="form-group"><label>用户名（字母/数字/._-）</label><input id="u_name" value="${esc(u.username)}" ${id ? "disabled" : ""}></div>
-      <div class="form-group"><label>连接密码（新建留空自动生成）</label><input id="u_pw" value="${esc(u.password)}"></div>
+      <div class="form-group"><label>连接密码（${id ? "留空不改" : "新建留空自动生成"}）</label><div style="display:flex;gap:6px"><input id="u_pw" type="password" autocomplete="new-password" value="" placeholder="${id ? "••••••••（留空不改）" : "留空自动生成"}" style="flex:1">${id ? `<button type="button" class="btn btn-sm btn-ghost" onclick="revealUserPw(${id})">显示</button>` : ""}</div></div>
     </div>
     <div class="form-row">
       <div class="form-group"><label>内网 IP（留空自动分配，填 none 仅走流模式）</label><input id="u_ip" value="${esc(u.tun_ip)}" placeholder="10.9.0.x 或 none"></div>
@@ -1916,7 +1936,8 @@ function renderAudit() {
     <div class="grid grid-2">
       <div class="card">
         <h3>修改管理员密码</h3>
-        <div class="form-group"><label>新密码（至少 8 位）</label><input id="new_admin_pw" type="password"></div>
+        <div class="form-group"><label>当前密码</label><input id="cur_admin_pw" type="password" autocomplete="current-password"></div>
+        <div class="form-group"><label>新密码（至少 12 位）</label><input id="new_admin_pw" type="password" autocomplete="new-password"></div>
         <button class="btn" onclick="changeAdminPw()">更新密码</button>
       </div>
       <div class="card">
@@ -1930,11 +1951,13 @@ function renderAudit() {
     </div>`;
 }
 async function changeAdminPw() {
+  const cur = document.getElementById("cur_admin_pw").value;
   const pw = document.getElementById("new_admin_pw").value;
-  if (!pw || pw.length < 8) { toast("新密码至少 8 位", "err"); return; }
+  if (!cur) { toast("请输入当前密码", "err"); return; }
+  if (!pw || pw.length < 12) { toast("新密码至少 12 位", "err"); return; }
   if (!await confirmWarn("修改管理员密码", "确定更新管理员密码？更新后当前登录将失效，需要使用新密码重新登录。", "确认更新密码")) return;
   try {
-    await api("/settings/password", { method: "POST", body: JSON.stringify({ new_password: pw }) });
+    await api("/settings/password", { method: "POST", body: JSON.stringify({ current_password: cur, new_password: pw }) });
     toast("密码已更新，请重新登录"); showLogin();
   } catch (e) { toast("失败: " + e.message); }
 }

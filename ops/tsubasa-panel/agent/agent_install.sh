@@ -37,6 +37,23 @@ fi
 
 PANEL_URL="${PANEL_URL%/}"
 
+# Trust chain: panel must be HTTPS (loopback exempt for local testing);
+# agent token, peers passwords and tasks travel over this channel.
+case "$PANEL_URL" in
+    https://*) ;;
+    http://127.0.0.1*|http://localhost*|http://\[::1\]*) ;;
+    *) echo "[ERR] PANEL_URL 必须是 https://（本地回环除外）: $PANEL_URL" >&2; exit 1 ;;
+esac
+# Field validation before anything is interpolated into units/env/nft.
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || { echo "[ERR] PORT 非法" >&2; exit 1; }
+[[ "$HOP" == "none" || "$HOP" =~ ^[0-9]{1,5}-[0-9]{1,5}$ ]] || { echo "[ERR] HOP 非法" >&2; exit 1; }
+case "$OBFS_PREFIX" in tls|none|off) ;; *) echo "[ERR] OBFS_PREFIX 非法" >&2; exit 1 ;; esac
+[[ "$TUN_ADDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]{1,2}$ ]] || { echo "[ERR] TUN_ADDR 非法" >&2; exit 1; }
+if [[ -n "$IFACE" && ! "$IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then echo "[ERR] IFACE 非法" >&2; exit 1; fi
+if [[ -n "${LOOK_NAME:-}" && ! "$LOOK_NAME" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; then echo "[ERR] LOOK_NAME 非法" >&2; exit 1; fi
+CURL_HTTPS=(curl -fsSL --proto '=https' --proto-redir '=https')
+case "$PANEL_URL" in http://*) CURL_PANEL=(curl -fsSL) ;; *) CURL_PANEL=("${CURL_HTTPS[@]}") ;; esac
+
 echo "[INFO] 1/5 安装基础依赖..."
 if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -54,7 +71,7 @@ if [[ -z "$IFACE" ]]; then
 fi
 
 echo "[INFO] 2/5 检查/安装 tsubasa-tun..."
-install -d -m 0755 "$ETC_DIR" "$QUOTA_STATE_DIR"
+install -d -m 0750 "$ETC_DIR" "$QUOTA_STATE_DIR"
 if [[ ! -x "$INSTALL_BIN" ]]; then
     ARCH="$(uname -m)"
     case "$ARCH" in
@@ -62,12 +79,30 @@ if [[ ! -x "$INSTALL_BIN" ]]; then
         aarch64|arm64) ARCH="arm64" ;;
         *) echo "[ERR] 不支持的架构: $ARCH" >&2; exit 1 ;;
     esac
-    TAG="$(curl -fsSL --max-time 15 "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+    TAG="$("${CURL_HTTPS[@]}" --max-time 15 --max-filesize 1048576 "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+    [[ "$TAG" =~ ^v?[0-9]+(\.[0-9]+)*$ ]] || { echo "[ERR] 发布 tag 非法: $TAG" >&2; exit 1; }
     VER="${TAG#v}"
     TMPD="$(mktemp -d)"
     ASSET="tsubasa-${VER}-linux-${ARCH}.tar.gz"
-    curl -fsSL --max-time 120 "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}" -o "${TMPD}/${ASSET}"
-    tar -xzf "${TMPD}/${ASSET}" -C "$TMPD"
+    "${CURL_HTTPS[@]}" --max-time 120 --max-filesize 209715200 "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}" -o "${TMPD}/${ASSET}"
+    # Mandatory integrity check against the release SHA256SUMS (fail closed).
+    "${CURL_HTTPS[@]}" --max-time 15 --max-filesize 1048576 "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS-${VER}" -o "${TMPD}/SHA256SUMS"
+    EXPECTED="$(awk -v a="$ASSET" '$2 == a || $2 == "*"a {print $1}' "${TMPD}/SHA256SUMS" | head -n1)"
+    [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "[ERR] SHA256SUMS 无 ${ASSET} 条目，拒绝安装未验签二进制" >&2; exit 1; }
+    ACTUAL="$(sha256sum "${TMPD}/${ASSET}" | awk '{print $1}')"
+    [[ "$ACTUAL" == "$EXPECTED" ]] || { echo "[ERR] SHA256 不一致，拒绝安装" >&2; exit 1; }
+    # Safe extraction: reject absolute/parent paths and links.
+    python3 - "$TMPD" "$ASSET" <<'PYEOF'
+import sys, tarfile
+tmpd, asset = sys.argv[1], sys.argv[2]
+with tarfile.open(f"{tmpd}/{asset}", "r:gz") as tf:
+    for m in tf.getmembers():
+        if m.name.startswith("/") or ".." in m.name.split("/") or m.issym() or m.islnk():
+            raise SystemExit(f"unsafe tar member: {m.name}")
+        if m.size > 200 * 1024 * 1024:
+            raise SystemExit("tar member too large")
+    tf.extractall(tmpd, filter="data")
+PYEOF
     FOUND="$(find "$TMPD" -type f -name 'tsubasa-tun' | head -n1)"
     install -m 0755 "$FOUND" "$INSTALL_BIN"
     rm -rf "$TMPD"
@@ -77,18 +112,27 @@ else
 fi
 
 echo "[INFO] 3/5 拉取面板 Agent 与初始配置..."
-curl -fsSL --max-time 20 "${PANEL_URL}/agent/agent.py" -o "${AGENT_PY}.tmp"
+"${CURL_PANEL[@]}" --max-time 20 --max-filesize 4194304 "${PANEL_URL}/agent/agent.py" -o "${AGENT_PY}.tmp"
+# Verify against the panel-published hash (same-origin integrity pin).
+"${CURL_PANEL[@]}" --max-time 10 --max-filesize 4096 "${PANEL_URL}/agent/agent.py.sha256" -o "${AGENT_PY}.sha256"
+EXPECTED_AGENT="$(awk '{print $1}' "${AGENT_PY}.sha256" | head -n1)"
+ACTUAL_AGENT="$(sha256sum "${AGENT_PY}.tmp" | awk '{print $1}')"
+rm -f "${AGENT_PY}.sha256"
+[[ "$EXPECTED_AGENT" =~ ^[0-9a-f]{64}$ && "$ACTUAL_AGENT" == "$EXPECTED_AGENT" ]] || { echo "[ERR] agent.py SHA256 校验失败，拒绝安装" >&2; rm -f "${AGENT_PY}.tmp"; exit 1; }
 python3 -m py_compile "${AGENT_PY}.tmp"
 install -m 0755 "${AGENT_PY}.tmp" "$AGENT_PY"
 rm -f "${AGENT_PY}.tmp"
 
-cat > "$AGENT_CONF" <<EOF
-{
-  "panel_url": "${PANEL_URL}",
-  "agent_token": "${AGENT_TOKEN}",
-  "interval": 30
-}
-EOF
+# JSON via python: URL/token quoting cannot break out of the document.
+PANEL_URL="$PANEL_URL" AGENT_TOKEN="$AGENT_TOKEN" AGENT_CONF="$AGENT_CONF" python3 - <<'PYEOF'
+import json, os
+conf = {"panel_url": os.environ["PANEL_URL"],
+        "agent_token": os.environ["AGENT_TOKEN"], "interval": 30}
+fd = os.open(os.environ["AGENT_CONF"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(conf, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PYEOF
 chmod 600 "$AGENT_CONF"
 
 # 如果已有 tun.env，保留现有参数并仅注入 -multi -peers -control
