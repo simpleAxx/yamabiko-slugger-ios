@@ -172,10 +172,15 @@ final class VPNManager {
     @ObservationIgnored private var autoErrorUploadTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt: Int = 0
     @ObservationIgnored private var pendingPostUpdateRecycle: Bool = false
-    @ObservationIgnored private var lastRecordedIPCError: String?
     @ObservationIgnored private var currentIPCToken: String = ""
     @ObservationIgnored private var ipcChannel: String = "none"
     @ObservationIgnored private var ipcTransportNote: String = ""
+    /// Loopback-first once XPC has failed (empty response under the
+    /// current signing), XPC re-probed at low frequency on `status`.
+    @ObservationIgnored private var ipcChannelPolicy = TunnelIPCChannelPolicy()
+    /// IPC failures toast only after persisting past the grace
+    /// interval; restart-window bursts stay diagnostic-only.
+    @ObservationIgnored private var ipcToastPolicy = IPCErrorToastPolicy()
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
     @ObservationIgnored private let listCacheURL: URL
@@ -3062,18 +3067,23 @@ final class VPNManager {
             dismissToast(id: id)
         }
         ipcError = nil
-        lastRecordedIPCError = nil
+        ipcToastPolicy.recordSuccess()
     }
 
     private func recordIPCErrorOnce(_ message: String) {
+        // The diagnostic error is recorded immediately, but the toast
+        // is suppressed for transient failures: an extension restart
+        // window (system recycle / planned restart) makes both IPC
+        // channels fail for a few seconds while the tunnel itself
+        // recovers, and toasting that is a false alarm. Only failures
+        // persisting continuously past the grace interval float a
+        // toast, once per distinct message until a success.
         ipcError = message
-        // Transient XPC/loopback cancellation during deliberate connect/disconnect is
-        // kept in the dedicated IPC diagnostic fields, not appended to Error Logs.
-        // Telemetry polls at 1 Hz, so only a *new* distinct error floats a toast;
-        // repeats stay silent until a success clears `lastRecordedIPCError`.
-        guard lastRecordedIPCError != message else { return }
-        lastRecordedIPCError = message
-        showToast(message, kind: .error)
+        let suppressed = vpnStatus != .connected || isBusy
+            || expectingTunnelStart || plannedStopInProgress || plannedRestartInProgress
+        if ipcToastPolicy.shouldToast(message: message, now: Date(), suppressed: suppressed) {
+            showToast(message, kind: .error)
+        }
     }
 
     private func ingestTelemetrySample(_ snap: TelemetrySnapshot) {
@@ -3396,31 +3406,48 @@ final class VPNManager {
     }
 
     private func queryTunnelIPC(cmd: String, timeoutSeconds: Double = 2.5) async -> (data: Data?, error: String?, via: String) {
+        // XPC (`sendProviderMessage`) returns an empty response under
+        // the current signing, so once it has failed the loopback
+        // channel is preferred and XPC is only re-probed at low
+        // frequency on the idempotent `status` poll. Whichever
+        // channel is preferred, the other is always tried as
+        // immediate fallback on failure.
+        let session = manager?.connection as? NETunnelProviderSession
+        let order = ipcChannelPolicy.order(cmd: cmd,
+                                           hasSession: session != nil,
+                                           hasLoopbackToken: !currentIPCToken.isEmpty,
+                                           now: Date())
         var xpcErr = "session unavailable"
-        if let session = manager?.connection as? NETunnelProviderSession {
-            let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: timeoutSeconds)
-            if let data = xpc.data {
-                ipcChannel = "xpc"
-                ipcTransportNote = ""
-                return (data, nil, "xpc")
+        var lbErr = "no token"
+        var xpcAttempted = false
+        for channel in order {
+            switch channel {
+            case .xpc:
+                guard let session else { continue }
+                xpcAttempted = true
+                let xpc = await sendProviderMessage(session: session, payload: Data(cmd.utf8), timeoutSeconds: timeoutSeconds)
+                if let data = xpc.data {
+                    ipcChannelPolicy.recordXPCSuccess()
+                    ipcChannel = "xpc"
+                    ipcTransportNote = ""
+                    return (data, nil, "xpc")
+                }
+                xpcErr = xpc.error ?? "nil"
+                ipcChannelPolicy.recordXPCFailure(now: Date())
+            case .loopback:
+                let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken, timeoutSeconds: timeoutSeconds)
+                if let data = lb.data {
+                    ipcChannel = "loopback"
+                    ipcTransportNote = xpcAttempted
+                        ? "XPC failed (\(xpcErr)); using loopback IPC"
+                        : "XPC known-broken; using loopback IPC (low-frequency XPC probe)"
+                    return (data, nil, "loopback")
+                }
+                lbErr = lb.error ?? "unknown"
             }
-            xpcErr = xpc.error ?? "nil"
         }
-
-        if !currentIPCToken.isEmpty {
-            let lb = await fetchLoopbackIPC(cmd: cmd, token: currentIPCToken, timeoutSeconds: timeoutSeconds)
-            if let data = lb.data {
-                ipcChannel = "loopback"
-                ipcTransportNote = "XPC failed (\(xpcErr)); using loopback IPC"
-                return (data, nil, "loopback")
-            }
-            ipcChannel = "none"
-            let lbErr = lb.error ?? "unknown"
-            return (nil, "XPC: \(xpcErr) | Loopback: \(lbErr)", "none")
-        }
-
         ipcChannel = "none"
-        return (nil, "XPC: \(xpcErr) | Loopback: no token", "none")
+        return (nil, "XPC: \(xpcErr) | Loopback: \(lbErr)", "none")
     }
 
     private func fetchLoopbackIPC(cmd: String, token: String, timeoutSeconds: Double = 2.0) async -> (data: Data?, error: String?) {
