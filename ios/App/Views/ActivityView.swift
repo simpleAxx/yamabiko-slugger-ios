@@ -37,7 +37,7 @@ struct ActivityView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(Color(uiColor: .systemGroupedBackground))
+                .background(Color.ybBackground)
 
                 if section == 0 {
                     flowsList
@@ -45,7 +45,7 @@ struct ActivityView: View {
                     errorsList
                 }
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(Color.ybBackground)
             .navigationTitle("连接")
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: section == 0 ? "搜索域名、地址或动作" : "筛选错误关键词")
@@ -120,6 +120,7 @@ struct ActivityView: View {
                             }
                     }
                 }
+                .listRowBackground(Color.ybCard)
             } else if filteredFlows.isEmpty {
                 ContentUnavailableView(
                     "暂无连接",
@@ -169,12 +170,13 @@ struct ActivityView: View {
                 Section {
                     HIGRow(
                         icon: "exclamationmark.triangle.fill",
-                        iconColor: .red,
+                        iconColor: .ybDanger,
                         title: "最近一次 VPN 断开原因",
                         subtitle: last,
-                        titleColor: .red
+                        titleColor: .ybDanger
                     )
                 }
+                .listRowBackground(Color.ybCard)
             }
 
             Section("历史错误日志 (\(filteredErrors.count))") {
@@ -197,6 +199,7 @@ struct ActivityView: View {
                     }
                 }
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
     }
@@ -226,13 +229,13 @@ struct ActivityView: View {
     }
 
     private func badgeColor(for flow: FlowRecord) -> Color {
-        if flow.action.hasPrefix("lane:") { return .cyan }
+        if flow.action.hasPrefix("lane:") { return .ybTeal }
         switch flow.action {
-        case "mesh": return .cyan
-        case "mitm": return .purple
-        case "rewrite": return .orange
-        case "direct": return .green
-        case "block": return .red
+        case "mesh": return .ybTeal
+        case "mitm": return .ybViolet
+        case "rewrite": return .ybWarning
+        case "direct": return .ybSuccess
+        case "block": return .ybDanger
         default: return accent
         }
     }
@@ -259,7 +262,7 @@ struct LogsDetailView: View {
                     if let ipcErr = vpn.ipcError, !ipcErr.isEmpty {
                         Text(ipcErr)
                             .font(.caption2.monospaced())
-                            .foregroundStyle(.red)
+                            .foregroundStyle(.ybDanger)
                             .multilineTextAlignment(.center)
                     }
                 }
@@ -272,18 +275,18 @@ struct LogsDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.ybCard)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.ybBorder, lineWidth: 0.5)
                     )
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.ybBackground)
         .searchable(text: $searchText, prompt: "筛选日志关键词")
         .navigationTitle("VPN 系统日志")
         .navigationBarTitleDisplayMode(.inline)

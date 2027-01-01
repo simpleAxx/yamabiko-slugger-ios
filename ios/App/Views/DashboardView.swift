@@ -18,7 +18,7 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 12) {
+                VStack(spacing: 16) {
                     heroCard
                     routingPolicyCard
                     scorecardCard
@@ -30,7 +30,7 @@ struct DashboardView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 24)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(Color.ybBackground)
             .navigationTitle("Yamabiko")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -109,7 +109,7 @@ struct DashboardView: View {
                 HStack(spacing: 8) {
                     if vpn.isBusy || vpn.vpnStatus == .connecting || vpn.vpnStatus == .reasserting {
                         ProgressView()
-                            .tint(vpn.isConnectedOrConnecting ? .red : .white)
+                            .tint(vpn.isConnectedOrConnecting ? .ybDanger : .white)
                             .scaleEffect(0.9)
                     } else {
                         Image(systemName: heroButtonIcon)
@@ -120,10 +120,10 @@ struct DashboardView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .foregroundStyle(vpn.isConnectedOrConnecting ? Color.red : Color.white)
+                .foregroundStyle(vpn.isConnectedOrConnecting ? Color.ybDanger : Color.white)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(vpn.isConnectedOrConnecting ? Color.red.opacity(0.14) : accent)
+                        .fill(vpn.isConnectedOrConnecting ? Color.ybDanger.opacity(0.14) : accent)
                 )
             }
             .buttonStyle(.plain)
@@ -189,8 +189,8 @@ struct DashboardView: View {
     private var statusBadge: some View {
         let color: Color
         switch vpn.vpnStatus {
-        case .connected: color = .green
-        case .connecting, .reasserting: color = .orange
+        case .connected: color = .ybSuccess
+        case .connecting, .reasserting: color = .ybWarning
         default: color = .secondary
         }
         return HStack(spacing: 5) {
@@ -213,7 +213,7 @@ struct DashboardView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(
-                Capsule().fill(highlighted ? accent.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground))
+                Capsule().fill(highlighted ? accent.opacity(0.14) : Color.ybSurfaceMuted)
             )
     }
 
@@ -223,9 +223,9 @@ struct DashboardView: View {
         let sc = vpn.scorecard
         let gradeColor: Color = {
             if !sc.hasSamples { return .secondary }
-            if sc.score >= 75 { return .green }
-            if sc.score >= 40 { return .orange }
-            return .red
+            if sc.score >= 75 { return .ybSuccess }
+            if sc.score >= 40 { return .ybWarning }
+            return .ybDanger
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -280,8 +280,8 @@ struct DashboardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.ybSurfaceMuted)
             )
         }
         .yamabikoContentCard()
@@ -295,7 +295,7 @@ struct DashboardView: View {
                 .lineLimit(1)
             Text(value)
                 .font(.headline.weight(.bold).monospacedDigit())
-                .foregroundStyle(tinted ? Color.green : Color.primary)
+                .foregroundStyle(tinted ? Color.ybSuccess : Color.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(sub)
@@ -306,8 +306,8 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tinted ? Color.green.opacity(0.12) : Color(uiColor: .tertiarySystemGroupedBackground))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(tinted ? Color.ybSuccess.opacity(0.12) : Color.ybSurfaceMuted)
         )
     }
 
@@ -415,7 +415,7 @@ struct DashboardView: View {
                 .chartYAxis {
                     AxisMarks(position: .trailing, values: [0, yMax / 2, yMax]) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                            .foregroundStyle(Color(uiColor: .separator).opacity(0.45))
+                            .foregroundStyle(Color.ybBorder)
                         AxisValueLabel {
                             if let v = value.as(Double.self) {
                                 Text(axisSpeedLabel(v))
@@ -430,8 +430,8 @@ struct DashboardView: View {
                 }
                 .frame(height: 88)
             } else {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.ybSurfaceMuted)
                     .frame(height: 68)
                     .overlay {
                         Text(vpn.vpnStatus == .connected ? "正在采样实时吞吐…" : "连接后绘制实时吞吐曲线")
@@ -530,7 +530,7 @@ struct DashboardView: View {
     }
 
     private func trackRow(index: Int, path: PathStat, maxRtt: Int) -> some View {
-        let stateColor: Color = path.dead ? .red : (path.active ? .green : .secondary)
+        let stateColor: Color = path.dead ? .ybDanger : (path.active ? .ybSuccess : .secondary)
         let stateText = path.dead ? "离线" : (path.active ? "活跃" : "待命")
         let barRatio: CGFloat = {
             guard path.rttMs > 0 else { return 0.25 }
@@ -553,7 +553,7 @@ struct DashboardView: View {
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color(uiColor: .tertiarySystemGroupedBackground))
+                    Capsule().fill(Color.ybSurfaceMuted)
                     Capsule()
                         .fill(stateColor.opacity(0.85))
                         .frame(width: geo.size.width * barRatio)

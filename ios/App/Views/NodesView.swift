@@ -172,7 +172,6 @@ struct NodesView: View {
                         set: { val in Task { await vpn.setMeshEnabled(val) } }
                     ))
                     .labelsHidden()
-                    .scaleEffect(0.82)
                     .disabled(vpn.isBusy)
                 }
                 .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
@@ -191,6 +190,7 @@ struct NodesView: View {
                     }
                 }
             }
+            .listRowBackground(Color.ybCard)
 
             // Subscription Nodes (Shadowrocket-style collapsible group)
             if !subNodes.isEmpty || hasSubURL {
@@ -212,12 +212,12 @@ struct NodesView: View {
                                 if vpn.refreshingSub {
                                     ProgressView()
                                         .controlSize(.mini)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
                                 } else {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
                                 }
                             }
                             .buttonStyle(.borderless)
@@ -239,6 +239,7 @@ struct NodesView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
 
             // Manual & Custom Proxy Nodes (Shadowrocket-style collapsible group)
@@ -268,6 +269,7 @@ struct NodesView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
 
             if subNodes.isEmpty && manualNodes.isEmpty && filteredMeshPeers.isEmpty {
@@ -278,6 +280,7 @@ struct NodesView: View {
                         Text(isSearching ? "换个关键词试试。" : "点击右上角 + 添加订阅、自定义代理或导入节点链接。")
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
         }
         .yamabikoCompactList()
@@ -295,7 +298,7 @@ struct NodesView: View {
 
     private func meshPeerRow(_ peer: MeshPeerItem) -> some View {
         let isDirect = peer.meta.contains("直连")
-        let badgeColor: Color = peer.meta.contains("离线") ? .secondary : (isDirect ? .green : .orange)
+        let badgeColor: Color = peer.meta.contains("离线") ? .secondary : (isDirect ? .ybSuccess : .ybWarning)
 
         return Button {
             if !peer.ip.isEmpty {
@@ -402,15 +405,17 @@ struct NodesView: View {
                 } label: {
                     Text(probe.ok ? "\(probe.rttMs)ms" : probe.message)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.green : Color.orange) : Color.red)
+                        .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.ybSuccess : Color.ybWarning) : Color.ybDanger)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: YBLayout.minHitHeight, minHeight: YBLayout.minHitHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("重新测试延迟")
             }
         }
-        .frame(minHeight: 28)
+        .frame(minHeight: YBLayout.minHitHeight)
         .contextMenu {
             Button {
                 Task { await vpn.probeSingleNode(node) }
@@ -485,7 +490,7 @@ private struct SubscriptionManageSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    HIGTextFieldRow(icon: "link", iconColor: .blue) {
+                    HIGTextFieldRow(icon: "link", iconColor: .ybInfo) {
                         TextField("https://.../nodes.txt", text: $vpn.config.subscriptionURL)
                             .font(.subheadline)
                             .keyboardType(.URL)
@@ -517,7 +522,9 @@ private struct SubscriptionManageSheet: View {
                         Text("填入专属订阅地址后自动同步；重新拉取保留手动节点与自定义代理。")
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
+            .yamabikoCompactList()
             .navigationTitle("订阅管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -553,10 +560,12 @@ private struct NodeExitPickerSheet: View {
                     Text(node.name)
                         .font(.subheadline.weight(.semibold))
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section("出口模式") {
-                    exitRow(title: "直连出口（默认）", subtitle: "直接由当前节点出网", spec: "", icon: "arrow.up.right.circle", color: .green)
+                    exitRow(title: "直连出口（默认）", subtitle: "直接由当前节点出网", spec: "", icon: "arrow.up.right.circle", color: .ybSuccess)
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section {
                     let exitPeers = meshPeers.filter(\.canExit)
@@ -571,13 +580,14 @@ private struct NodeExitPickerSheet: View {
                                 subtitle: peer.ip.isEmpty ? "\(peer.name).internal" : peer.ip,
                                 spec: "mesh:\(peer.name)",
                                 icon: "network",
-                                color: .cyan
+                                color: .ybTeal
                             )
                         }
                     }
                 } header: {
                     Text("Mesh 组网出口")
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section {
                     if customProxyNodes.isEmpty {
@@ -591,13 +601,14 @@ private struct NodeExitPickerSheet: View {
                                 subtitle: "\(pNode.obfsShortName) · \(pNode.server)",
                                 spec: "proxy:\(pNode.id)",
                                 icon: "arrow.triangle.branch",
-                                color: .indigo
+                                color: .ybViolet
                             )
                         }
                     }
                 } header: {
                     Text("自定义代理出口（链式）")
                 }
+                .listRowBackground(Color.ybCard)
             }
             .yamabikoCompactList()
             .navigationTitle("设置出口")
@@ -671,6 +682,7 @@ private struct ProxyEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section("认证（可选）") {
                     TextField("用户名", text: $username)
@@ -696,15 +708,18 @@ private struct ProxyEditorSheet: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
 
                 if let errorMsg {
                     Section {
                         Text(errorMsg)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(.ybDanger)
                     }
+                    .listRowBackground(Color.ybCard)
                 }
             }
+            .yamabikoCompactList()
             .navigationTitle(initialNode == nil ? "添加自定义代理" : "编辑自定义代理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -772,19 +787,23 @@ private struct ImportNodeSheet: View {
                 } footer: {
                     Text("支持 tsubasa://、socks5://、http:// 链接导入为节点；vmess/vless/ss/trojan 等链接可识别但当前引擎暂不支持。订阅/规则/模块 URL 与 Clash/sing-box/Surge 配置请用「从剪贴板批量导入」，自动识别。")
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section("备注名称（可选）") {
                     TextField("留空自动读取链接中的名称", text: $customName)
                 }
+                .listRowBackground(Color.ybCard)
 
                 if let errorMsg {
                     Section {
                         Text(errorMsg)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(.ybDanger)
                     }
+                    .listRowBackground(Color.ybCard)
                 }
             }
+            .yamabikoCompactList()
             .navigationTitle("导入节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -907,6 +926,7 @@ private struct NodeEditorSheet: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section {
                     DisclosureGroup("高级网络选项", isExpanded: $showAdvanced) {
@@ -966,15 +986,18 @@ private struct NodeEditorSheet: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
 
                 if let errorMsg {
                     Section {
                         Text(errorMsg)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(.ybDanger)
                     }
+                    .listRowBackground(Color.ybCard)
                 }
             }
+            .yamabikoCompactList()
             .navigationTitle(initialNode == nil ? "添加节点" : "编辑节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

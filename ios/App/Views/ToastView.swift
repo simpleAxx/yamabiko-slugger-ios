@@ -21,10 +21,10 @@ enum ToastKind: Equatable {
 
     var tint: Color {
         switch self {
-        case .info: return .blue
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
+        case .info: return .ybInfo
+        case .success: return .ybSuccess
+        case .warning: return .ybWarning
+        case .error: return .ybDanger
         }
     }
 
@@ -87,7 +87,7 @@ struct GlobalToastView: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
+                    .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -98,7 +98,7 @@ struct GlobalToastView: View {
         .frame(maxWidth: 520, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.regularMaterial)
+                .fill(Color.ybCard)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)

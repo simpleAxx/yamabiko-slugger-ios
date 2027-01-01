@@ -23,16 +23,17 @@ struct ModulesView: View {
                     } label: {
                         HIGRow(
                             icon: "exclamationmark.triangle.fill",
-                            iconColor: .orange,
+                            iconColor: .ybWarning,
                             title: "需要开启 HTTPS 解密",
                             subtitle: "请开启 MitM 并安装信任根证书"
                         )
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
 
             Section {
-                HIGTextFieldRow(icon: "link", iconColor: .purple) {
+                HIGTextFieldRow(icon: "link", iconColor: .ybViolet) {
                     TextField("https://.../module.sgmodule", text: $moduleURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -43,7 +44,7 @@ struct ModulesView: View {
                 HIGActionRow(
                     title: installing ? "正在安装…" : "从 URL 安装模块",
                     icon: "square.and.arrow.down",
-                    iconColor: .purple,
+                    iconColor: .ybViolet,
                     isLoading: installing
                 ) {
                     let target = moduleURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -60,7 +61,7 @@ struct ModulesView: View {
                 HIGActionRow(
                     title: "从剪贴板导入模块",
                     icon: "doc.on.clipboard",
-                    iconColor: .blue
+                    iconColor: .ybInfo
                 ) {
                     if let clip = UIPasteboard.general.string, !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         installing = true
@@ -77,7 +78,7 @@ struct ModulesView: View {
                 HIGActionRow(
                     title: refreshing ? "更新中…" : "更新全部远程模块",
                     icon: "arrow.clockwise",
-                    iconColor: .teal,
+                    iconColor: .ybTeal,
                     isLoading: refreshing
                 ) {
                     refreshing = true
@@ -92,6 +93,7 @@ struct ModulesView: View {
             } footer: {
                 Text("兼容 Surge .sgmodule、Shadowrocket .module、Loon .plugin 及 QX 重写格式。支持 [Rule]、[URL Rewrite]、[Map Local]、[Body Rewrite]、[Script] (JavaScriptCore) 与 [MITM]。剪贴板也可直接粘贴模块/规则/订阅 URL、配置内容或代理链接，自动识别导入。手动安装、更新与开关只保存，不会自动重连；修改本页内容后点右上角「应用并重连」生效。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section("已安装模块（\(vpn.config.modules.count)）") {
                 if vpn.config.modules.isEmpty {
@@ -125,11 +127,11 @@ struct ModulesView: View {
                                             .lineLimit(2)
                                     }
                                     HStack(spacing: 6) {
-                                        if !mod.rules.isEmpty { HIGPill(text: "规则 \(mod.rules.count)", color: .blue) }
-                                        if !mod.rewrites.isEmpty { HIGPill(text: "重写 \(mod.rewrites.count)", color: .orange) }
-                                        if !mod.bodyRewrites.isEmpty { HIGPill(text: "响应体 \(mod.bodyRewrites.count)", color: .purple) }
-                                        if !mod.scripts.isEmpty { HIGPill(text: "脚本 \(mod.scripts.count)", color: .pink) }
-                                        if !mod.mitmHostnames.isEmpty { HIGPill(text: "MitM \(mod.mitmHostnames.count)", color: .green) }
+                                        if !mod.rules.isEmpty { HIGPill(text: "规则 \(mod.rules.count)", color: .ybInfo) }
+                                        if !mod.rewrites.isEmpty { HIGPill(text: "重写 \(mod.rewrites.count)", color: .ybWarning) }
+                                        if !mod.bodyRewrites.isEmpty { HIGPill(text: "响应体 \(mod.bodyRewrites.count)", color: .ybViolet) }
+                                        if !mod.scripts.isEmpty { HIGPill(text: "脚本 \(mod.scripts.count)", color: .ybPink) }
+                                        if !mod.mitmHostnames.isEmpty { HIGPill(text: "MitM \(mod.mitmHostnames.count)", color: .ybSuccess) }
                                     }
                                 }
                                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
@@ -151,8 +153,9 @@ struct ModulesView: View {
                     }
                 }
             }
+            .listRowBackground(Color.ybCard)
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
         .navigationTitle("模块")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -188,12 +191,14 @@ private struct ModuleDetailSheet: View {
                     }
                     if !module.updatedAt.isEmpty { LabeledContent("更新时间", value: module.updatedAt) }
                 }
+                .listRowBackground(Color.ybCard)
                 if !module.mitmHostnames.isEmpty {
                     Section("MitM 域名 (\(module.mitmHostnames.count))") {
                         ForEach(module.mitmHostnames, id: \.self) { h in
                             Text(h).font(.caption.monospaced())
                         }
                     }
+                    .listRowBackground(Color.ybCard)
                 }
                 if !module.rules.isEmpty {
                     Section("规则 (\(module.rules.count))") {
@@ -202,6 +207,7 @@ private struct ModuleDetailSheet: View {
                                 .font(.caption.monospaced())
                         }
                     }
+                    .listRowBackground(Color.ybCard)
                 }
                 if !module.rewrites.isEmpty {
                     Section("URL 重写 / Map Local (\(module.rewrites.count))") {
@@ -212,6 +218,7 @@ private struct ModuleDetailSheet: View {
                             }
                         }
                     }
+                    .listRowBackground(Color.ybCard)
                 }
                 if !module.bodyRewrites.isEmpty {
                     Section("响应体改写 (\(module.bodyRewrites.count))") {
@@ -223,6 +230,7 @@ private struct ModuleDetailSheet: View {
                             }
                         }
                     }
+                    .listRowBackground(Color.ybCard)
                 }
                 if !module.scripts.isEmpty {
                     Section("脚本 (\(module.scripts.count))") {
@@ -232,13 +240,14 @@ private struct ModuleDetailSheet: View {
                                 Text(sc.pattern).font(.caption2.monospaced()).foregroundStyle(.secondary)
                                 Text(sc.scriptContent.isEmpty ? "脚本未下载" : "已缓存 \(sc.scriptContent.utf8.count) 字节")
                                     .font(.caption2)
-                                    .foregroundStyle(sc.scriptContent.isEmpty ? .red : .green)
+                                    .foregroundStyle(sc.scriptContent.isEmpty ? .ybDanger : .ybSuccess)
                             }
                         }
                     }
+                    .listRowBackground(Color.ybCard)
                 }
             }
-            .listStyle(.insetGrouped)
+            .yamabikoCompactList()
             .navigationTitle(module.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

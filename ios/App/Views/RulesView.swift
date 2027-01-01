@@ -46,13 +46,13 @@ struct RulesView: View {
                         let en = vpn.config.modules.filter(\.enabled).count
                         HIGRow(
                             icon: "puzzlepiece.extension",
-                            iconColor: .purple,
+                            iconColor: .ybViolet,
                             title: "模块管理",
                             subtitle: "去广告、重写与脚本增强"
                         ) {
                             Text(vpn.config.modules.isEmpty ? "未安装" : "\(en)/\(vpn.config.modules.count) 已启用")
                                 .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(en > 0 ? Color.purple : Color.secondary)
+                                .foregroundStyle(en > 0 ? Color.ybViolet : Color.secondary)
                         }
                     }
 
@@ -61,17 +61,17 @@ struct RulesView: View {
                     } label: {
                         HIGRow(
                             icon: "lock.rotation",
-                            iconColor: .green,
+                            iconColor: .ybSuccess,
                             title: "HTTPS 解密与重写"
                         ) {
                             Text(vpn.config.mitm.enabled ? "已启用" : "未启用")
                                 .font(.subheadline)
-                                .foregroundStyle(vpn.config.mitm.enabled ? Color.green : Color.secondary)
+                                .foregroundStyle(vpn.config.mitm.enabled ? Color.ybSuccess : Color.secondary)
                         }
                     }
 
                     HStack(spacing: 12) {
-                        HIGIconBadge(systemName: "network.badge.shield.half.filled", color: .blue)
+                        HIGIconBadge(systemName: "network.badge.shield.half.filled", color: .ybInfo)
                         Toggle(isOn: $vpn.config.fakeIPEnabled) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("启用 FakeIP")
@@ -90,6 +90,7 @@ struct RulesView: View {
                 } footer: {
                     Text("分流模式（规则 / 全局 / 直连）请在「运行」首页切换。开启 FakeIP 可在规则或直连模式下先执行 HTTPS 去广告与重写。")
                 }
+                .listRowBackground(Color.ybCard)
 
                 // Rule Subscription & Import (URL hidden in secondary page for privacy)
                 Section {
@@ -112,6 +113,7 @@ struct RulesView: View {
                 } footer: {
                     Text("当前已导入：\(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段 · \(vpn.config.geoipCNCount) 段中国 IP。")
                 }
+                .listRowBackground(Color.ybCard)
 
                 // Rule Details
                 Section("规则明细") {
@@ -120,7 +122,7 @@ struct RulesView: View {
                     } label: {
                         HIGRow(
                             icon: "list.bullet.indent",
-                            iconColor: .indigo,
+                            iconColor: .ybViolet,
                             title: "自定义规则",
                             subtitle: vpn.config.customRules.isEmpty ? nil : ruleBreakdown
                         ) {
@@ -135,7 +137,7 @@ struct RulesView: View {
                     } label: {
                         HIGRow(
                             icon: "network",
-                            iconColor: .teal,
+                            iconColor: .ybTeal,
                             title: "直连网段"
                         ) {
                             Text("\(vpn.config.directCIDRs.count) 个")
@@ -144,19 +146,20 @@ struct RulesView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.ybCard)
 
                 // Routing Diagnostics
                 Section {
                     if vpn.isConnectedOrConnecting, let st = vpn.namesStats {
                         HIGRow(
                             icon: "checkmark.seal.fill",
-                            iconColor: .green,
+                            iconColor: .ybSuccess,
                             title: "生效规则 \(st.rulesCount) 条",
                             subtitle: "直连 \(st.directCount) · 代理 \(st.proxyCount) · 拦截 \(st.blockCount)" + (st.laneCount > 0 ? " · 指定出口 \(st.laneCount)" : "")
                         )
                     }
 
-                    HIGTextFieldRow(icon: "magnifyingglass", iconColor: .orange) {
+                    HIGTextFieldRow(icon: "magnifyingglass", iconColor: .ybWarning) {
                         HStack(spacing: 8) {
                             TextField("输入域名或 IP 测试", text: $testDomain)
                                 .textInputAutocapitalization(.never)
@@ -174,6 +177,8 @@ struct RulesView: View {
                                         .fontWeight(.semibold)
                                         .foregroundStyle(accent)
                                 }
+                                .frame(minWidth: YBLayout.minHitHeight, minHeight: YBLayout.minHitHeight)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
                             .disabled(testingDomain || testDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -202,7 +207,7 @@ struct RulesView: View {
                     if vpn.isConnectedOrConnecting {
                         HIGCollapsibleHeaderRow(
                             icon: "clock.arrow.circlepath",
-                            iconColor: .gray,
+                            iconColor: .ybSlate,
                             title: "最近域名决策",
                             badgeText: "\(vpn.recentNames.count)",
                             isExpanded: showRecentNames
@@ -213,7 +218,7 @@ struct RulesView: View {
                         }
 
                         if showRecentNames {
-                            HIGTextFieldRow(icon: "line.3.horizontal.decrease.circle", iconColor: .gray) {
+                            HIGTextFieldRow(icon: "line.3.horizontal.decrease.circle", iconColor: .ybSlate) {
                                 HStack(spacing: 8) {
                                     TextField("筛选域名", text: $nameSearch)
                                         .textInputAutocapitalization(.never)
@@ -261,6 +266,7 @@ struct RulesView: View {
                 } header: {
                     Text("分流诊断")
                 }
+                .listRowBackground(Color.ybCard)
             }
             .yamabikoCompactList()
             .navigationTitle("规则")
@@ -321,7 +327,7 @@ private struct RuleSubscriptionView: View {
         // trailing text buttons on one row instead of separate tall rows.
         List {
             Section {
-                HIGTextFieldRow(icon: "link", iconColor: .blue) {
+                HIGTextFieldRow(icon: "link", iconColor: .ybInfo) {
                     TextField("https://.../rules.json", text: $vpn.config.rulePackURL)
                         .font(.subheadline)
                         .keyboardType(.URL)
@@ -349,7 +355,7 @@ private struct RuleSubscriptionView: View {
                 HIGActionRow(
                     title: "从剪贴板导入",
                     icon: "doc.on.clipboard",
-                    iconColor: .blue
+                    iconColor: .ybInfo
                 ) {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
                         Task { await vpn.importFromClipboard(text, context: .rules) }
@@ -362,7 +368,7 @@ private struct RuleSubscriptionView: View {
                 HIGActionRow(
                     title: "刷新远程列表",
                     icon: "arrow.clockwise",
-                    iconColor: .teal
+                    iconColor: .ybTeal
                 ) {
                     Task { await vpn.refreshCustomRuleLists(silent: false) }
                 }
@@ -372,10 +378,11 @@ private struct RuleSubscriptionView: View {
             } footer: {
                 Text("地址留空自动跟随订阅（同面板 rules.json），填写外部地址则以外部为准。已导入 \(vpn.config.customRules.count) 条规则 · \(vpn.config.directCIDRs.count) 个直连网段。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 HStack(spacing: 10) {
-                    HIGIconBadge(systemName: "globe.asia.australia.fill", color: .indigo)
+                    HIGIconBadge(systemName: "globe.asia.australia.fill", color: .ybViolet)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("启用 Geosite 分类数据")
                             .font(.subheadline)
@@ -403,7 +410,7 @@ private struct RuleSubscriptionView: View {
                 // Delete only shows when local data actually exists.
                 geoDatabaseRow(
                     icon: "arrow.down.circle",
-                    iconColor: .indigo,
+                    iconColor: .ybViolet,
                     title: "Geosite 分类",
                     status: vpn.geositeStatusSummary,
                     hasLocalData: vpn.hasGeositeLocalData,
@@ -414,7 +421,7 @@ private struct RuleSubscriptionView: View {
 
                 geoDatabaseRow(
                     icon: "arrow.down.circle",
-                    iconColor: .orange,
+                    iconColor: .ybWarning,
                     title: "GeoIP 中国 IP 库",
                     status: vpn.geoipStatusSummary,
                     hasLocalData: vpn.config.geoipCNCount > 0,
@@ -427,21 +434,23 @@ private struct RuleSubscriptionView: View {
             } footer: {
                 Text("不用的人不下载，只用自己的规则不受影响。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 HIGActionRow(
                     title: "清空全部规则",
                     icon: "trash",
-                    iconColor: .red,
+                    iconColor: .ybDanger,
                     role: .destructive
                 ) {
                     vpn.clearAllImportedRules()
                 }
                 .yamabikoCompactRow()
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
-        .environment(\.defaultMinListRowHeight, 32)
+        .environment(\.defaultMinListRowHeight, 44)
         .navigationTitle("规则订阅与导入")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -523,6 +532,7 @@ private struct CustomRulesListView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 if filteredRules.isEmpty {
@@ -659,9 +669,10 @@ private struct CustomRulesListView: View {
             } footer: {
                 Text("点按规则行（或右滑、长按）可修改类型、内容与动作；修改保存后点「应用并重连」生效。")
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
-        .environment(\.defaultMinListRowHeight, 32)
+        .environment(\.defaultMinListRowHeight, 44)
         .searchable(text: $searchText, prompt: "搜索域名、IP 或规则类型")
         .environment(\.editMode, .constant(isReordering && searchText.isEmpty && actionFilter == "all" ? .active : .inactive))
         .navigationTitle("自定义规则")
@@ -749,7 +760,7 @@ private struct DirectCIDRsView: View {
     var body: some View {
         List {
             Section {
-                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .teal) {
+                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .ybTeal) {
                     HStack(spacing: 8) {
                         TextField("新增直连网段，如 192.168.0.0/16", text: $newDirectCIDR)
                             .textInputAutocapitalization(.never)
@@ -762,12 +773,13 @@ private struct DirectCIDRsView: View {
                     }
                 }
             }
+            .listRowBackground(Color.ybCard)
 
             Section("已配置网段（\(filteredCIDRs.count)）") {
                 ForEach(filteredCIDRs, id: \.self) { cidr in
                     HIGRow(
                         icon: "network",
-                        iconColor: .teal,
+                        iconColor: .ybTeal,
                         title: cidr
                     )
                     .swipeActions {
@@ -780,6 +792,7 @@ private struct DirectCIDRsView: View {
                     }
                 }
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
         .searchable(text: $searchText, prompt: "搜索网段")
@@ -841,12 +854,12 @@ private func ruleActionLabel(_ action: String) -> String {
 }
 
 private func ruleActionColor(_ action: String, accent: Color) -> Color {
-    if action.lowercased().hasPrefix("lane:") { return .cyan }
+    if action.lowercased().hasPrefix("lane:") { return .ybTeal }
     switch action.lowercased() {
-    case "direct", "domestic": return .green
+    case "direct", "domestic": return .ybSuccess
     case "proxy", "foreign": return accent
-    case "block", "reject", "invalid": return .red
-    default: return .orange
+    case "block", "reject", "invalid": return .ybDanger
+    default: return .ybWarning
     }
 }
 
@@ -910,7 +923,7 @@ private struct RuleEditorSheet: View {
                 if let valueError {
                     Text(valueError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.ybDanger)
                 }
                 Picker("动作", selection: $action) {
                     Text("直连 (direct)").tag("direct")
@@ -944,7 +957,7 @@ private struct RuleEditorSheet: View {
                     if vpn.isGeositeCategoryDownloaded(value) {
                         Label("该分类已下载", systemImage: "checkmark.circle.fill")
                             .font(.footnote)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(.ybSuccess)
                     } else {
                         Button {
                             Task { await vpn.downloadGeositeData(category: value) }
@@ -964,6 +977,7 @@ private struct RuleEditorSheet: View {
                     Toggle("添加到列表最顶部（优先匹配）", isOn: $insertAtTop)
                 }
             }
+            .yamabikoCompactList()
             .navigationTitle(existing == nil ? "添加规则" : "编辑规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

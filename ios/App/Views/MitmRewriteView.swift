@@ -20,7 +20,7 @@ struct MitmRewriteView: View {
         List {
             Section {
                 HStack(spacing: 12) {
-                    HIGIconBadge(systemName: "lock.rotation", color: .green)
+                    HIGIconBadge(systemName: "lock.rotation", color: .ybSuccess)
                     Toggle("启用 HTTPS 解密 (MitM)", isOn: $vpn.config.mitm.enabled)
                         .onChange(of: vpn.config.mitm.enabled) { _, _ in vpn.saveConfigPublic() }
                         .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
@@ -28,7 +28,7 @@ struct MitmRewriteView: View {
                 .frame(minHeight: 30)
 
                 HStack(spacing: 12) {
-                    HIGIconBadge(systemName: "checkmark.shield", color: .orange)
+                    HIGIconBadge(systemName: "checkmark.shield", color: .ybWarning)
                     Toggle("忽略上游服务器证书校验", isOn: $vpn.config.mitm.skipVerify)
                         .onChange(of: vpn.config.mitm.skipVerify) { _, _ in vpn.saveConfigPublic() }
                         .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
@@ -39,12 +39,13 @@ struct MitmRewriteView: View {
             } footer: {
                 Text("基于纯 Swift CryptoKit + Network.framework，仅解密下方白名单中的域名，其余 TLS 流量完全透传。手动修改与保存只保存配置，不会自动重连；修改本页内容后点右上角「应用并重连」生效。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 if vpn.config.mitm.hasCA {
                     HIGRow(
                         icon: "checkmark.seal.fill",
-                        iconColor: .green,
+                        iconColor: .ybSuccess,
                         title: "根证书已就绪",
                         subtitle: vpn.config.mitm.caFingerprint.isEmpty
                             ? nil
@@ -53,7 +54,7 @@ struct MitmRewriteView: View {
                 } else {
                     HIGRow(
                         icon: "exclamationmark.shield",
-                        iconColor: .orange,
+                        iconColor: .ybWarning,
                         title: "尚未生成根证书",
                         subtitle: "点击下方按钮自动生成并通过 Safari 安装"
                     )
@@ -77,7 +78,7 @@ struct MitmRewriteView: View {
                     title: "打开系统设置",
                     subtitle: "安装描述文件并开启完全信任",
                     icon: "gear",
-                    iconColor: .gray,
+                    iconColor: .ybSlate,
                     showChevron: true
                 ) {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -90,7 +91,7 @@ struct MitmRewriteView: View {
                         ShareLink(item: mcURL) {
                             HIGRow(
                                 icon: "square.and.arrow.up",
-                                iconColor: .blue,
+                                iconColor: .ybInfo,
                                 title: "导出描述文件 (.mobileconfig)"
                             ) {
                                 Image(systemName: "chevron.right")
@@ -103,7 +104,7 @@ struct MitmRewriteView: View {
                         ShareLink(item: pemURL) {
                             HIGRow(
                                 icon: "doc.badge.arrow.up",
-                                iconColor: .indigo,
+                                iconColor: .ybViolet,
                                 title: "导出根证书 (.pem)"
                             ) {
                                 Image(systemName: "chevron.right")
@@ -117,7 +118,7 @@ struct MitmRewriteView: View {
                 HIGActionRow(
                     title: vpn.config.mitm.hasCA ? "重新生成根证书" : "仅生成新的根证书",
                     icon: "arrow.triangle.2.circlepath",
-                    iconColor: .teal,
+                    iconColor: .ybTeal,
                     isLoading: generatingCA
                 ) {
                     generatingCA = true
@@ -132,10 +133,11 @@ struct MitmRewriteView: View {
             } footer: {
                 Text("安装步骤：① 一键安装并在 Safari 弹窗点击「允许」 → ② 系统设置 > 已下载描述文件 > 安装 → ③ 通用 > 关于本机 > 证书信任设置 > 开启「Yamabiko MitM Root CA」完全信任。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 ForEach(vpn.config.mitm.hostnames, id: \.self) { host in
-                    HIGRow(icon: "globe", iconColor: .green, title: host)
+                    HIGRow(icon: "globe", iconColor: .ybSuccess, title: host)
                         .swipeActions {
                             Button(role: .destructive) {
                                 vpn.config.mitm.hostnames.removeAll { $0 == host }
@@ -145,7 +147,7 @@ struct MitmRewriteView: View {
                             }
                         }
                 }
-                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .green) {
+                HIGTextFieldRow(icon: "plus.circle.fill", iconColor: .ybSuccess) {
                     HStack(spacing: 8) {
                         TextField("*.example.com 或 -exclude.example.com", text: $newHostname)
                             .textInputAutocapitalization(.never)
@@ -162,6 +164,7 @@ struct MitmRewriteView: View {
             } footer: {
                 Text("支持 *.domain.com 通配、.domain.com 后缀匹配，以及 -sub.domain.com 排除（排除优先）。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 ForEach($vpn.config.mitm.rewrites) { $item in
@@ -185,7 +188,7 @@ struct MitmRewriteView: View {
                                     .foregroundStyle(item.enabled ? .primary : .secondary)
                                     .lineLimit(1)
                                 HStack(spacing: 6) {
-                                    HIGPill(text: item.kind.title, color: .orange)
+                                    HIGPill(text: item.kind.title, color: .ybWarning)
                                     if !item.replacement.isEmpty {
                                         Text(item.replacement)
                                             .font(.caption)
@@ -214,7 +217,7 @@ struct MitmRewriteView: View {
                 HIGActionRow(
                     title: "添加重写规则",
                     icon: "plus.circle",
-                    iconColor: .orange
+                    iconColor: .ybWarning
                 ) {
                     showingAddRewrite = true
                 }
@@ -222,7 +225,7 @@ struct MitmRewriteView: View {
                 HIGActionRow(
                     title: "从剪贴板批量导入重写规则",
                     icon: "doc.on.clipboard",
-                    iconColor: .blue
+                    iconColor: .ybInfo
                 ) {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
                         Task { await vpn.importFromClipboard(text, context: .mitm) }
@@ -235,8 +238,9 @@ struct MitmRewriteView: View {
             } footer: {
                 Text("明文 HTTP 直接生效；HTTPS 需开启上方 MitM 并信任根证书。支持全部 10 种动作：reject / reject-200 / reject-img / reject-dict / reject-array / 302 / 307 / url / header-replace / header-del。")
             }
+            .listRowBackground(Color.ybCard)
         }
-        .listStyle(.insetGrouped)
+        .yamabikoCompactList()
         .navigationTitle("HTTPS 解密与重写")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -294,6 +298,7 @@ private struct RewriteEditorSheet: View {
                         .autocorrectionDisabled()
                         .font(.system(.footnote, design: .monospaced))
                 }
+                .listRowBackground(Color.ybCard)
                 Section("动作") {
                     Picker("类型", selection: $kind) {
                         ForEach(RewriteKind.allCases) { k in
@@ -307,7 +312,9 @@ private struct RewriteEditorSheet: View {
                             .font(.system(.footnote, design: .monospaced))
                     }
                 }
+                .listRowBackground(Color.ybCard)
             }
+            .yamabikoCompactList()
             .navigationTitle(existing == nil ? "添加重写规则" : "编辑重写规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

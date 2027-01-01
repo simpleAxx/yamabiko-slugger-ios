@@ -1,5 +1,59 @@
 import SwiftUI
+import UIKit
 import YamabikoShared
+
+// MARK: - Direction A: Precision Instrument Dashboard palette
+//
+// Single source of truth for the Gemini "精密仪表盘" design language.
+// Surfaces are exact hex in both appearances; semantic colors are shared
+// (success / warning / danger / violet) so status reads identically on the
+// dashboard, node list, rules, modules and every detail page. The per-line
+// accent (ShinkansenLine) is untouched and still drives selection/tint.
+
+extension Color {
+    /// Page background: dark #0B0F17 / light #F4F6F9.
+    static let ybBackground = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0x0B / 255, green: 0x0F / 255, blue: 0x17 / 255, alpha: 1)
+            : UIColor(red: 0xF4 / 255, green: 0xF6 / 255, blue: 0xF9 / 255, alpha: 1)
+    })
+    /// Card / list-row surface: dark #131A26 / light #FFFFFF.
+    static let ybCard = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0x13 / 255, green: 0x1A / 255, blue: 0x26 / 255, alpha: 1)
+            : UIColor(red: 0xFF / 255, green: 0xFF / 255, blue: 0xFF / 255, alpha: 1)
+    })
+    /// Inset tile / chip surface inside a card.
+    static let ybSurfaceMuted = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0x1A / 255, green: 0x23 / 255, blue: 0x33 / 255, alpha: 1)
+            : UIColor(red: 0xE8 / 255, green: 0xED / 255, blue: 0xF3 / 255, alpha: 1)
+    })
+    /// Hairline border / separator on the precision surfaces.
+    static let ybBorder = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0x24 / 255, green: 0x31 / 255, blue: 0x45 / 255, alpha: 1)
+            : UIColor(red: 0xD9 / 255, green: 0xE1 / 255, blue: 0xEC / 255, alpha: 1)
+    })
+
+    /// Semantic status colors (same value in light and dark).
+    static let ybSuccess = Color(red: 0x10 / 255, green: 0xB9 / 255, blue: 0x81 / 255) // #10B981
+    static let ybWarning = Color(red: 0xF5 / 255, green: 0x9E / 255, blue: 0x0B / 255) // #F59E0B
+    static let ybDanger = Color(red: 0xEF / 255, green: 0x44 / 255, blue: 0x44 / 255) // #EF4444
+    static let ybViolet = Color(red: 0x8B / 255, green: 0x5C / 255, blue: 0xF6 / 255) // #8B5CF6
+    /// Categorical colors for icon badges / pills, tuned to the same family.
+    static let ybInfo = Color(red: 0x3B / 255, green: 0x82 / 255, blue: 0xF6 / 255) // #3B82F6
+    static let ybTeal = Color(red: 0x14 / 255, green: 0xB8 / 255, blue: 0xA6 / 255) // #14B8A6
+    static let ybPink = Color(red: 0xEC / 255, green: 0x48 / 255, blue: 0x99 / 255) // #EC4899
+    static let ybSlate = Color(red: 0x64 / 255, green: 0x74 / 255, blue: 0x8B / 255) // #64748B
+}
+
+/// Precision-dashboard layout constants: 16pt cards, 44pt minimum hit area.
+enum YBLayout {
+    static let cardCornerRadius: CGFloat = 16
+    static let cardPadding: CGFloat = 16
+    static let minHitHeight: CGFloat = 44
+}
 
 // MARK: - Authentic iOS 26/27 Liquid Glass Controls (Navigation/Action Layer ONLY)
 
@@ -24,41 +78,49 @@ extension View {
         } else {
             self
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+                .overlay(Capsule().strokeBorder(Color.ybBorder, lineWidth: 0.5))
         }
         #else
         self
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+            .overlay(Capsule().strokeBorder(Color.ybBorder, lineWidth: 0.5))
         #endif
     }
 
-    /// Clean opaque grouped content card surface following Apple iOS HIG.
-    func yamabikoContentCard(cornerRadius: CGFloat = 16) -> some View {
+    /// Precision-dashboard card: 16pt radius / 16pt padding on the exact
+    /// card surface (#131A26 dark, #FFFFFF light) with a hairline border.
+    func yamabikoContentCard(cornerRadius: CGFloat = YBLayout.cardCornerRadius) -> some View {
         self
-            .padding(14)
+            .padding(YBLayout.cardPadding)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .fill(Color.ybCard)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                    .strokeBorder(Color.ybBorder, lineWidth: 0.5)
             )
     }
 
-    /// Compact inset-grouped list styling inspired by Shadowrocket density.
+    /// Precision-dashboard list: inset-grouped cards on the page
+    /// background, hairline separators, 44pt minimum row / hit height.
+    /// Density is kept through compact section spacing and typography,
+    /// not through sub-44pt rows. Row surfaces come from
+    /// `.listRowBackground(Color.ybCard)` on each Section.
     func yamabikoCompactList() -> some View {
         self
             .listStyle(.insetGrouped)
             .listSectionSpacing(.compact)
-            .environment(\.defaultMinListRowHeight, 36)
+            .scrollContentBackground(.hidden)
+            .background(Color.ybBackground)
+            .listRowSeparatorTint(Color.ybBorder)
+            .environment(\.defaultMinListRowHeight, YBLayout.minHitHeight)
     }
 
     /// Row insets matching the compact custom-rules list rows, so dense
     /// pages (rules, geo databases) share one row height/padding rhythm.
     func yamabikoCompactRow() -> some View {
-        self.listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+        self.listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
     }
 }
 
@@ -72,7 +134,7 @@ struct HIGIconBadge: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(color)
                 .frame(width: 24, height: 24)
             if isLoading {
@@ -121,7 +183,7 @@ struct HIGRow<Trailing: View>: View {
 
             trailing()
         }
-        .frame(minHeight: 24)
+        .frame(minHeight: YBLayout.minHitHeight)
     }
 }
 
@@ -160,7 +222,7 @@ struct HIGActionRow: View {
 
     private var resolvedTitleColor: Color {
         if let titleColor { return titleColor }
-        return role == .destructive ? .red : .primary
+        return role == .destructive ? .ybDanger : .primary
     }
 
     var body: some View {
@@ -280,7 +342,7 @@ struct CompactGroupHeader<Trailing: View>: View {
 
             trailing()
         }
-        .frame(minHeight: 24)
+        .frame(minHeight: YBLayout.minHitHeight)
     }
 }
 
@@ -313,7 +375,7 @@ struct HIGTextFieldRow<Content: View>: View {
             content()
                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
         }
-        .frame(minHeight: 24)
+        .frame(minHeight: YBLayout.minHitHeight)
     }
 }
 
@@ -329,7 +391,7 @@ struct HIGTrailingIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(color)
-                .frame(width: 26, height: 26)
+                .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -344,12 +406,13 @@ struct HIGPill: View {
 
     var body: some View {
         Text(text)
-            .font(.caption2.weight(.semibold))
+            .font(.caption2.weight(.semibold).monospacedDigit())
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.14)))
+            .overlay(Capsule().strokeBorder(color.opacity(0.28), lineWidth: 0.5))
     }
 }

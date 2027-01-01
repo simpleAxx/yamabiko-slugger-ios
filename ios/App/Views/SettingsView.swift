@@ -54,13 +54,13 @@ struct SettingsView: View {
                                     }
                                 }
                                 .padding(.horizontal, 10)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: YBLayout.minHitHeight)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(selected ? lineColor.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground))
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(selected ? lineColor.opacity(0.14) : Color.ybSurfaceMuted)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .strokeBorder(selected ? lineColor : Color.clear, lineWidth: 1.2)
                                 )
                             }
@@ -69,6 +69,7 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .listRowBackground(Color.ybCard)
 
                 // Network / DNS
                 Section {
@@ -77,7 +78,7 @@ struct SettingsView: View {
                     } label: {
                         HIGRow(
                             icon: "network",
-                            iconColor: .blue,
+                            iconColor: .ybInfo,
                             title: "DNS 设置",
                             subtitle: vpn.config.strictPrivacyDNS
                                 ? "\(vpn.config.dnsSettings.preset.title) · 严格隐私 DNS"
@@ -86,7 +87,7 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 12) {
-                        HIGIconBadge(systemName: "arrow.triangle.branch", color: .green)
+                        HIGIconBadge(systemName: "arrow.triangle.branch", color: .ybSuccess)
                         Toggle(isOn: Binding(
                             get: { vpn.config.directIPv6Enabled },
                             set: { newValue in
@@ -121,6 +122,7 @@ struct SettingsView: View {
                     }
                     .textCase(nil)
                 }
+                .listRowBackground(Color.ybCard)
                 .sheet(isPresented: $showNetworkTips) {
                     NetworkTipsView()
                 }
@@ -132,7 +134,7 @@ struct SettingsView: View {
                     } label: {
                         HIGRow(
                             icon: "doc.text.magnifyingglass",
-                            iconColor: .teal,
+                            iconColor: .ybTeal,
                             title: "VPN 系统日志"
                         ) {
                             Text("\(vpn.logs.count) 行")
@@ -144,7 +146,7 @@ struct SettingsView: View {
                     HIGActionRow(
                         title: vpn.uploadingLogs ? "正在上传…" : "上传脱敏诊断日志（系统+连接+错误）",
                         icon: "icloud.and.arrow.up",
-                        iconColor: .blue,
+                        iconColor: .ybInfo,
                         isLoading: vpn.uploadingLogs
                     ) {
                         Task { await vpn.uploadErrorLogs() }
@@ -155,7 +157,7 @@ struct SettingsView: View {
                         ShareLink(item: reportURL) {
                             HIGRow(
                                 icon: "square.and.arrow.up",
-                                iconColor: .indigo,
+                                iconColor: .ybViolet,
                                 title: "导出诊断报告 (.txt)"
                             ) {
                                 Image(systemName: "chevron.right")
@@ -170,7 +172,7 @@ struct SettingsView: View {
                     } label: {
                         HIGRow(
                             icon: "slider.horizontal.3",
-                            iconColor: .gray,
+                            iconColor: .ybSlate,
                             title: "日志设置",
                             subtitle: "三类日志开关、保存时间、清空"
                         )
@@ -181,7 +183,7 @@ struct SettingsView: View {
                     } label: {
                         HIGRow(
                             icon: "gearshape.2",
-                            iconColor: .orange,
+                            iconColor: .ybWarning,
                             title: "诊断上传配置",
                             subtitle: vpn.config.errorUploadURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vpn.effectiveErrorUploadURL == nil ? "未配置订阅" : "自动使用当前面板") : "已配置手动上传地址"
                         )
@@ -191,13 +193,14 @@ struct SettingsView: View {
                 } footer: {
                     Text("上传或导出前会自动脱敏所有密码与私钥。错误发生时会自动上传到当前订阅的面板服务器（节流去重，可在诊断上传配置中关闭）。")
                 }
+                .listRowBackground(Color.ybCard)
 
                 // Device Identity
                 Section("设备信息") {
                     HIGActionRow(
                         title: "设备指纹",
                         icon: "iphone",
-                        iconColor: .gray,
+                        iconColor: .ybSlate,
                         trailingText: String(DeviceIdentity.deviceID.prefix(14)) + "…",
                         trailingIcon: "doc.on.doc"
                     ) {
@@ -205,6 +208,7 @@ struct SettingsView: View {
                         vpn.showToast("已复制设备指纹 X-Device-Id", kind: .success)
                     }
                 }
+                .listRowBackground(Color.ybCard)
 
                 Section {
                     EmptyView()
@@ -215,6 +219,7 @@ struct SettingsView: View {
                         .foregroundStyle(.tertiary)
                         .padding(.top, 6)
                 }
+                .listRowBackground(Color.ybCard)
             }
             .yamabikoCompactList()
             .navigationTitle("设置")
@@ -230,7 +235,7 @@ private struct DiagnosticUploadConfigView: View {
     var body: some View {
         List {
             Section {
-                HIGTextFieldRow(icon: "icloud.and.arrow.up", iconColor: .blue) {
+                HIGTextFieldRow(icon: "icloud.and.arrow.up", iconColor: .ybInfo) {
                     TextField("错误日志上传 URL（可选）", text: Binding(
                         get: { vpn.config.errorUploadURL },
                         set: { vpn.config.errorUploadURL = $0; vpn.saveConfigPublic() }
@@ -241,7 +246,7 @@ private struct DiagnosticUploadConfigView: View {
                     .autocorrectionDisabled()
                 }
 
-                HIGTextFieldRow(icon: "key.fill", iconColor: .orange) {
+                HIGTextFieldRow(icon: "key.fill", iconColor: .ybWarning) {
                     SecureField("Authorization 请求头（可选）", text: Binding(
                         get: { vpn.config.errorUploadAuth },
                         set: { vpn.config.errorUploadAuth = $0; vpn.saveConfigPublic() }
@@ -253,6 +258,7 @@ private struct DiagnosticUploadConfigView: View {
             } footer: {
                 Text("手动 URL 留空时，自动从当前订阅地址派生面板上传地址（…/sub/<token>/error-logs），无需配置；填写手动 URL 时以手动为准。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 Toggle("错误时自动上传日志", isOn: Binding(
@@ -262,6 +268,7 @@ private struct DiagnosticUploadConfigView: View {
             } footer: {
                 Text("开启后，记录到错误时会自动向当前面板服务器发送脱敏诊断信息：15 秒防抖合并、30 分钟内最多一次、相同报告 6 小时内不重复发送。手动上传不受节流限制。")
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
         .navigationTitle("诊断上传配置")
@@ -300,6 +307,7 @@ private struct DNSSettingsView: View {
                 effectiveRow("Bootstrap IP", effective.probeEndpoint.bootstrapIPs.joined(separator: "、"))
                 effectiveRow("国内 UDP", effective.domesticUDPServers.joined(separator: "、"))
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 ForEach(DNSPreset.allCases, id: \.self) { preset in
@@ -319,7 +327,7 @@ private struct DNSSettingsView: View {
                             if draftPreset == preset {
                                 Image(systemName: "checkmark")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(.ybInfo)
                             }
                         }
                         .contentShape(Rectangle())
@@ -331,10 +339,10 @@ private struct DNSSettingsView: View {
                     Label {
                         Text("Cloudflare 从海外视角应答，域名探针基本失效：国内站点也可能被判为代理而走隧道；直连 1.1.1.1 在国内还可能被干扰。仅在明确需要时使用。")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.ybWarning)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.ybWarning)
                     }
                 }
             } header: {
@@ -342,17 +350,18 @@ private struct DNSSettingsView: View {
             } footer: {
                 Text("探针用 DoH 判断未被规则覆盖的域名是否直连；国内 UDP 用于直连域名的明文解析。切换预设会清空旧探针判定缓存，连接中切换为热切换、不断开隧道。")
             }
+            .listRowBackground(Color.ybCard)
 
             if draftPreset == .custom {
                 Section {
-                    HIGTextFieldRow(icon: "lock.shield", iconColor: .teal) {
+                    HIGTextFieldRow(icon: "lock.shield", iconColor: .ybTeal) {
                         TextField("DoH 地址，如 https://dns.example.com/dns-query", text: $draftCustomURL)
                             .font(.subheadline)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
-                    HIGTextFieldRow(icon: "number", iconColor: .indigo) {
+                    HIGTextFieldRow(icon: "number", iconColor: .ybViolet) {
                         TextField("Bootstrap IP，如 223.5.5.5", text: $draftCustomBootstrap)
                             .font(.subheadline)
                             .keyboardType(.numbersAndPunctuation)
@@ -362,7 +371,7 @@ private struct DNSSettingsView: View {
                     if let error = draftSettings.validationError {
                         Text(error)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(.ybDanger)
                     }
                     Button("应用自定义 DNS") {
                         let settings = draftSettings
@@ -374,6 +383,7 @@ private struct DNSSettingsView: View {
                 } footer: {
                     Text("Bootstrap IP 是 DoH 服务器的 IPv4 地址（可填多个，逗号分隔），用于在不依赖 DNS 的情况下直连 DoH；国内 UDP 解析也使用该地址。探针判定是否可信取决于该解析器是否从国内视角应答。")
                 }
+                .listRowBackground(Color.ybCard)
             }
 
             Section {
@@ -387,6 +397,7 @@ private struct DNSSettingsView: View {
             } footer: {
                 Text("开启后，未知域名只经隧道内 DNS 解析，不向国内 DNS 发出明文查询；域名探针同时停用，未被规则覆盖的域名默认走代理。")
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
         .navigationTitle("DNS 设置")
@@ -468,6 +479,7 @@ private struct LogSettingsView: View {
             } footer: {
                 Text("关闭后停止记录新日志，已有历史保留，可在下方手动清空。统一上传只包含已记录的内容。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section {
                 Picker("保存时间", selection: Binding(
@@ -483,6 +495,7 @@ private struct LogSettingsView: View {
             } footer: {
                 Text("超过保存时间的日志自动删除（启动与每次记录时清理）。每类另有行数上限：系统 1000 行、连接 500 条、错误 250 条。")
             }
+            .listRowBackground(Color.ybCard)
 
             Section("清空日志") {
                 ForEach(LogCategory.allCases, id: \.self) { category in
@@ -506,6 +519,7 @@ private struct LogSettingsView: View {
                 }
                 .disabled(vpn.logs.isEmpty && vpn.connectionLogs.isEmpty && vpn.errorLogs.isEmpty)
             }
+            .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
         .navigationTitle("日志设置")
@@ -543,6 +557,7 @@ private struct NetworkTipsView: View {
                 }
                 .padding(20)
             }
+            .background(Color.ybBackground)
             .navigationTitle("网络说明")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
