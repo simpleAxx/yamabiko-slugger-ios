@@ -52,11 +52,13 @@ final class MeshPQRecoveryTests: XCTestCase {
         XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30, mine: true), .retire)
         XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 0.5, mine: true), .retire)
         XCTAssertEqual(MeshPQRecovery.pendingTimeout, TsubasaLink.pqTimeoutSeconds)
-        // Build 103: the responder never ticks or retires on the PQ clock —
-        // it waits for the initiator's KEM flight, however long that takes.
+        // Responder waits for the initiator's KEM flight, but a PQ
+        // error is terminal and twice the initiator window with no
+        // completion is a zombie: retire either way (P1/P2 audit).
         XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 0, mine: false), .none)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30, mine: false), .none)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 30, mine: false), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 15.9, mine: false), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30, mine: false), .retire)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 30, mine: false), .retire)
     }
 
     func testPQTickThrottle() {

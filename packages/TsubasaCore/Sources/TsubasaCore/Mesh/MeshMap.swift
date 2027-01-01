@@ -319,8 +319,12 @@ public final class MeshMap {
     }
 
     private func tick(_ now: Date) {
-        let zero = Date(timeIntervalSince1970: 0)
-        if now > clock || (now != zero && clock.timeIntervalSince(now) > 60.0) {
+        // The map clock never goes backward: following a wall-clock
+        // rollback resurrected expired invitations and un-ended guests
+        // in shown/digestFor. Runtime callers pass monotonic-anchored
+        // time (MeshClock), so a forward jump here is real elapsed
+        // time, not an NTP step.
+        if now > clock {
             clock = now
         }
     }
@@ -534,6 +538,13 @@ public final class MeshMap {
 
     public func change(_ certIn: MeshCert, as owner: MeshOwner? = nil, now: Date = Date()) throws {
         var c = certIn
+        // Validate grants on every direct change() path, not only when
+        // doAsk happens to pass `only`: an illegal-format or
+        // guest-target grant written here would otherwise settle.
+        // Own-cert changes strip `only` in prepareSign, so skip those.
+        if c.key.id != selfID && !c.only.isEmpty {
+            try validateGrants(c, as: owner)
+        }
         let signKey = try prepareSign(&c, as: owner, now: now)
         let raw = try c.sign(net: network, signingKey: signKey)
         let added = try add(raw, now: now)
@@ -563,14 +574,20 @@ public final class MeshMap {
         if (owner == nil && !me.isIn) || (!isOwn && !signerCan.contains(.admit)) {
             throw MeshError.cannotAdmit
         }
-        c.serial = UInt32(max(0, Int64(now.timeIntervalSince1970)))
+        // Serial is epoch seconds, floored at the map clock (a rolled-
+        // back wall clock must not mint already-expired invitations)
+        // and clamped to UInt32 (a far-future clock must not trap).
+        c.serial = MeshSerial.clamped(max(now, clock))
         if let existing = nodes[targetID], existing.isIn {
             c.rank = existing.cert.rank
             if c.rank <= signerRank && !isOwn {
                 throw MeshError.higherOrEqualRank(existing.cert.name)
             }
             for w in existing.by.values {
-                c.serial = max(c.serial, w.said.n &+ 1)
+                if w.said.n >= UInt32.max - 1 {
+                    throw MeshError.staleWord(existing.cert.name)
+                }
+                c.serial = max(c.serial, w.said.n + 1)
             }
         } else {
             var maxRank: UInt32 = 0
@@ -634,20 +651,46 @@ public final class MeshMap {
         _ = try prepareSign(&outCert, as: owner, now: now)
         let staySet = Set(stay)
         let dependents = along(id).sorted { $0.cert.rank > $1.cert.rank }
+        var certs: [MeshCert] = []
         for x in dependents {
-            let c: MeshCert
             if staySet.contains(x.id) {
-                c = x.cert
+                certs.append(x.cert)
             } else {
-                c = MeshCert(
+                certs.append(MeshCert(
                     can: MeshRights.revoked.union(x.cert.can.intersection(.invited)),
                     key: x.cert.key,
                     name: x.cert.name
-                )
+                ))
             }
-            try change(c, as: owner, now: now)
         }
-        try change(outCert, as: owner, now: now)
+        certs.append(outCert)
+        // Two-phase: prepare + sign + pre-validate every change before
+        // applying any, so a failure midway cannot leave a half-revoked
+        // subtree (dependents out, target still in, or vice versa).
+        var raws: [Data] = []
+        for var c in certs {
+            if c.key.id != selfID && !c.only.isEmpty {
+                try validateGrants(c, as: owner)
+            }
+            let signKey = try prepareSign(&c, as: owner, now: now)
+            let raw = try c.sign(net: network, signingKey: signKey)
+            // Pre-check add() acceptance: signer known and serial newer
+            // than the word it replaces.
+            guard signerKey(for: c) != nil else {
+                throw MeshError.cannotAdmit
+            }
+            if let cur = nodes[c.key.id]?.by[c.by]?.said,
+               !better(entry: Entry(of: c.key.id, by: c.by), .hashed(raw, n: c.serial), cur) {
+                throw MeshError.staleWord(c.name)
+            }
+            raws.append(raw)
+        }
+        for raw in raws {
+            let added = try add(raw, now: now)
+            if !added {
+                throw MeshError.staleWord(target.cert.name)
+            }
+        }
     }
 
     // MARK: - Invitations & Guest Shares (`invite.go`, `guest.go`)
@@ -677,6 +720,11 @@ public final class MeshMap {
         as owner: MeshOwner? = nil,
         now: Date = Date()
     ) throws -> String {
+        // Bound live invitations: each is a cert in every map/list
+        // exchange until it ends and is tidied.
+        if goodInvitationsCount(now: now) >= 32 {
+            throw MeshError.invalidAsk("too many invitations are outstanding")
+        }
         if !at.isEmpty && owner != nil {
             throw MeshError.invalidAsk("a machine is called by the one that signs its invitation, and not by the network's key")
         }
@@ -798,8 +846,8 @@ public final class MeshMap {
     func arrive(name: String, now: Date) throws {
         guard let d = door else { return }
         let c = MeshCert(
-            rank: d.rank &+ 1,
-            serial: UInt32(max(0, Int64(now.timeIntervalSince1970))),
+            rank: d.rank == UInt32.max ? UInt32.max : d.rank + 1,
+            serial: MeshSerial.clamped(max(now, clock)),
             can: MeshRights.own.union(.serves),
             key: key.publicKey,
             by: d.key.id,
@@ -1161,6 +1209,11 @@ public final class MeshMap {
     private func addCert(_ raw: Data, now: Date) throws -> Bool {
         let c = try MeshCert.parse(raw)
         let id = c.key.id
+        // Bound map size: an admit-capable peer minting unbounded certs
+        // otherwise grows every node's map/digest/list work forever.
+        if nodes[id] == nil && nodes.count >= 512 {
+            return false
+        }
         let s = Said.hashed(raw, n: c.serial)
         guard let byKey = signerKey(for: c) else { return false }
         if let existing = nodes[id], let cur = existing.by[c.by]?.said {
@@ -1299,8 +1352,13 @@ public final class MeshMap {
 
     private func say(now: Date) {
         guard let me = nodes[selfID] else { return }
+        // Version must never wrap to 0: every peer would reject the new
+        // record as older forever. At the cap the record simply stops
+        // advancing (unreachable in honest use; a node that self-signed
+        // max version froze only itself).
+        guard me.recRaw.n < UInt32.max else { return }
         var rec = ownRecord()
-        rec.version = me.recRaw.n &+ 1
+        rec.version = me.recRaw.n + 1
         guard let raw = try? rec.sign(net: network, key: key),
               let parsed = try? MeshRecord.parse(raw) else { return }
         lastSaid = rec
@@ -1386,6 +1444,20 @@ public final class MeshMap {
             }
         }
         return out
+    }
+
+    /// The runtime could not encode/send what `due` just produced
+    /// (e.g. the only session is PQ-pending): schedule a near-term
+    /// retry so the list exchange regenerates what was consumed,
+    /// instead of waiting out the neighbour wait backoff (up to 60 s)
+    /// with revocation/admission propagation stalled.
+    public func deferDue(to id: MeshID, now: Date) {
+        guard let nb = near[id] else { return }
+        let retry = now.addingTimeInterval(1.0)
+        if nb.due == nil || retry < nb.due! {
+            nb.due = retry
+        }
+        nb.tries = 0
     }
 
     private func orderedMessages(for list: [Entry]) -> [Data] {
@@ -1475,7 +1547,9 @@ public final class MeshMap {
             let elsewhere = n.isGuest && !n.cert.can.contains(.invited) && !deal(me, n)
             let isOut = n.cert.can.contains(.revoked) || elsewhere || ended(id, now: now)
             let age = now.timeIntervalSince(Date(timeIntervalSince1970: TimeInterval(n.cert.serial)))
-            if isOut && age < Self.outForSeconds {
+            // A future serial made age negative and the out entry
+            // immortal; treat far-future serials as already aged out.
+            if isOut && age >= -86_400 && age < Self.outForSeconds {
                 candidates.append(n)
             }
         }

@@ -19,10 +19,21 @@ public enum MeshWhereaboutsCodec {
         Int64(floor(date.timeIntervalSince1970)) / 86_400
     }
 
+    /// Candidate spot days for lookup/open. Officially today, plus
+    /// yesterday within 2 h after UTC midnight. The window is widened to
+    /// 6 h on both sides so a peer whose clock is skewed by a few hours
+    /// across midnight still rendezvouses (extra DHT gets only near
+    /// midnight); sealing still uses the sender's today.
     public static func days(of date: Date) -> [Int64] {
         let today = day(of: date)
-        let prev = day(of: date.addingTimeInterval(-2 * 3600))
-        return prev != today ? [today, prev] : [today]
+        var out = [today]
+        if day(of: date.addingTimeInterval(-6 * 3600)) != today {
+            out.append(today - 1)
+        }
+        if day(of: date.addingTimeInterval(6 * 3600)) != today {
+            out.append(today + 1)
+        }
+        return out
     }
 
     /// Derives the daily Ed25519 signing key (BEP 44 mutable item key) and AES-256-GCM key
@@ -45,7 +56,7 @@ public enum MeshWhereaboutsCodec {
     public static func seal(shared: Data, senderID: MeshID, places: [MeshPlace], now: Date) throws -> (signingKey: Curve25519.Signing.PrivateKey, word: Data) {
         let (edKey, aesKey) = try spot(shared: shared, of: senderID, day: day(of: now))
         var plain = Data()
-        let millis = UInt64(max(0, Int64((now.timeIntervalSince1970 * 1000.0).rounded(.towardZero))))
+        let millis = UInt64(clamping: Int64(clamping: (now.timeIntervalSince1970 * 1000.0).rounded(.towardZero)))
         MeshWireWriter.appendBE64(&plain, millis)
         MeshWireWriter.appendPlaces(&plain, places)
         let nonce = AES.GCM.Nonce()

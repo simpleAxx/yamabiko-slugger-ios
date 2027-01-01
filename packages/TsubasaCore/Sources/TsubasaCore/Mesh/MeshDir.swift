@@ -51,7 +51,7 @@ public struct MeshDir: Sendable {
         let owner = MeshOwner()
         let cert = MeshCert(
             rank: 1,
-            serial: UInt32(max(0, Int64(now.timeIntervalSince1970))),
+            serial: MeshSerial.clamped(now),
             can: can,
             key: k.publicKey,
             by: .zero,
@@ -112,6 +112,12 @@ public struct MeshDir: Sendable {
             map.door = nil
         } else if map.door != nil {
             try map.arrive(name: name, now: now)
+        } else if map.nodes[map.selfID] != nil {
+            // We were in this network and have been put out (or our cert
+            // no longer stands): return the map so the runtime/UI can
+            // show the "out" state instead of silently not starting.
+            // The runtime must not dial as a member in this state.
+            map.door = nil
         } else {
             throw MeshError.notInNetwork
         }
@@ -245,7 +251,7 @@ public struct MeshDirectoryStore: Sendable {
 
     public func addShared(line: String, name: String = "") throws -> (id: String, dir: MeshDir) {
         try FileManager.default.createDirectory(at: sharedRootURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let ts = UInt32(max(0, Int64(Date().timeIntervalSince1970)))
+        let ts = MeshSerial.clamped(Date())
         let rnd = UInt16.random(in: 0...UInt16.max)
         let id = String(format: "%08x%04x", ts, rnd)
         let dir = MeshDir(url: sharedRootURL.appendingPathComponent(id, isDirectory: true))
@@ -254,10 +260,20 @@ public struct MeshDirectoryStore: Sendable {
     }
 
     public func removeShared(id: String) throws {
-        guard !id.isEmpty, !id.contains("/"), !id.contains("..") else { return }
+        // Strict ID shape: "." or ".." previously resolved to the shared
+        // root (or its parent) and would delete every guest share.
+        guard Self.isValidSharedID(id) else { return }
         let target = sharedRootURL.appendingPathComponent(id, isDirectory: true)
+        guard target.deletingLastPathComponent().standardizedFileURL.path
+                == sharedRootURL.standardizedFileURL.path else { return }
         if FileManager.default.fileExists(atPath: target.path) {
             try FileManager.default.removeItem(at: target)
+        }
+    }
+
+    static func isValidSharedID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 64 && id.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
         }
     }
 }

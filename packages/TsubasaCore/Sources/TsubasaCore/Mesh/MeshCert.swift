@@ -268,7 +268,14 @@ public struct MeshCert: Equatable, Sendable {
         for _ in 0..<atN {
             guard let ip = r.addr() else { throw MeshError.cutShort }
             let port = r.u16()
-            at.append(MeshAddrPort(ip: ip, port: port))
+            // A cert.at with port 0 (or a loopback/multicast/link-local
+            // address) can never be dialed, yet made `isReached` true
+            // and flipped makes(); drop it like places() does. Private
+            // addresses stay (owner-signed LAN servers are legitimate);
+            // the dial-candidate filter decides same-LAN use.
+            if port != 0 && ip.isGlobalUnicast {
+                at.append(MeshAddrPort(ip: ip, port: port))
+            }
         }
         let onlyN = r.count(max: maxGrants)
         var only: [MeshGrant] = []
@@ -280,7 +287,12 @@ public struct MeshCert: Equatable, Sendable {
             guard let ofID = MeshID(data: ofRaw), let what = String(data: wData, encoding: .utf8) else {
                 throw MeshError.cutShort
             }
-            only.append(MeshGrant(of: ofID, what: what))
+            // An over-long or malformed grant can never match a request
+            // exactly, but keeping it only bloats every digest/list;
+            // drop it rather than rejecting the whole certificate.
+            if wLen <= maxWhat, (try? MeshGrant.validateWhat(what)) != nil {
+                only.append(MeshGrant(of: ofID, what: what))
+            }
         }
         guard !r.bad,
               isGoodName(name),
