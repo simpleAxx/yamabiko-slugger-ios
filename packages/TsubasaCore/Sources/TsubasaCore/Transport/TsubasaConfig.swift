@@ -265,6 +265,29 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         meshExitSpec = try c.decodeIfPresent(String.self, forKey: .meshExitSpec) ?? ""
         meshEntryName = try c.decodeIfPresent(String.self, forKey: .meshEntryName) ?? ""
         fallbacks = try c.decodeIfPresent([TunnelConfig].self, forKey: .fallbacks) ?? []
+        // Range ceilings at the decode boundary (theory): nested
+        // fallbacks are stripped, counts and numerics clamped so a
+        // hostile/corrupt payload cannot drive huge allocations.
+        if fallbacks.count > 16 { fallbacks = Array(fallbacks.prefix(16)) }
+        for i in fallbacks.indices { fallbacks[i].fallbacks = [] }
+        if serverPorts.count > 64 { serverPorts = Array(serverPorts.prefix(64)) }
+        serverPorts = serverPorts.filter { $0 != 0 }
+        tunMTU = min(max(tunMTU, 576), 9000)
+        paths = min(max(paths, 1), 16)
+        fakeTCPPort = (fakeTCPPort >= 1 && fakeTCPPort <= 65535) ? fakeTCPPort : 0
+        fecGen = min(max(fecGen, 1), 256)
+        fecMin = min(max(fecMin, 0), 256)
+        fecMax = min(max(fecMax, 0), 256)
+        fecTarget = SafeNumeric.clamp(fecTarget, min: 0, max: 1, fallback: 0.001)
+        maxWire = min(max(maxWire, 576), 65507)
+        if dns.count > 8 { dns = Array(dns.prefix(8)) }
+        name = String(name.prefix(256))
+        server = String(server.prefix(512))
+        pskHex = String(pskHex.prefix(4096))
+        tcpSNI = String(tcpSNI.prefix(253))
+        lookName = String(lookName.prefix(253))
+        meshExitSpec = String(meshExitSpec.prefix(1024))
+        meshEntryName = String(meshEntryName.prefix(256))
     }
 }
 
@@ -303,7 +326,7 @@ public struct ServerEndpoint: Equatable, Sendable {
 public enum ConfigParsers {
     public static func decodeHex(_ hex: String) -> Data? {
         let s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard s.count % 2 == 0 else { return nil }
+        guard s.count % 2 == 0, s.count <= 8192 else { return nil }
         var out = Data(capacity: s.count / 2)
         var idx = s.startIndex
         while idx < s.endIndex {
@@ -351,13 +374,16 @@ public enum ConfigParsers {
     }
 
     public static func parseDurationSeconds(_ raw: String, defaultSeconds: Double) -> Double {
+        let fallback = SafeNumeric.clamp(defaultSeconds, min: 0, max: 86400, fallback: 0)
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if s.isEmpty { return defaultSeconds }
-        if s.hasSuffix("ms"), let v = Double(s.dropLast(2)) { return v / 1000.0 }
-        if s.hasSuffix("s"), let v = Double(s.dropLast()) { return v }
-        if s.hasSuffix("m"), let v = Double(s.dropLast()) { return v * 60.0 }
-        if let v = Double(s) { return v }
-        return defaultSeconds
+        if s.isEmpty || s.count > 32 { return fallback }
+        let parsed: Double?
+        if s.hasSuffix("ms") { parsed = Double(s.dropLast(2)).map { $0 / 1000.0 } }
+        else if s.hasSuffix("s") { parsed = Double(s.dropLast()) }
+        else if s.hasSuffix("m") { parsed = Double(s.dropLast()).map { $0 * 60.0 } }
+        else { parsed = Double(s) }
+        guard let v = parsed, v.isFinite, v >= 0 else { return fallback }
+        return min(v, 86400)
     }
 }
 
@@ -400,7 +426,9 @@ public final class HelloCapabilityCache: @unchecked Sendable {
 
     /// Records the negotiated peer `CapTwoKeys` support after a successful handshake.
     public func recordHandshakeSuccess(server: String, peerAnnouncedTwoKeys: Bool) {
+        guard server.count <= 512 else { return }
         lock.withLock { st in
+            if st.count >= 256, st[server] == nil, let k = st.keys.first { st.removeValue(forKey: k) }
             var e = st[server] ?? Entry()
             e.supportsTwoKeys = peerAnnouncedTwoKeys
             e.unanswered = 0
@@ -410,7 +438,9 @@ public final class HelloCapabilityCache: @unchecked Sendable {
 
     /// Records an unanswered browser-hello attempt; after 20 consecutive misses falls back to `oneKey = true`.
     public func recordUnanswered(server: String) {
+        guard server.count <= 512 else { return }
         lock.withLock { st in
+            if st.count >= 256, st[server] == nil, let k = st.keys.first { st.removeValue(forKey: k) }
             var e = st[server] ?? Entry()
             e.unanswered += 1
             if e.unanswered >= Self.unansweredThreshold {

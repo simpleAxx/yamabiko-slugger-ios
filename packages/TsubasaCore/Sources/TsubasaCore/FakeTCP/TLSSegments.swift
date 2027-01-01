@@ -189,7 +189,7 @@ public final class FakeTCPRecordShaper: WireShaper, @unchecked Sendable {
     }
 
     public func wrap(_ pkt: Data) -> Data {
-        precondition(pkt.count >= innerLen + Self.shortSample, "faketcp: packet too short for RecordShaper")
+        guard pkt.count >= innerLen + Self.shortSample else { return Data() }
         var body = Array(pkt)
         let sample = Array(body[innerLen..<(innerLen + Self.shortSample)])
         let mask = hpCipher.encryptBlock(sample)

@@ -36,11 +36,17 @@ public final class PathReach {
     }
 
     private var paths: [PathState] = [PathState](repeating: PathState(), count: TsubasaCrypto.maxPaths)
+    // Internal recursive lock (H15): callers historically held an
+    // external reachLock, but not uniformly; make the type safe
+    // on its own. Recursive because effectiveMaxWire -> ceiling.
+    private let lock = NSRecursiveLock()
 
     public init() {}
 
     /// Current discovered wire ceiling for `path` (or `baseMaxWire` if unrestricted).
     public func ceiling(for path: UInt8, baseMaxWire: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         let idx = Int(path)
         guard idx < paths.count, paths[idx].ceiling > 0 else { return baseMaxWire }
         return min(paths[idx].ceiling, baseMaxWire)
@@ -48,6 +54,8 @@ public final class PathReach {
 
     /// Minimum ceiling across all active paths that have discovered a restriction.
     public func effectiveMaxWire(activePaths: [UInt8], baseMaxWire: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         var best = baseMaxWire
         for p in activePaths {
             let c = ceiling(for: p, baseMaxWire: baseMaxWire)
@@ -67,6 +75,8 @@ public final class PathReach {
         obfsOverhead: Int,
         now: ContinuousClock.Instant = .now
     ) -> (newCeiling: Int?, probes: [ProbeSpecOut]) {
+        lock.lock()
+        defer { lock.unlock() }
         let idx = Int(path)
         guard idx < paths.count else { return (nil, []) }
 
@@ -98,9 +108,13 @@ public final class PathReach {
 
     /// Records the exact wire packet numbers assigned when sending the probe burst on `path`.
     public func recordSentProbes(path: UInt8, sent: [(number: UInt64, size: Int)], now: ContinuousClock.Instant = .now) {
+        lock.lock()
+        defer { lock.unlock() }
         let idx = Int(path)
         guard idx < paths.count else { return }
-        paths[idx].sent = sent.map { SentProbe(number: $0.number, size: $0.size) }
+        paths[idx].sent = sent.prefix(64).map {
+            SentProbe(number: $0.number, size: min(max($0.size, 0), 65_535))
+        }
         paths[idx].sentAt = now
     }
 
@@ -114,6 +128,8 @@ public final class PathReach {
         baseMaxWire: Int,
         now: ContinuousClock.Instant = .now
     ) -> (updatedCeiling: Int?, nextProbes: [ProbeSpecOut]) {
+        lock.lock()
+        defer { lock.unlock() }
         let idx = Int(path)
         guard idx < paths.count, paths[idx].probing, !paths[idx].sent.isEmpty else {
             return (nil, [])
@@ -198,6 +214,8 @@ public final class PathReach {
 
     /// Periodic re-probe check when a path's ceiling was previously reduced.
     public func dueReprobes(baseMaxWire: Int, now: ContinuousClock.Instant = .now) -> [(path: UInt8, probes: [ProbeSpecOut])] {
+        lock.lock()
+        defer { lock.unlock() }
         var out: [(UInt8, [ProbeSpecOut])] = []
         for idx in 0..<paths.count {
             guard !paths[idx].probing, paths[idx].ceiling > 0, let due = paths[idx].nextProbeAt, now >= due else {
@@ -217,6 +235,8 @@ public final class PathReach {
 
     /// Soonest scheduled periodic re-probe (`dueReprobes`), or `nil`.
     public func nextReprobeDeadline() -> ContinuousClock.Instant? {
+        lock.lock()
+        defer { lock.unlock() }
         var best: ContinuousClock.Instant?
         for ps in paths where !ps.probing && ps.ceiling > 0 {
             if let at = ps.nextProbeAt, best == nil || at < best! {
@@ -228,9 +248,16 @@ public final class PathReach {
 
     /// Copies discovered MTU ceilings from an earlier link across session hops and schedules immediate re-verification.
     public func inherit(from old: PathReach, now: ContinuousClock.Instant = .now) {
-        for idx in 0..<min(paths.count, old.paths.count) {
-            let oldC = old.paths[idx].ceiling
-            if oldC > 0 {
+        lock.lock()
+        defer { lock.unlock() }
+        let oldCeilings: [Int] = {
+            old.lock.lock()
+            defer { old.lock.unlock() }
+            return old.paths.map(\.ceiling)
+        }()
+        for idx in 0..<min(paths.count, oldCeilings.count) {
+            let oldC = oldCeilings[idx]
+            if oldC > 0 && !paths[idx].probing {
                 paths[idx].ceiling = oldC
                 paths[idx].under = oldC
                 paths[idx].nextProbeAt = now
@@ -241,6 +268,8 @@ public final class PathReach {
 
     /// Builds the exact 10-probe burst `[under, shuffled(8 steps under..over), under]` with `want: true` on #10.
     public func buildTenProbes(under rawUnder: Int, over rawOver: Int) -> [ProbeSpecOut] {
+        lock.lock()
+        defer { lock.unlock() }
         let under = max(Self.reachMin, rawUnder)
         let over = max(under, rawOver)
         var mids: [Int] = []

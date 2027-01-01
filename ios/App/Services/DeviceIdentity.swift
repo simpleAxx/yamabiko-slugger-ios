@@ -38,14 +38,24 @@ enum DeviceIdentity {
     static var deviceID: String { resolvedID }
 
     static var hostName: String {
-        let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "iPhone" : name
+        // Header-safe: strip control characters (CRLF injection)
+        // and cap length.
+        let cleaned = UIDevice.current.name.unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) }
+        let name = String(String.UnicodeScalarView(cleaned))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "iPhone" : String(name.prefix(64))
+    }
+
+    static func isValidDeviceID(_ s: String) -> Bool {
+        guard s.hasPrefix("ios-"), s.count == 36 else { return false }
+        return s.dropFirst(4).allSatisfy { $0.isHexDigit && !$0.isUppercase }
     }
 
     private static func resolve() -> String {
         let groups = candidateAccessGroups()
         for group in groups {
-            if let existing = readKeychain(accessGroup: group), !existing.isEmpty {
+            if let existing = readKeychain(accessGroup: group), isValidDeviceID(existing) {
                 // Backfill the other groups so a future build whose default
                 // group differs still finds it (migration, best effort).
                 for other in groups where other != group {

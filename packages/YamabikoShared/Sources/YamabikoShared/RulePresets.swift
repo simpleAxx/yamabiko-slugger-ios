@@ -340,7 +340,12 @@ public enum RulePresetImporter {
             return valid ? "lane:\(spec)" : "proxy"
         }
         if p == "direct" { return "direct" }
-        if p == "reject" || blockGroups.contains(p) || p.contains("广告") || p.contains("ad") { return "block" }
+        // Whole-token ad match only: "shadow"/"download" must not
+        // become block just for containing the letters a-d (I13).
+        let tokens = p.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let adTokens: Set<String> = ["ad", "ads", "advertising", "advertisement", "adblock"]
+        if p == "reject" || p == "block" || blockGroups.contains(p)
+            || p.contains("广告") || tokens.contains(where: { adTokens.contains($0) }) { return "block" }
         return "proxy"
     }
 

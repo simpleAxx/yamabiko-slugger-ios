@@ -669,8 +669,11 @@ public final class PathEstimator: @unchecked Sendable {
             if let idx = foundIdx {
                 let si = st.sent[idx]
                 let elapsed = nowSinceEpoch - si.atNs
-                if elapsed >= 0 {
-                    let holdNs = Int64(a.holdMicros) &* 1_000
+                let holdNs = Int64(min(a.holdMicros, 60_000_000)) &* 1_000
+                // Hold longer than elapsed is a bogus/clock-skewed
+                // sample: discard it instead of clamping RTT to
+                // 1 µs and poisoning minRTT/BBR (S12).
+                if elapsed >= 0 && holdNs <= elapsed {
                     let rttNs = max(elapsed - holdNs, 1_000) // min 1 µs
                     sampleRTTNs = rttNs
                     st.lastRTTNs = rttNs
@@ -683,7 +686,7 @@ public final class PathEstimator: @unchecked Sendable {
                         st.rttVarNs = (3 &* st.rttVarNs &+ diff) / 4
                         st.srttNs = (7 &* st.srttNs &+ rttNs) / 8
                     }
-                    let recvAtNs = Int64(a.recvAtMicros) &* 1_000
+                    let recvAtNs = Int64(min(a.recvAtMicros, 9_000_000_000_000)) &* 1_000
                     let owd = recvAtNs &- si.atNs
                     let minOwd = st.owd.add(owd, now: now)
                     sampleQueueNs = max(0, owd &- minOwd)
@@ -715,7 +718,7 @@ public final class PathEstimator: @unchecked Sendable {
                     if g.n == si.tag {
                         var intervalNs = nowSinceEpoch - g.sentAtNs
                         if g.clocked {
-                            intervalNs = (Int64(a.recvAtMicros) &* 1_000) &- g.recvAtNs
+                            intervalNs = (Int64(min(a.recvAtMicros, 9_000_000_000_000)) &* 1_000) &- g.recvAtNs
                         }
                         let sendInterval = si.atNs - g.sentAtNs
                         if sendInterval > intervalNs {
@@ -1025,7 +1028,7 @@ public final class PathEstimator: @unchecked Sendable {
     }
 
     public func gap(seconds s: Double) {
-        gap(nanos: Int64(s * 1e9))
+        gap(nanos: SafeNumeric.int64(s * 1e9, min: 0, max: 3_600_000_000_000))
     }
 
     public func dry() {
@@ -1050,8 +1053,8 @@ public final class PathEstimator: @unchecked Sendable {
     }
 
     public func seed(rttSeconds: Double) {
-        guard rttSeconds > 0 else { return }
-        let ns = Int64(rttSeconds * 1e9)
+        guard rttSeconds.isFinite, rttSeconds > 0 else { return }
+        let ns = SafeNumeric.int64(rttSeconds * 1e9, min: 1, max: 60_000_000_000)
         lock.withLock { st in
             if st.srttNs == 0 && ns > 0 {
                 st.srttNs = ns
@@ -1121,6 +1124,17 @@ public final class PathEstimator: @unchecked Sendable {
             st.lastSentAtNs = 0
             st.ackSum = st.sum
             st.limitedUntil = 0
+            // Clear attribution rings so a pre-reset ack cannot
+            // hit an old slot/tag after reset (S12).
+            st.sent = [SendSlot](repeating: SendSlot(), count: st.sent.count)
+            st.tags = [SentTag](repeating: SentTag(), count: st.tags.count)
+            st.tag = SentTag()
+            st.fated = 0
+            st.lost = 0
+            st.suspect = 0
+            st.told = false
+            st.first = true
+            st.rttSamples = 0
             st.late = 0
             st.lengths = CCLengths()
             st.vanished = 0

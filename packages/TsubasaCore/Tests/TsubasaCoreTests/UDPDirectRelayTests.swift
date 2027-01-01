@@ -82,7 +82,8 @@ final class UDPDirectRelayTests: XCTestCase {
 
     func testUnknownWithoutGeoIPDataReason() {
         let d = classifier(geoipCount: 0).decide(dstIP: ip("203.0.113.7"), dstPort: 50000)
-        XCTAssertEqual(d, UDPFlowDecision(action: .direct, reason: "unknown-no-geoip-data"))
+        // P1/P2: no GEOIP table = no domestic signal, fail closed.
+        XCTAssertEqual(d, UDPFlowDecision(action: .proxy, reason: "unknown-no-geoip-data"))
     }
 
     func testUnknownDNSNeverDirect() {

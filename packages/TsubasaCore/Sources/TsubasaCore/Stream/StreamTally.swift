@@ -126,7 +126,7 @@ enum StreamTallyCodec {
                 let path = r.readByte()
                 let short = r.readUv()
                 if r.failed || (short > 0 && short &- 1 > largest) {
-                    return out
+                    return [] // partial ways are not trustworthy
                 }
                 let below = (largest &- short) &+ 1
                 out.append((path: path, below: below))
@@ -271,7 +271,8 @@ struct StreamArrivals {
     func lostAgain() -> Double {
         guard passed > 0, gone > 0 else { return 0 }
         let p = Double(gone) / Double(passed)
-        return max((again + 8.0 * p) / (after + 8.0), p)
+        let v = max((again + 8.0 * p) / (after + 8.0), p)
+        return v.isFinite ? min(max(v, 0), 1) : 0
     }
 
     mutating func addBy(path: UInt8, pn: UInt64, now: ContinuousClock.Instant, gap: Bool = false) {
@@ -279,6 +280,7 @@ struct StreamArrivals {
         if let existing = by[path] {
             o = existing
         } else {
+            guard by.count < 64 else { return }
             o = StreamOrder()
             by[path] = o
         }

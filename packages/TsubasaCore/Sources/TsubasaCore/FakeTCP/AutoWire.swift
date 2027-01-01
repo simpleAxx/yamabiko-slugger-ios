@@ -86,7 +86,8 @@ public final class AutoWireStateMachine {
 
     /// Records an idle pause of `seconds` during which no traffic crossed and no tick ran (`autoWire.pause`).
     public func pause(seconds: Double) {
-        let n = max(0, Int(seconds / Self.tickSeconds))
+        let secs = SafeNumeric.seconds(seconds, cap: 86_400)
+        let n = max(0, Int(secs / Self.tickSeconds))
         rest = max(rest - n, 0)
         let padCount = min(max(n, 1), Self.pastLimit)
         past.append(contentsOf: repeatElement(Tick(), count: padCount))

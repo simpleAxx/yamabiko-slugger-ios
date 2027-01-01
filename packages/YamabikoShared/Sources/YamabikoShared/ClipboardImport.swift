@@ -118,6 +118,13 @@ public enum ClipboardImporter {
     ]
 
     public static func parse(_ raw: String, context: ClipboardImportContext = .generic) -> ClipboardImportResult {
+        parse(raw, context: context, depth: 0)
+    }
+
+    private static func parse(_ raw: String, context: ClipboardImportContext, depth: Int) -> ClipboardImportResult {
+        guard depth <= 3, raw.count <= 8_388_608 else {
+            return ClipboardImportResult(kind: .unknown)
+        }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return ClipboardImportResult(kind: .unknown) }
 
@@ -138,7 +145,7 @@ public enum ClipboardImporter {
 
         // Base64 subscription blob (possibly line-wrapped / URL-safe).
         if let decoded = decodeBase64Blob(text), decoded != text {
-            let inner = parse(decoded, context: context)
+            let inner = parse(decoded, context: context, depth: depth + 1)
             if inner.kind != .unknown { return inner }
         }
 
@@ -467,6 +474,7 @@ public enum ClipboardImporter {
     /// itself looks importable (guards against treating a long token or a
     /// hostname as a subscription).
     private static func decodeBase64Blob(_ text: String) -> String? {
+        guard text.count <= 4_194_304 else { return nil }
         let compact = text.filter { !$0.isWhitespace }
         guard compact.count >= 24,
               compact.allSatisfy({ $0.isLetter || $0.isNumber || "+/=_-".contains($0) }),
@@ -489,9 +497,9 @@ public enum ClipboardImporter {
 
         // sing-box: outbounds[] / endpoints[] with server + server_port.
         // Clash JSON: proxies[] with server + port.
-        let entries = (obj["outbounds"] as? [[String: Any]] ?? [])
+        let entries = Array(((obj["outbounds"] as? [[String: Any]] ?? [])
             + (obj["endpoints"] as? [[String: Any]] ?? [])
-            + (obj["proxies"] as? [[String: Any]] ?? [])
+            + (obj["proxies"] as? [[String: Any]] ?? [])).prefix(2000))
         for entry in entries {
             let type = ((entry["type"] as? String) ?? "").lowercased()
             guard !type.isEmpty, !["direct", "block", "dns", "selector", "urltest", "fallback"].contains(type) else { continue }
@@ -513,13 +521,20 @@ public enum ClipboardImporter {
         if let route = obj["route"] as? [String: Any],
            let routeRules = route["rules"] as? [[String: Any]] {
             var rules: [RulePackRule] = []
-            for rule in routeRules {
+            for rule in routeRules.prefix(20000) {
+                // Logical (and/or/invert) rules cannot be flattened
+                // into independent first-match rules; skip them
+                // rather than silently changing semantics (I13).
+                if rule["type"] != nil || rule["rules"] != nil || rule["invert"] != nil {
+                    continue
+                }
                 let outbound = ((rule["outbound"] as? String) ?? "").lowercased()
-                let action = outbound.contains("direct") ? "direct"
-                    : (outbound.contains("block") || outbound.contains("reject")) ? "block" : "proxy"
+                let tokens = outbound.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+                let action = tokens.contains("direct") ? "direct"
+                    : (tokens.contains("block") || tokens.contains("reject")) ? "block" : "proxy"
                 func add(_ key: String, _ kind: String) {
                     let values = (rule[key] as? [String]) ?? (rule[key] as? String).map { [$0] } ?? []
-                    for v in values where !v.isEmpty {
+                    for v in values.prefix(10000) where !v.isEmpty && v.count <= 512 && rules.count < 100000 {
                         rules.append(RulePackRule(enabled: true, kind: kind, value: v, action: action))
                     }
                 }

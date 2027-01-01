@@ -208,6 +208,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         /// Monotonic identity of the in-flight path-change liveness probe;
         /// a newer path change (or stop/hotSwitch) supersedes older probes.
         var pathProbeGeneration: UInt64 = 0
+        var lastPathChangeAt: ContinuousClock.Instant?
+        var pathChangeStreak: Int = 0
         /// Bumped by every `stop()` (hence every `start()`/hotSwitch);
         /// see `SessionGeneration`.
         var sessionGeneration = SessionGeneration()
@@ -1022,7 +1024,9 @@ public final class TsubasaEngine: @unchecked Sendable {
     private func sendStreamPacket(token: UInt32, on path: UInt8? = nil, pkt: Data, filler: Bool) -> Bool {
         let now: ContinuousClock.Instant = .now
         let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
-            guard st.running, st.transport.isDatagram, let l = st.link else { return (nil, .none, nil) }
+            // Old StreamConn must not send on the new session (T1).
+            guard st.running, st.transport.isDatagram, let l = st.link,
+                  st.activeStream?.token == token else { return (nil, .none, nil) }
             if st.txUnansweredSince == nil || (st.lastTX != nil && durationSeconds(now - st.lastTX!) >= 5.0) {
                 st.txUnansweredSince = now
             }
@@ -1047,7 +1051,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         let payloadBytes = totalPayloadBytes
         let now: ContinuousClock.Instant = .now
         let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
-            guard st.running, st.transport.isDatagram, let l = st.link else { return (nil, .none, nil) }
+            guard st.running, st.transport.isDatagram, let l = st.link,
+                  st.activeStream?.token == token else { return (nil, .none, nil) }
             if st.txUnansweredSince == nil || (st.lastTX != nil && durationSeconds(now - st.lastTX!) >= 5.0) {
                 st.txUnansweredSince = now
             }
@@ -1078,8 +1083,9 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
     public func pushPackets(_ packets: [Data]) {
         guard !packets.isEmpty else { return }
+        let packets = Array(packets.prefix(1024))
         let (bridge, streamsAvail, isBridgeOnly) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
-            guard st.running else { return (nil, false, false) }
+            guard st.running, !st.sleeping else { return (nil, false, false) }
             if st.config?.isDirectMode == true || st.config?.standaloneProxy != nil {
                 return (st.tcpBridge, true, true)
             }
@@ -1388,6 +1394,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         let action = stateLock.withLock { st -> Action in
             guard st.running && !st.sleeping && st.config?.isDirectMode != true && st.config?.standaloneProxy == nil else { return .ignore }
+            // Flapping backoff (T4): rapid successive path
+            // changes coalesce; streak resets after 30 s quiet.
+            let nowI = ContinuousClock.Instant.now
+            if let last = st.lastPathChangeAt, durationSeconds(nowI - last) < 2.0 {
+                st.pathChangeStreak += 1
+                st.lastPathChangeAt = nowI
+                if st.pathChangeStreak > 3 {
+                    st.pendingPathChange = true
+                    return .ignore
+                }
+            } else {
+                if let last = st.lastPathChangeAt, durationSeconds(nowI - last) > 30 {
+                    st.pathChangeStreak = 0
+                }
+                st.lastPathChangeAt = nowI
+            }
             if st.reconnecting {
                 // A reconnect is already dialing on the old interface:
                 // bump the generation so it re-dials on the new one.
@@ -1503,10 +1525,15 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.consecutiveDeadUDPs, UDPBlackholePolicy.escalationThreshold,
                 st.udpCanaryVerified ? "yes" : "no", st.bytesUp, st.bytesDown
             )
-            st.lastRX = now
-            st.lastProgressRX = now
+            // Short sleep: grace period. Long sleep: do not mask
+            // a session that died while asleep — keep progress
+            // timestamps stale so failover detects it (T6).
+            if sleptSeconds >= 0 && sleptSeconds < 30 {
+                st.lastRX = now
+                st.lastProgressRX = now
+                st.lastDataActivity = now
+            }
             st.txUnansweredSince = nil
-            st.lastDataActivity = now
             st.allDeadSince = nil
             return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge, log)
         }
@@ -1755,7 +1782,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 return l
             },
             onDatagramBatch: { [weak self] batch in
-                self?.handleInboundDatagramBatch(batch, isStream: false)
+                self?.handleInboundDatagramBatch(batch, isStream: false, sessionGeneration: sessionGen)
             }
         )
 
@@ -1783,7 +1810,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 self?.sendCalibrationProbeReq(gen: gen, specs: specs) ?? false
             },
             onResult: { [weak self] win, maxWire in
-                self?.applyCalibration(win: win, maxWire: maxWire)
+                self?.applyCalibration(win: win, maxWire: maxWire, sessionGeneration: sessionGen)
             },
             shouldRunPeriodic: { [weak self] in
                 self?.isActiveForPeriodicWork() ?? false
@@ -1841,7 +1868,16 @@ public final class TsubasaEngine: @unchecked Sendable {
 
             if hasStreams {
                 if let existingBridge = st.tcpBridge {
-                    existingBridge.setVirtualDNSIP(vdnsIP)
+                    let directCfg = directDialerLock.withLock { $0 }
+                    existingBridge.updatePolicy(
+                        virtualDNSIP: vdnsIP,
+                        remoteDNSIP: remoteDNSIP,
+                        mitmEngine: mitmLock.withLock { $0.engine },
+                        openDirect: directCfg.dialer,
+                        resolveDomesticIPv4: dnsResolverLock.withLock { $0.resolver },
+                        enforceCustomRules: directCfg.enforceCustomRules,
+                        defaultDirect: directCfg.defaultDirect
+                    )
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
@@ -2017,7 +2053,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 return l
             },
             { [weak self] batch in
-                self?.handleInboundDatagramBatch(batch, isStream: false)
+                self?.handleInboundDatagramBatch(batch, isStream: false, sessionGeneration: sessionGen)
             }
         )
 
@@ -2071,7 +2107,16 @@ public final class TsubasaEngine: @unchecked Sendable {
 
             if hasStreams {
                 if let existingBridge = st.tcpBridge {
-                    existingBridge.setVirtualDNSIP(vdnsIP)
+                    let directCfg = directDialerLock.withLock { $0 }
+                    existingBridge.updatePolicy(
+                        virtualDNSIP: vdnsIP,
+                        remoteDNSIP: remoteDNSIP,
+                        mitmEngine: mitmLock.withLock { $0.engine },
+                        openDirect: directCfg.dialer,
+                        resolveDomesticIPv4: dnsResolverLock.withLock { $0.resolver },
+                        enforceCustomRules: directCfg.enforceCustomRules,
+                        defaultDirect: directCfg.defaultDirect
+                    )
                 } else {
                     let directCfg = directDialerLock.withLock { $0 }
                     let dnsResolver = dnsResolverLock.withLock { $0.resolver }
@@ -2274,7 +2319,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         return wire.send(pkt)
     }
 
-    private func applyCalibration(win: DropWindow, maxWire: Int) {
+    private func applyCalibration(win: DropWindow, maxWire: Int, sessionGeneration sessionGen: UInt64) {
+        guard isCurrentSession(sessionGen) else { return }
         let (link, transport, clampedMaxWire) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Int) in
             let lookLower = st.config?.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             let clamped = (lookLower == "quic") ? min(maxWire, Self.lookQUICMaxWire) : maxWire
@@ -2318,7 +2364,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 return l
             },
             onMessages: { [weak self] msgs in
-                self?.handleInboundDatagramBatch(msgs, isStream: true)
+                self?.handleInboundDatagramBatch(msgs, isStream: true, sessionGeneration: sessionGen)
             },
             onDisconnect: { [weak self] reason in
                 self?.handleStreamDisconnect(reason: reason, sessionGeneration: sessionGen)
@@ -2348,7 +2394,15 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.link = link
             st.calibrator = nil
             st.activeStream = nil
-            let needsBridge = (!cfg.meshExitSpec.isEmpty || cfg.chainedProxy != nil || CustomRuleEngine.shared.hasLaneRules)
+            // Bridge whenever anything needs per-flow evaluation:
+            // mesh/chained/lane, MitM/rewrite/scripts, or custom
+            // rules. Plain TCP/TLS mode used to bypass all of
+            // these silently (T3).
+            let mitmActive = mitmLock.withLock { $0.engine?.isActive ?? false }
+            let needsBridge = (!cfg.meshExitSpec.isEmpty || cfg.chainedProxy != nil
+                || CustomRuleEngine.shared.hasLaneRules
+                || CustomRuleEngine.shared.rulesCount > 0
+                || mitmActive)
             if needsBridge {
                 let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
                 let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
@@ -2486,11 +2540,14 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     // MARK: - Inbound Packet Handling (Batched for High-Throughput & Minimal Lock/Syscall Overhead)
 
-    private func handleInboundDatagramBatch(_ batch: [Data], isStream: Bool) {
+    private func handleInboundDatagramBatch(_ batch: [Data], isStream: Bool, sessionGeneration sessionGen: UInt64) {
         let (link, transport, running, calibrator, activeStream, endpoint) = stateLock.withLock {
             ($0.link, $0.transport, $0.running, $0.calibrator, $0.activeStream, $0.endpoint)
         }
-        guard running, let link, !batch.isEmpty else { return }
+        // Old-session batches must not decode on the new link or
+        // pollute its stats (T2).
+        guard running, let link, !batch.isEmpty, isCurrentSession(sessionGen) else { return }
+        let batch = Array(batch.prefix(1024))
 
         let now: ContinuousClock.Instant = .now
         var anyDecoded = false
@@ -2786,12 +2843,13 @@ public final class TsubasaEngine: @unchecked Sendable {
             toDeliver.append(contentsOf: ready)
         }
 
-        if !toDeliver.isEmpty {
+        if !toDeliver.isEmpty, isCurrentSession(sessionGen) {
             deliverDown(toDeliver)
         }
     }
 
     private func deliverDown(_ packets: [Data]) {
+        guard stateLock.withLock({ $0.running }) else { return }
         var valid: [Data] = []
         valid.reserveCapacity(packets.count)
         var bytes: UInt64 = 0
@@ -3419,6 +3477,21 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private func onFailoverTick() {
         if checkAdaptivePathRecovery() { return }
+        // FakeTCP failover (T5): same silence evidence as UDP,
+        // previously only the UDP branch was checked.
+        let fakeTCPDead: Bool = stateLock.withLock { st in
+            guard st.running && !st.sleeping && !st.reconnecting,
+                  case .faketcp = st.transport,
+                  let since = st.txUnansweredSince,
+                  let tx = st.lastTX, durationSeconds(ContinuousClock.Instant.now - tx) < 5.0
+            else { return false }
+            return durationSeconds(ContinuousClock.Instant.now - since) > 8.0
+        }
+        if fakeTCPDead {
+            logger.log("FakeTCP uplink silent >8s -> reconnecting via UDP/TCP")
+            triggerReconnect(reason: "FakeTCP blackholed", preferStream: false, settleMs: 250)
+            return
+        }
         let now: ContinuousClock.Instant = .now
         let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool, deadCount: Int, sessionDown: UInt64, sessionAge: Double, mode: String, adaptive: AdaptivePathPolicy.BlackholeDecision, configuredPaths: Int)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
             guard st.running && !st.sleeping && !st.reconnecting else { return (nil, nil) }
@@ -3427,8 +3500,12 @@ public final class TsubasaEngine: @unchecked Sendable {
 
             let txAge = durationSeconds(now - tx)
             guard txAge < 5.0 else {
-                st.allDeadSince = nil
-                st.txUnansweredSince = nil
+                // Sparse traffic does not erase blackhole evidence
+                // unless progress was actually recent (T5).
+                if durationSeconds(now - st.lastProgressRX) < 10.0 {
+                    st.allDeadSince = nil
+                    st.txUnansweredSince = nil
+                }
                 return (nil, nil)
             }
 
@@ -3604,7 +3681,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         preferFakeTCP: Bool = false
     ) {
         let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, (any WireShaper)?, (UInt16, UInt16)?, Double, UInt64, UInt64)? in
-            guard st.running && !st.reconnecting else { return nil }
+            guard st.running && !st.sleeping && !st.reconnecting else { return nil }
             guard let cfg = st.config, let ep = st.endpoint, let psk = st.psk else { return nil }
             st.reconnecting = true
             st.pendingPathChange = false
@@ -3625,8 +3702,14 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
                 }
             }
+            let settleMs = min(max(settleMs, 0), 600_000)
             if settleMs > 0 {
-                Thread.sleep(forTimeInterval: Double(settleMs) / 1000.0)
+                var remaining = settleMs
+                while remaining > 0 && self.isCurrentSession(sessionGen) {
+                    let step = min(250, remaining)
+                    Thread.sleep(forTimeInterval: Double(step) / 1000.0)
+                    remaining -= step
+                }
             }
             var curGen = initialGen
             var backoffMs = 200
@@ -3651,7 +3734,18 @@ public final class TsubasaEngine: @unchecked Sendable {
             // A hotSwitch/stop supersedes this whole reconnect: exit
             // instead of redialing the old node over the new session.
             // (Path changes within the session still adapt via curGen.)
+            var attempts = 0
+            let reconnectDeadline = ContinuousClock.Instant.now + .seconds(600)
             while self.isCurrentSession(sessionGen) {
+                attempts += 1
+                if attempts > 60 || ContinuousClock.Instant.now > reconnectDeadline {
+                    self.logger.log("reconnect: attempt budget exhausted (\(attempts) attempts); giving up until next trigger")
+                    return
+                }
+                // Do not dial while asleep (T4).
+                while self.stateLock.withLock({ $0.sleeping }) && self.isCurrentSession(sessionGen) {
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
                 let latestGen = self.stateLock.withLock { st -> UInt64 in
                     if st.sessionGeneration.owns(sessionGen) {
                         st.pendingPathChange = false
@@ -3814,6 +3908,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     let needsAnotherPass = self.stateLock.withLock { $0.pendingPathChange || $0.pathGeneration != attemptGen }
                     if needsAnotherPass {
                         self.logger.log("path changed during handshake -> refreshing on newest interface")
+                        Thread.sleep(forTimeInterval: 0.25)
                         continue
                     }
                     self.logger.log("reconnected (\(reason))")
@@ -3922,6 +4017,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         if c.transport.isEmpty { c.transport = "auto" }
         c.hello = c.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         c.maxWire = min(max(c.maxWire, 576), 65_535)
+        c.tunMTU = min(max(c.tunMTU, 576), 9000)
+        c.paths = min(max(c.paths, 1), TsubasaCrypto.maxPaths)
+        if c.fallbacks.count > 16 { c.fallbacks = Array(c.fallbacks.prefix(16)) }
+        for i in c.fallbacks.indices { c.fallbacks[i].fallbacks = [] }
         return c
     }
 }

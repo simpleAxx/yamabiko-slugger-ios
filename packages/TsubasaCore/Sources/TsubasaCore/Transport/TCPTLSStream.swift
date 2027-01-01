@@ -113,7 +113,7 @@ final class TCPTLSStream: @unchecked Sendable {
                 psk: psk,
                 useTLS: true,
                 sni: "",
-                insecure: true,
+                insecure: insecure,
                 pqEnabled: pqEnabled,
                 queue: queue,
                 makeLink: makeLink,
@@ -128,6 +128,10 @@ final class TCPTLSStream: @unchecked Sendable {
             if case .unsupportedVersion = cryptoErr {
                 throw cryptoErr
             }
+            // Plaintext fallback only when the user explicitly
+            // allowed insecure transport (T9); otherwise a TLS
+            // failure is fatal, not a silent downgrade.
+            guard insecure else { throw TsubasaEngineError.handshakeFailed("TLS failed and insecure fallback not allowed") }
             return try dialOnce(
                 endpoint: endpoint,
                 psk: psk,
@@ -141,6 +145,10 @@ final class TCPTLSStream: @unchecked Sendable {
                 onDisconnect: onDisconnect
             )
         } catch {
+            // Plaintext fallback only when the user explicitly
+            // allowed insecure transport (T9); otherwise a TLS
+            // failure is fatal, not a silent downgrade.
+            guard insecure else { throw TsubasaEngineError.handshakeFailed("TLS failed and insecure fallback not allowed") }
             return try dialOnce(
                 endpoint: endpoint,
                 psk: psk,
@@ -183,7 +191,7 @@ final class TCPTLSStream: @unchecked Sendable {
             "http/1.1".withCString { cStr in
                 sec_protocol_options_add_tls_application_protocol(secOpts, cStr)
             }
-            if insecure || sni.isEmpty {
+            if insecure {
                 sec_protocol_options_set_verify_block(secOpts, { _, _, completion in
                     completion(true)
                 }, queue)

@@ -55,6 +55,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private static let intervalSpread: Double = 0.30 // ±30% random jitter across calibration beats
 
     private struct State {
+        var started: Bool = false
         var stopped: Bool = false
         var paused: Bool = false
         var lookRequested: Bool = false
@@ -95,6 +96,12 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     }
 
     func start() {
+        let first = lock.withLock { st -> Bool in
+            if st.started || st.stopped { return false }
+            st.started = true
+            return true
+        }
+        guard first else { return }
         queue.async { [weak self] in
             self?.runLoop()
         }
@@ -128,9 +135,12 @@ final class SizeWindowCalibrator: @unchecked Sendable {
 
     /// Feeds an arriving `PROBE` frame into the active calibration round.
     func onProbe(gen: UInt32, size: Int) {
+        guard size >= settings.minWire, size <= settings.maxWire else { return }
         lock.withLock { st in
-            guard !st.stopped, st.pending[gen] != nil else { return }
-            st.pending[gen]?[size, default: 0] += 1
+            guard !st.stopped, var bucket = st.pending[gen] else { return }
+            if bucket[size] == nil && bucket.count >= 64 { return }
+            bucket[size] = min((bucket[size] ?? 0) + 1, 1000)
+            st.pending[gen] = bucket
         }
     }
 

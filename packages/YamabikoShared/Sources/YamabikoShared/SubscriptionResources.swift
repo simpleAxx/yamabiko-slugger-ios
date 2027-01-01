@@ -52,6 +52,8 @@ public enum SubscriptionResources {
         comps.path = "/" + baseSegments.joined(separator: "/")
         comps.query = nil
         comps.fragment = nil
+        comps.user = nil
+        comps.password = nil
         return comps.url
     }
 
@@ -112,9 +114,19 @@ public enum SubscriptionResources {
     public static func resolveRulePackURL(manualURL: String, subscriptionURL: String) -> URL? {
         let manual = manualURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let derived = derivedRulePackURL(subscriptionURL: subscriptionURL)
-        guard !manual.isEmpty, let url = URL(string: manual), url.host != nil else {
+        guard !manual.isEmpty, var comps = URLComponents(string: manual),
+              let host = comps.host, !host.isEmpty else {
             return derived
         }
+        let scheme = comps.scheme?.lowercased() ?? ""
+        let loopback = host == "127.0.0.1" || host.lowercased() == "localhost"
+        guard scheme == "https" || (scheme == "http" && loopback) else {
+            return derived
+        }
+        comps.user = nil
+        comps.password = nil
+        comps.fragment = nil
+        guard let url = comps.url else { return derived }
         if let derived, url != derived,
            let rewritten = rewrittenPanelResourceURL(url, subscriptionURL: subscriptionURL),
            rewritten == derived {
@@ -133,6 +145,7 @@ public enum SubscriptionResources {
     public static func rewrittenPanelResourceURL(_ url: URL, subscriptionURL: String) -> URL? {
         guard let base = panelBaseURL(subscriptionURL: subscriptionURL),
               url.scheme?.lowercased() == "https",
+              (url.port ?? 443) == (base.port ?? 443),
               url.host?.lowercased() == base.host?.lowercased() else {
             return nil
         }

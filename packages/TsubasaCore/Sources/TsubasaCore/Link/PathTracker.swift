@@ -168,6 +168,7 @@ public final class PathSet: @unchecked Sendable {
         var othersN: Double = 0
 
         mutating func add(mine: Bool, open: Bool, lost: Double, n: Double) {
+            guard lost.isFinite, n.isFinite, lost >= 0, n >= 0 else { return }
             if mine {
                 self.lost = lost
                 self.n = n
@@ -196,8 +197,9 @@ public final class PathSet: @unchecked Sendable {
         var since: [(loss: Double, n: Double)]
 
         func atBest() -> Double {
-            guard n > 0 else { return loss }
-            return loss - PathSet.joinDoubt * sqrt(loss * (1.0 - loss) / n)
+            let l = SafeNumeric.ratio(loss)
+            guard n.isFinite, n > 0 else { return l }
+            return l - PathSet.joinDoubt * sqrt(l * (1.0 - l) / n)
         }
 
         func loaded(cost: Double) -> Candidate {
@@ -298,12 +300,21 @@ public final class PathSet: @unchecked Sendable {
     }
 
     public func setJudgeOn(_ n: Int) {
-        lock.withLock { $0.judgeOn = max(0, n) }
+        lock.withLock { $0.judgeOn = min(max(0, n), 1_000_000) }
     }
 
     public func openPaths(_ n: Int) {
         let capped = min(max(1, n), TsubasaCrypto.maxPaths)
         lock.withLock { st in
+            // Shrinking closes paths beyond the new count (S13):
+            // previously they stayed open/active forever.
+            for i in capped..<st.send.count where i > 0 {
+                st.send[i].open = false
+                st.heard[i] = false
+            }
+            st.active = st.active.filter { Int($0) < capped }
+            if st.active.isEmpty { st.active = [0] }
+            if Int(st.steady) >= capped { st.steady = st.active[0] }
             if capped > 1 {
                 for i in 1..<capped {
                     st.send[i].open = true
@@ -385,6 +396,9 @@ public final class PathSet: @unchecked Sendable {
 
     public func pick() -> UInt8 {
         lock.withLock { st in
+            if st.active.isEmpty {
+                return st.steady
+            }
             if st.active.count == 1 {
                 return st.active[0]
             }
@@ -442,6 +456,7 @@ public final class PathSet: @unchecked Sendable {
     public func noteRecvWall(path: UInt8, nowWallSec: Double = Date().timeIntervalSince1970) {
         let idx = Int(path)
         guard idx < TsubasaCrypto.maxPaths else { return }
+        guard nowWallSec.isFinite, nowWallSec > 0 else { return }
         lock.withLock { $0.send[idx].lastRecvWallSec = nowWallSec }
     }
 
@@ -634,7 +649,7 @@ public final class PathSet: @unchecked Sendable {
             } else if st.lossless {
                 st.send[idx].waitNs = min(2 &* st.send[idx].waitNs, st.waitMostNs)
             }
-            st.send[idx].asked += 1
+            st.send[idx].asked = min(st.send[idx].asked + 1, 1_000_000)
             st.send[idx].asks &+= 1
             st.send[idx].askedAt = now
         }

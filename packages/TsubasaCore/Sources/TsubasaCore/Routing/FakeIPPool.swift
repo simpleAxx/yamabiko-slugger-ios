@@ -42,6 +42,7 @@ public final class FakeIPPool: @unchecked Sendable {
         var domainToIP: [String: UInt32] = [:]
         var ipToDomain: [UInt32: String] = [:]
         var ring: [UInt32] = []
+        var ringHead: Int = 0
         var nextIP: UInt32 = FakeIPPool.poolStart
     }
 
@@ -60,9 +61,9 @@ public final class FakeIPPool: @unchecked Sendable {
     public func configure(enabled: Bool, filterPatterns: [String] = []) {
         var merged = Self.defaultFilterPatterns
         var seen = Set(merged.map { $0.lowercased() })
-        for raw in filterPatterns {
+        for raw in filterPatterns.prefix(1024) {
             let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !p.isEmpty, seen.insert(p).inserted else { continue }
+            guard !p.isEmpty, p.count <= 253, seen.insert(p).inserted else { continue }
             merged.append(p)
         }
         lock.withLock { st in
@@ -76,7 +77,14 @@ public final class FakeIPPool: @unchecked Sendable {
             st.domainToIP.removeAll(keepingCapacity: true)
             st.ipToDomain.removeAll(keepingCapacity: true)
             st.ring.removeAll(keepingCapacity: true)
-            st.nextIP = Self.poolStart
+            st.ringHead = 0
+            // Do not restart at poolStart: the OS may still cache
+            // pre-reset FakeIPs, and immediate reuse would route an
+            // old connection to a new domain (audit D9). Advance
+            // into a fresh region of the pool instead.
+            let advanced = st.nextIP &+ 4096
+            st.nextIP = (advanced < Self.poolStart || advanced > Self.poolEnd)
+                ? Self.poolStart &+ 4096 : advanced
         }
     }
 
@@ -97,17 +105,27 @@ public final class FakeIPPool: @unchecked Sendable {
             if let existing = st.domainToIP[host] {
                 return existing
             }
-            if st.ring.count >= Self.maxEntries {
-                let evictedIP = st.ring.removeFirst()
+            if st.ring.count - st.ringHead >= Self.maxEntries {
+                let evictedIP = st.ring[st.ringHead]
+                st.ringHead += 1
+                if st.ringHead >= 4096 && st.ringHead * 2 >= st.ring.count {
+                    st.ring.removeFirst(st.ringHead)
+                    st.ringHead = 0
+                }
                 if let evictedDomain = st.ipToDomain.removeValue(forKey: evictedIP) {
                     st.domainToIP.removeValue(forKey: evictedDomain)
                 }
             }
             var candidate = st.nextIP
             var attempts = 0
-            while st.ipToDomain[candidate] != nil && attempts < 1024 {
+            while st.ipToDomain[candidate] != nil && attempts < 65_536 {
                 candidate = (candidate >= Self.poolEnd) ? Self.poolStart : (candidate + 1)
                 attempts += 1
+            }
+            // Pool exhausted: evict the occupant cleanly rather than
+            // overwriting ipToDomain and orphaning its forward entry.
+            if let occupant = st.ipToDomain[candidate], occupant != host {
+                st.domainToIP.removeValue(forKey: occupant)
             }
             st.nextIP = (candidate >= Self.poolEnd) ? Self.poolStart : (candidate + 1)
             st.domainToIP[host] = candidate
@@ -123,9 +141,14 @@ public final class FakeIPPool: @unchecked Sendable {
     }
 
     private static func normalizeDomain(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard host.count <= 253,
+              host.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else {
+            return ""
+        }
+        return host
     }
 
     private static func matchPattern(host: String, pattern rawPattern: String) -> Bool {

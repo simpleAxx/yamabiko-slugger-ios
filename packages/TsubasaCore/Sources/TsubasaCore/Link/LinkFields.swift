@@ -128,7 +128,10 @@ final class LinkControl: @unchecked Sendable {
     }
 
     func setEveryNanos(_ ns: Int64) {
-        flagLock.withLock { $0.everyNs = ns }
+        // Peer-declared report interval floor: 10 ms, so a
+        // fieldEvery of 1 µs cannot force a report flood (S15).
+        let clamped = ns <= 0 ? 0 : min(max(ns, 10_000_000), 60_000_000_000)
+        flagLock.withLock { $0.everyNs = clamped }
     }
 
     func setRoundNanos(_ ns: Int64) {
@@ -372,8 +375,8 @@ extension TsubasaLink {
 
     /// Declares `FieldEvery` so the peer reports arrivals on each path at least every `intervalSeconds`.
     public func wantReports(_ intervalSeconds: Double) {
-        let usRaw = Int64(intervalSeconds * 1_000_000.0)
-        let us = min(max(usRaw, 1), Int64(UInt32.max))
+        let secs = SafeNumeric.seconds(intervalSeconds, cap: 60)
+        let us = min(max(Int64(secs * 1_000_000.0), 10_000), Int64(UInt32.max))
         let changed = ctl.ctlLock.withLock { st -> Bool in
             if st.wantMicros == 0 || us < st.wantMicros {
                 st.wantMicros = us
@@ -392,7 +395,13 @@ extension TsubasaLink {
 
     /// Registers a callback invoked when a `FieldReport` arrives (NOT piggybacked on `.stream`).
     public func onReport(_ callback: @escaping @Sendable () -> Void) {
-        onReportLock.withLock { $0.callbacks.append(callback) }
+        onReportLock.withLock {
+            if $0.callbacks.count < 32 { $0.callbacks.append(callback) }
+        }
+    }
+
+    public func clearOnReportCallbacks() {
+        onReportLock.withLock { $0.callbacks.removeAll() }
     }
 
     /// Marks paths that received application data since their last report (or `retold`
@@ -477,8 +486,11 @@ extension TsubasaLink {
         var fresh = false
         var repeatDecl = false
 
+        var fieldCount = 0
         while let (tag, val, rest) = FrameCodec.nextField(fields) {
             fields = rest
+            fieldCount += 1
+            if fieldCount > 64 { break } // duplicate-TLV flood cap (S15)
             if tag == FrameCodec.fieldReport {
                 if let ack = FrameCodec.parseAck(val) {
                     reported(ack, now: now, wake: wake)
@@ -612,7 +624,7 @@ extension TsubasaLink {
             return [.ports(ports)]
 
         case FrameCodec.fieldPlace:
-            return [.place(Data(v))]
+            return v.count <= 4096 ? [.place(Data(v))] : []
 
         case FrameCodec.fieldAddrs4, FrameCodec.fieldAddrs6:
             let isIPv6 = (tag == FrameCodec.fieldAddrs6)
@@ -636,6 +648,7 @@ extension TsubasaLink {
                     }
                 }
                 pos += addrSize + 1
+                if prefixes.count >= 64 { break }
             }
             return [.addrs(prefixes: prefixes, isIPv6: isIPv6)]
 
@@ -936,9 +949,9 @@ extension TsubasaLink {
         for hs in hops {
             if b.count + FrameCodec.hopLen > 255 { break }
             b.append(UInt8(min(max(hs.hop, 0), 0xFF)))
-            FrameCodec.appendBE16(&b, u16Clamp(Int(hs.minRTTSeconds * 1000.0)))
-            FrameCodec.appendBE16(&b, u16Clamp(Int(hs.loss * 65535.0 + 0.5)))
-            let kbps = min(max(hs.btlBwBytesPerSec * 8.0 / 1000.0 + 0.5, 0.0), Double(UInt32.max))
+            FrameCodec.appendBE16(&b, u16Clamp(SafeNumeric.int(hs.minRTTSeconds * 1000.0, min: 0, max: 65_535)))
+            FrameCodec.appendBE16(&b, u16Clamp(SafeNumeric.int(SafeNumeric.ratio(hs.loss) * 65535.0 + 0.5, min: 0, max: 65_535)))
+            let kbps = SafeNumeric.clamp(hs.btlBwBytesPerSec * 8.0 / 1000.0 + 0.5, min: 0, max: Double(UInt32.max), fallback: 0)
             FrameCodec.appendBE32(&b, UInt32(kbps))
             FrameCodec.appendBE16(&b, u16Clamp(hs.win.lo))
             FrameCodec.appendBE16(&b, u16Clamp(hs.win.hi))
@@ -949,7 +962,7 @@ extension TsubasaLink {
     private static func decodeHops(_ raw: Data) -> [HopStatus] {
         var slice = raw
         var out: [HopStatus] = []
-        while slice.count >= FrameCodec.hopLen {
+        while slice.count >= FrameCodec.hopLen && out.count < 64 {
             let b = slice.startIndex
             let hop = Int(slice[b])
             let minRTTMs = FrameCodec.readBE16(slice, b + 1)

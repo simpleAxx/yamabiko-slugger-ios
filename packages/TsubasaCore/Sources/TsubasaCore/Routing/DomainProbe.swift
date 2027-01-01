@@ -392,10 +392,12 @@ public final class DomainProbeStore: @unchecked Sendable {
             return (snapshotKey ?? DNSProbeEndpoint.aliyun.probeKey) == probeKey
         }
         var merged: [String: DomainProbeEntry] = [:]
-        if let seedData, accepts(Self.decodeSnapshot(seedData)?.probeKey) {
+        if let seedData, seedData.count <= 2 * 1024 * 1024,
+           accepts(Self.decodeSnapshot(seedData)?.probeKey) {
             for e in Self.decodeEntries(seedData) { merged[e.registrableDomain] = e }
         }
-        if let fileURL, let data = try? Data(contentsOf: fileURL),
+        if let fileURL,
+           let data = Self.readCapped(fileURL, cap: 2 * 1024 * 1024),
            accepts(Self.decodeSnapshot(data)?.probeKey) {
             for e in Self.decodeEntries(data) {
                 if let cur = merged[e.registrableDomain], cur.probedAt >= e.probedAt { continue }
@@ -493,6 +495,8 @@ public final class DomainProbeStore: @unchecked Sendable {
         definitive: Bool
     ) -> DomainProbeEntry {
         let t = now().timeIntervalSince1970
+        let reg = String(reg.prefix(300))
+        let probedHost = String(probedHost.prefix(253))
         let entry = DomainProbeEntry(
             registrableDomain: reg,
             verdict: verdict,
@@ -564,16 +568,40 @@ public final class DomainProbeStore: @unchecked Sendable {
         }
     }
 
+    private static func readCapped(_ url: URL, cap: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: cap + 1), data.count <= cap else {
+            return nil
+        }
+        return data
+    }
+
     private static func decodeSnapshot(_ data: Data) -> Snapshot? {
-        try? JSONDecoder().decode(Snapshot.self, from: data)
+        guard data.count <= 2 * 1024 * 1024 else { return nil }
+        return try? JSONDecoder().decode(Snapshot.self, from: data)
     }
 
     private static func decodeEntries(_ data: Data) -> [DomainProbeEntry] {
+        let raw: [DomainProbeEntry]
         if let snap = decodeSnapshot(data) {
-            return snap.entries
+            raw = snap.entries
+        } else {
+            // Tolerate a bare entry array as seed.
+            raw = (try? JSONDecoder().decode([DomainProbeEntry].self, from: data)) ?? []
         }
-        // Tolerate a bare entry array as seed.
-        return (try? JSONDecoder().decode([DomainProbeEntry].self, from: data)) ?? []
+        // Snapshot field validation (D14): a crafted/corrupt seed
+        // must not pin verdicts forever or bloat the store.
+        let nowT = Date().timeIntervalSince1970
+        return raw.prefix(maxEntries * 2).filter { e in
+            !e.registrableDomain.isEmpty && e.registrableDomain.count <= 300
+                && e.probedHost.count <= 253
+                && e.ipv4s.count <= 8
+                && e.probedAt.isFinite && e.expiresAt.isFinite
+                && e.probedAt <= nowT + 300
+                && e.expiresAt > e.probedAt
+                && e.expiresAt - e.probedAt <= definitiveTTL + 60
+        }
     }
 }
 
@@ -614,6 +642,11 @@ public final class DomainProber: @unchecked Sendable {
         lock.withLock { st in
             st.queryToken &+= 1
             st.query = query
+            // A new registration is a new probe vantage/config:
+            // answers from probes kicked under the old one must not
+            // record into the new generation's store (D14).
+            st.generation &+= 1
+            st.inFlight.removeAll()
             return st.queryToken
         }
     }
@@ -653,11 +686,14 @@ public final class DomainProber: @unchecked Sendable {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard let key = DomainProbeCacheKey.of(host) else { return false }
+        guard host.count <= 253, let key = DomainProbeCacheKey.of(host) else { return false }
         guard CustomRuleEngine.shared.isUncoveredForProbe(domain: host) else { return false }
         if store.freshEntry(forCacheKey: key) != nil { return false }
         let kicked: (query: QueryFunction, generation: UInt64)? = lock.withLock { st in
-            guard let q = st.query, !st.inFlight.contains(key) else { return nil }
+            // Cap queued probes, not just executing ones: the
+            // semaphore alone lets unbounded tasks pile up (D14).
+            guard let q = st.query, !st.inFlight.contains(key),
+                  st.inFlight.count < 256 else { return nil }
             st.inFlight.insert(key)
             return (q, st.generation)
         }
@@ -667,7 +703,9 @@ public final class DomainProber: @unchecked Sendable {
             self.maxConcurrent.wait()
             let answer = query(host)
             self.maxConcurrent.signal()
-            guard self.lock.withLock({ $0.generation }) == generation else { return }
+            guard self.lock.withLock({ $0.generation }) == generation else {
+                return
+            }
             let (verdict, definitive) = DomainProbeClassifier.classify(answer: answer) {
                 CustomRuleEngine.shared.isGeoIPCNIPv4($0)
             }

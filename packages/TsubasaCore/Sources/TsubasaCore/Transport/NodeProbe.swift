@@ -113,7 +113,8 @@ public struct NodeProbeResult: Codable, Equatable, Sendable {
 /// `internal/yamabiko/control.go` (`/nodes`). Never arms PF rules or opens Fake-TCP raw sockets;
 /// unanswered Fake-TCP nodes are marked `.unchecked` rather than dead.
 public enum TsubasaNodeProbe {
-    public static func probe(_ target: NodeProbeTarget, timeoutSeconds: Double = 3.0) -> NodeProbeResult {
+    public static func probe(_ target: NodeProbeTarget, timeoutSeconds rawTimeout: Double = 3.0) -> NodeProbeResult {
+        let timeoutSeconds = SafeNumeric.clamp(rawTimeout, min: 0.1, max: 30, fallback: 3)
         let tr = target.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let look = target.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isFakeTCP = (tr == "faketcp" || tr == "faketcp-auto")

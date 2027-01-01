@@ -103,7 +103,11 @@ public struct FakeTCPSegment: Equatable, Sendable {
 public enum FakeTCPWire {
     /// Serializes a full IPv4 + TCP packet with valid IPv4 header checksum and TCP checksum.
     public static func buildPacket(_ s: FakeTCPSegment) -> Data? {
-        let hdr = FakeTCPConstants.tcpHdrLen + s.options.count
+        // TCP header is at most 60 bytes: options cap at 40,
+        // truncated to a 4-byte boundary (theory).
+        let options = Array(s.options.prefix(40))
+        let options = Array(options.prefix((options.count / 4) * 4))
+        let hdr = FakeTCPConstants.tcpHdrLen + options.count
         let total = FakeTCPConstants.ipv4HdrLen + hdr + s.payload.count
         guard total <= 0xFFFF, (hdr % 4) == 0 else { return nil }
 
@@ -141,8 +145,8 @@ public enum FakeTCPWire {
         b[tOff + 13] = s.flags
         b[tOff + 14] = UInt8(s.window >> 8)
         b[tOff + 15] = UInt8(s.window & 0xFF)
-        for i in 0..<s.options.count {
-            b[tOff + FakeTCPConstants.tcpHdrLen + i] = s.options[i]
+        for i in 0..<options.count {
+            b[tOff + FakeTCPConstants.tcpHdrLen + i] = options[i]
         }
         if !s.payload.isEmpty {
             let pBytes = Array(s.payload)
@@ -206,8 +210,12 @@ public enum FakeTCPWire {
         }
         let t = b[ihl..<total]
         let dataOff = Int(t[t.startIndex + 12] >> 4) * 4
-        guard dataOff >= FakeTCPConstants.tcpHdrLen && dataOff <= t.count else {
+        guard dataOff >= FakeTCPConstants.tcpHdrLen && dataOff <= 60 && dataOff <= t.count else {
             throw FakeTCPError.shortPacket
+        }
+        // Reject IP fragments (MF or nonzero offset).
+        guard (b[6] & 0x3F) == 0 && b[7] == 0 else {
+            throw FakeTCPError.notTCP
         }
 
         let srcIP = (b[12], b[13], b[14], b[15])
@@ -425,6 +433,19 @@ public final class FakeTCPEndpoint: @unchecked Sendable {
         guard let s = try? FakeTCPWire.parsePacket(raw, verifyChecksum: false) else {
             return ([], [])
         }
+        // Four-tuple validation (H12): only the configured peer
+        // may drive this endpoint. Zero remote = wildcard.
+        let remoteKnown = remoteIP.0 != 0 || remoteIP.1 != 0 || remoteIP.2 != 0 || remoteIP.3 != 0
+        if remoteKnown {
+            guard s.srcIP.0 == remoteIP.0 && s.srcIP.1 == remoteIP.1
+                    && s.srcIP.2 == remoteIP.2 && s.srcIP.3 == remoteIP.3
+                    && s.dstIP.0 == localIP.0 && s.dstIP.1 == localIP.1
+                    && s.dstIP.2 == localIP.2 && s.dstIP.3 == localIP.3
+                    && (remotePort == 0 || s.srcPort == remotePort)
+                    && (localPort == 0 || s.dstPort == localPort) else {
+                return ([], [])
+            }
+        }
         return lock.withLock { m in
             let needsChecksum = (m.st != .established) || ((s.flags & (FakeTCPConstants.flagSYN | FakeTCPConstants.flagRST)) != 0)
             if needsChecksum {
@@ -448,7 +469,8 @@ public final class FakeTCPEndpoint: @unchecked Sendable {
 
             if !isServer && m.st == .synSent
                 && (s.flags & FakeTCPConstants.flagSYN) != 0
-                && (s.flags & FakeTCPConstants.flagACK) != 0 {
+                && (s.flags & FakeTCPConstants.flagACK) != 0
+                && s.ack == (m.synSeq &+ 1) {
                 m.peer = Self.parseOffer(s.options)
                 m.rcvSeq = s.seq &+ 1
                 m.sndSeq = m.synSeq &+ 1
@@ -457,28 +479,49 @@ public final class FakeTCPEndpoint: @unchecked Sendable {
                 return (ackPkt.map { [$0] } ?? [], [])
             }
 
-            if isServer && m.st == .synRcvd && (s.flags & FakeTCPConstants.flagACK) != 0 {
+            if isServer && m.st == .synRcvd && (s.flags & FakeTCPConstants.flagACK) != 0
+                && s.seq == m.rcvSeq && s.ack == m.sndSeq {
                 m.st = .established
             }
             if m.st != .established {
                 return ([], [])
             }
+            // Seq window (T10): drop fully-duplicate and
+            // far-future segments, trim partial overlaps.
+            let win = max(m.win, UInt32(FakeTCPConstants.synWindow))
+            let seqDelta = Int32(bitPattern: s.seq &- m.rcvSeq)
+            if seqDelta > Int32(bitPattern: win) {
+                return ([], [])
+            }
+            var deliver: [Data] = []
             if !s.payload.isEmpty {
                 let end = s.seq &+ UInt32(s.payload.count)
-                if Int32(bitPattern: end &- m.rcvSeq) > 0 {
+                let endDelta = Int32(bitPattern: end &- m.rcvSeq)
+                if endDelta > 0 {
+                    let fresh = seqDelta < 0
+                        ? Data(s.payload.suffix(Int(endDelta)))
+                        : Data(s.payload)
                     m.rcvSeq = end
+                    noteArrivedLocked(&m, count: UInt32(fresh.count))
+                    deliver = [fresh]
                 }
-                noteArrivedLocked(&m, count: UInt32(s.payload.count))
-                return ([], [Data(s.payload)])
             }
-            return ([], [])
+            if (s.flags & FakeTCPConstants.flagFIN) != 0 && seqDelta >= -1 {
+                m.st = .closed
+                m.rcvSeq &+= 1
+                let ackPkt = makeSegmentLocked(&m, flags: FakeTCPConstants.flagACK, payload: Data())
+                return (ackPkt.map { [$0] } ?? [], deliver)
+            }
+            return ([], deliver)
         }
     }
 
     /// Emits a `RST|ACK` teardown packet.
     public func reset() -> Data? {
         lock.withLock { m in
-            makeSegmentLocked(&m, flags: FakeTCPConstants.flagRST | FakeTCPConstants.flagACK, payload: Data())
+            let pkt = makeSegmentLocked(&m, flags: FakeTCPConstants.flagRST | FakeTCPConstants.flagACK, payload: Data())
+            m.st = .closed
+            return pkt
         }
     }
 

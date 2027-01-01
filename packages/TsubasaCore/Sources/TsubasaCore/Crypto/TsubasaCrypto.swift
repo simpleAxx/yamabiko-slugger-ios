@@ -157,7 +157,7 @@ public enum TsubasaCrypto {
     /// Matches Go's `crypto/hkdf.Expand(sha256.New, prk, info, 32)` directly
     /// (NO Extract step — `prk` is used verbatim as the HMAC-SHA256 key!).
     public static func hkdfExpandSHA256(prk: Data, info: Data, length: Int = 32) -> Data {
-        precondition(length <= 255 * 32)
+        let length = min(max(length, 0), 255 * 32)
         let prkKey = SymmetricKey(data: prk)
         var out = Data()
         out.reserveCapacity(length)
@@ -196,7 +196,9 @@ public enum TsubasaCrypto {
     }
 
     static func randomBytes(_ count: Int) -> Data {
+        let count = min(max(count, 0), 1_048_576)
         var bytes = [UInt8](repeating: 0, count: count)
+        if count == 0 { return Data() }
         let rc = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
         precondition(rc == errSecSuccess, "SecRandomCopyBytes failed")
         return Data(bytes)
@@ -212,6 +214,10 @@ public enum TsubasaCrypto {
 
     @discardableResult
     static func putFields(into buf: inout [UInt8], offset: Int, versions: [UInt8], caps: UInt64, piece: [UInt8]? = nil) -> Int {
+        let need = 2 + versions.count + 2 + 8 + (piece.map { $0.count <= 255 ? 2 + $0.count : 0 } ?? 0)
+        guard offset >= 0, versions.count <= 255, offset + need <= buf.count else {
+            return offset
+        }
         var off = offset
         buf[off] = fieldVersions
         buf[off + 1] = UInt8(versions.count)
@@ -336,6 +342,10 @@ public struct ReplayWindow: Sendable {
 
     private mutating func verdict(_ ctr: UInt64) -> Verdict {
         if !initialized {
+            // A first counter astronomically ahead would make
+            // every real packet tooOld (H13). Session counters
+            // start near zero; 2^24 is a generous ceiling.
+            guard ctr <= 1 << 24 else { return .tooOld }
             initialized = true
             last = ctr
             mark(ctr)
@@ -767,6 +777,7 @@ public final class TsubasaInitiator {
     private var outPieces: HandshakePieceCutter?
     private var inPieces: HandshakePieceCollector?
     private var respEphS: Data?
+    private var finished = false
 
     public var isInPieces: Bool { outPieces != nil }
     public var piecesCount: Int { outPieces?.n ?? 1 }
@@ -840,6 +851,7 @@ public final class TsubasaInitiator {
     }
 
     public func finish(response resp: Data, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) throws -> TsubasaSession {
+        guard !finished else { throw TsubasaCryptoError.malformedHandshake }
         guard resp.count >= TsubasaCrypto.hsRespMin else {
             throw TsubasaCryptoError.shortPacket
         }
@@ -938,6 +950,7 @@ public final class TsubasaInitiator {
             } catch {
                 throw TsubasaCryptoError.authFailed
             }
+            finished = true
             return try HybridInitiator.makeHybridSession(
                 psk: psk,
                 dh: dh,
@@ -954,6 +967,14 @@ public final class TsubasaInitiator {
             )
         }
 
+        // PQ downgrade guard (H13): we offered InPieces and the
+        // peer claims capPQ|cap312, but sent no piece — refuse
+        // the silent legacy fallback.
+        if dk != nil,
+           (parsed.caps & (TsubasaCrypto.capPQ | TsubasaCrypto.cap312))
+               == (TsubasaCrypto.capPQ | TsubasaCrypto.cap312) {
+            throw TsubasaCryptoError.malformedHandshake
+        }
         let peerPub: Curve25519.KeyAgreement.PublicKey
         do {
             peerPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephS)
@@ -963,6 +984,7 @@ public final class TsubasaInitiator {
         let sharedSecret = try privKey.sharedSecretFromKeyAgreement(with: peerPub)
         let dh = sharedSecret.withUnsafeBytes { Data($0) }
 
+        finished = true
         return TsubasaSession(
             psk: psk,
             dh: dh,

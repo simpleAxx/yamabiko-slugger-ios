@@ -99,6 +99,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
     private let dnsQueue = DispatchQueue(label: "com.yamabiko.smartdns", qos: .userInitiated, attributes: .concurrent)
+    /// Bounds concurrent blocking domestic-DNS sockets/threads (D6).
+    private let domesticSlots = DispatchSemaphore(value: 32)
 
     public init(
         virtualDNS: String,
@@ -121,7 +123,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     ) {
         self.virtualDNSIP = SplitRules.parseIPv4HostOrder(virtualDNS) ?? 0x0A09_00FE
         self.remoteDNSIP = SplitRules.parseIPv4HostOrder(remoteDNS) ?? 0x0101_0101
-        let parsedDom = domesticDNS.compactMap { SplitRules.parseIPv4HostOrder($0) }
+        let parsedDom = Array(domesticDNS.prefix(4).compactMap { SplitRules.parseIPv4HostOrder($0) })
         self.domesticDNSIPs = parsedDom.isEmpty ? [0xDF05_0505, 0x771D_1D1D] : parsedDom
         self.strictPrivacyDNS = strictPrivacyDNS
         self.suppressHTTPSSVCB = suppressHTTPSSVCB
@@ -164,6 +166,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             st.stopped = true
             st.pending.removeAll()
             st.cache.removeAll()
+            st.domesticIPCache.removeAll()
         }
     }
 
@@ -171,7 +174,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     /// (bypassing tunnel DNS, strictPrivacyDNS, FakeIP and AAAA suppression) to prevent
     /// domain+port DNS deadlocks (upstream v3.5.8 `bypassDomains`).
     public func setBypassDomains(_ domains: [String]) {
-        let normalized = Set(domains.map(Self.normalizeBypassDomain).filter { !$0.isEmpty })
+        let normalized = Set(domains.prefix(256).map(Self.normalizeBypassDomain).filter { !$0.isEmpty })
         stateLock.withLock { $0.bypassDomains = normalized }
     }
 
@@ -188,7 +191,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             s = String(s.dropFirst().dropLast())
         }
         // Skip IPv4/IPv6 literals — only domain names need DNS bypass.
-        if s.isEmpty || s.contains(":") || SplitRules.parseIPv4HostOrder(s) != nil {
+        if s.isEmpty || s.count > 253 || s.contains(":") || s.contains(" ")
+            || SplitRules.parseIPv4HostOrder(s) != nil {
             return ""
         }
         return s
@@ -220,7 +224,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         guard domainProbeEnabled,
               shouldFakeIPForMitM?(qname) != true,
               !FakeIPPool.shared.matchesFilter(qname),
-              let reg = RegistrableDomain.of(qname),
+              let reg = DomainProbeCacheKey.of(qname),
               CustomRuleEngine.shared.isUncoveredForProbe(domain: qname) else {
             return nil
         }
@@ -335,11 +339,11 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                         payload: resp
                     )
                     self.deliverToTUN([ipPkt])
-                } else if let empty = Self.buildEmptyNoErrorResponse(for: dns) {
+                } else if let servfail = Self.buildServFailResponse(for: dns) {
                     let ipPkt = Self.buildIPv4UDP(
                         srcIP: self.virtualDNSIP, srcPort: 53,
                         dstIP: parsed.srcIP, dstPort: parsed.srcPort,
-                        payload: empty
+                        payload: servfail
                     )
                     self.deliverToTUN([ipPkt])
                 }
@@ -422,7 +426,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         if let probeReg, question.qtype == 1 {
             let fakeIP = FakeIPPool.shared.allocate(domain: question.qname)
             if let resp = Self.buildAResponse(for: dns, ipv4HostOrder: fakeIP, ttl: 1) {
-                let verdict = DomainProbeStore.shared.freshEntry(forRegistrableDomain: probeReg)?.verdict
+                let verdict = DomainProbeStore.shared.freshEntry(forHost: question.qname)?.verdict
                 if verdict == nil {
                     DomainProber.shared.kickIfNeeded(host: question.qname)
                 }
@@ -504,12 +508,14 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                             payload: resp
                         )
                         self.deliverToTUN([ipPkt])
-                    } else {
-                        self.forwardInBandToRemote(
-                            srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
-                            qname: question.qname, qtype: question.qtype, dnsPayload: dns,
-                            waitForDomestic: false
-                        )
+                    } else if let servfail = Self.buildServFailResponse(for: dns) {
+                        // Direct-judged: fail closed, never fall back
+                        // to tunnel DNS and change the exit (D7).
+                        self.deliverToTUN([Self.buildIPv4UDP(
+                            srcIP: self.virtualDNSIP, srcPort: 53,
+                            dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                            payload: servfail
+                        )])
                     }
                 }
                 return
@@ -532,6 +538,12 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                         payload: resp
                     )
                     self.deliverToTUN([ipPkt])
+                } else if let servfail = Self.buildServFailResponse(for: dns) {
+                    self.deliverToTUN([Self.buildIPv4UDP(
+                        srcIP: self.virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: servfail
+                    )])
                 }
             }
             return
@@ -571,12 +583,14 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                             payload: resp
                         )
                         self.deliverToTUN([ipPkt])
-                    } else {
-                        self.forwardInBandToRemote(
-                            srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
-                            qname: question.qname, qtype: question.qtype, dnsPayload: dns,
-                            waitForDomestic: false
-                        )
+                    } else if let servfail = Self.buildServFailResponse(for: dns) {
+                        // Direct-judged: fail closed, never fall back
+                        // to tunnel DNS and change the exit (D7).
+                        self.deliverToTUN([Self.buildIPv4UDP(
+                            srcIP: self.virtualDNSIP, srcPort: 53,
+                            dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                            payload: servfail
+                        )])
                     }
                 }
                 return
@@ -867,7 +881,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             // Prune stale pending entries (> 6s) and enforce a hard
             // cap (audit D3): a query flood must not grow this map
             // (each entry can buffer a full response) without limit.
-            if st.pending.count > 128 {
+            if st.pending.count > 32 {
                 let cutoff: ContinuousClock.Instant = .now - .seconds(6)
                 st.pending = st.pending.filter { $0.value.createdAt > cutoff }
             }
@@ -1306,8 +1320,24 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     // MARK: - Direct Domestic UDP DNS Query (non-probe paths)
 
     private func queryDomesticDNS(query: Data, timeoutMs: Int32) -> Data? {
-        for ipHost in domesticDNSIPs {
-            if let resp = queryUDPOnce(query: query, serverHostOrder: ipHost, timeoutMs: timeoutMs) {
+        // timeoutMs is the *total* budget across servers (D7): the
+        // old loop gave every server a full timeout, stacking delay.
+        let totalMs = Int(min(max(timeoutMs, 1), 10_000))
+        guard domesticSlots.wait(timeout: .now() + .milliseconds(min(totalMs, 200))) == .success else {
+            return nil
+        }
+        defer { domesticSlots.signal() }
+        let deadline: ContinuousClock.Instant = .now + .milliseconds(totalMs)
+        for (i, ipHost) in domesticDNSIPs.enumerated() {
+            let remaining = deadline - ContinuousClock.Instant.now
+            let remainingMs = Int(remaining.components.seconds * 1000
+                + remaining.components.attoseconds / 1_000_000_000_000_000)
+            guard remainingMs > 0 else { return nil }
+            // Split the remaining budget so a hung first server
+            // still leaves time for the rest.
+            let share = remainingMs / max(1, domesticDNSIPs.count - i)
+            if let resp = queryUDPOnce(query: query, serverHostOrder: ipHost,
+                                       timeoutMs: Int32(max(1, share))) {
                 return resp
             }
         }
@@ -1360,7 +1390,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         guard sent == query.count else { return nil }
 
         let deadline: ContinuousClock.Instant = .now + .milliseconds(Int(max(1, timeoutMs)))
-        var buf = [UInt8](repeating: 0, count: 4096)
+        var buf = [UInt8](repeating: 0, count: 8192)
         while true {
             let remaining = deadline - ContinuousClock.Instant.now
             let remainingMs = Int(remaining.components.seconds * 1000
@@ -1380,6 +1410,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
             // A forged/mismatched datagram must not end the wait:
             // keep listening for the genuine reply until deadline.
+            // n == buf.count may be a silently truncated datagram.
             guard n >= 12, n < buf.count else { continue }
             guard src.sin_addr.s_addr == serverHostOrder.bigEndian,
                   src.sin_port == UInt16(53).bigEndian else { continue }
@@ -1409,6 +1440,9 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
               rq.qname == qname.lowercased(), rq.qtype == qtype else { return }
         let (rcode, ips) = Self.extractARecords(from: resp)
         guard rcode == 0 else { return }
+        // NODATA/CNAME-only A answers are not cached (D5): caching
+        // them pins a transient empty answer for the TTL.
+        if qtype == 1 && ips.isEmpty { return }
         if qtype == 1 && !ips.isEmpty {
             let verdict = CustomRuleEngine.shared.evaluate(domain: qname)
             let isDom = ips.allSatisfy { CustomRuleEngine.shared.isKnownDirectIPv4($0) }
@@ -1421,7 +1455,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         // TTL=0 means "do not cache" — do not stretch it to 30 s.
         let rawTTL = Self.extractMinTTL(from: resp)
         guard rawTTL > 0 else { return }
-        let ttl = max(5, min(300, rawTTL))
+        let ttl = min(300, rawTTL)
         let key = CacheKey(qname: qname, qtype: qtype)
         let exp: ContinuousClock.Instant = .now + .seconds(ttl)
         stateLock.withLock { st in
@@ -1444,7 +1478,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         let bytes = [UInt8](dns)
         guard bytes.count >= 17 else { return nil }
         let qdCount = (UInt16(bytes[4]) << 8) | UInt16(bytes[5])
-        guard qdCount >= 1 else { return nil }
+        guard qdCount == 1 else { return nil }
         var idx = 12
         var labels: [String] = []
         while idx < bytes.count {
@@ -1459,16 +1493,17 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             // A non-UTF-8 label used to be silently dropped, joining
             // the remaining labels into a *different* qname that
             // rules/cache then matched against. Reject instead.
-            guard let s = String(bytes: bytes[idx..<(idx + len)], encoding: .utf8) else {
+            guard let s = String(bytes: bytes[idx..<(idx + len)], encoding: .utf8),
+                  s.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else {
                 return nil
             }
             labels.append(s.lowercased())
             idx += len
             if labels.count > 64 { return nil }
         }
-        guard idx + 4 <= bytes.count else { return nil }
+        guard idx + 4 <= bytes.count, !labels.isEmpty else { return nil }
         let qname = labels.joined(separator: ".")
-        guard qname.count <= 253 else { return nil }
+        guard !qname.isEmpty, qname.count <= 253 else { return nil }
         let qtype = (UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1])
         return (qname, qtype)
     }
@@ -1484,6 +1519,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             guard let next = skipDNSName(b, from: off), next + 4 <= b.count else { return (rcode, []) }
             off = next + 4
         }
+        guard qdCount <= 64, anCount <= 256 else { return (rcode, []) }
         var ips: [UInt32] = []
         for _ in 0..<anCount {
             guard let nameEnd = skipDNSName(b, from: off), nameEnd + 10 <= b.count else { break }
@@ -1497,7 +1533,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                     | (UInt32(b[rdStart + 1]) << 16)
                     | (UInt32(b[rdStart + 2]) << 8)
                     | UInt32(b[rdStart + 3])
-                ips.append(ip)
+                if ips.count < 64 { ips.append(ip) }
             }
             off = rdStart + rdLen
         }
@@ -1506,12 +1542,13 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
     private static func extractMinTTL(from dns: Data) -> Int {
         let b = [UInt8](dns)
-        guard b.count >= 12 else { return 60 }
+        guard b.count >= 12 else { return 0 }
         let qdCount = Int((UInt16(b[4]) << 8) | UInt16(b[5]))
         let anCount = Int((UInt16(b[6]) << 8) | UInt16(b[7]))
+        guard qdCount <= 64, anCount <= 256 else { return 0 }
         var off = 12
         for _ in 0..<qdCount {
-            guard let next = skipDNSName(b, from: off), next + 4 <= b.count else { return 60 }
+            guard let next = skipDNSName(b, from: off), next + 4 <= b.count else { return 0 }
             off = next + 4
         }
         var minTTL = 120
@@ -1529,7 +1566,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
             off = nameEnd + 10 + rdLen
         }
-        return found ? minTTL : 60
+        return found ? minTTL : 0
     }
 
     private static func skipDNSName(_ b: [UInt8], from start: Int) -> Int? {
@@ -1539,8 +1576,15 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             let len = Int(b[i])
             if len == 0 { return i + 1 }
             if (len & 0xC0) == 0xC0 {
-                return i + 2 <= b.count ? i + 2 : nil
+                // Compression pointer must target a prior offset
+                // inside the message (D8); forward/self pointers
+                // are malformed.
+                guard i + 2 <= b.count else { return nil }
+                let target = ((len & 0x3F) << 8) | Int(b[i + 1])
+                guard target < i, target >= 12 || target == 12 else { return nil }
+                return i + 2
             }
+            guard len <= 63 else { return nil }
             i += 1 + len
             jumps += 1
             if jumps > 128 { return nil }
@@ -1587,7 +1631,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         let host = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard !host.isEmpty else { return nil }
+        guard !host.isEmpty, host.count <= 253 else { return nil }
         let now: ContinuousClock.Instant = .now
         if let hit = stateLock.withLock({ $0.domesticIPCache[host] }), hit.expiresAt > now {
             return hit.ip
@@ -1643,6 +1687,15 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         return Data(resp)
     }
 
+    /// SERVFAIL (RCODE=2): direct-judged queries whose domestic
+    /// resolution failed must fail closed, not silently fall back
+    /// to tunnel DNS (exit change) or hang with no answer (D7).
+    static func buildServFailResponse(for req: Data) -> Data? {
+        guard var resp = buildEmptyNoErrorResponse(for: req) else { return nil }
+        resp[resp.startIndex + 3] = 0x82 // RA=1, RCODE=2
+        return resp
+    }
+
     /// Builds a valid RFC 1035 empty NOERROR response (ANCOUNT = 0) copying the request's question section.
     private static func buildEmptyNoErrorResponse(for req: Data) -> Data? {
         let b = [UInt8](req)
@@ -1677,10 +1730,16 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         guard pkt.count >= 28 else { return nil }
         return pkt.withUnsafeBytes { raw -> ParsedUDP? in
             guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            guard (b[0] >> 4) == 4, b[9] == 17 else { return nil }
             let ihl = Int(b[0] & 0x0F) * 4
             guard ihl >= 20, pkt.count >= ihl + 8 else { return nil }
+            let totalLen = Int((UInt16(b[2]) << 8) | UInt16(b[3]))
+            guard totalLen >= ihl + 8, totalLen <= pkt.count else { return nil }
+            // Fragments are not complete DNS messages (D8).
+            let fragField = (UInt16(b[6]) << 8) | UInt16(b[7])
+            guard fragField & 0x3FFF == 0 else { return nil }
             let udpLen = Int((UInt16(b[ihl + 4]) << 8) | UInt16(b[ihl + 5]))
-            guard udpLen >= 8, ihl + udpLen <= pkt.count else { return nil }
+            guard udpLen >= 8, ihl + udpLen <= totalLen else { return nil }
             let srcIP = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
             let dstIP = (UInt32(b[16]) << 24) | (UInt32(b[17]) << 16) | (UInt32(b[18]) << 8) | UInt32(b[19])
             let srcPort = (UInt16(b[ihl]) << 8) | UInt16(b[ihl + 1])
@@ -1697,6 +1756,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         dstPort: UInt16,
         payload: Data
     ) -> Data {
+        let payload = payload.count > 65_507 ? payload.prefix(65_507) : payload
         let udpLen = 8 + payload.count
         let totalLen = 20 + udpLen
         var buf = [UInt8](repeating: 0, count: totalLen)

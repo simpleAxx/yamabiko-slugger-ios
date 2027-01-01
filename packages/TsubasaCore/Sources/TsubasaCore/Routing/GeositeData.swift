@@ -20,7 +20,7 @@ public struct GeositeRuleRef: Equatable, Sendable {
 
     public static func parse(_ raw: String) -> GeositeRuleRef? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !s.isEmpty, !s.contains(" "), !s.contains("/") else { return nil }
+        guard !s.isEmpty, s.count <= 256, !s.contains(" "), !s.contains("/") else { return nil }
         var negated = false
         if s.hasPrefix("!") {
             negated = true
@@ -149,7 +149,8 @@ public struct GeositeCategoryData: Equatable, Sendable {
             return nil
         }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard lines.count >= 2, lines[0] == "YGS1", !lines[1].isEmpty else { return nil }
+        guard lines.count >= 2, lines[0] == "YGS1", !lines[1].isEmpty,
+              lines[1].count <= 128 else { return nil }
         var idx = 2
         var sections: [String: [String]] = [:]
         var total = 0
@@ -158,9 +159,12 @@ public struct GeositeCategoryData: Equatable, Sendable {
             let header = lines[idx].split(separator: " ")
             idx += 1
             guard header.count == 2, String(header[0]) == tag,
-                  let count = Int(header[1]), count >= 0, count <= 500_000 else { return nil }
+                  let count = Int(header[1]), count >= 0, count <= 400_000 else { return nil }
+            // Keywords are matched by linear `contains`; cap them far
+            // below suffix/full counts (audit D15).
+            if tag == "k" && count > 20_000 { return nil }
             total += count
-            guard total <= 500_000, idx + count <= lines.count else { return nil }
+            guard total <= 400_000, idx + count <= lines.count else { return nil }
             var entries: [String] = []
             entries.reserveCapacity(count)
             var prev = ""
@@ -170,7 +174,12 @@ public struct GeositeCategoryData: Equatable, Sendable {
                 guard let colon = line.firstIndex(of: ":"),
                       let shared = Int(line[..<colon]), shared >= 0, shared <= prev.count else { return nil }
                 let entry = String(prev.prefix(shared)) + String(line[line.index(after: colon)...])
-                guard !entry.isEmpty, entry.count <= 253 else { return nil }
+                // Entries must be normalized (lowercase, no framing
+                // chars) and strictly sorted — front-coding assumes
+                // it, and the matcher compares against lowercase hosts.
+                guard !entry.isEmpty, entry.count <= 253,
+                      entry == entry.lowercased(),
+                      !entry.contains(" "), prev.isEmpty || entry > prev else { return nil }
                 entries.append(entry)
                 prev = entry
             }
@@ -199,6 +208,7 @@ public struct GeositeMatcher: Sendable {
 
     /// Returns the matched entry as `suffix:x` / `full:x` / `keyword:x`, or nil.
     public func match(host: String) -> String? {
+        guard !host.isEmpty, host.count <= 253 else { return nil }
         if fullSet.contains(host) { return "full:\(host)" }
         var cur = host
         while true {
@@ -242,7 +252,9 @@ public enum GeositeData {
         }
 
         public func isStale(now: Date = Date(), interval: TimeInterval = GeositeData.refreshInterval) -> Bool {
-            now.timeIntervalSince1970 - fetchedAt >= interval
+            guard fetchedAt.isFinite, fetchedAt > 0 else { return true }
+            let iv = interval.isFinite && interval > 0 ? interval : GeositeData.refreshInterval
+            return now.timeIntervalSince1970 - fetchedAt >= iv
         }
     }
 
@@ -322,7 +334,9 @@ public enum GeositeData {
     /// trailing `@attr` tags, `#` comments anywhere on the line.
     public static func parseV2Fly(_ text: String) -> ParsedFile {
         var out = ParsedFile()
+        guard text.utf8.count <= 8 * 1024 * 1024 else { return out }
         for rawLine in text.components(separatedBy: .newlines) {
+            if out.entries.count + out.includes.count > maxEntries { break }
             var line = rawLine
             if let hash = line.firstIndex(of: "#") {
                 line = String(line[..<hash])
@@ -375,7 +389,9 @@ public enum GeositeData {
     /// `DOMAIN,x` / `DOMAIN-KEYWORD,x` lines are honoured; IP lines ignored.
     public static func parsePlainDomainList(_ text: String) -> [ParsedEntry] {
         var out: [ParsedEntry] = []
+        guard text.utf8.count <= 8 * 1024 * 1024 else { return out }
         for rawLine in text.components(separatedBy: .newlines) {
+            if out.count > maxEntries { break }
             var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
             if line.hasPrefix("-") { line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces) }
@@ -499,7 +515,7 @@ public enum GeositeData {
                     }
                     if suffixes.count + fulls.count + keywords.count > maxEntries { break }
                 }
-                for inc in file.includes {
+                for inc in file.includes where next.count < maxIncludeFiles * 2 {
                     next.append((
                         name: inc.name,
                         required: job.required.union(inc.requiredAttributes),

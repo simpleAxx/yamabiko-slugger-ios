@@ -20,8 +20,9 @@ public final class HandshakePieceCutter {
     private var block: FECBlock?
     private var nextIdx: Int = 0
 
-    public init(blob: Data, n: Int) {
-        precondition(n > 0 && n <= HandshakePiecesConstants.maxPieces)
+    public init(blob: Data, n rawN: Int) {
+        let n = min(max(rawN, 1), HandshakePiecesConstants.maxPieces)
+        let blob = blob.prefix(65_536)
         let each = (blob.count + n - 1) / n
         var padded = Data(count: n * each)
         if !blob.isEmpty {

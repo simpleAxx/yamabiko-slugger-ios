@@ -20,7 +20,8 @@ public enum ObfsMode: String, Codable, CaseIterable, Sendable {
         case "dtls": self = .dtls
         case "tls": self = .tls
         case "none", "plain", "": self = .plain
-        default: self = .plain
+        // Unknown mode must not silently downgrade to plain (H17).
+        default: self = .quic
         }
     }
 
@@ -35,7 +36,7 @@ public enum ObfsMode: String, Codable, CaseIterable, Sendable {
         case "tls": return .tls
         case "none", "plain": return .plain
         case "": return isFakeTCP ? .tls : .plain
-        default: return isFakeTCP ? .tls : .plain
+        default: return .quic
         }
     }
 }

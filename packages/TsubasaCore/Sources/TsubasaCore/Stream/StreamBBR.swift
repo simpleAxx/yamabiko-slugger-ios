@@ -15,6 +15,9 @@ public enum CCChance {
 
     /// Probability mass of each count `0...n` under `Binomial(n, q)` (`0 < q < 1`).
     public static func binomRow(n: Int, q: Double) -> [Double] {
+        guard n >= 0, n <= 1_000_000, q.isFinite, q > 0, q < 1 else {
+            return n == 0 ? [1.0] : []
+        }
         var row = [Double](repeating: 0.0, count: n + 1)
         if n == 0 {
             row[0] = 1.0
@@ -44,12 +47,14 @@ public enum CCChance {
 
     /// Reports whether `k` or more events out of `n` (each with probability `q`) has p < `lossAlarm`.
     public static func tooMany(n: Int, k: Int, q: Double) -> Bool {
-        Double(k) > Double(n) * q && tail(n: n, k: k, q: q) < lossAlarm
+        guard n >= 0, n <= 1_000_000, k >= 0, k <= n, q.isFinite else { return false }
+        return Double(k) > Double(n) * q && tail(n: n, k: k, q: q) < lossAlarm
     }
 
     /// Reports whether `k` or fewer events out of `n` (each with probability `q`) has p < `lossAlarm`.
     public static func tooFew(n: Int, k: Int, q: Double) -> Bool {
-        Double(k) < Double(n) * q && tail(n: n, k: n - k, q: 1.0 - q) < lossAlarm
+        guard n >= 0, n <= 1_000_000, k >= 0, k <= n, q.isFinite else { return false }
+        return Double(k) < Double(n) * q && tail(n: n, k: n - k, q: 1.0 - q) < lossAlarm
     }
 
     private static func tail(n: Int, k: Int, q: Double) -> Double {
@@ -73,11 +78,12 @@ public enum CCChance {
     /// One-sided Fisher's exact test: probability that of `n1` and `n2` trials with
     /// `k1` and `k2` events, at least `k1` fall into the first lot under equal chance.
     public static func moreThan(n1: Int, k1: Int, n2: Int, k2: Int) -> Double {
-        let n = n1 + n2
-        let k = k1 + k2
-        if k1 <= 0 || n1 <= 0 || n2 <= 0 {
+        if k1 <= 0 || n1 <= 0 || n2 <= 0 || k2 < 0
+            || n1 > 1_000_000 || n2 > 1_000_000 || k1 > n1 || k2 > n2 {
             return 1.0
         }
+        let n = n1 + n2
+        let k = k1 + k2
         @inline(__always)
         func lc(_ a: Int, _ b: Int) -> Double {
             logFact(a) - logFact(b) - logFact(a - b)
@@ -428,6 +434,7 @@ final class CCRate {
     private var startFate = CCPhaseFate()
     private var topOpen: Bool = false
     private var drained: Bool = false
+    private var drainSince: ContinuousClock.Instant? = nil
 
     var cr = Careful()
 
@@ -456,7 +463,7 @@ final class CCRate {
     // MARK: - Careful Resume (RFC 9959)
 
     func crStart(_ r: CCResume) {
-        guard r.bandwidth > 0, r.minRTTNs > 0, cr.state == .off else { return }
+        guard r.bandwidth.isFinite, r.bandwidth > 0, r.minRTTNs > 0, cr.state == .off else { return }
         cr = Careful(state: .recon, hint: r, outcome: "waiting")
     }
 
@@ -747,10 +754,14 @@ final class CCRate {
                 pacingGain = 1.0 / Self.bbrHighGain
                 cwndGain = Self.bbrHighGain
                 drained = false
+                drainSince = now
                 topOpen = fateRuns == 0 && topFate.lost > 0 && inflatedRound == 0 && ceiling == 0 && !hold
             }
         case .drain:
-            if Double(inflight) <= Double(bdp()) * lossFactor() {
+            // Drain must not wedge when inflight never falls (app-
+            // limited, bdp 0, lost acks): 10 s ceiling (S10).
+            let drainExpired = drainSince.map { durationSeconds(now - $0) > 10 } ?? false
+            if Double(inflight) <= Double(bdp()) * lossFactor() || drainExpired {
                 drained = true
                 if topOpen {
                     pacingGain = Self.probeBWGains[1]
@@ -893,6 +904,8 @@ final class CCRate {
     }
 
     func fateOf(phase: UInt8, delivered: Double, lost: Double) {
+        guard delivered.isFinite, lost.isFinite, delivered >= 0, lost >= 0,
+              delivered <= 1e12, lost <= 1e12 else { return }
         roundFate.lost += lost
         roundFate.delivered += delivered
         if phase > 1 { return }
@@ -951,7 +964,8 @@ final class CCRate {
     }
 
     func cycleFateOf(id: UInt8, phase: UInt8, delivered: Double, lost: Double) {
-        guard id != 0, phase <= 2 else { return }
+        guard id != 0, phase <= 2, delivered.isFinite, lost.isFinite,
+              delivered >= 0, lost >= 0 else { return }
         for i in 0..<cyc.count {
             if cyc[i].id == id {
                 cyc[i].addFate(phase: Int(phase), delivered: delivered, lost: lost)
@@ -1000,7 +1014,8 @@ final class CCRate {
     }
 
     private func judgeCycle(_ c: CCCycleFate) {
-        guard c.full, c.n >= since, mode == .probeBW else { return }
+        guard c.full, c.n >= since, mode == .probeBW,
+              sumCruiseSec.isFinite, sumCycles.isFinite else { return }
         sumCruiseSec = sumCruiseSec * 0.75 + Double(c.cruiseNs) * 1e-9
         sumCycles = sumCycles * 0.75 + 1.0
         var l = (0.0, 0.0, 0.0)
@@ -1111,8 +1126,8 @@ final class CCRate {
         if fateRuns == 0 || congested || mss <= 0 {
             return f.lost > f.delivered
         }
-        let n = Int((f.delivered + f.lost) / Double(mss) + 0.5)
-        let k = Int(f.lost / Double(mss) + 0.5)
+        let n = SafeNumeric.int((f.delivered + f.lost) / Double(mss) + 0.5, min: 0, max: 1_000_000)
+        let k = SafeNumeric.int(f.lost / Double(mss) + 0.5, min: 0, max: 1_000_000)
         let edge = 1.0 / Double(n + 2)
         return CCChance.tooMany(n: n, k: k, q: min(max(SafeNumeric.ratio(lossDown), edge), 1.0 - edge))
     }
@@ -1120,7 +1135,8 @@ final class CCRate {
     private func againOnLine(_ d: CCPhaseFate) {
         guard mode == .drain, mss > 0 else { return }
         func count(_ f: CCPhaseFate) -> (Int, Int) {
-            (Int((f.delivered + f.lost) / Double(mss) + 0.5), Int(f.lost / Double(mss) + 0.5))
+            (SafeNumeric.int((f.delivered + f.lost) / Double(mss) + 0.5, min: 0, max: 1_000_000),
+             SafeNumeric.int(f.lost / Double(mss) + 0.5, min: 0, max: 1_000_000))
         }
         let (n, lost) = count(d)
         let (tn, tk) = count(topFate)

@@ -211,6 +211,8 @@ public struct MitMConfig: Codable, Equatable, Sendable {
         // Entry-count ceilings so a decoded config cannot itself
         // become the memory problem (audit P0-9).
         guard cfg.hostnames.count <= 4096,
+              cfg.hostnames.allSatisfy({ $0.count <= 253 }),
+              cfg.caCertPEM.count <= 65_536, cfg.caKeyPEM.count <= 65_536,
               cfg.rewrites.count <= 1024,
               cfg.bodyRewrites.count <= 1024,
               cfg.scripts.count <= 512,
@@ -226,12 +228,36 @@ public struct HostnameMatcher: Sendable {
     private let includes: [String]
     private let excludes: [String]
 
+    /// Normalizes a host/pattern: lowercase, strip brackets, port
+    /// and trailing dots so `Example.COM.:443` matches `example.com`
+    /// (audit R9 — port/尾点 used to bypass MitM matching).
+    static func normalizeHost(_ raw: String) -> String {
+        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h.hasPrefix("[") {
+            if let close = h.firstIndex(of: "]") {
+                h = String(h[h.index(after: h.startIndex)..<close])
+            }
+        } else if let colon = h.lastIndex(of: ":"),
+                  h[..<colon].contains(".") || !h[..<colon].contains(":"),
+                  Int(h[h.index(after: colon)...]) != nil {
+            h = String(h[..<colon])
+        }
+        while h.hasSuffix(".") { h.removeLast() }
+        return h
+    }
+
     public init(patterns: [String]) {
         var inc: [String] = []
         var exc: [String] = []
-        for raw in patterns {
-            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if p.isEmpty || p.hasPrefix("#") { continue }
+        for raw in patterns.prefix(4096) {
+            var p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if p.isEmpty || p.hasPrefix("#") || p.count > 260 { continue }
+            let negated = p.hasPrefix("-")
+            if negated { p = String(p.dropFirst()) }
+            let wild = p.hasPrefix("*.") || p.hasPrefix(".")
+            let core = Self.normalizeHost(p)
+            p = (negated ? "-" : "") + (wild && !core.hasPrefix(".") && !core.hasPrefix("*.") ? "." : "") + core
+            if p.isEmpty || p == "-" { continue }
             if p.hasPrefix("-") {
                 let ex = String(p.dropFirst())
                 if !ex.isEmpty { exc.append(ex) }
@@ -245,9 +271,8 @@ public struct HostnameMatcher: Sendable {
 
     public func match(_ rawHost: String) -> Bool {
         guard !includes.isEmpty else { return false }
-        var h = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if h.hasSuffix(".") { h.removeLast() }
-        guard !h.isEmpty else { return false }
+        let h = Self.normalizeHost(rawHost)
+        guard !h.isEmpty, h.count <= 253 else { return false }
         for ex in excludes where Self.matchesPattern(h, ex) {
             return false
         }
@@ -274,15 +299,26 @@ public struct HostnameMatcher: Sendable {
 /// Extracts SNI (`server_name` extension) from a raw TLS ClientHello record.
 public enum TLSSNIExtractor {
     public static func extract(from data: Data) -> String? {
-        let bytes = [UInt8](data)
-        // TLS record header: type(1)=0x16, version(2), length(2)
-        guard bytes.count >= 5, bytes[0] == 0x16 else { return nil }
-        let recLen = (Int(bytes[3]) << 8) | Int(bytes[4])
-        let recEnd = min(bytes.count, 5 + recLen)
-        guard recEnd > 9 else { return nil }
+        // Reassemble handshake payload across TLS records: a large
+        // ClientHello split over records used to hide its SNI from
+        // single-record parsing (audit R9/H7).
+        let raw = [UInt8](data.prefix(65_536 + 5 * 16))
+        var bytes: [UInt8] = []
+        var off = 0
+        while off + 5 <= raw.count, raw[off] == 0x16 {
+            let recLen = (Int(raw[off + 3]) << 8) | Int(raw[off + 4])
+            guard recLen <= 18_432 else { return nil }
+            let end = min(raw.count, off + 5 + recLen)
+            bytes.append(contentsOf: raw[(off + 5)..<end])
+            off = end
+            if end < off { break }
+            if bytes.count >= 65_536 { break }
+        }
+        let recEnd = bytes.count
+        guard recEnd > 4 else { return nil }
         // Handshake header: msg_type(1)=0x01 (ClientHello), len(3)
-        guard bytes[5] == 0x01 else { return nil }
-        var idx = 9
+        guard bytes[0] == 0x01 else { return nil }
+        var idx = 4
         // legacy_version(2) + random(32)
         idx += 34
         guard idx < recEnd else { return nil }
@@ -318,7 +354,12 @@ public enum TLSSNIExtractor {
                     p += 3
                     guard p + nameLen <= listEnd else { return nil }
                     if nameType == 0 {
-                        return String(bytes: bytes[p..<(p + nameLen)], encoding: .utf8)
+                        guard nameLen > 0, nameLen <= 253,
+                              let sni = String(bytes: bytes[p..<(p + nameLen)], encoding: .utf8),
+                              sni.unicodeScalars.allSatisfy({
+                                  ($0.value >= 0x21 && $0.value <= 0x7E) && $0 != "/" && $0 != "@"
+                              }) else { return nil }
+                        return HostnameMatcher.normalizeHost(sni)
                     }
                     p += nameLen
                 }

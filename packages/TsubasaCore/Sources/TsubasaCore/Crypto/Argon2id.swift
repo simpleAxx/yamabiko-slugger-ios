@@ -39,7 +39,14 @@ public enum Argon2id {
         threads: UInt32,
         keyLength: Int
     ) -> [UInt8] {
-        precondition(time >= 1 && threads >= 1 && keyLength >= 4)
+        // Parameter ceilings (theory): a hostile/buggy caller
+        // must not allocate unbounded memory or spin forever.
+        let time = min(max(time, 1), 16)
+        let threads = min(max(threads, 1), 16)
+        let keyLength = min(max(keyLength, 4), 1024)
+        let memoryKiB = min(max(memoryKiB, 8), 256 * 1024)
+        let password = Array(password.prefix(4096))
+        let salt = Array(salt.prefix(4096))
         let lanes = Int(threads)
         let syncPoints = 4
         var mPrime = Int(memoryKiB)

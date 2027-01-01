@@ -183,10 +183,12 @@ public final class SplitRules: @unchecked Sendable {
     private init() {
         let cidrs = Self.decodePackedBase64(SplitRuleData.packedCIDRsBase64)
             .filter { Self.isValidPublicBypassCIDR($0) }
+            .sorted { $0.network < $1.network }
+        let ranges = Self.mergedRanges(cidrs)
         let snap = TableSnapshot(
             allCIDRs: cidrs,
-            starts: cidrs.map(\.network),
-            ends: cidrs.map(\.end),
+            starts: ranges.map(\.0),
+            ends: ranges.map(\.1),
             version: SplitRuleData.ruleVersion,
             packedBase64: SplitRuleData.packedCIDRsBase64
         )
@@ -214,10 +216,11 @@ public final class SplitRules: @unchecked Sendable {
         guard cidrs.count >= 2000 && cidrs.count <= 25000 else { return nil }
         guard cidrs.allSatisfy(Self.isValidPublicBypassCIDR) else { return nil }
         let sorted = cidrs.sorted { $0.network < $1.network }
+        let ranges = Self.mergedRanges(sorted)
         let snap = TableSnapshot(
             allCIDRs: sorted,
-            starts: sorted.map(\.network),
-            ends: sorted.map(\.end),
+            starts: ranges.map(\.0),
+            ends: ranges.map(\.1),
             version: version.isEmpty ? Self.todayISO() : version,
             packedBase64: b64
         )
@@ -229,6 +232,7 @@ public final class SplitRules: @unchecked Sendable {
     /// prefixes < 8, default routes, and RFC 1918/loopback/link-local/CGNAT/reserved ranges,
     /// then packs valid public CIDRs into compact Base64.
     public static func parseAndPackCIDRText(_ text: String) -> (packedBase64: String, count: Int)? {
+        guard text.utf8.count <= 4 * 1024 * 1024 else { return nil }
         var cidrs: [IPv4CIDR] = []
         cidrs.reserveCapacity(4500)
         for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -273,6 +277,7 @@ public final class SplitRules: @unchecked Sendable {
                 req.setValue("Yamabiko/3.1", forHTTPHeaderField: "User-Agent")
                 let (data, resp) = try await sess.data(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      data.count <= 4 * 1024 * 1024,
                       let text = String(data: data, encoding: .utf8),
                       let packed = Self.parseAndPackCIDRText(text) else {
                     continue
@@ -285,6 +290,23 @@ public final class SplitRules: @unchecked Sendable {
             }
         }
         throw lastError ?? NSError(domain: "SplitRules", code: 1, userInfo: [NSLocalizedDescriptionKey: "规则拉取失败，请检查网络"])
+    }
+
+    /// Disjoint merged ranges for binary search: overlapping/nested
+    /// CIDRs otherwise make `ends` non-monotonic and the search
+    /// false-negatives (audit D12).
+    static func mergedRanges(_ input: [IPv4CIDR]) -> [(UInt32, UInt32)] {
+        let sorted = input.sorted { ($0.network, $0.end) < ($1.network, $1.end) }
+        var out: [(UInt32, UInt32)] = []
+        for c in sorted {
+            if let last = out.last,
+               c.network <= last.1 || (last.1 < UInt32.max && c.network == last.1 + 1) {
+                if c.end > last.1 { out[out.count - 1].1 = c.end }
+            } else {
+                out.append((c.network, c.end))
+            }
+        }
+        return out
     }
 
     /// O(log n) binary search against all merged IPv4 CIDRs (~50 ns).
@@ -401,6 +423,7 @@ public final class SplitRules: @unchecked Sendable {
     /// Parses raw CIDR text (`a.b.c.d/p` per line, ignoring comments and IPv6) for externally imported
     /// China/direct IP lists, rejecting prefixes < 8 and reserved/private ranges, then packs into compact Base64.
     public static func parseAndPackImportedCIDRs(_ text: String) -> (packedBase64: String, count: Int)? {
+        guard text.utf8.count <= 4 * 1024 * 1024 else { return nil }
         var cidrs: [IPv4CIDR] = []
         cidrs.reserveCapacity(4500)
         for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -428,7 +451,8 @@ public final class SplitRules: @unchecked Sendable {
     }
 
     public static func decodePackedBase64(_ b64: String) -> [IPv4CIDR] {
-        guard let raw = Data(base64Encoded: b64) else { return [] }
+        guard b64.count <= 512 * 1024, let raw = Data(base64Encoded: b64),
+              raw.count <= 30000 * 5 else { return [] }
         let count = raw.count / 5
         var decoded: [IPv4CIDR] = []
         decoded.reserveCapacity(count)

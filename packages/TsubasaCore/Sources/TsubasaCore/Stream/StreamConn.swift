@@ -289,6 +289,7 @@ public struct StreamConfig: Sendable {
         self.maxInFlightBytes = min(self.maxInFlightBytes, 256 << 20)
         self.maxRecvSpan = min(max(self.maxRecvSpan, 1024), 1 << 20)
         self.maxRecvSets = min(max(self.maxRecvSets, 16), 65_536)
+        self.maxStreams = min(max(self.maxStreams, 1), 65_536)
         self.maxDatagramsInBytes = min(max(self.maxDatagramsInBytes, 0), 16 << 20)
         self.maxDatagramsYetBytes = min(max(self.maxDatagramsYetBytes, 0), 16 << 20)
         self.keepaliveSeconds = SafeNumeric.seconds(self.keepaliveSeconds, cap: 3600)
@@ -524,7 +525,10 @@ public final class TsubasaStream: @unchecked Sendable {
     }
 
     public func read(maxBytes: Int = 65536, timeoutSeconds: Double? = nil) throws -> Data {
-        let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
+        let maxBytes = min(max(maxBytes, 1), 16 << 20)
+        let deadline: Date? = timeoutSeconds.map {
+            Date().addingTimeInterval(SafeNumeric.seconds($0, cap: 3600))
+        }
         var needSignal = false
         var mayFinish = false
         var outData = Data()
@@ -609,7 +613,9 @@ public final class TsubasaStream: @unchecked Sendable {
     }
 
     public func readDatagram(timeoutSeconds: Double? = nil) throws -> Data {
-        let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
+        let deadline: Date? = timeoutSeconds.map {
+            Date().addingTimeInterval(SafeNumeric.seconds($0, cap: 3600))
+        }
         cond.lock()
         dgRead = true
         while true {
@@ -794,18 +800,23 @@ public final class TsubasaStream: @unchecked Sendable {
         writeClosed = true
         readClosed = true
         if !resetRecv && !resetSent {
-            consumed &+= UInt64(readQ.count)
+            // Credit everything received (readQ + OOO segments),
+            // not just readQ, or conn credit leaks (S3).
+            consumed = max(consumed, recvHigh)
         }
         readQ.reset()
         segs.removeAll(keepingCapacity: false)
         segBytes = 0
+        resetSendQLocked()
         datagramsIn.removeAll(keepingCapacity: false)
         datagramsInBytes = 0
+        let obs = observer
         observer = nil
         signalWaitersLocked()
         let targetConn = conn
         cond.unlock()
         targetConn?.noteStreamMayFinish()
+        obs?()
     }
 
     public func reset(code: UInt8 = 0) {
@@ -1105,6 +1116,27 @@ public final class TsubasaStream: @unchecked Sendable {
             cond.unlock()
             return (deltaHigh, StreamResetCode.stopped, nil, true, false, "local-read-closed off=\(off) end=\(end) recvNext=\(recvNext)")
         }
+        // FIN semantics (S4): data past a received FIN, a second
+        // FIN at a different offset, or a FIN below already-received
+        // data are protocol violations.
+        if finRecv && end > recvFinOff {
+            writeOffLocked()
+            cond.unlock()
+            return (deltaHigh, StreamResetCode.flowControl, nil, false, false,
+                    "local-data-after-fin end=\(end) finOff=\(recvFinOff)")
+        }
+        if fin && finRecv && end != recvFinOff {
+            writeOffLocked()
+            cond.unlock()
+            return (deltaHigh, StreamResetCode.flowControl, nil, false, false,
+                    "local-duplicate-fin end=\(end) finOff=\(recvFinOff)")
+        }
+        if fin && end < recvHigh {
+            writeOffLocked()
+            cond.unlock()
+            return (deltaHigh, StreamResetCode.flowControl, nil, false, false,
+                    "local-fin-below-high end=\(end) recvHigh=\(recvHigh)")
+        }
         var delivered = false
         if end > recvNext && !data.isEmpty {
             if off > recvNext {
@@ -1119,13 +1151,16 @@ public final class TsubasaStream: @unchecked Sendable {
                 let slice: Data = skip == 0 ? data : data[data.startIndex.advanced(by: skip)...]
                 deliverLocked(slice)
                 delivered = true
-                while let first = segs.first, first.off <= recvNext {
-                    segs.removeFirst()
+                var drainedSegs = 0
+                while drainedSegs < segs.count, segs[drainedSegs].off <= recvNext {
+                    let first = segs[drainedSegs]
                     segBytes -= first.bytes
                     for piece in first.pieces(from: recvNext) {
                         deliverLocked(piece)
                     }
+                    drainedSegs += 1
                 }
+                if drainedSegs > 0 { segs.removeFirst(drainedSegs) }
             }
         }
         if fin {
@@ -1187,8 +1222,14 @@ public final class TsubasaStream: @unchecked Sendable {
                 swallowEnd += 1
             }
             if segBytes + added - swallowedBytes > maxOutOfOrderBytes { return "ooo-bytes" }
-            let tail = data[data.startIndex.advanced(by: Int(prevEnd - off))...]
-            segs[lo - 1].chunks.append(Data(tail))
+            let tail = Data(data[data.startIndex.advanced(by: Int(prevEnd - off))...])
+            // Coalesce small tails into the last chunk (M10).
+            if tail.count < 4096, let last = segs[lo - 1].chunks.last,
+               last.count + tail.count <= 4096 {
+                segs[lo - 1].chunks[segs[lo - 1].chunks.count - 1].append(tail)
+            } else {
+                segs[lo - 1].chunks.append(tail)
+            }
             segs[lo - 1].bytes += Int(newEnd - prevEnd)
             for piece in tailPieces {
                 segs[lo - 1].chunks.append(piece)
@@ -1767,6 +1808,19 @@ public final class StreamConn: @unchecked Sendable {
             if self.ackScratch.capacity > 256 {
                 self.ackScratch.removeAll(keepingCapacity: false)
             }
+            if aggressive {
+                // Active-state trim (M2): shed queued datagrams,
+                // forgotten-stream bookkeeping and non-reset ctrl
+                // frames; live stream data is untouched.
+                self.sharedLock.withLock { st in
+                    st.dgDropped &+= UInt64(st.dgOut.count)
+                    st.dgOut.removeAll(keepingCapacity: false)
+                }
+                self.forgotten.removeAll(keepingCapacity: false)
+                self.goneOrder.removeAll(keepingCapacity: false)
+                self.goneHead = 0
+                self.ctrl = self.ctrl.filter { $0.type == .reset }
+            }
             if self.earlyDatagrams.isEmpty && self.earlyDatagrams.capacity > 16 {
                 self.earlyDatagrams.removeAll(keepingCapacity: false)
             }
@@ -1863,8 +1917,13 @@ public final class StreamConn: @unchecked Sendable {
         guard addr.utf8.count <= 255 else {
             throw StreamError.addressTooLong
         }
+        guard addr.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else {
+            throw StreamError.addressTooLong
+        }
         let s: TsubasaStream = try sharedLock.withLock { st in
             guard !st.closed else { throw StreamError.closed }
+            // Local opens obey maxStreams too (S5), not just peer opens.
+            guard st.streams.count < cfg.maxStreams else { throw StreamError.closed }
             let id = st.nextID
             st.nextID &+= 2
             st.lastActivityAt = .now
@@ -1905,7 +1964,12 @@ public final class StreamConn: @unchecked Sendable {
         let now: ContinuousClock.Instant = .now
         try sharedLock.withLock { st in
             guard !st.closed else { throw StreamError.closed }
-            if st.dgOut.count >= StreamWireConstants.maxDatagramsOut {
+            // Count *and* byte ceilings on the outbound datagram queue.
+            var dgBytes = st.dgOut.reduce(0) { $0 + $1.payload.count }
+            while st.dgOut.count >= StreamWireConstants.maxDatagramsOut
+                    || dgBytes + payload.count > 1_048_576 {
+                guard let dropped = st.dgOut.first else { break }
+                dgBytes -= dropped.payload.count
                 st.dgOut.removeFirst()
                 st.dgDropped &+= 1
             }
@@ -2928,9 +2992,9 @@ public final class StreamConn: @unchecked Sendable {
 
             case .windows:
                 if !connTold {
-                    connPeerMax = f.max
+                    connPeerMax = min(f.max, 256 << 20)
                 }
-                let newPeerWin = f.id
+                let newPeerWin = min(f.id, 256 << 20)
                 let snapshot: [TsubasaStream] = sharedLock.withLock { st in
                     st.peerWindow = newPeerWin
                     return Array(st.streams.values)
@@ -2947,12 +3011,12 @@ public final class StreamConn: @unchecked Sendable {
                 if f.id == 0 {
                     connTold = true
                     if f.max > connPeerMax {
-                        connPeerMax = f.max
+                        connPeerMax = min(f.max, 256 << 20)
                     }
                 } else if let s = existingStream(for: f.id) {
                     s.withLock {
                         if f.max >= s.peerMax || !s.peerTold {
-                            s.peerMax = f.max
+                            s.peerMax = min(f.max, 256 << 20)
                             s.heardAt = s.sendNext
                         }
                         s.peerTold = true
@@ -3335,6 +3399,11 @@ public final class StreamConn: @unchecked Sendable {
         if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
             return
         }
+        // Settled/next cannot run past the largest packet the peer
+        // claims to have seen (S6 tally jump).
+        if t.settled > t.largest &+ 1 || t.next > t.largest &+ 1 {
+            return
+        }
         far = StreamFarState(largest: t.largest, settled: t.settled, next: t.next)
         if let waysData, !waysData.isEmpty {
             readWays(waysData, largest: t.largest)
@@ -3389,7 +3458,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         guard n > 0 else { return }
         unackedHead += n
-        listed -= sentSum
+        listed = max(0, listed - sentSum)
         settledBytes &+= UInt64(sentSum)
         compactUnacked()
     }
@@ -4206,8 +4275,10 @@ public final class StreamConn: @unchecked Sendable {
         }
         if briefWaits() {
             // Datagrams and their repairs: held to their own flight, not
-            // to the download's window (official `windowOpen`).
-            return briefFlight() + size + cfg.overhead <= w
+            // to the download's window (official `windowOpen`) — but
+            // still under the global in-flight memory ceiling (S7).
+            let cap = cfg.maxInFlightBytes > 0 ? min(w, cfg.maxInFlightBytes) : w
+            return briefFlight() + size + cfg.overhead <= cap
         }
         if !pv.probeRTT, let first = supply.first, first.tail {
             w *= 2
@@ -5138,6 +5209,13 @@ public final class StreamConn: @unchecked Sendable {
             goneOrder.append(id)
         }
         forgotten[id] = GoneStream(at: now, high: high)
+        // Hard cap regardless of age (S6): a stream-churn flood
+        // inside the 60 s window must not grow this without bound.
+        while forgotten.count > 4096, goneHead < goneOrder.count {
+            let oldestID = goneOrder[goneHead]
+            goneHead += 1
+            forgotten.removeValue(forKey: oldestID)
+        }
         // Upstream PR #61: FIFO expiry from head in O(1) amortized instead of full map scan.
         if forgotten.count > 1024 {
             let cutoff = now - .seconds(60)
@@ -5162,10 +5240,14 @@ public final class StreamConn: @unchecked Sendable {
 
     private func lateData(id: UInt64, end: UInt64) {
         guard var g = forgotten[id], end > g.high else { return }
-        let delta = end - g.high
+        // Credit only up to one connection window of late data;
+        // an unbounded `end` would mint conn credit (S6).
+        let cappedEnd = min(end, g.high &+ cfg.connWindow)
+        let delta = cappedEnd - g.high
+        guard delta > 0 else { return }
         connConsumedBase &+= delta
         connRecvd &+= delta
-        g.high = end
+        g.high = cappedEnd
         forgotten[id] = g
     }
 

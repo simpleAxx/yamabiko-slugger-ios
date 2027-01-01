@@ -160,7 +160,9 @@ public enum MLKEM768 {
         }
 
         /// Expanded FIPS 203 2400-byte decapsulation key (for FIPS 140-3 CAST verification).
-        public var expandedBytes: Data {
+        /// Internal only: this is private key material and must
+        /// not be part of the public API surface.
+        var expandedBytes: Data {
             Data(dkBytes)
         }
 

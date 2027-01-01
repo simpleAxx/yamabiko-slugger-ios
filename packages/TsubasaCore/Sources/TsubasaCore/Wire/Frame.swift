@@ -287,7 +287,7 @@ public enum FrameCodec {
     /// Appends trailing TLV `fields` + `fieldsLen u16 BE` behind `body` and sets `flagFields` in byte 0.
     public static func joinFields(body: Data, fields: [UInt8]) -> Data {
         guard !fields.isEmpty else { return body }
-        precondition(!body.isEmpty && fields.count <= 0xFFFF)
+        guard !body.isEmpty && fields.count <= 0xFFFF else { return body }
         var out = Data(capacity: body.count + fields.count + 2)
         out.append(body)
         out.append(contentsOf: fields)
@@ -299,7 +299,7 @@ public enum FrameCodec {
 
     public static func joinFields(body: Data, fields: Data) -> Data {
         guard !fields.isEmpty else { return body }
-        precondition(!body.isEmpty && fields.count <= 0xFFFF)
+        guard !body.isEmpty && fields.count <= 0xFFFF else { return body }
         var out = Data(capacity: body.count + fields.count + 2)
         out.append(body)
         out.append(fields)
@@ -311,7 +311,7 @@ public enum FrameCodec {
 
     /// Appends one TLV field (`tag u8 | len u8 | value[len]`).
     public static func appendField(_ b: inout [UInt8], tag: UInt8, value: [UInt8]) {
-        precondition(value.count <= 255, "frame: field longer than 255 bytes")
+        let value = Array(value.prefix(255))
         b.append(tag)
         b.append(UInt8(value.count))
         b.append(contentsOf: value)
@@ -319,7 +319,7 @@ public enum FrameCodec {
 
     /// Appends one TLV field from a `Data` value.
     public static func appendField(_ b: inout [UInt8], tag: UInt8, value: Data) {
-        precondition(value.count <= 255, "frame: field longer than 255 bytes")
+        let value = Array(value.prefix(255))
         b.append(tag)
         b.append(UInt8(value.count))
         b.append(contentsOf: value)
@@ -446,7 +446,7 @@ public enum FrameCodec {
     // MARK: - Frame Builders
 
     public static func buildNone(padTo: Int = 1) -> Data {
-        let len = max(1, padTo)
+        let len = min(max(1, padTo), 65_507)
         var out = Data(count: len)
         out[0] = FrameType.none.rawValue
         return out
@@ -455,7 +455,7 @@ public enum FrameCodec {
     public static func buildData(_ data: Data, seq: UInt32, padTo: Int = 0) throws -> Data {
         guard data.count <= 0xFFFF else { throw FrameError.outOfBounds }
         let need = dataHdr + data.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -481,7 +481,7 @@ public enum FrameCodec {
             throw FrameError.outOfBounds
         }
         let need = fragHdr + data.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -499,7 +499,7 @@ public enum FrameCodec {
     }
 
     public static func buildKeepalive(padTo: Int = 1) -> Data {
-        let len = max(1, padTo)
+        let len = min(max(1, padTo), 65_507)
         var out = Data(count: len)
         out[0] = FrameType.keepalive.rawValue
         return out
@@ -530,7 +530,7 @@ public enum FrameCodec {
     public static func buildProbeReq(gen: UInt32, specs: [ProbeSpec], padTo: Int = 0) throws -> Data {
         guard specs.count <= 255 else { throw FrameError.outOfBounds }
         let need = probeReqHdr + 3 * specs.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -580,8 +580,9 @@ public enum FrameCodec {
         coded: Data,
         padTo: Int = 0
     ) -> Data {
+        let coded = e > 0 ? coded.prefix(Int(e)) : coded.prefix(65_535)
         let need = fecRepairHdr + coded.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -600,7 +601,7 @@ public enum FrameCodec {
     public static func buildNack(_ entries: [NackEntry], padTo: Int = 0) throws -> Data {
         guard entries.count <= 255 else { throw FrameError.outOfBounds }
         let need = nackHdr + nackEntryLen * entries.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -626,7 +627,7 @@ public enum FrameCodec {
     ) throws -> Data {
         guard data.count <= 255 else { throw FrameError.outOfBounds }
         let need = kemHdr + data.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -646,7 +647,7 @@ public enum FrameCodec {
     public static func buildStream(token: UInt32, data: Data, padTo: Int = 0) throws -> Data {
         guard data.count <= 0xFFFF else { throw FrameError.outOfBounds }
         let need = streamHdr + data.count
-        let totalLen = max(padTo, need)
+        let totalLen = max(min(padTo, 65_507), need)
         var out = Data(count: totalLen)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -723,7 +724,7 @@ public enum FrameCodec {
 
     public static func buildRepair(last: UInt16, how: UInt16, coded: Data, padTo: Int = 0) -> Data {
         let need = repairHdr + coded.count
-        let total = max(padTo, need)
+        let total = max(min(padTo, 65_507), need)
         var out = Data(count: total)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -743,7 +744,7 @@ public enum FrameCodec {
             guard !m.isEmpty && m.count <= 0xFFFF else { throw FrameError.outOfBounds }
             need += 2 + m.count
         }
-        let total = max(padTo, need)
+        let total = max(min(padTo, 65_507), need)
         var out = Data(count: total)
         out[0] = FrameType.map.rawValue
         var off = 1
@@ -762,7 +763,7 @@ public enum FrameCodec {
             throw FrameError.outOfBounds
         }
         let need = viaHdr + datagram.count
-        let total = max(padTo, need)
+        let total = max(min(padTo, 65_507), need)
         var out = Data(count: total)
         out.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)

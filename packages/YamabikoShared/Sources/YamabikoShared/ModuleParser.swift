@@ -116,10 +116,9 @@ public enum ModuleParser {
                     } else if last == "302" || last == "307" || last == "header" || last == "url" {
                         let repl = parts[1] == "-" ? "" : parts[1]
                         rewrites.append(RewriteRuleItem(enabled: true, pattern: parts[0], replacement: repl, kind: mapRewriteKind(last)))
-                    } else {
-                        let repl = parts[1] == "-" ? "" : parts[1]
-                        rewrites.append(RewriteRuleItem(enabled: true, pattern: parts[0], replacement: repl, kind: .redirect302))
                     }
+                    // Unknown rewrite action: skip instead of
+                    // guessing a 302 redirect (I13).
                 }
 
             case "map local":
@@ -213,6 +212,8 @@ public enum ModuleParser {
         case "url": return .url
         case "header-replace": return .headerReplace
         case "header-del": return .headerDel
+        // Callers only pass known kinds; unknown maps to reject
+        // (fail-closed) rather than a guessed redirect.
         default: return .reject
         }
     }

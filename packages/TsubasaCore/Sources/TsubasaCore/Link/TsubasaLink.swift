@@ -74,6 +74,17 @@ public struct HARQConfig: Sendable {
     public var share: Double = 0.5
 
     public init() {}
+
+    public func normalized() -> HARQConfig {
+        var c = self
+        c.deadline = min(max(c.deadline, .milliseconds(10)), .seconds(10))
+        c.settle = min(max(c.settle, .zero), .seconds(5))
+        c.tries = min(max(c.tries, 0), 16)
+        c.keepBytes = min(max(c.keepBytes, 0), 64 * 1024 * 1024)
+        c.decodeMaxBytes = min(max(c.decodeMaxBytes, 0), 64 * 1024 * 1024)
+        c.share = SafeNumeric.clamp(c.share, min: 0, max: 1, fallback: 0.5)
+        return c
+    }
 }
 
 /// Wire v2 protocol link binding sizing, inner framing, trailing TLV fields, FEC + HARQ,
@@ -255,6 +266,8 @@ public final class TsubasaLink: @unchecked Sendable {
                 recs = dec.addSource(gen: 0, idx: Int(f.kemIdx), payload: f.data)
             } else if f.kemKind == repairKind {
                 guard f.data.count == sym + 2 else { return false }
+                if seen.contains(f.kemSeed) { return false }
+                guard seen.count < 4096 else { return false }
                 seen.insert(f.kemSeed)
                 let meta = RepairMeta(gen: 0, k: UInt16(n), e: UInt16(f.data.count), seed: f.kemSeed, mixed: false)
                 recs = dec.addRepair(meta, coded: f.data)
@@ -293,7 +306,10 @@ public final class TsubasaLink: @unchecked Sendable {
             var inp: PQReceiver?
             var done: Bool = false
             var confirmed: Bool = false
-            var answered: Set<UInt8> = []
+            // Last answered have-index only: a Set<UInt8> fills
+            // after 256 ticks and then suppresses every answer
+            // forever when tryNum wraps (S14).
+            var lastAnswered: UInt8? = nil
             var failed: Error?
             var lossless: Bool = false
         }
@@ -318,7 +334,7 @@ public final class TsubasaLink: @unchecked Sendable {
                 if st.confirmed { return }
                 if st.done {
                     st.out = nil
-                    st.answered.removeAll()
+                    st.lastAnswered = nil
                     st.confirmed = true
                 }
             }
@@ -649,7 +665,7 @@ public final class TsubasaLink: @unchecked Sendable {
                     let sender = PQSender(blob: ct, sourceKind: FrameCodec.kemCipherSource, repairKind: FrameCodec.kemCipherRepair)
                     st.out = sender
                     st.inp = nil
-                    st.answered.removeAll()
+                    st.lastAnswered = nil
                     st.done = true
                     return .initial(sender.take(PQState.flightLocked(st)))
                 } catch {
@@ -658,10 +674,10 @@ public final class TsubasaLink: @unchecked Sendable {
                 }
 
             case FrameCodec.kemHave:
-                if st.initiator || !st.done || st.out == nil || st.answered.contains(f.kemIdx) {
+                if st.initiator || !st.done || st.out == nil || st.lastAnswered == f.kemIdx {
                     return .none
                 }
-                st.answered.insert(f.kemIdx)
+                st.lastAnswered = f.kemIdx
                 guard let out = st.out else { return .none }
                 let missing = out.n - Int(f.kemN)
                 if missing <= 0 { return .none }
@@ -1119,7 +1135,8 @@ public final class TsubasaLink: @unchecked Sendable {
         }
     }
 
-    public func enableHARQ(_ cfg: HARQConfig = HARQConfig()) {
+    public func enableHARQ(_ rawCfg: HARQConfig = HARQConfig()) {
+        let cfg = rawCfg.normalized()
         let hasEnc = sendLock.withLock { st -> Bool in
             guard let enc = st.enc else { return false }
             st.harqOn = true
@@ -1711,8 +1728,11 @@ public final class TsubasaLink: @unchecked Sendable {
             guard st.harqOn, let enc = st.enc else { return [] }
             let spare = st.egressPPM >= Self.harqSparePPM ? 1 : 0
             var out: [Data] = []
-            for e in entries {
-                if Int(e.tryNum) < (st.answered[e.gen] ?? 0) { continue }
+            for e in entries.prefix(1024) {
+                let prevAnswered = st.answered[e.gen] ?? 0
+                // tryNum 255 stored as 256; a wrapped 0 is a new
+                // round, not a duplicate.
+                if Int(e.tryNum) < prevAnswered && !(prevAnswered > 255 && e.tryNum == 0) { continue }
                 guard let k = enc.keptSourceCount(for: e.gen) else { continue }
                 var n = k - Int(e.have) + spare
                 if e.tryNum > 0 { n += 1 }

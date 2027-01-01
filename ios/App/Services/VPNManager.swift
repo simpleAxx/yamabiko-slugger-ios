@@ -61,6 +61,7 @@ final class VPNManager {
     private static let lastLaunchedBuildKey = "yamabiko.app.lastLaunchedBuild"
     private static let lastSubCheckAtKey = "yamabiko.subscription.lastCheckAt"
     private static let lastRuleDataCheckAtKey = "yamabiko.ruleData.lastCheckAt"
+    private static let appliedFingerprintsKey = "yamabiko.appliedFingerprints"
 
     /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
     /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
@@ -152,7 +153,11 @@ final class VPNManager {
     /// .disconnected placeholder as truth or auto-reconnect (Plan A:
     /// reopening the app must not tear down a healthy tunnel).
     @ObservationIgnored private var managerLoaded: Bool = false
-    @ObservationIgnored private var pskCache: [String: String] = [:]
+    /// PSK cache keyed by password fingerprint (never the plaintext
+    /// password), capped and TTL'd; in-flight derivations deduped
+    /// so concurrent same-password probes run Argon2 once (I7).
+    @ObservationIgnored private var pskCache: [String: (hex: String, at: Date)] = [:]
+    @ObservationIgnored private var pskInFlight: [String: Task<String, Never>] = [:]
     @ObservationIgnored private var statusObserver: NSObjectProtocol?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
@@ -270,9 +275,19 @@ final class VPNManager {
             logState = prunedLogs
             persistLogs()
         }
-        appliedRulesFingerprint = currentRulesFingerprint
-        appliedModulesFingerprint = modulesFingerprint
-        appliedMitMFingerprint = mitmFingerprint
+        // Restore what the running tunnel actually applied (I8):
+        // assuming current == applied hid pending changes after a
+        // relaunch while the old tunnel kept running.
+        let savedApplied = UserDefaults.standard.stringArray(forKey: Self.appliedFingerprintsKey) ?? []
+        if savedApplied.count == 3 {
+            appliedRulesFingerprint = savedApplied[0]
+            appliedModulesFingerprint = savedApplied[1]
+            appliedMitMFingerprint = savedApplied[2]
+        } else {
+            appliedRulesFingerprint = currentRulesFingerprint
+            appliedModulesFingerprint = modulesFingerprint
+            appliedMitMFingerprint = mitmFingerprint
+        }
         scheduleAutoRefresh(source: "launch")
     }
 
@@ -614,17 +629,33 @@ final class VPNManager {
     }
 
     var currentRulesFingerprint: String {
-        let rulesPart = config.customRules.map { "\($0.enabled ? 1 : 0)|\($0.kind.rawValue)|\($0.value)|\($0.action)|\($0.noResolve ? 1 : 0)" }.joined(separator: ";")
-        let cidrsPart = config.directCIDRs.joined(separator: ",")
-        let modsPart = modulesFingerprint
-        let mitmPart = mitmFingerprint
+        // Length-prefixed fields + content hashes (I5): separator
+        // characters inside values can no longer collide, and
+        // list/geosite/geoip contribute their actual content.
+        func field(_ s: String) -> String { "\(s.utf8.count):\(s)" }
+        let rulesPart = config.customRules.map {
+            [field($0.enabled ? "1" : "0"), field($0.kind.rawValue), field($0.value),
+             field($0.action), field($0.noResolve ? "1" : "0")].joined()
+        }.joined()
+        let cidrsPart = config.directCIDRs.map(field).joined()
         let listPart = cachedListRules.keys.sorted().map { k in
-            "\(k):\(Int(cachedListRules[k]?.fetchedAt ?? 0)):\(cachedListRules[k]?.entries.count ?? 0)"
-        }.joined(separator: ";")
+            field(k) + field(ErrorLogUploadThrottle.fingerprint(
+                (cachedListRules[k]?.entries ?? []).map { "\($0.kind)|\($0.value)|\($0.noResolve ? 1 : 0)" }
+                    .joined(separator: "\n")))
+        }.joined()
         let geositePart = cachedGeosite.keys.sorted().map { k in
-            "\(k):\(Int(cachedGeosite[k]?.fetchedAt ?? 0)):\(cachedGeosite[k]?.entryCount ?? 0)"
-        }.joined(separator: ";")
-        return "\(config.fakeIPEnabled ? 1 : 0)#\(config.fakeIPFilter.joined(separator: ","))#\(config.geoipCNCount)#\(config.geoipCNPackedBase64.count)#\(rulesPart)#\(cidrsPart)#\(modsPart)#\(mitmPart)#\(listPart)#\(geositePart)"
+            field(k) + field(ErrorLogUploadThrottle.fingerprint(
+                cachedGeosite[k]?.packedBase64 ?? ""))
+        }.joined()
+        let parts = [
+            field(config.fakeIPEnabled ? "1" : "0"),
+            config.fakeIPFilter.map(field).joined(),
+            field(ErrorLogUploadThrottle.fingerprint(config.geoipCNPackedBase64)),
+            field(rulesPart), field(cidrsPart),
+            field(modulesFingerprint), field(mitmFingerprint),
+            field(listPart), field(geositePart),
+        ]
+        return ErrorLogUploadThrottle.fingerprint(parts.joined())
     }
 
     var hasPendingRuleChanges: Bool {
@@ -790,9 +821,7 @@ final class VPNManager {
         // confirms it applied the envelope payloads (P0-12);
         // otherwise the 「应用并重连」 buttons stay lit, truthfully.
         if snap.hotSwitchApplied == true {
-            appliedRulesFingerprint = currentRulesFingerprint
-            appliedModulesFingerprint = modulesFingerprint
-            appliedMitMFingerprint = mitmFingerprint
+            markAppliedFingerprints()
         }
         resetMetricsBuffers()
         telemetry = snap
@@ -836,6 +865,7 @@ final class VPNManager {
         // (geosite refresh, old-tunnel stop, save/load, startVPNTunnel).
         let bgGuard = BackgroundTaskGuard(name: "yamabiko.connect")
         defer { bgGuard.end() }
+        let prevDesired = desiredConnected
         // B: persist intent BEFORE any On-Demand disable window below, so
         // a kill mid-switch is recoverable on next launch/foreground.
         desiredConnected = true
@@ -853,18 +883,22 @@ final class VPNManager {
         }
         let built = await buildTunnelConfig(for: node)
         guard let tunnelCfg = built.config else {
+            // Validation failed before touching the tunnel: restore
+            // intent/selection instead of leaving them half-moved.
+            if !automatic {
+                desiredConnected = prevDesired
+                UserDefaults.standard.set(prevDesired, forKey: Self.desiredConnectedKey)
+            }
             if let msg = built.error { showToast(msg, kind: .error) }
             return
         }
 
-        // Select node as active
-        if config.activeID != node.id {
-            config.activeID = node.id
-            saveConfig()
-        }
-
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+            if !automatic {
+                desiredConnected = prevDesired
+                UserDefaults.standard.set(prevDesired, forKey: Self.desiredConnectedKey)
+            }
             showToast("无法序列化隧道配置", kind: .error)
             return
         }
@@ -923,7 +957,9 @@ final class VPNManager {
             let proto = NETunnelProviderProtocol()
             let extID = Self.resolveProviderBundleIdentifier()
             let ipcToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            currentIPCToken = ipcToken
+            // currentIPCToken is only adopted after the profile
+            // save succeeds, so a failed connect cannot strand IPC
+            // on a token the running extension never saw (I4).
             proto.providerBundleIdentifier = extID
             proto.serverAddress = "Yamabiko"
             var provCfg: [String: Any] = [
@@ -934,12 +970,22 @@ final class VPNManager {
             // works for every node even while the tunnel is active.
             var peerHosts: [String] = []
             var seenHosts = Set<String>()
-            for n in config.nodes {
+            // Active + fallback hosts first so the cap can never
+            // drop the hosts that must stay outside utun (H18).
+            var orderedNodes = [node]
+            orderedNodes += config.nodes.filter { $0.id != node.id }
+            for n in orderedNodes {
                 guard let ep = ServerEndpoint.parse(n.server) else { continue }
                 let h = ep.host
                 if !h.isEmpty, seenHosts.insert(h).inserted {
                     peerHosts.append(h)
-                    if peerHosts.count >= 64 { break }
+                    if peerHosts.count >= 128 { break }
+                }
+            }
+            for fb in tunnelCfg.fallbacks {
+                if let h = ServerEndpoint.parse(fb.server)?.host,
+                   !h.isEmpty, seenHosts.insert(h).inserted, peerHosts.count < 128 {
+                    peerHosts.insert(h, at: min(1, peerHosts.count))
                 }
             }
             if !peerHosts.isEmpty {
@@ -949,12 +995,11 @@ final class VPNManager {
             if mitmCore.isActive, let mitmZ = mitmCore.encodeCompressed() {
                 provCfg["mitm_config_z"] = mitmZ
             }
-            if let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) {
-                provCfg["custom_rules_z"] = compressed
+            guard let compressed = encodeCustomRulesFittingBudget(baseConfig: provCfg) else {
+                showToast("规则数据过大，无法下发，请减少规则/模块后重试", kind: .error)
+                return
             }
-            appliedRulesFingerprint = currentRulesFingerprint
-            appliedModulesFingerprint = modulesFingerprint
-            appliedMitMFingerprint = mitmFingerprint
+            provCfg["custom_rules_z"] = compressed
             provCfg["mesh_enabled"] = config.meshEnabled || !tunnelCfg.meshExitSpec.isEmpty || !configuredLaneSpecs.isEmpty
             let subTrim = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !subTrim.isEmpty, let subURL = URL(string: subTrim) {
@@ -962,6 +1007,9 @@ final class VPNManager {
                 if let p = comps?.path, p.hasSuffix("/nodes.txt") {
                     comps?.path = String(p.dropLast("/nodes.txt".count)) + "/mesh-invite"
                     comps?.query = nil
+                    comps?.fragment = nil
+                    comps?.user = nil
+                    comps?.password = nil
                     if let meshURL = comps?.url?.absoluteString {
                         provCfg["mesh_invite_url"] = meshURL
                         let rawID = DeviceIdentity.deviceID.replacingOccurrences(of: "ios-", with: "")
@@ -985,6 +1033,11 @@ final class VPNManager {
             try await mgr.saveToPreferences()
             try await mgr.loadFromPreferences()
             self.manager = mgr
+            currentIPCToken = ipcToken
+            if config.activeID != node.id {
+                config.activeID = node.id
+                saveConfig()
+            }
             observeVPNStatus(for: mgr)
 
             resetMetricsBuffers()
@@ -999,6 +1052,7 @@ final class VPNManager {
             desiredConnected = true
             UserDefaults.standard.set(true, forKey: Self.desiredConnectedKey)
             try mgr.connection.startVPNTunnel()
+            markAppliedFingerprints()
             syncStatusFromCachedManager()
         } catch {
             expectingTunnelStart = false
@@ -1320,7 +1374,50 @@ final class VPNManager {
     }
 
     func saveConfigPublic() {
-        saveConfig()
+        if !saveConfig() {
+            reportProblem("配置保存失败，修改可能未持久化")
+        }
+    }
+
+    private func markAppliedFingerprints() {
+        appliedRulesFingerprint = currentRulesFingerprint
+        appliedModulesFingerprint = modulesFingerprint
+        appliedMitMFingerprint = mitmFingerprint
+        UserDefaults.standard.set(
+            [appliedRulesFingerprint, appliedModulesFingerprint, appliedMitMFingerprint],
+            forKey: Self.appliedFingerprintsKey)
+    }
+
+    /// https-only remote fetch (loopback http allowed for local
+    /// panel dev) with a streaming size cap (I6): oversized bodies
+    /// are aborted while downloading, not after full buffering.
+    nonisolated static func isSecureRemoteURL(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "https" { return url.host?.isEmpty == false }
+        let host = url.host?.lowercased() ?? ""
+        return scheme == "http" && (host == "127.0.0.1" || host == "localhost")
+    }
+
+    nonisolated static func cappedDownload(_ req: URLRequest, maxBytes: Int) async throws -> (Data, URLResponse) {
+        guard let url = req.url, isSecureRemoteURL(url) else {
+            throw NSError(domain: "Yamabiko", code: 20,
+                          userInfo: [NSLocalizedDescriptionKey: "仅允许 https:// 地址（本地 127.0.0.1 除外）"])
+        }
+        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        if resp.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "Yamabiko", code: 22,
+                          userInfo: [NSLocalizedDescriptionKey: "内容过大，已取消下载"])
+        }
+        var data = Data()
+        data.reserveCapacity(min(maxBytes, 1 << 20))
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > maxBytes {
+                throw NSError(domain: "Yamabiko", code: 22,
+                              userInfo: [NSLocalizedDescriptionKey: "内容过大，已取消下载"])
+            }
+        }
+        return (data, resp)
     }
 
     /// Records an error (log + `problem` + auto-upload) and surfaces it as a
@@ -1391,7 +1488,7 @@ final class VPNManager {
 
     func refreshSubscription(silent: Bool = false, trigger: String = "manual") async {
         let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: urlStr), url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else {
+        guard let url = URL(string: urlStr), Self.isSecureRemoteURL(url) else {
             if !silent { reportProblem("订阅地址无效，请输入正确的 https://.../nodes.txt") }
             return
         }
@@ -1410,7 +1507,7 @@ final class VPNManager {
             req.setValue(DeviceIdentity.deviceID, forHTTPHeaderField: "X-Device-Id")
             req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await Self.cappedDownload(req, maxBytes: 4 * 1024 * 1024)
             guard let http = response as? HTTPURLResponse else {
                 throw NSError(domain: "YamabikoSub", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效响应"])
             }
@@ -1632,14 +1729,10 @@ final class VPNManager {
     private func fetchImportText(from url: URL) async throws -> String {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.cappedDownload(req, maxBytes: 5_000_000)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw NSError(domain: "Yamabiko", code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
-        }
-        guard data.count <= 5_000_000 else {
-            throw NSError(domain: "Yamabiko", code: 22,
-                          userInfo: [NSLocalizedDescriptionKey: "内容过大（超过 5 MB），已取消导入"])
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -1747,13 +1840,23 @@ final class VPNManager {
     // MARK: - Node Latency Probing
 
     private func derivePSKHexCached(password: String) async -> String {
-        if let cached = pskCache[password] {
-            return cached
+        let key = ErrorLogUploadThrottle.fingerprint(password)
+        if let cached = pskCache[key], Date().timeIntervalSince(cached.at) < 3600 {
+            return cached.hex
         }
-        let derived = await Task.detached(priority: .userInitiated) {
+        if let inFlight = pskInFlight[key] {
+            return await inFlight.value
+        }
+        let task = Task.detached(priority: .userInitiated) {
             Argon2id.derivePSKHex(password: password)
-        }.value
-        pskCache[password] = derived
+        }
+        pskInFlight[key] = task
+        let derived = await task.value
+        pskInFlight.removeValue(forKey: key)
+        if pskCache.count >= 32, let oldest = pskCache.min(by: { $0.value.at < $1.value.at })?.key {
+            pskCache.removeValue(forKey: oldest)
+        }
+        pskCache[key] = (derived, Date())
         return derived
     }
 
@@ -1790,18 +1893,24 @@ final class VPNManager {
             derivedByPassword[pw] = await derivePSKHexCached(password: pw)
         }
 
-        await withTaskGroup(of: (String, NodeProbeResult).self) { group in
-            for n in nodes {
-                let nid = n.id
-                let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
-                let pskHex = derivedByPassword[pw] ?? ""
-                group.addTask {
-                    let res = await Self.probeNode(n, pskHex: pskHex)
-                    return (nid, res)
+        // Bounded probe concurrency (I7): chunks of 8.
+        var index = 0
+        while index < nodes.count {
+            let chunk = Array(nodes[index..<min(index + 8, nodes.count)])
+            index += chunk.count
+            await withTaskGroup(of: (String, NodeProbeResult).self) { group in
+                for n in chunk {
+                    let nid = n.id
+                    let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pskHex = derivedByPassword[pw] ?? ""
+                    group.addTask {
+                        let res = await Self.probeNode(n, pskHex: pskHex)
+                        return (nid, res)
+                    }
                 }
-            }
-            for await (nid, res) in group {
-                probeResults[nid] = res
+                for await (nid, res) in group {
+                    probeResults[nid] = res
+                }
             }
         }
         showToast("已完成 \(nodes.count) 个节点测速")
@@ -1970,9 +2079,8 @@ final class VPNManager {
         isUpdatingRules = true
         defer { isUpdatingRules = false }
         do {
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+            let (data, resp) = try await Self.cappedDownload(req, maxBytes: 8 * 1024 * 1024)
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 if !silent { recordError("导入规则失败：HTTP \(http.statusCode)") }
                 return false
@@ -2165,7 +2273,7 @@ final class VPNManager {
                                  timeoutInterval: 30)
             req.setValue("yamabiko-ios", forHTTPHeaderField: "User-Agent")
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await Self.cappedDownload(req, maxBytes: 4 * 1024 * 1024)
                 guard let http = resp as? HTTPURLResponse else {
                     lastError = "\(source.name)：无 HTTP 响应"
                     continue
@@ -2371,7 +2479,7 @@ final class VPNManager {
         if let etag, !etag.isEmpty {
             req.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await cappedDownload(req, maxBytes: maxBytes),
               let http = resp as? HTTPURLResponse else {
             return .failed
         }
@@ -2514,7 +2622,10 @@ final class VPNManager {
                 return encoded
             }
         }
-        return lastEncoded
+        // Still over budget: fail rather than hand the system an
+        // oversized providerConfiguration (I5).
+        _ = lastEncoded
+        return nil
     }
 
     // MARK: - Modules (.sgmodule / .module / .plugin / QX)
@@ -2584,9 +2695,8 @@ final class VPNManager {
             return false
         }
         do {
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+            let (data, resp) = try await Self.cappedDownload(req, maxBytes: 4 * 1024 * 1024)
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 if !silent { recordError("下载模块失败：HTTP \(http.statusCode)") }
                 return false
@@ -2611,7 +2721,8 @@ final class VPNManager {
         for i in mod.scripts.indices {
             let sURLStr = mod.scripts[i].scriptURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if mod.scripts[i].scriptContent.isEmpty, !sURLStr.isEmpty, let sURL = URL(string: sURLStr) {
-                if let (sData, sResp) = try? await URLSession.shared.data(from: sURL),
+                let sReq = URLRequest(url: sURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                if let (sData, sResp) = try? await Self.cappedDownload(sReq, maxBytes: 1024 * 1024),
                    let http = sResp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                     let js = String(decoding: sData, as: UTF8.self)
                     if !js.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2933,11 +3044,49 @@ final class VPNManager {
 
     private func sanitizeText(_ text: String) -> String {
         var out = text
-        for n in config.nodes where n.password.count >= 4 {
-            out = out.replacingOccurrences(of: n.password, with: "<redacted>")
+        var secrets = Set<String>()
+        for n in config.nodes {
+            if n.password.count >= 3 { secrets.insert(n.password) }
+            if n.proxyUsername.count >= 3 { secrets.insert(n.proxyUsername) }
+        }
+        for raw in [config.subscriptionURL, config.errorUploadURL, config.rulePackURL]
+            + config.modules.map(\.sourceURL) {
+            if let comps = URLComponents(string: raw) {
+                for seg in comps.path.split(separator: "/") where seg.count >= 8 {
+                    secrets.insert(String(seg))
+                }
+                if let user = comps.user, user.count >= 3 { secrets.insert(user) }
+                if let pass = comps.password, pass.count >= 3 { secrets.insert(pass) }
+                for item in comps.queryItems ?? [] {
+                    if let v = item.value, v.count >= 4 { secrets.insert(v) }
+                }
+            }
+        }
+        let auth = config.errorUploadAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+        if auth.count >= 3 { secrets.insert(auth) }
+        if currentIPCToken.count >= 8 { secrets.insert(currentIPCToken) }
+        for secret in secrets.sorted(by: { $0.count > $1.count }) {
+            out = out.replacingOccurrences(of: secret, with: "<redacted>")
         }
         if !config.mitm.caKeyPEM.isEmpty {
             out = out.replacingOccurrences(of: config.mitm.caKeyPEM, with: "<redacted-key>")
+        }
+        // Generic shapes: PEM blocks, Authorization/Bearer values,
+        // URL userinfo, token-ish query params, long hex (PSK).
+        let patterns: [(String, String)] = [
+            ("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", "<redacted-key>"),
+            ("(?i)(authorization\\s*[:=]\\s*)\\S+", "$1<redacted>"),
+            ("(?i)bearer\\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer <redacted>"),
+            ("(?i)([a-z][a-z0-9+.-]*://)[^/@\\s]+@", "$1<redacted>@"),
+            ("(?i)([?&](?:token|auth|key|password|secret|access_token)=)[^&\\s]+", "$1<redacted>"),
+            ("\\b[0-9a-fA-F]{64}\\b", "<redacted>"),
+        ]
+        for (pattern, replacement) in patterns {
+            if let re = try? NSRegularExpression(pattern: pattern) {
+                out = re.stringByReplacingMatches(
+                    in: out, range: NSRange(out.startIndex..., in: out),
+                    withTemplate: replacement)
+            }
         }
         return out
     }
@@ -3335,7 +3484,7 @@ final class VPNManager {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
-            }) ?? managers.first {
+            }) {
                 self.manager = existing
                 if let tok = (existing.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["ipc_token"] as? String {
                     self.currentIPCToken = tok
@@ -3359,9 +3508,11 @@ final class VPNManager {
             return mgr
         }
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        // Exact provider bundle ID only: adopting another app's /
+        // stale profile would drive the wrong tunnel (I8).
         if let existing = managers.first(where: {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
-        }) ?? managers.first {
+        }) {
             self.manager = existing
             return existing
         }
@@ -3685,6 +3836,15 @@ final class VPNManager {
             appSupport?.appendingPathComponent("yamabiko-ios/config.json"),
         ].compactMap { $0 }
 
+        if fm.fileExists(atPath: configURL.path),
+           let raw = try? Data(contentsOf: configURL),
+           (try? JSONDecoder().decode(AppConfig.self, from: raw)) == nil {
+            // Current config exists but is corrupt: preserve it for
+            // recovery instead of silently rolling back to a legacy
+            // file and overwriting the current one (I10).
+            let backup = configURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+            try? fm.copyItem(at: configURL, to: backup)
+        }
         for url in candidates {
             if let raw = try? Data(contentsOf: url),
                var loaded = try? JSONDecoder().decode(AppConfig.self, from: raw) {

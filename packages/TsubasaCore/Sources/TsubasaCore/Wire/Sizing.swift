@@ -64,11 +64,14 @@ public struct SizingParams: Equatable, Sendable {
         win: DropWindow = DropWindow(),
         policy: SizingPolicy = .auto
     ) {
-        self.overhead = overhead
-        self.dataHdr = dataHdr
-        self.fragHdr = fragHdr
-        self.maxWire = maxWire
-        self.win = win
+        self.overhead = min(max(overhead, 0), 4096)
+        self.dataHdr = min(max(dataHdr, 0), 4096)
+        self.fragHdr = min(max(fragHdr, 0), 4096)
+        self.maxWire = min(max(maxWire, 0), Self.maxUDPPayload)
+        self.win = DropWindow(
+            lo: min(max(win.lo, 0), Self.maxUDPPayload),
+            hi: min(max(win.hi, 0), Self.maxUDPPayload)
+        )
         self.policy = policy
     }
 
@@ -91,7 +94,7 @@ public struct SizingParams: Equatable, Sendable {
     }
 
     public func plan(appLength app: Int) throws -> [SizingChunk] {
-        if app < 0 {
+        if app < 0 || app > 16_777_216 {
             throw SizingError.negativeAppLength(app)
         }
         let plain = dataHdr + app

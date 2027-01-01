@@ -451,8 +451,14 @@ final class UDPSocketSlot: @unchecked Sendable {
                 var batch: [Data] = []
                 batch.reserveCapacity(128)
                 for _ in 0..<256 {
+                    if self.stateLock.withLock({ $0.closed }) { break }
+                    // MSG_TRUNC (0x10 Darwin): oversized datagrams
+                    // are dropped whole, never delivered truncated.
                     let n = recvBox.bytes.withUnsafeMutableBytes { raw in
-                        Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
+                        Darwin.recv(self.fd, raw.baseAddress, raw.count, 0x10)
+                    }
+                    if n > recvBox.bytes.count {
+                        continue
                     }
                     if n <= 0 {
                         if n < 0 && errno == EMSGSIZE {
@@ -590,8 +596,12 @@ final class UDPSocketSlot: @unchecked Sendable {
 
     @discardableResult
     func sendRawDatagram(_ raw: Data) -> Bool {
-        if stateLock.withLock({ $0.closed }) { return false }
-        let sent = Self.sendWithDFRecovery(fd: fd, family: addr.family, data: raw)
+        // Hold the lock across the syscall so close() cannot
+        // cancel/close the fd mid-send and have it reused (T7).
+        let sent: Int = stateLock.withLock { st in
+            guard !st.closed else { return -1 }
+            return Self.sendWithDFRecovery(fd: fd, family: addr.family, data: raw)
+        }
         // Audit P0-14: EAGAIN/ENOBUFS/EMSGSIZE mean the datagram
         // never entered the kernel send queue. Reporting success
         // booked it as in-flight upstream and delayed recovery to
@@ -666,15 +676,18 @@ final class UDPSocketSlot: @unchecked Sendable {
         let shaper = flowShaper
         let sockFD = fd
         let fam = addr.family
-        var allOK = true
-        for sealed in sealedBatch {
-            let wire = shaper?.wrap(sealed) ?? sealed
-            let sent = Self.sendWithDFRecovery(fd: sockFD, family: fam, data: wire)
-            if sent < 0 {
-                allOK = false
+        return stateLock.withLock { st -> Bool in
+            guard !st.closed else { return false }
+            var allOK = true
+            for sealed in sealedBatch {
+                let wire = shaper?.wrap(sealed) ?? sealed
+                let sent = Self.sendWithDFRecovery(fd: sockFD, family: fam, data: wire)
+                if sent < 0 {
+                    allOK = false
+                }
             }
+            return allOK
         }
-        return allOK
     }
 
     func close() {
@@ -810,6 +823,12 @@ final class UDPMultiPath: @unchecked Sendable {
         onPathBackKeepalive: (@Sendable (UInt8) -> Data?)? = nil,
         onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) throws -> (link: TsubasaLink, wire: UDPMultiPath, rttMs: Int) {
+        // Endpoint/port list ceilings (T8).
+        let extraEndpoints = Array(extraEndpoints.prefix(8))
+        var seenPorts = Set<UInt16>()
+        let serverPorts = Array(serverPorts.filter { $0 != 0 && seenPorts.insert($0).inserted }.prefix(64))
+        let paths = min(max(paths, 1), TsubasaCrypto.maxPaths)
+        let timeoutSeconds = SafeNumeric.seconds(timeoutSeconds, cap: 60)
         let baseAddr = try ResolvedAddress.resolve(host: endpoint.host, port: endpoint.port)
         var extraAddrs: [(addr: ResolvedAddress, port: UInt16)] = []
         for ep in extraEndpoints {
@@ -1782,10 +1801,13 @@ final class UDPMultiPath: @unchecked Sendable {
                     let rev = pfds[idx].revents
                     if (rev & Int16(POLLIN | POLLERR | POLLHUP)) == 0 { continue }
 
-                    while true {
+                    var drained = 0
+                    while drained < 64 && ContinuousClock.now < deadline {
+                        drained += 1
                         let n = recvBuf.withUnsafeMutableBytes { raw in
-                            Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0)
+                            Darwin.recv(sockets[idx].fd, raw.baseAddress, raw.count, 0x10)
                         }
+                        if n > recvBuf.count { continue }
                         if n <= 0 { break }
 
                         let rawResp = Data(bytes: recvBuf, count: n)

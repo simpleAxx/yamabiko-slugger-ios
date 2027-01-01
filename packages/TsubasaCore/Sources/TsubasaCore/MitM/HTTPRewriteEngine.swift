@@ -60,13 +60,41 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
 
     public var isEmpty: Bool { rules.isEmpty }
 
+    /// Nested-quantifier shape (`(a+)+`, `(a*)*`, `(a+){2,}`) is the
+    /// classic catastrophic-backtracking pattern; NSRegularExpression
+    /// has no timeout, so such rules are refused at compile time and
+    /// pattern/rule counts are capped (audit R1).
+    private static let nestedQuantifier = try? NSRegularExpression(
+        pattern: #"\([^)]*[+*][^)]*\)[+*{]"#)
+
+    static func isSafePattern(_ pat: String) -> Bool {
+        guard !pat.isEmpty, pat.count <= 1024 else { return false }
+        if let re = nestedQuantifier,
+           re.firstMatch(in: pat, range: NSRange(pat.startIndex..., in: pat)) != nil {
+            return false
+        }
+        return true
+    }
+
+    static func sanitizedHeaderValue(_ v: String) -> String {
+        String(v.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+            .map(Character.init)).prefix(8192).description
+    }
+
+    static func isValidHeaderName(_ k: String) -> Bool {
+        !k.isEmpty && k.count <= 128 && k.unicodeScalars.allSatisfy {
+            ($0.value >= 0x21 && $0.value <= 0x7E) && !":()<>@[\\]".unicodeScalars.contains($0)
+        }
+    }
+
     public init(rules: [RewriteRule]) {
         var compiled: [CompiledRule] = []
-        for r in rules {
+        for r in rules.prefix(512) {
             guard r.enabled else { continue }
             let pat = r.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
             let kind = r.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !pat.isEmpty, Self.supportedKinds.contains(kind) else { continue }
+            guard Self.isSafePattern(pat), Self.supportedKinds.contains(kind),
+                  r.replacement.count <= 8192 else { continue }
             guard let regex = try? NSRegularExpression(pattern: pat) else { continue }
             compiled.append(CompiledRule(regex: regex, replacement: r.replacement, kind: kind))
         }
@@ -94,26 +122,58 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
             return nil
         }
 
+        guard headData.count <= 65_536 else { return nil }
         let lines = headText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard lines.count <= 200, let requestLine = lines.first else { return nil }
+        // Bare LF / obs-fold / duplicate Host or Content-Length is
+        // request smuggling shape (R2): reject, never pass through
+        // to be reinterpreted differently by the origin.
+        func badRequest() -> HTTPRewriteOutcome {
+            HTTPRewriteOutcome(
+                syntheticResponse: Self.synthResponse(code: 400, reason: "Bad Request",
+                                                     contentType: "text/plain", body: Data()),
+                ruleKind: "reject", matchedURL: "")
+        }
+        if lines.contains(where: { $0.contains("\n") || $0.contains("\r")
+            || $0.hasPrefix(" ") || $0.hasPrefix("\t") }) {
+            return badRequest()
+        }
         let reqParts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
-        guard reqParts.count == 3 else { return nil }
+        guard reqParts.count == 3, reqParts[2].hasPrefix("HTTP/") else { return nil }
 
         let method = reqParts[0]
         var target = reqParts[1]
         let version = reqParts[2]
+        guard target.count <= 8192 else { return badRequest() }
 
         var headers: [(String, String)] = []
         var hostHeader = ""
+        var seenHost = false
+        var seenCL: String?
+        var seenTE = false
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else { return badRequest() }
             let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if k.lowercased() == "host" {
+            guard Self.isValidHeaderName(k), v.count <= 8192 else { return badRequest() }
+            switch k.lowercased() {
+            case "host":
+                if seenHost { return badRequest() }
+                seenHost = true
                 hostHeader = v
+            case "content-length":
+                if let prev = seenCL, prev != v { return badRequest() }
+                if seenCL != nil { return badRequest() }
+                seenCL = v
+                guard Int(v) != nil, (Int(v) ?? -1) >= 0 else { return badRequest() }
+            case "transfer-encoding":
+                seenTE = true
+            default:
+                break
             }
             headers.append((k, v))
         }
+        if seenTE && seenCL != nil { return badRequest() }
 
         var effHost = hostHeader.isEmpty ? fallbackHost : hostHeader
         let schemeLower = scheme.lowercased()
@@ -135,6 +195,16 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
         var targetHost: String?
         var targetPort: UInt16?
         var lastKind: String?
+        // Absolute-form: the URL authority, not the (possibly
+        // different) Host header / SNI fallback, is the real target.
+        if target.lowercased().hasPrefix("http://") || target.lowercased().hasPrefix("https://"),
+           let comps = URLComponents(string: target), let h = comps.host, !h.isEmpty {
+            targetHost = h
+            targetScheme = (comps.scheme ?? schemeLower).lowercased()
+            if let p = comps.port, (1...65_535).contains(p) {
+                targetPort = UInt16(p)
+            }
+        }
 
         for rule in rules {
             let nsRange = NSRange(fullURL.startIndex..., in: fullURL)
@@ -215,7 +285,9 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
                     continue
                 }
                 let newScheme = (comps.scheme ?? scheme).lowercased()
-                let newPort = comps.port.map(UInt16.init) ?? (newScheme == "https" ? 443 : 80)
+                guard newScheme == "http" || newScheme == "https" else { continue }
+                if let p = comps.port, !(1...65_535).contains(p) { continue }
+                let newPort = comps.port.map { UInt16($0) } ?? (newScheme == "https" ? 443 : 80)
                 let defaultPort = newScheme == "https" ? 443 : 80
                 let newHostHeader = (Int(newPort) == defaultPort) ? newHost : "\(newHost):\(newPort)"
                 var newPath = comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath
@@ -235,7 +307,8 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
                 if let sep = rule.replacement.firstIndex(where: { $0 == ":" || $0 == "=" }) {
                     let k = String(rule.replacement[..<sep]).trimmingCharacters(in: .whitespaces)
                     let v = String(rule.replacement[rule.replacement.index(after: sep)...]).trimmingCharacters(in: .whitespaces)
-                    if !k.isEmpty {
+                    if Self.isValidHeaderName(k),
+                       !v.contains("\r"), !v.contains("\n") {
                         Self.setHeader(&headers, name: k, value: v)
                         if k.lowercased() == "host" && !v.isEmpty {
                             effHost = v
@@ -353,13 +426,27 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
         let method = reqParts[0]
         let target = reqParts[1]
 
+        guard headData.count <= 65_536, lines.count <= 200,
+              !lines.contains(where: { $0.contains("\n") || $0.hasPrefix(" ") || $0.hasPrefix("\t") })
+        else { return nil }
         var headers: [(String, String)] = []
         var hostHeader = ""
+        var seenHost = false
+        var seenCL: String?
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else { return nil }
             let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if k.lowercased() == "host" { hostHeader = v }
+            guard Self.isValidHeaderName(k) else { return nil }
+            if k.lowercased() == "host" {
+                if seenHost { return nil }
+                seenHost = true
+                hostHeader = v
+            }
+            if k.lowercased() == "content-length" {
+                if seenCL != nil { return nil }
+                seenCL = v
+            }
             headers.append((k, v))
         }
         var effHost = hostHeader.isEmpty ? fallbackHost : hostHeader
@@ -380,16 +467,26 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
     }
 
     private static func applyReplacement(_ regex: NSRegularExpression, source: String, template: String) -> String {
+        guard source.count <= 8192 else { return source }
         let range = NSRange(source.startIndex..., in: source)
-        return regex.stringByReplacingMatches(in: source, range: range, withTemplate: template)
+        let out = regex.stringByReplacingMatches(in: source, range: range, withTemplate: template)
+        return out.count <= 8192 ? out : source
     }
 
     private static func setHeader(_ headers: inout [(String, String)], name: String, value: String) {
         let low = name.lowercased()
+        let clean = sanitizedHeaderValue(value)
         if let idx = headers.firstIndex(where: { $0.0.lowercased() == low }) {
-            headers[idx] = (headers[idx].0, value)
+            headers[idx] = (headers[idx].0, clean)
+            // Drop duplicates: leaving a second Host/CL behind is
+            // exactly the smuggling shape R2 describes.
+            var i = headers.count - 1
+            while i > idx {
+                if headers[i].0.lowercased() == low { headers.remove(at: i) }
+                i -= 1
+            }
         } else {
-            headers.append((name, value))
+            headers.append((name, clean))
         }
     }
 
@@ -400,12 +497,14 @@ public final class HTTPRewriteEngine: @unchecked Sendable {
         body: Data,
         extraHeaders: [(String, String)] = []
     ) -> Data {
-        var lines = ["HTTP/1.1 \(code) \(reason)"]
+        let safeCode = min(max(code, 100), 599)
+        let safeReason = sanitizedHeaderValue(reason)
+        var lines = ["HTTP/1.1 \(safeCode) \(safeReason.isEmpty ? "OK" : safeReason)"]
         if !contentType.isEmpty {
-            lines.append("Content-Type: \(contentType)")
+            lines.append("Content-Type: \(sanitizedHeaderValue(contentType))")
         }
-        for (k, v) in extraHeaders {
-            lines.append("\(k): \(v)")
+        for (k, v) in extraHeaders where isValidHeaderName(k) {
+            lines.append("\(k): \(sanitizedHeaderValue(v))")
         }
         lines.append("Content-Length: \(body.count)")
         lines.append("Connection: close")
