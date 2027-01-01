@@ -1009,6 +1009,21 @@ private struct NodeEditorSheet: View {
                         Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
 
                         HStack {
+                            Text("多端口 ports")
+                            Spacer()
+                            TextField("如 443,16100，留空不用", text: $draft.serverPorts)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numbersAndPunctuation)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+                        if !draft.serverPorts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("已设置 ports：客户端只按 ports 连接，服务器地址里的主端口失效（仅协议格式必填、旧客户端回落用）。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack {
                             Text("端口跳跃")
                             Spacer()
                             TextField("留空锚定基础端口", text: $draft.portHop)

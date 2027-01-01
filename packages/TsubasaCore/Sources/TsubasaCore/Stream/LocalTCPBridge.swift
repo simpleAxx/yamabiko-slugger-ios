@@ -360,18 +360,20 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 }
                 let key = FlowKey(srcIP: hdr.srcIP, srcPort: hdr.srcPort, dstIP: hdr.dstIP, dstPort: hdr.dstPort)
                 let isSYNOnly = (hdr.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN
-                // Unmapped FakeIP SYN: always capture (even when new streams
-                // are unavailable or the connection cap is full) so
-                // `handleSYN` can fail it closed with RST instead of the
-                // 198.18.x.x packet leaking toward the proxy/tunnel. No key
-                // is registered — there is no flow to track.
                 // Any FakeIP SYN is captured (H5): mapped or not,
                 // cap full or streams unavailable, it must never
                 // passthrough to the tunnel with a 198.18 dst.
                 // handleSYN fails it closed when it cannot open.
+                // A mapped/openable SYN must also register its key:
+                // otherwise the client's handshake ACK and payload
+                // bypass the bridge as passthrough and the flow dies
+                // with retx-exhausted (Build 110 regression).
                 let isFakeIPSYN = isSYNOnly && !keys.contains(key)
                     && FakeIPPool.isFakeIP(hdr.dstIP)
                 if isFakeIPSYN {
+                    if allowNewStreams && keys.count < Self.maxConnections {
+                        keys.insert(key)
+                    }
                     cap.append(pkt)
                 } else if keys.contains(key) {
                     cap.append(pkt)
