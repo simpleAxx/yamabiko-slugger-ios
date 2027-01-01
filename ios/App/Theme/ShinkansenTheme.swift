@@ -48,6 +48,23 @@ extension Color {
     static let ybSlate = Color(red: 0x64 / 255, green: 0x74 / 255, blue: 0x8B / 255) // #64748B
 }
 
+/// Allow `.foregroundStyle(.ybDanger)` etc.: implicit-member lookup for
+/// ShapeStyle does not see the Color extension above.
+extension ShapeStyle where Self == Color {
+    static var ybBackground: Color { .ybBackground }
+    static var ybCard: Color { .ybCard }
+    static var ybSurfaceMuted: Color { .ybSurfaceMuted }
+    static var ybBorder: Color { .ybBorder }
+    static var ybSuccess: Color { .ybSuccess }
+    static var ybWarning: Color { .ybWarning }
+    static var ybDanger: Color { .ybDanger }
+    static var ybViolet: Color { .ybViolet }
+    static var ybInfo: Color { .ybInfo }
+    static var ybTeal: Color { .ybTeal }
+    static var ybPink: Color { .ybPink }
+    static var ybSlate: Color { .ybSlate }
+}
+
 /// Precision-dashboard layout constants: 16pt cards, 44pt minimum hit area.
 enum YBLayout {
     static let cardCornerRadius: CGFloat = 16

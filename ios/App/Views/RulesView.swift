@@ -169,13 +169,15 @@ struct RulesView: View {
                             Button {
                                 runDomainTest()
                             } label: {
-                                if testingDomain {
-                                    ProgressView()
-                                        .scaleEffect(0.85)
-                                } else {
-                                    Text("测试")
-                                        .fontWeight(.semibold)
-                                        .foregroundStyle(accent)
+                                Group {
+                                    if testingDomain {
+                                        ProgressView()
+                                            .scaleEffect(0.85)
+                                    } else {
+                                        Text("测试")
+                                            .fontWeight(.semibold)
+                                            .foregroundStyle(accent)
+                                    }
                                 }
                                 .frame(minWidth: YBLayout.minHitHeight, minHeight: YBLayout.minHitHeight)
                                 .contentShape(Rectangle())
