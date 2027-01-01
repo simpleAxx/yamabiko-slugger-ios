@@ -338,6 +338,57 @@ final class AlongLinkState {
         openRun || burstDueAt != nil || came.lackCount > 0 || !prevLots.isEmpty
     }
 
+    /// Soonest time `flush`/`askLots` can emit something new, mirroring
+    /// their gates exactly so the alarm never wakes into a no-op round:
+    /// tail flush at `lastSourceAt + wait`, delayed burst at `burstDueAt`,
+    /// and a HARQ ask at the later of the 12ms cadence gate and the oldest
+    /// missing symbol ageing past the ask wait. `nil` when idle.
+    func nextDeadline(now: ContinuousClock.Instant, slowestRTTSeconds: Double) -> ContinuousClock.Instant? {
+        var best: ContinuousClock.Instant?
+        func consider(_ at: ContinuousClock.Instant?) {
+            guard let at else { return }
+            if best == nil || at < best! { best = at }
+        }
+        if openRun, let lastAt = lastSourceAt {
+            let waitSec: Double
+            if sendGapSec >= Self.soonSec {
+                waitSec = Self.quietSec
+            } else {
+                waitSec = min(max(sendGapSec * 1.25, Self.quietSec), Self.soonSec)
+            }
+            consider(lastAt + streamDurationFromSeconds(waitSec))
+        }
+        consider(burstDueAt)
+        if came.lackCount > 0 || !prevLots.isEmpty {
+            let cadence = lastAskAt.map { $0 + streamDurationFromSeconds(Self.asksEverySec) } ?? now
+            let waitSec = max(Self.asksEverySec, lateWaitSec)
+            if !prevLots.isEmpty {
+                // The repeat lot goes out on cadence alone.
+                consider(cadence)
+            } else if came.missingLot(
+                before: now - streamDurationFromSeconds(waitSec),
+                after: askedTo,
+                maxCount: Self.lotMax,
+                maxSpan: Self.longSpan
+            ) != nil {
+                consider(cadence)
+            } else if let oldest = came.oldestMissingSince,
+                      oldest + streamDurationFromSeconds(waitSec) > now {
+                // Nothing askable until the oldest lack ages past the wait.
+                consider(max(cadence, oldest + streamDurationFromSeconds(waitSec)))
+            } else if let roundAt {
+                // Everything askable was already asked this round; the next
+                // ask is when the round expires and askedTo resets. Naming
+                // a past time here would spin the alarm at its 1ms floor
+                // for a whole RTT.
+                consider(max(cadence, roundAt + streamDurationFromSeconds(slowestRTTSeconds + 0.024)))
+            }
+            // Otherwise held rows already cover the lack (ask budget <= 0):
+            // only an arrival changes that, so no time is named.
+        }
+        return best
+    }
+
     func encodeSource(
         inner: Data,
         activePaths: [UInt8],

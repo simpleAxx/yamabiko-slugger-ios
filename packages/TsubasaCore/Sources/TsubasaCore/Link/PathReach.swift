@@ -215,6 +215,17 @@ public final class PathReach {
         return out
     }
 
+    /// Soonest scheduled periodic re-probe (`dueReprobes`), or `nil`.
+    public func nextReprobeDeadline() -> ContinuousClock.Instant? {
+        var best: ContinuousClock.Instant?
+        for ps in paths where !ps.probing && ps.ceiling > 0 {
+            if let at = ps.nextProbeAt, best == nil || at < best! {
+                best = at
+            }
+        }
+        return best
+    }
+
     /// Copies discovered MTU ceilings from an earlier link across session hops and schedules immediate re-verification.
     public func inherit(from old: PathReach, now: ContinuousClock.Instant = .now) {
         for idx in 0..<min(paths.count, old.paths.count) {

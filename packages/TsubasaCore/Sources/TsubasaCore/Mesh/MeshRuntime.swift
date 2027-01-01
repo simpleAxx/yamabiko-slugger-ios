@@ -648,6 +648,100 @@ public final class MeshDoor: @unchecked Sendable {
 
 // MARK: - Live Peer-to-Peer Mesh Runtime (`relay/{mesh,door,talk,via,find,asked,nodeexit,adapter}.go`)
 
+/// Classification of a mesh session decode failure for retirement purposes.
+///
+/// Only `.authFailed` proves the session keys no longer match the peer's:
+/// the AEAD open itself failed. Replay duplicates / too-old counters and
+/// `firstKeys` are all thrown *after* a successful AEAD open (see
+/// `TsubasaSession.openPacket` / `TsubasaLink.decodeWithPath`), so they prove
+/// the keys still match — e.g. six duplicated datagrams on a lossy path must
+/// never retire a healthy session. Short / wrong-session packets are stray
+/// traffic that says nothing about this session's keys either.
+enum MeshDecodeFailureKind: String, Equatable, Sendable {
+    case authFailed
+    case replayDuplicate
+    case replayTooOld
+    case firstKeys
+    case shortPacket
+    case wrongSession
+    case other
+
+    static func classify(_ error: Error) -> MeshDecodeFailureKind {
+        if let e = error as? TsubasaCryptoError {
+            switch e {
+            case .authFailed: return .authFailed
+            case .replayDuplicate: return .replayDuplicate
+            case .replayTooOld: return .replayTooOld
+            case .shortPacket: return .shortPacket
+            case .wrongSession: return .wrongSession
+            default: return .other
+            }
+        }
+        if let e = error as? TsubasaLinkError, e == .firstKeys {
+            return .firstKeys
+        }
+        return .other
+    }
+
+    /// Whether this failure was thrown after a successful AEAD open and so
+    /// proves the session keys still match the peer's.
+    var provesKeysMatch: Bool {
+        switch self {
+        case .replayDuplicate, .replayTooOld, .firstKeys:
+            return true
+        case .authFailed, .shortPacket, .wrongSession, .other:
+            return false
+        }
+    }
+}
+
+/// Consecutive-auth-failure counter driving mesh session retirement.
+///
+/// Retirement needs `retireThreshold` *consecutive* `.authFailed` failures.
+/// A successful decode — or a failure that proves the keys match (replay /
+/// firstKeys) — resets the streak; stray short / wrong-session / other
+/// packets neither advance nor reset it. Per-kind totals are kept for the
+/// life of the session purely as log diagnostics.
+struct MeshDecodeFailureTracker: Equatable, Sendable {
+    static let retireThreshold = 6
+
+    private(set) var consecutiveAuthFailures = 0
+    private(set) var authFailedTotal = 0
+    private(set) var replayTotal = 0
+    private(set) var firstKeysTotal = 0
+    private(set) var otherTotal = 0
+
+    /// Records one decode failure; returns true when the session should be
+    /// retired (the auth-failure streak reached the threshold).
+    mutating func noteFailure(_ kind: MeshDecodeFailureKind) -> Bool {
+        switch kind {
+        case .authFailed:
+            authFailedTotal += 1
+            consecutiveAuthFailures += 1
+        case .replayDuplicate, .replayTooOld:
+            replayTotal += 1
+            consecutiveAuthFailures = 0
+        case .firstKeys:
+            firstKeysTotal += 1
+            consecutiveAuthFailures = 0
+        case .shortPacket, .wrongSession, .other:
+            otherTotal += 1
+        }
+        return consecutiveAuthFailures >= Self.retireThreshold
+    }
+
+    mutating func noteSuccess() {
+        consecutiveAuthFailures = 0
+    }
+
+    /// Compact `key=value` diagnostics for decode-failure / retirement logs.
+    var diagnostic: String {
+        "authStreak=\(consecutiveAuthFailures)/\(Self.retireThreshold)"
+            + " authTotal=\(authFailedTotal) replayTotal=\(replayTotal)"
+            + " firstKeysTotal=\(firstKeysTotal) otherTotal=\(otherTotal)"
+    }
+}
+
 /// Live Mesh runtime for a single network (`MeshDir` + `MeshMap` + `MeshDoor` + `MeshDHTNode` + Talks + Via Relay).
 ///
 /// **iOS 50 MiB Jetsam Discipline (`#if os(iOS)`)**:
@@ -666,6 +760,9 @@ public final class MeshRuntime: @unchecked Sendable {
         | TsubasaCrypto.capDatagramPacket
         | TsubasaCrypto.capAnyCut
         | TsubasaCrypto.capProbed
+        // Mesh talks ride the same TsubasaLink gather/told as the tunnel,
+        // so FieldBrief is read and written there too.
+        | TsubasaCrypto.capBrief
 
     #if os(iOS)
     public static let nonExitConnWindow: UInt64 = 1 << 20    // 1 MiB
@@ -701,23 +798,27 @@ public final class MeshRuntime: @unchecked Sendable {
         var peerHasSaidHave: Bool = false
         var lastKnockAt: Date = Date(timeIntervalSince1970: 0)
         private let livenessLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
-        private let decodeFailureLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        private let decodeFailureLock = OSAllocatedUnfairLock(initialState: MeshDecodeFailureTracker())
         var isDirect: Bool { relayBy == nil }
 
-        /// Consecutive decode/auth failures on this session. A session whose
-        /// keys have diverged from the peer's (e.g. after an identity re-sign)
-        /// fails authentication on every packet yet looks alive to the peer,
-        /// which keeps sending on it forever. Counting lets the runtime retire
-        /// such a session so maintenance re-handshakes from scratch.
-        func noteDecodeFailure() -> Int {
-            decodeFailureLock.withLock { count in
-                count += 1
-                return count
+        /// Consecutive *auth* failures on this session (see
+        /// `MeshDecodeFailureTracker`). A session whose keys have diverged
+        /// from the peer's (e.g. after an identity re-sign) fails
+        /// authentication on every packet yet looks alive to the peer, which
+        /// keeps sending on it forever. Counting only auth failures lets the
+        /// runtime retire such a session so maintenance re-handshakes from
+        /// scratch, without duplicated/replayed packets on a healthy session
+        /// (which authenticate fine) ever retiring it.
+        /// Returns the tracker snapshot and whether retirement is due.
+        func noteDecodeFailure(_ kind: MeshDecodeFailureKind) -> (tracker: MeshDecodeFailureTracker, shouldRetire: Bool) {
+            decodeFailureLock.withLock { tracker in
+                let retire = tracker.noteFailure(kind)
+                return (tracker, retire)
             }
         }
 
         func noteDecodeSuccess() {
-            decodeFailureLock.withLock { $0 = 0 }
+            decodeFailureLock.withLock { $0.noteSuccess() }
         }
 
         func markTX(now: Date = Date()) {
@@ -2779,6 +2880,13 @@ public final class MeshRuntime: @unchecked Sendable {
             path = decoded.path
             events = decoded.events
         } catch {
+            // Only authFailed counts toward retirement: replay/firstKeys are
+            // thrown after a successful AEAD open (keys still match), and
+            // short/wrong-session packets are stray traffic. Counting every
+            // decode error let six duplicated datagrams retire a healthy
+            // session and force a needless re-handshake.
+            let kind = MeshDecodeFailureKind.classify(error)
+            let (tracker, shouldRetire) = ps.noteDecodeFailure(kind)
             let shouldLog = stateLock.withLock { st -> Bool in
                 let now = Date()
                 guard now.timeIntervalSince(st.lastDecodeErrorLogAt) >= 1.0 else { return false }
@@ -2786,14 +2894,14 @@ public final class MeshRuntime: @unchecked Sendable {
                 return true
             }
             if shouldLog {
-                logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id): \(error.localizedDescription)")
+                logger?("mesh-link: decode failed peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) kind=\(kind.rawValue) \(tracker.diagnostic): \(error.localizedDescription)")
             }
             // A few auth failures can be stray/corrupt packets, but a run of
             // them means this session's keys no longer match the peer's: it
             // will never decode again, and keeping it blocks re-handshake
             // (the peer sees a live session and keeps using it). Retire it
             // the same way keepOver does; maintenance then re-dials the peer.
-            if ps.noteDecodeFailure() >= 6 {
+            if shouldRetire {
                 let retired = stateLock.withLock { st -> Bool in
                     guard st.sessionsBySID[ps.link.id] === ps else { return false }
                     st.sessionsBySID.removeValue(forKey: ps.link.id)
@@ -2810,7 +2918,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     return true
                 }
                 if retired {
-                    logger?("mesh-link: retired undecodable session peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) after repeated decode failures, will re-handshake")
+                    logger?("mesh-link: retired undecodable session peer=\(ps.peerID.hexString.prefix(8)) sid=\(ps.link.id) reason=consecutiveAuthFailed \(tracker.diagnostic), will re-handshake")
                     ioQueue.async { [weak self] in self?.maintenanceTick() }
                 }
             }

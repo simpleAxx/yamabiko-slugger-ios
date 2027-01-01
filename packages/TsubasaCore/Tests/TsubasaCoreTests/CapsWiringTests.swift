@@ -13,17 +13,20 @@ final class CapsWiringTests: XCTestCase {
             TsubasaCrypto.cap312, TsubasaCrypto.capTwoKeys, TsubasaCrypto.capWaits,
             TsubasaCrypto.capDatagramPacket, TsubasaCrypto.capAnyCut,
             TsubasaCrypto.capProbed, TsubasaCrypto.capElsewhere,
+            TsubasaCrypto.capBrief,
         ] {
             XCTAssertEqual(all & cap, cap)
         }
-        // Go v313.91 bits 23...28 (Named/Thirds/Brief/Runs/Outsiders/Credit)
-        // are not implemented here and must stay unadvertised.
-        let newer: UInt64 = (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28)
+        // Of Go v313.91 bits 23...28 only Brief (25) is implemented here;
+        // Named/Thirds/Runs/Outsiders/Credit stay unadvertised.
+        let newer: UInt64 = (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27) | (1 << 28)
         XCTAssertEqual(all & newer, 0)
+        XCTAssertEqual(TsubasaCrypto.capBrief, 1 << 25)
         XCTAssertEqual(TsubasaCrypto.capCredit, 1 << 28)
         XCTAssertEqual(TsubasaCrypto.officialCapabilities31391, 0x1FFD_9199)
         XCTAssertEqual((all & ~TsubasaCrypto.capKnock) | newer, TsubasaCrypto.officialCapabilities31391)
-        XCTAssertEqual(all, 0x807D_9199)
+        XCTAssertEqual(all, 0x827D_9199)
+        XCTAssertEqual(MeshRuntime.meshCaps & TsubasaCrypto.capBrief, TsubasaCrypto.capBrief)
         XCTAssertEqual(TsubasaCrypto.capKnock, 1 << 31)
         XCTAssertEqual(all & TsubasaCrypto.capKnock, TsubasaCrypto.capKnock)
         // Mesh advertises only what its talk path implements: no TwoKeys/Elsewhere.

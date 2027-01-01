@@ -361,10 +361,15 @@ public final class TsubasaStream: @unchecked Sendable {
     // Sending state (guarded by `cond`)
     private var sendQ = StreamByteQueue()
     var sendNext: UInt64 = 0
-    /// Bytes sent lately (halved periodically) for fair scheduling:
+    /// Bytes sent lately (halved per round trip) for fair scheduling:
     /// official `ready` order — the stream that has sent least lately
     /// goes next, so a bulk download cannot starve small requests.
     var latelySent: UInt64 = 0
+    /// Bytes sent since the far end last said something on this stream,
+    /// less a sixteenth of the path's worth per round trip (official
+    /// `Stream.answer`, `Conn.waited`): below one round trip's worth,
+    /// somebody waits for what goes next and it goes beside a download.
+    var answerBytes: UInt64 = 0
     var unackedBytes: UInt64 = 0
     var writeClosed: Bool = false
     var finSent: Bool = false
@@ -1281,6 +1286,13 @@ public final class StreamConn: @unchecked Sendable {
         var done: Bool = false
         var touched: Bool = false
         var brief: Bool = false
+        /// Holds data of a stream let go before one that had sent more
+        /// lately (official `stripe.sooner`).
+        var sooner: Bool = false
+        /// Holds nothing of a download's (official `stripe.beside`): of
+        /// the brief kind on the wire, sharing the open brief stripe slot,
+        /// but not a datagram stripe — it is made certain, never given up.
+        var beside: Bool = false
         var uncut: Bool = false
         var began: ContinuousClock.Instant = .now
 
@@ -1323,9 +1335,21 @@ public final class StreamConn: @unchecked Sendable {
             return must == 0 && repFly == 0 && aim == 0 && poke == 0
         }
 
+        /// Official `stripe.sure`: brief, beside, small, and short sooner
+        /// stripes are made certain; the rest only sure.
         @inline(__always)
         func sureConfidence() -> Double {
-            size <= StreamStripeConstants.smallBytes ? StreamStripeConstants.certain : StreamStripeConstants.sure
+            if brief || beside || size <= StreamStripeConstants.smallBytes
+                || (sooner && members.count <= StreamStripeConstants.atOnce) {
+                return StreamStripeConstants.certain
+            }
+            return StreamStripeConstants.sure
+        }
+
+        /// Official `stripe.waited`: somebody waits for this stripe by itself.
+        @inline(__always)
+        func waitedStripe() -> Bool {
+            brief || sooner || size <= StreamStripeConstants.smallBytes
         }
     }
 
@@ -1444,11 +1468,22 @@ public final class StreamConn: @unchecked Sendable {
     private var lanes: [UInt8: StreamLane] = [:]
     private var mainLane: StreamLane? = nil
     private var activeLanePath: UInt8 = 0
-    /// Build 96 lane aggregation: spread limit from the link (0 = unlimited)
-    /// and the help lanes chosen under it in `look()` (official `widen`:
-    /// main + at most spread-1 helps carry data; the rest only report).
+    /// Spread limit from the link (0 = unlimited): main + at most
+    /// spread-1 helps (or one trial) carry data; the rest only report.
+    /// Which lanes help is persistent per-lane state earned in `widen`
+    /// (heard on their own line, or a trial), never re-chosen per turn.
     private var spreadLimit: Int = 0
-    private var helpLaneIDs: Set<UInt8> = []
+    /// The lane being tried as a help, and the long-backlog state that
+    /// gates widening (official `trial`/`long`/`longFrom`).
+    private var trial = StreamTrial()
+    private var longBacklog: Bool = false
+    private var longFrom: ContinuousClock.Instant? = nil
+    /// When the main path was last told to look for more itself before a
+    /// trial starts (official `View.Sought` + `Seek`; the Swift account
+    /// has neither, so the timing is kept here and no probe is forced).
+    private var mainSoughtAt: ContinuousClock.Instant? = nil
+    /// Lane an `another` admission forced the next packet onto.
+    private var forcedLanePath: UInt8? = nil
     /// Per-path stream counters (diagnostics): prove whether multi-path
     /// actually spreads, and on which path data/repairs/reports ride.
     private struct PathCounters {
@@ -1483,15 +1518,28 @@ public final class StreamConn: @unchecked Sendable {
     /// breaking the receiver's same-path/same-kind stripe attribution
     /// (`setBegun`) and sizing repairs by the wrong path's loss.
     private var openStripes: [UInt8: SenderStripe] = [:]
+    /// Open brief-kind stripe per lane: datagrams, or what goes beside a
+    /// download. One of each kind may be open on a path (official
+    /// `open`/`openBrief`); the far end takes two.
     private var openBriefs: [UInt8: SenderStripe] = [:]
     private var briefDues: [UInt8: ContinuousClock.Instant] = [:]
+    /// Most any stream has sent lately, and one round trip's worth of the
+    /// widest lane (official `busiest`/`worth`), rebuilt each send turn.
+    private var busiestLately: UInt64 = 0
+    private var worthBytes: UInt64 = 0
+    /// Classification of the packet being built (official `sooner`/`beside`).
+    private var packetSooner = false
+    private var packetBeside = false
+    /// Streams with something to send, least-sent-lately first (official
+    /// `ready`); `fill` removes the exhausted and reorders by lately.
+    private var readyStreams: [TsubasaStream] = []
     private var briefAt: ContinuousClock.Instant? = nil
     private var briefGapSec: Double = StreamStripeConstants.briefSpanSec
     private var touchedStripes: [SenderStripe] = []
     private var supply: [SenderStripe] = []
-    private var quietDue: ContinuousClock.Instant? = nil
-    private var quietHeld: Bool = false
-    private var quietDone: Bool = false
+    /// Quiet/certify per lane (official `lane.quiet*`/`certify`): one
+    /// lane's stop closes and certifies only its own stripes.
+    private var laneQuiet: [UInt8: StreamLaneQuiet] = [:]
     private var lastMember: UInt64 = 0
     private var peerMark: UInt64 = 0
     private var markPingedMember: UInt64 = 0
@@ -1764,7 +1812,7 @@ public final class StreamConn: @unchecked Sendable {
     public func dumpState() -> String {
         connQueue.sync {
             let streamsDesc = allStreamsSnapshot().map(\.debugStateSummary).joined(separator: "; ")
-            return "pn=\(pn) inflight=\(pv.inFlight) window=\(pv.window) listed=\(listed) live=\(live) stripes=\(stripes.count) supply=\(supply.count) ackDue=\(ackDue != nil) settleDue=\(arr.settleDue() != nil) quietDue=\(quietDue != nil) markDue=\(markDue != nil) keepsAlive=\(keepsAlive()) disarmed=\(armedTimerDisarmed) streams=[\(streamsDesc)]"
+            return "pn=\(pn) inflight=\(pv.inFlight) window=\(pv.window) listed=\(listed) live=\(live) stripes=\(stripes.count) supply=\(supply.count) ackDue=\(ackDue != nil) settleDue=\(arr.settleDue() != nil) quietDue=\(laneQuiet.values.contains { $0.due != nil }) markDue=\(markDue != nil) keepsAlive=\(keepsAlive()) disarmed=\(armedTimerDisarmed) streams=[\(streamsDesc)]"
         }
     }
 
@@ -1998,6 +2046,7 @@ public final class StreamConn: @unchecked Sendable {
 
         // Cap312 multi-path lane refresh + shared-bottleneck covariance listener (`lane.go`).
         if reads312(), let pathList = cfg.paths?(), !pathList.isEmpty {
+            let wasHere = Set(lanes.values.filter(\.here).map(\.id))
             for lane in lanes.values { lane.here = false }
             for entry in pathList {
                 let lane: StreamLane
@@ -2012,10 +2061,23 @@ public final class StreamConn: @unchecked Sendable {
                     lane.changes = ch
                     let lv = entry.account.view()
                     if lane.path !== entry.account {
+                        // Another flow under its number: what was learned
+                        // of helping says nothing of this one.
                         lane.path = entry.account
                         lane.fated = lv.fated
                         lane.lostSeen = lv.lost
                         lane.outN = 0
+                        lane.seenShared = false
+                        lane.alikeShared = false
+                        lane.helps = false
+                        lane.pinnedAt = nil
+                        lane.tryAt = nil
+                        lane.tryInSec = 0
+                        lane.stoodAt = nil
+                        lane.sinceAt = nil
+                        lane.heardAt = nil
+                        lane.lastDelivered = lv.delivered
+                        if trial.of === lane { tried() }
                     } else if lv.fated > lane.fated {
                         let dn = lv.fated - lane.fated
                         let dl = lv.lost >= lane.lostSeen ? (lv.lost - lane.lostSeen) : 0
@@ -2028,12 +2090,26 @@ public final class StreamConn: @unchecked Sendable {
                     lane.pv = lv
                 }
                 lane.here = (pathList.count == 1) || lane.pv.outKnown
+                if lane.here { lane.noteAccount(now: now) }
             }
             if !lanes.values.contains(where: \.here), let first = pathList.first {
                 lanes[first.id]?.here = true
             }
+            // A lane the tunnel no longer has: its open stripes close and
+            // are made good on the others, and it helps no more.
+            for lane in lanes.values where !lane.here && wasHere.contains(lane.id) && lane.path != nil {
+                laneGone(lane, now: now)
+            }
             if mainLane == nil || !(mainLane?.here ?? false), let first = pathList.first {
-                mainLane = lanes[first.id]
+                let newMain = lanes[first.id]
+                if let old = mainLane, let newMain, old !== newMain {
+                    // The new main was helping or not; the old main takes
+                    // that place (official `choose`).
+                    old.helps = newMain.helps
+                    newMain.helps = false
+                    if trial.of === newMain { tried() }
+                }
+                mainLane = newMain
             }
             if let main = mainLane, lanes.count > 1 {
                 let everyNs = max(main.pv.srttNs / 4, StreamLane.outsEveryNs)
@@ -2052,28 +2128,11 @@ public final class StreamConn: @unchecked Sendable {
                 }
             }
             activeLanePath = mainLane?.id ?? pathList[0].id
-            // Spread limit + help lanes (official `widen` lower bound):
-            // at most `spread` lanes carry data — main plus the best
-            // spread-1 others (non-shared bottleneck first, then lowest
-            // one-way delay). Chosen here once per turn, not per packet,
-            // so the set cannot rotate packet-by-packet past the limit.
+            // Only the limit is read here; which lanes help is decided
+            // in `widen` once the backlog is known, and persists.
             spreadLimit = cfg.spread?() ?? 0
-            if spreadLimit > 0, let main = mainLane {
-                let candidates = lanes.values
-                    .filter { $0.here && $0 !== main }
-                    .sorted { a, b in
-                        let aShared = a.seenShared && a.alikeShared
-                        let bShared = b.seenShared && b.alikeShared
-                        if aShared != bShared { return !aShared }
-                        return a.pv.outLeastNs < b.pv.outLeastNs
-                    }
-                helpLaneIDs = Set(candidates.prefix(max(0, spreadLimit - 1)).map(\.id))
-            } else {
-                helpLaneIDs = Set(lanes.values.filter { $0.here && $0 !== mainLane }.map(\.id))
-            }
         } else {
             spreadLimit = 0
-            helpLaneIDs = []
             // Non-Cap312 (or no lanes): still seal on the steady path the
             // paths closure reports, never a hardcoded 0 — with lane
             // senders wired, emit() would otherwise encode on path 0 even
@@ -2082,39 +2141,204 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
-    /// Lanes allowed to carry stream data now: main + help lanes under the
-    /// spread limit. Empty when lane scheduling is inert (single path /
-    /// non-Cap312), in which case callers fall back to the steady account.
+    /// Lanes allowed to carry stream data now: main, the lanes that help
+    /// it, and the one on trial. Empty when lane scheduling is inert
+    /// (single path / non-Cap312), in which case callers fall back to the
+    /// steady account.
     private func dataLanes() -> [StreamLane] {
         guard reads312(), cfg.sendOnPath != nil || cfg.sendBatchOnPath != nil,
               lanes.count > 1, let main = mainLane, main.here else { return [] }
         var out = [main]
-        for lane in lanes.values where lane.here && lane !== main && helpLaneIDs.contains(lane.id) {
+        for lane in lanes.values where lane.here && lane !== main
+            && (lane.helps || lane === trial.of) {
             out.append(lane)
         }
         return out
     }
 
-    /// Selects the best active lane for the next packet, avoiding lanes detected as sharing
-    /// the main path's bottleneck queue (`lane.go:listen`/`beside`).
+    /// Effective share of a lane's pacing rate: yields for a help, the
+    /// quarter-of-main cap for a trial (official `sendPacket` charge).
+    private func laneShare(_ lane: StreamLane) -> Double {
+        if lane === trial.of, let main = mainLane, main.pv.bandwidth > 0,
+           lane.pv.pacing > 0 {
+            return min(1, main.pv.bandwidth * StreamLane.tryShare / lane.pv.pacing)
+        }
+        return lane.yieldsShare(main: mainLane)
+    }
+
+    /// Charges a packet that went on `lane` (official `charge`): its own
+    /// pacing at its yields share (a trial at a quarter of the main
+    /// path's rate), and — for a lane that does not help, once the main
+    /// path's rate is found — the main path's pacing too, since for all
+    /// that is known it goes over the same line. A trial going on top
+    /// instead counts the bytes as `loan`, waited out if it does not help.
+    private func chargeLane(_ lane: StreamLane, wire: Int,
+                            now: ContinuousClock.Instant, burstRate: Double = 0) {
+        var rate = lane.pv.pacing > 0 ? lane.pv.pacing : pv.pacing
+        rate *= laneShare(lane)
+        if burstRate > 0 { rate = max(rate, burstRate) }
+        lane.paced(size: wire, rate: rate, now: now)
+        if let main = mainLane, lane !== main, !lane.helps, main.pv.filled {
+            if lane === trial.of && trial.top {
+                trial.loan += wire
+            } else {
+                main.paced(size: wire, rate: main.pv.pacing, now: now)
+            }
+        }
+    }
+
+    private func laneGets(_ lane: StreamLane, first: StreamLane?, size: Int,
+                          now: ContinuousClock.Instant) -> Bool {
+        StreamLaneGate.gets(lane, first: first, main: mainLane, trialOf: trial.of,
+                            backlog: backlog, size: size, now: now)
+    }
+
+    /// A lane the tunnel no longer has (official `laneGone`): what is on
+    /// its way there is made good on the others.
+    private func laneGone(_ lane: StreamLane, now: ContinuousClock.Instant) {
+        lane.openReset()
+        laneQuiet[lane.id] = nil
+        if trial.of === lane { tried() }
+        if let open = openStripes[lane.id] { openClose(open, now: now) }
+        if let open = openBriefs[lane.id] { openClose(open, now: now) }
+    }
+
+    /// Ends the trial (official `tried`). The Swift account's `still`
+    /// only extends, so a still already asked for runs out on its own
+    /// within two round trips instead of being cancelled.
+    private func tried() {
+        trial = StreamTrial()
+    }
+
+    private func verdict(helps: Bool, now: ContinuousClock.Instant) {
+        guard let lane = trial.of, let main = mainLane else { tried(); return }
+        cfg.log?("stream: path \(lane.id) tried beside the others: helps \(helps) (\(trial.n) pairs, alike \(lane.alikeShared))")
+        if helps {
+            lane.helps = true
+            lane.pinnedAt = nil
+            // Official `Reach` (look for more at once) has no Swift
+            // account counterpart; the normal probe cycle finds its rate.
+        } else {
+            // The queue the trial left on a shared line, half a round
+            // trip's, the main path waits out.
+            main.paced(size: trial.loan, rate: main.pv.pacing, now: now)
+            StreamLaneGate.noHelp(lane, now: now)
+        }
+        tried()
+    }
+
+    /// Takes on further paths when there is more to send than those in
+    /// use carry (official `widen`): those heard on lines of their own,
+    /// and of the rest what a trial shows to help. A help that gives way
+    /// all the way for a whole gain cycle helps no more.
+    private func widen(now: ContinuousClock.Instant) {
+        guard let main = mainLane, lanes.values.filter(\.here).count > 1 else {
+            tried()
+            return
+        }
+        let all = Int(min(backlog, UInt64(1 << 30)))
+        longBacklog = longBacklog
+            || (main.pv.srttSeconds > 0
+                && main.done(size: all) > StreamLane.fullRounds * main.pv.srttSeconds)
+        if !longBacklog {
+            longFrom = nil
+            tried()
+            return
+        }
+        if longFrom == nil { longFrom = now }
+        if let of = trial.of, !of.here {
+            tried()
+            return
+        }
+        let spread = spreadLimit > 0 ? spreadLimit : lanes.values.filter(\.here).count
+        var inUse = 0
+        var steady = main.word(now: now).late == 0
+        for lane in lanes.values where lane.here && (lane === main || lane.helps) {
+            inUse += 1
+            steady = steady && lane.steady
+            if lane.yieldsShare(main: main) > StreamLane.yieldsMost {
+                lane.pinnedAt = nil
+            } else if lane.pinnedAt == nil {
+                lane.pinnedAt = now
+            } else if durationSeconds(now - lane.pinnedAt!)
+                        > StreamLane.cycleRounds * lane.pv.srttSeconds {
+                cfg.log?("stream: path \(lane.id) helps no more: shared queue \(lane.sharedNs(main: main) / 1_000_000)ms")
+                main.waits(seconds: Double(lane.sharedNs(main: main)) * 1e-9, now: now)
+                StreamLaneGate.noHelp(lane, now: now)
+            }
+        }
+        while inUse < spread,
+              let lane = StreamLaneGate.pick(lanes: Array(lanes.values), main: main,
+                                             own: true, now: now) {
+            cfg.log?("stream: path \(lane.id) is on a line of its own: it helps the others")
+            tried()
+            lane.helps = true
+            lane.pinnedAt = nil
+            inUse += 1
+            steady = false
+        }
+        if let lane = trial.of {
+            if trial.says() != 0 {
+                verdict(helps: trial.says() > 0, now: now)
+            } else if trial.n == StreamTrial.tryPairs
+                        || (trial.began.map { durationSeconds(now - $0) > StreamTrial.tryForSec } ?? false) {
+                verdict(helps: trial.fallbackHelps(), now: now)
+            } else if !steady {
+                trial.from = nil
+                trial.top = false
+            } else if trial.from != nil {
+                let trips = Int(durationSeconds(now - trial.from!) / max(trial.tripSec, 0.001))
+                trial.top = trips % 2 == 1
+                trial.weigh(now: now)
+            } else if (lane.steady
+                        || (!lane.pv.filled
+                            && lane.pv.pacing >= main.pv.bandwidth * StreamLane.tryShare)),
+                      let began = trial.began,
+                      let heard = lane.heardAt, heard >= began,
+                      let mainHeard = main.heardAt, mainHeard >= began {
+                trial.ask(lanes: Array(lanes.values), main: main, now: now)
+            }
+        } else if steady && inUse < spread {
+            if main.pv.knee == 0,
+               mainSoughtAt == nil || (longFrom != nil && mainSoughtAt! <= longFrom!) {
+                // What the main path could carry itself is not to be
+                // another's to add: it looks for more first (timing only,
+                // see `mainSoughtAt`); the trial starts next turn.
+                mainSoughtAt = now
+            } else if let lane = StreamLaneGate.pick(lanes: Array(lanes.values),
+                                                    main: main, own: false, now: now) {
+                trial = StreamTrial(of: lane, began: now)
+            }
+        }
+        if trial.of != nil {
+            for lane in lanes.values where lane.here
+                && (lane === main || lane.helps || lane === trial.of) {
+                lane.path?.still(for: 2 * max(lane.pv.srttSeconds, trial.tripSec), now: now)
+            }
+        }
+    }
+
+    /// Selects the lane for the next packet among main, helps and the
+    /// trial lane: a lane whose own window is full is not chosen while
+    /// another has room, and a help sharing the main queue is priced at
+    /// its yields share rather than excluded (official `yields` — it
+    /// still carries at 1/16, and gives up helping only if pinned).
     private func pickSendPath(now: ContinuousClock.Instant, packetBytes: Int) -> UInt8 {
         guard reads312(), cfg.sendOnPath != nil || cfg.sendBatchOnPath != nil, lanes.count > 1, let main = mainLane else {
             return activeLanePath
         }
-        // Build 98 per-lane gating: a lane whose own window is full is
-        // not chosen while another data lane has room (official lane.full
-        // + try another lane), instead of the aggregate sum letting the
-        // main lane overrun its window. Shared-bottleneck (alike) helps
-        // stay excluded, which is stronger than official yields().
+        if let forced = forcedLanePath, let lane = lanes[forced], lane.here {
+            return forced
+        }
         let mainFull = main.pv.window > 0
             && main.pv.inFlight + packetBytes + cfg.overhead > main.pv.window
         var best = main
         var bestETA = mainFull ? Double.greatestFiniteMagnitude
             : main.etaSeconds(now: now, packetBytes: packetBytes)
-        for lane in lanes.values where lane.here && lane !== main && helpLaneIDs.contains(lane.id) {
-            if lane.seenShared && lane.alikeShared { continue }
+        for lane in dataLanes() where lane !== main {
             if lane.pv.window > 0 && lane.pv.inFlight + packetBytes + cfg.overhead > lane.pv.window { continue }
-            let eta = lane.etaSeconds(now: now, packetBytes: packetBytes)
+            let eta = lane.etaSeconds(now: now, packetBytes: packetBytes,
+                                      share: laneShare(lane))
             if eta + 0.002 < bestETA {
                 best = lane
                 bestETA = eta
@@ -2590,6 +2814,9 @@ public final class StreamConn: @unchecked Sendable {
 
             case .stream:
                 if let s = peerStream(for: f.id, now: now) {
+                    // The far end asked: what this stream sends next is an
+                    // answer somebody waits for (official `onStreamData`).
+                    if !f.data.isEmpty { s.withLock { s.answerBytes = 0 } }
                     let connGrace = max(StreamConfig.protocolInitialConnWindow, cfg.connWindow) - cfg.connWindow
                     let connLimit = connRecvMax &+ connGrace
                     let connRemaining = connLimit > connRecvd ? (connLimit - connRecvd) : 0
@@ -3259,11 +3486,13 @@ public final class StreamConn: @unchecked Sendable {
     /// Open stripe for the lane the packet will actually ride (Build 96
     /// per-lane stripes, official `lane.open`): members of one stripe all
     /// share a path, so receiver attribution and loss sizing stay per-path.
+    /// `brief` here is the brief kind: a datagram packet, or one beside a
+    /// download. Both take the lane's open brief stripe.
     private func stripeFor(pn curPN: UInt64, brief: Bool, path: UInt8, now: ContinuousClock.Instant) -> (stripe: SenderStripe?, index: Int) {
         if brief {
             var s = openBriefs[path]
             if let active = s, (curPN - active.first >= StreamStripeConstants.maxStripeSpan || active.members.count >= StreamStripeConstants.stripeMax) {
-                briefClose(path: path, now: now)
+                openClose(active, now: now)
                 s = nil
             }
             guard let active = s else { return (nil, 0) }
@@ -3271,11 +3500,27 @@ public final class StreamConn: @unchecked Sendable {
         }
         var s = openStripes[path]
         if let active = s, (curPN - active.first >= StreamStripeConstants.maxStripeSpan || active.members.count >= StreamStripeConstants.stripeMax) {
-            stripeClose(active, now: now, conf: aheadConf())
+            openClose(active, now: now)
             s = nil
         }
         guard let active = s else { return (nil, 0) }
         return (active, active.members.count)
+    }
+
+    /// Closes an open stripe as one of its kind is (official `openClose`):
+    /// datagrams by `briefClose`, beside a download made certain at once
+    /// (it closes when the sender has no more of it, an eighth of a round
+    /// trip at most — see `stripeAdd`), the rest ahead of loss by
+    /// `aheadConf`.
+    private func openClose(_ s: SenderStripe, now: ContinuousClock.Instant) {
+        if s.brief {
+            briefClose(path: s.path, now: now)
+        } else if s.beside {
+            s.tail = true
+            stripeClose(s, now: now, conf: s.sureConfidence())
+        } else {
+            stripeClose(s, now: now, conf: aheadConf(s))
+        }
     }
 
     private func briefEnd(for s: SenderStripe, now: ContinuousClock.Instant) -> ContinuousClock.Instant {
@@ -3300,7 +3545,9 @@ public final class StreamConn: @unchecked Sendable {
         openBriefs[path] = nil
         briefDues[path] = nil
         let mp = max(Self.minPacketBytes, cfg.maxPacket())
-        if reads312() && s.longest + StreamWireConstants.repairHeader <= (mp * 7) / 8 {
+        // Beside stripes are coded in halves: the far end takes no change
+        // of that for them (official `briefClose`/`stripeClose`).
+        if !s.beside && reads312() && s.longest + StreamWireConstants.repairHeader <= (mp * 7) / 8 {
             s.uncut = true
         }
         s.tail = true
@@ -3309,7 +3556,12 @@ public final class StreamConn: @unchecked Sendable {
 
     private func briefTimer(now: ContinuousClock.Instant) {
         for (path, due) in briefDues where now >= due {
-            briefClose(path: path, now: now)
+            // A beside stripe's due is here too; close each as its kind.
+            if let s = openBriefs[path] {
+                openClose(s, now: now)
+            } else {
+                briefDues[path] = nil
+            }
         }
         while let oldest = briefs.first, !openBriefs.values.contains(where: { $0 === oldest }),
               oldest.done || durationSeconds(now - oldest.began) > StreamStripeConstants.datagramLifeSec {
@@ -3336,16 +3588,16 @@ public final class StreamConn: @unchecked Sendable {
         return (isM, mustArrive, isM && hasDg && !mustArrive)
     }
 
-    private func stripeAdd(_ existing: SenderStripe?, packet p: SentPacket, ownBytes: Data, must: Bool, brief: Bool, now: ContinuousClock.Instant) {
+    private func stripeAdd(_ existing: SenderStripe?, packet p: SentPacket, ownBytes: Data, must: Bool, brief: Bool, beside: Bool = false, sooner: Bool = false, now: ContinuousClock.Instant) {
         let s: SenderStripe
         if let existing {
             s = existing
         } else {
             let created = SenderStripe(first: p.pn, brief: brief, path: p.path, now: now)
             stripes.append(created)
-            if brief {
+            if brief || beside {
                 openBriefs[p.path] = created
-                briefs.append(created)
+                if brief { briefs.append(created) }
             } else {
                 openStripes[p.path] = created
             }
@@ -3353,6 +3605,9 @@ public final class StreamConn: @unchecked Sendable {
             s = created
         }
         lastMember = p.pn
+        s.sooner = s.sooner || sooner
+        s.brief = s.brief || brief
+        s.beside = s.beside || beside
         p.stripe = s
         p.ownBytes = ownBytes
         p.must = must
@@ -3371,10 +3626,23 @@ public final class StreamConn: @unchecked Sendable {
             } else {
                 briefDues[p.path] = due
             }
-        } else {
-            quietDue = nil
-            quietDone = false
+            return
         }
+        if beside {
+            // It closes when the sender has no more of it, and is open for
+            // an eighth of a round trip at most: with more to go, what is
+            // lost does not wait for the last (official `stripeAdd`).
+            let srtt = pv.srttSeconds > 0 ? pv.srttSeconds : cfg.initialRTTSeconds
+            var due = s.began + streamDurationFromSeconds(srtt / 8.0)
+            let quiet = now + streamDurationFromSeconds(StreamStripeConstants.stripeQuietSec)
+            if quiet < due { due = quiet }
+            if let cur = briefDues[p.path] {
+                if due < cur { briefDues[p.path] = due }
+            } else {
+                briefDues[p.path] = due
+            }
+        }
+        laneQuiet[p.path, default: StreamLaneQuiet()].memberWent()
     }
 
     /// Stripe size from the lane's own BDP (official per-lane sizing);
@@ -3386,14 +3654,30 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func stripeFull(now: ContinuousClock.Instant) {
+        // Both kinds (official `stripeFull`): a brief stripe closes at
+        // stripeMax, a beside or download stripe at the lane's stripe
+        // size, so its repairs follow its last packet either way.
+        var closing: [SenderStripe] = []
         for (path, s) in openStripes
         where s.members.count >= stripeSize(path: path) || (pn &+ 1) - s.first >= StreamStripeConstants.maxStripeSpan {
-            stripeClose(s, now: now, conf: aheadConf())
+            closing.append(s)
         }
+        for (path, s) in openBriefs {
+            let most = s.brief ? StreamStripeConstants.stripeMax : stripeSize(path: path)
+            if s.members.count >= most || (pn &+ 1) - s.first >= StreamStripeConstants.maxStripeSpan {
+                closing.append(s)
+            }
+        }
+        for s in closing { openClose(s, now: now) }
     }
 
-    private func aheadConf() -> Double {
-        limited ? StreamStripeConstants.sure : StreamStripeConstants.bulk
+    /// Chance a closing stripe is supplied ahead of loss (official
+    /// `aheadConf`): sure when the sender has less to send than the path
+    /// carries, and when it holds what somebody waits for by itself
+    /// (sooner) — a download has the next stripe to go on with while what
+    /// is lost of this one is asked for, and a page has not.
+    private func aheadConf(_ s: SenderStripe? = nil) -> Double {
+        (limited || (s?.sooner ?? false)) ? StreamStripeConstants.sure : StreamStripeConstants.bulk
     }
 
     private func stripeClose(_ s: SenderStripe, now: ContinuousClock.Instant, conf: Double) {
@@ -3424,6 +3708,11 @@ public final class StreamConn: @unchecked Sendable {
         stripeQueue(s)
     }
 
+    /// Puts a stripe among those to supply (official `stripeQueue`):
+    /// datagrams first, then those that hold what somebody waits for
+    /// (beside/sooner/small), and in each kind the oldest — the far end
+    /// waits behind that. A beside stripe's repairs no longer queue
+    /// behind every older download stripe's.
     private func stripeQueue(_ s: SenderStripe) {
         guard !s.queued, !s.done else { return }
         s.queued = true
@@ -3431,7 +3720,16 @@ public final class StreamConn: @unchecked Sendable {
         var hi = supply.count
         while lo < hi {
             let mid = (lo + hi) >> 1
-            if supply[mid].first > s.first { hi = mid } else { lo = mid + 1 }
+            let o = supply[mid]
+            let oBefore: Bool
+            if o.brief != s.brief {
+                oBefore = o.brief
+            } else if o.waitedStripe() != s.waitedStripe() {
+                oBefore = o.waitedStripe()
+            } else {
+                oBefore = o.first < s.first
+            }
+            if oBefore { lo = mid + 1 } else { hi = mid }
         }
         supply.insert(s, at: lo)
     }
@@ -3578,34 +3876,79 @@ public final class StreamConn: @unchecked Sendable {
         return (rIdx, result.seed, result.coded)
     }
 
-    private func quiet(now: ContinuousClock.Instant, held: Bool) {
-        if quietDone || stripes.isEmpty { return }
-        if quietDue == nil {
-            quietDue = now + streamDurationFromSeconds(StreamStripeConstants.stripeQuietSec)
-            quietHeld = held
-        } else if !held {
-            quietHeld = false
+    /// Notes the sender stopped on one lane (official `quiet` per lane):
+    /// nothing more to send there, or the window holds it back.
+    private func quiet(path: UInt8, now: ContinuousClock.Instant, held: Bool) {
+        let hasStripes = stripes.contains { $0.path == path && !$0.done }
+        laneQuiet[path, default: StreamLaneQuiet()]
+            .note(now: now, held: held, hasStripes: hasStripes)
+    }
+
+    /// The sender stopped on every lane that has stripes.
+    private func quietAll(now: ContinuousClock.Instant, held: Bool) {
+        for path in Set(stripes.filter { !$0.done }.map(\.path)) {
+            quiet(path: path, now: now, held: held)
         }
     }
 
+    /// Acts on a lane's stop that has lasted (official `quietLane`): its
+    /// open stripe closes; held, it gets what a closing stripe gets;
+    /// unheld, every closed stripe on that lane is made sure of and the
+    /// lane is marked to certify once nothing else goes.
     private func quietTimer(now: ContinuousClock.Instant) {
-        guard let due = quietDue, now >= due else { return }
-        quietDue = nil
-        quietDone = true
-        // Sender stopped: close every lane's open stripe (per-lane open).
-        let wasOpen = Array(openStripes.values)
-        for open in wasOpen { stripeClose(open, now: now, conf: 0) }
-        if quietHeld {
-            for open in wasOpen {
-                stripeAhead(open, conf: aheadConf())
-                open.tail = true
+        for path in Array(laneQuiet.keys) {
+            guard laneQuiet[path]?.due != nil,
+                  laneQuiet[path, default: StreamLaneQuiet()].fire(now: now)
+            else { continue }
+            let held = laneQuiet[path]?.held ?? false
+            let open = openStripes[path]
+            if let open { stripeClose(open, now: now, conf: 0) }
+            if held {
+                if let open {
+                    stripeAhead(open, conf: aheadConf(open))
+                    open.tail = true
+                }
+                continue
             }
-            return
+            if path == (mainLane?.id ?? activeLanePath) {
+                haste.end(view: pv)
+            }
+            laneQuiet[path, default: StreamLaneQuiet()].certify = true
+            for s in stripes where !s.done && s.closed && s.path == path {
+                stripeAhead(s, conf: s.sureConfidence())
+                s.tail = true
+                touch(s)
+            }
         }
-        for s in stripes where !s.done && s.closed {
-            stripeAhead(s, conf: s.sureConfidence())
-            s.tail = true
-            touch(s)
+    }
+
+    /// Makes certain the tail stripes of lanes whose sender stopped,
+    /// once all of that has gone and still nothing follows (official
+    /// `certainty`, per lane). True when any stripe was raised, so the
+    /// send loop goes round again to send those repairs.
+    private func certainty() -> Bool {
+        var any = false
+        for path in Array(laneQuiet.keys) where laneQuiet[path]?.certify == true {
+            laneQuiet[path]?.certify = false
+            for s in stripes where s.tail && !s.done && s.path == path {
+                stripeAhead(s, conf: StreamStripeConstants.certain)
+                any = true
+            }
+        }
+        return any
+    }
+
+    /// Ends a send turn per lane (official `idle`): a lane that gets
+    /// nothing more has stopped, and one whose window is full is held.
+    private func idleLanes(first: StreamLane?, size: Int, now: ContinuousClock.Instant) {
+        for lane in lanes.values where lane.here && lane !== first && lane.pv.inFlight > 0 {
+            if lane.pv.window > 0 && lane.pv.inFlight + size > lane.pv.window {
+                quiet(path: lane.id, now: now, held: true)
+            } else if !laneGets(lane, first: first, size: size, now: now) {
+                lane.path?.dry()
+                lane.limited = true
+                quiet(path: lane.id, now: now, held: false)
+            }
         }
     }
 
@@ -3666,7 +4009,7 @@ public final class StreamConn: @unchecked Sendable {
         if keepsAlive() {
             consider(lastSendAt + streamDurationFromSeconds(cfg.keepaliveSeconds))
         }
-        consider(quietDue)
+        consider(laneQuiet.values.compactMap(\.due).min())
         consider(markDue)
         if listed > 0, let le = lastEliciting {
             consider(le + streamDurationFromSeconds(ptoSeconds()))
@@ -3736,6 +4079,43 @@ public final class StreamConn: @unchecked Sendable {
     /// its in-flight was overwritten by the steady estimator each turn —
     /// pacing too tight, window inconsistent. `maxInFlightBytes` remains
     /// the global iOS memory ceiling over the aggregate.
+    /// Whether a datagram, or a repair of some, is next to go (official
+    /// `briefWaits`): those go before a download and are not held to the
+    /// window it has filled, only to their own flight.
+    private func briefWaits() -> Bool {
+        if let first = supply.first, first.brief { return true }
+        return reads312() && datagramHead() > 0
+    }
+
+    /// Bytes on their way of brief stripes and their repairs (official
+    /// `briefFlight`), counted by the members/repairs still flying.
+    private func briefFlight() -> Int {
+        var n = 0
+        for s in briefs where !s.done {
+            for p in s.members.suffix(max(0, min(s.fly, s.members.count))) {
+                n += p.size + cfg.overhead
+            }
+            for p in s.reps.suffix(max(0, min(s.repFly, s.reps.count))) {
+                n += p.size + cfg.overhead
+            }
+        }
+        return n
+    }
+
+    /// Whether somebody waits for what the streams send next, by itself
+    /// (official `waits`): all there, a few packets, of a stream that sent
+    /// less than half the busiest lately. Such a packet passes a window a
+    /// download has filled, to twice it.
+    private func waitsNext(size: Int) -> Bool {
+        guard backlog > 0, let s = readyStreams.first else { return false }
+        return s.withLock {
+            s.finOffLocked() > s.sendNext && StreamSoonerBeside.waits(
+                lately: s.latelySent, busiest: busiestLately,
+                remaining: s.finOffLocked() &- s.sendNext, maxPacket: size
+            )
+        }
+    }
+
     private func windowOpen(size: Int) -> Bool {
         let dl = dataLanes()
         var w: Int
@@ -3747,7 +4127,14 @@ public final class StreamConn: @unchecked Sendable {
             w = pv.window
             inFlight = pv.inFlight
         }
-        if let first = supply.first, first.tail, !pv.probeRTT {
+        if briefWaits() {
+            // Datagrams and their repairs: held to their own flight, not
+            // to the download's window (official `windowOpen`).
+            return briefFlight() + size + cfg.overhead <= w
+        }
+        if !pv.probeRTT, let first = supply.first, first.tail {
+            w *= 2
+        } else if !pv.probeRTT && waitsNext(size: size) {
             w *= 2
         }
         if cfg.maxInFlightBytes > 0 && w > cfg.maxInFlightBytes {
@@ -3756,11 +4143,21 @@ public final class StreamConn: @unchecked Sendable {
         return inFlight + size + cfg.overhead <= w
     }
 
-    /// Aggregate pacing rate of the data lanes (steady rate when inert).
+    /// Whether what goes next may go ahead of the pacing (official
+    /// `briefBorrows`): a datagram due within a brief span borrows it.
+    private func briefBorrows(now: ContinuousClock.Instant) -> Bool {
+        guard reads312() && datagramHead() > 0 else { return false }
+        let dl = dataLanes()
+        let due = dl.count > 1 ? (dl.map(\.nextSend).min() ?? nextSend) : nextSend
+        return durationSeconds(due - now) < StreamStripeConstants.briefSpanSec
+    }
+
+    /// Aggregate pacing rate of the data lanes at their yields/trial
+    /// shares (steady rate when inert).
     private func aggregatePacingRate() -> Double {
         let dl = dataLanes()
         guard dl.count > 1 else { return pv.pacing }
-        let sum = dl.reduce(0.0) { $0 + max(0, $1.pv.pacing) }
+        let sum = dl.reduce(0.0) { $0 + max(0, $1.pv.pacing) * laneShare($1) }
         return sum > 0 ? sum : pv.pacing
     }
 
@@ -3872,19 +4269,40 @@ public final class StreamConn: @unchecked Sendable {
 
     private func sendAll(now initialNow: ContinuousClock.Instant) {
         var now = initialNow
-        // Fair scheduling (official `ready`): least-sent-lately first.
-        // Sorted once per turn; lately counters halved about once a second
-        // so old bulk does not permanently deprioritise a stream.
+        // Fair scheduling (official `ready`/`queueWindowUpdates`):
+        // least-sent-lately first. Lately is halved for each round trip
+        // gone by, and an answer's count falls by a sixteenth of the
+        // path's worth per trip, so a stream that goes on sending stops
+        // being waited-for and old bulk does not deprioritise a stream
+        // for ever. `busiest`/`worth` feed sooner/beside classification.
         var streamsSnapshot = allStreamsSnapshot()
-        if streamsSnapshot.count > 1 {
-            if latelyHalvedAt == nil || durationSeconds(now - latelyHalvedAt!) >= 1.0 {
-                latelyHalvedAt = now
-                for s in streamsSnapshot { s.withLock { s.latelySent /= 2 } }
+        worthBytes = UInt64(max(0, max(pv.bdp, lanes.values.map(\.pv.bdp).max() ?? 0)))
+        let rtt = max(rttSeconds(), 0.001)
+        var trips = 0
+        if let halvedAt = latelyHalvedAt {
+            trips = min(Int(durationSeconds(now - halvedAt) / rtt), 63)
+        } else {
+            latelyHalvedAt = now
+        }
+        if trips > 0 { latelyHalvedAt = now }
+        busiestLately = 0
+        for s in streamsSnapshot {
+            let lately = s.withLock { () -> UInt64 in
+                if trips > 0 {
+                    s.latelySent >>= UInt64(trips)
+                    let decay = UInt64(trips) &* (worthBytes / 16)
+                    s.answerBytes -= min(s.answerBytes, decay)
+                }
+                return s.latelySent
             }
+            busiestLately = max(busiestLately, lately)
+        }
+        if streamsSnapshot.count > 1 {
             streamsSnapshot.sort { a, b in
                 a.withLock { a.latelySent } < b.withLock { b.latelySent }
             }
         }
+        readyStreams = streamsSnapshot
         queueWindowUpdates(now: now, streamsSnapshot: streamsSnapshot)
         queueAckFrequency()
         defer {
@@ -3892,9 +4310,10 @@ public final class StreamConn: @unchecked Sendable {
             wakeWriters()
         }
         stripesReview(now: now)
+        widen(now: now)
 
         if backlog == 0 && listed > 0 {
-            quiet(now: now, held: false)
+            quietAll(now: now, held: false)
             haste.end(view: pv)
         }
         let idleOrLone = listed == 0 || ((unacked.count - unackedHead) == 1 && pv.inFlight < StreamHaste.firstBurst / 2)
@@ -3913,6 +4332,22 @@ public final class StreamConn: @unchecked Sendable {
         let maxPkt = max(Self.minPacketBytes, mp)
         let waiting = backlog &+ UInt64(supply.count) &* UInt64(maxPkt)
         limited = path.offer(waiting: Int(min(waiting, 1 << 30)), now: now)
+        // Per lane (official `sendAll` offer): a lane that gets something
+        // is told the backlog, and one giving way is stilled so sending
+        // less than its rate says nothing of that rate; a lane that gets
+        // nothing is told so.
+        for lane in lanes.values where lane.here && lane !== mainLane {
+            if laneGets(lane, first: mainLane, size: maxPkt, now: now) {
+                lane.limited = lane.path?.offer(
+                    waiting: Int(min(backlog, UInt64(1 << 30))), now: now) ?? lane.limited
+                if lane.yieldsShare(main: mainLane) < 1 {
+                    lane.path?.still(for: 2 * lane.pv.srttSeconds, now: now)
+                }
+            } else if lane.pv.inFlight > 0 {
+                lane.limited = lane.path?.offer(waiting: 0, now: now) ?? lane.limited
+            }
+        }
+        defer { idleLanes(first: mainLane, size: maxPkt, now: now) }
 
         var owedLeft = cfg.owed?() ?? 0
         for iter in 0..<1024 {
@@ -3923,15 +4358,39 @@ public final class StreamConn: @unchecked Sendable {
             if mp < Self.minPacketBytes { return }
             let probe = probesDue > 0
             let cwndOK = windowOpen(size: mp)
-            if !probe && !(cwndOK && paceMaySend(now: now)) {
+            if !probe && !(cwndOK && (paceMaySend(now: now) || briefBorrows(now: now))) {
+                // `first` (the main lane) has no room or is pacing-held:
+                // a lane that has room and gets something goes instead;
+                // none such, and the turn waits for the main lane.
+                let ceilingOK = cfg.maxInFlightBytes <= 0
+                    || dataLanes().reduce(0) { $0 + $1.pv.inFlight } + mp + cfg.overhead
+                        <= cfg.maxInFlightBytes
+                if ceilingOK,
+                   let other = StreamLaneGate.another(
+                       lanes: Array(lanes.values), first: mainLane, main: mainLane,
+                       trialOf: trial.of, backlog: backlog, size: mp, now: now) {
+                    forcedLanePath = other.id
+                    let (sent, eliciting) = sendPacket(
+                        now: now, maxPacket: mp, withData: true,
+                        owedLeft: &owedLeft, streamsSnapshot: streamsSnapshot)
+                    forcedLanePath = nil
+                    if sent && eliciting {
+                        if let h = other.heldAt {
+                            other.path?.gap(nanos: durationNanos(now - h))
+                            other.heldAt = nil
+                        }
+                        continue
+                    }
+                }
                 if ackNow {
                     var zeroOwed = 0
                     _ = sendPacket(now: now, maxPacket: mp, withData: false, owedLeft: &zeroOwed, streamsSnapshot: streamsSnapshot)
                 }
                 if !wantSend(streamsSnapshot: streamsSnapshot) {
-                    quiet(now: now, held: false)
+                    if certainty() { continue }
+                    quiet(path: mainLane?.id ?? activeLanePath, now: now, held: false)
                 } else if !cwndOK {
-                    quiet(now: now, held: true)
+                    quiet(path: mainLane?.id ?? activeLanePath, now: now, held: true)
                 } else if heldAt == nil {
                     heldAt = now
                 }
@@ -3940,9 +4399,10 @@ public final class StreamConn: @unchecked Sendable {
             let (sent, eliciting) = sendPacket(now: now, maxPacket: mp, withData: true, owedLeft: &owedLeft, streamsSnapshot: streamsSnapshot)
             if !sent {
                 if cwndOK && !hasUnsent(streamsSnapshot: streamsSnapshot) {
+                    if certainty() { continue }
                     path.dry()
                     limited = true
-                    quiet(now: now, held: false)
+                    quiet(path: mainLane?.id ?? activeLanePath, now: now, held: false)
                 }
                 return
             }
@@ -3977,6 +4437,8 @@ public final class StreamConn: @unchecked Sendable {
         pn &+= 1
         let curPN = pn
         newData = false
+        packetSooner = false
+        packetBeside = false
         let mark = watermark(pn: curPN)
         headLen = StreamWireCodec.uvLen(curPN) + StreamWireCodec.uvLen(curPN - mark)
 
@@ -3986,6 +4448,11 @@ public final class StreamConn: @unchecked Sendable {
         var sym = Data()
         if withData {
             rep = stripeOwing()
+            // A datagram goes before the repairs of a download, if after
+            // those of datagrams (official `sendPacket`/`briefWaits`).
+            if let r = rep, !r.brief, reads312(), datagramHead() > 0 {
+                rep = nil
+            }
             if rep == nil && probesDue > 0 {
                 rep = stripeProbe(now: now)
             }
@@ -4047,6 +4514,7 @@ public final class StreamConn: @unchecked Sendable {
         var isMember = false
         var must = false
         var isBrief = false
+        var isBeside = false
         // Build 96: lane chosen before stripe assignment (per-lane open
         // stripe); estimated size is enough for ETA/window choice.
         var chosenPath: UInt8? = nil
@@ -4061,7 +4529,7 @@ public final class StreamConn: @unchecked Sendable {
                     back: curPN - r.first,
                     span: r.span,
                     k: r.k,
-                    brief: r.brief,
+                    brief: r.brief || r.beside,
                     uncut: r.uncut,
                     r: repRIndex,
                     coded: sym
@@ -4074,7 +4542,7 @@ public final class StreamConn: @unchecked Sendable {
                     k: r.k,
                     seed: seed,
                     coded: sym,
-                    brief: r.brief,
+                    brief: r.brief || r.beside,
                     uncut: r.uncut
                 )
             }
@@ -4098,13 +4566,17 @@ public final class StreamConn: @unchecked Sendable {
             isMember = mi.isMember
             must = mi.must
             isBrief = use312 && mi.isDatagramOnly
+            // Beside a download: brief kind on the wire (BMEMBER), its own
+            // stripe, made certain — a small answer is not dragged by the
+            // download stripe it would otherwise share.
+            isBeside = use312 && packetBeside && isMember && !isBrief
             if isMember {
                 let path = pickSendPath(now: now, packetBytes: txScratch.count + StreamWireConstants.memberRoom + cfg.overhead)
                 chosenPath = path
-                let (st, idx) = stripeFor(pn: curPN, brief: isBrief, path: path, now: now)
+                let (st, idx) = stripeFor(pn: curPN, brief: isBrief || isBeside, path: path, now: now)
                 ofStripe = st
                 let firstPN = st?.first ?? curPN
-                StreamWireCodec.appendMember(&txScratch, index: idx, off: curPN - firstPN, brief: isBrief)
+                StreamWireCodec.appendMember(&txScratch, index: idx, off: curPN - firstPN, brief: isBrief || isBeside)
             }
         }
 
@@ -4127,12 +4599,9 @@ public final class StreamConn: @unchecked Sendable {
             // ACKs spread across lanes by ETA instead of all riding the
             // single currently-best path (which may be blackholed).
             if let lane = lanes[targetPath] {
-                let laneRate = lane.pv.pacing > 0 ? lane.pv.pacing : pv.pacing
-                if laneRate > 0 {
-                    let floor = now - .milliseconds(2)
-                    if lane.nextSend < floor { lane.nextSend = floor }
-                    lane.nextSend = lane.nextSend + streamDurationFromSeconds(Double(ownOffset + cfg.overhead) / laneRate)
-                }
+                let laneRate = (lane.pv.pacing > 0 ? lane.pv.pacing : pv.pacing)
+                    * laneShare(lane)
+                lane.paced(size: ownOffset + cfg.overhead, rate: laneRate, now: now)
             }
             pathCounters[targetPath, default: PathCounters()].txReportPkts &+= 1
             emit(Data(txScratch[0..<ownOffset]), filler: true, path: targetPath)
@@ -4161,7 +4630,8 @@ public final class StreamConn: @unchecked Sendable {
             repairsSent &+= 1
         } else if isMember {
             let ownData = ownOffset == 0 ? fullPkt : fullPkt[ownOffset..<pktLen]
-            stripeAdd(ofStripe, packet: p, ownBytes: ownData, must: must, brief: isBrief, now: now)
+            stripeAdd(ofStripe, packet: p, ownBytes: ownData, must: must, brief: isBrief,
+                      beside: isBeside, sooner: packetSooner, now: now)
         }
         unacked.append(p)
         listed += pktLen
@@ -4172,12 +4642,8 @@ public final class StreamConn: @unchecked Sendable {
         }
         if let lane = lanes[targetPath] {
             lane.pv.inFlight += wire
-            let laneRate = lane.pv.pacing > 0 ? lane.pv.pacing : pv.pacing
-            if laneRate > 0 {
-                let floor = now - .milliseconds(2)
-                if lane.nextSend < floor { lane.nextSend = floor }
-                lane.nextSend = lane.nextSend + streamDurationFromSeconds(Double(wire) / laneRate)
-            }
+            chargeLane(lane, wire: wire, now: now,
+                       burstRate: burstLeft > 0 ? burstRate : 0)
         }
         lastEliciting = now
 
@@ -4254,6 +4720,14 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func fill(into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame], streamsSnapshot: [TsubasaStream]? = nil) {
+        // Datagrams go in packets of their own where the peer reads 312
+        // (official `fill`): mixed with a download's data they would take
+        // its stripe, and a lost one would wait for the whole stripe.
+        if reads312() {
+            let before = frames.count
+            fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
+            if frames.count > before { return }
+        }
         if windowsDue {
             let start = b.count
             StreamWireCodec.appendWindows(&b, stream: cfg.streamWindow, conn: cfg.connWindow)
@@ -4286,16 +4760,55 @@ public final class StreamConn: @unchecked Sendable {
             ctrl.removeFirst()
         }
 
-        fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
+        if !reads312() {
+            fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
+        }
 
-        // Snapshot arrives fair-sorted from sendAll (least-sent-lately
-        // first); a small request fills before bulk streams behind it.
-        let ss = streamsSnapshot ?? allStreamsSnapshot()
-        guard !ss.isEmpty else { return }
-        for s in ss {
+        // Ready order from sendAll (least-sent-lately first), kept across
+        // the packets of a turn as official `ready` is: the exhausted
+        // leave it, and a stream that filled moves behind those that have
+        // sent less lately. What somebody waits for beside a download
+        // (beside) never shares a packet — so never a stripe — with what
+        // is not: the packet ends, and it goes in the next, of its own
+        // stripe (official `fill`).
+        var ss = readyStreams.isEmpty ? (streamsSnapshot ?? allStreamsSnapshot()) : readyStreams
+        defer { readyStreams = ss }
+        let others = frames.count
+        var i = 0
+        while i < ss.count {
             let room = maxPacket - b.count - StreamWireConstants.streamFrameOverhead
             if room <= 0 { return }
+            let s = ss[i]
+            let (lately, answer) = s.withLock { (s.latelySent, s.answerBytes) }
+            let (sooner, beside) = StreamSoonerBeside.classify(
+                lately: lately, busiest: busiestLately, answer: answer,
+                worth: worthBytes, reads312: reads312()
+            )
+            if frames.count > others && beside != packetBeside {
+                return // it goes in another stripe, in the next packet
+            }
+            let had = frames.count
             fillStream(s, into: &b, maxPacket: maxPacket, frames: &frames)
+            if frames.count > had {
+                packetSooner = packetSooner || sooner
+                packetBeside = beside
+            }
+            let more = s.withLock { s.hasSendableLocked(left: creditLeft()) }
+            if !more {
+                ss.remove(at: i)
+                continue
+            }
+            if frames.count == had {
+                return // no room for it here: the next packet begins with it
+            }
+            // Behind those that have sent less lately now.
+            var j = i
+            let nowLately = s.withLock { s.latelySent }
+            while j + 1 < ss.count && ss[j + 1].withLock({ ss[j + 1].latelySent }) < nowLately {
+                ss.swapAt(j, j + 1)
+                j += 1
+            }
+            if j == i { i += 1 }
         }
     }
 
@@ -4376,6 +4889,7 @@ public final class StreamConn: @unchecked Sendable {
                     takeLen = min(end - s.sendNext, UInt64(room))
                     connSent &+= takeLen
                     s.latelySent &+= takeLen
+                    s.answerBytes &+= takeLen
                     newData = true
                 }
                 if s.finQueuedLocked() && off &+ takeLen == fo {
@@ -4533,8 +5047,11 @@ public final class StreamConn: @unchecked Sendable {
         base.spread = spreadLimit
         let laneDesc = lanes.values.sorted { $0.id < $1.id }.map { lane -> String in
             let c = pathCounters[lane.id] ?? PathCounters()
-            let role = lane === mainLane ? "main" : (helpLaneIDs.contains(lane.id) ? "help" : "idle")
-            return "p\(lane.id)/\(role) txD\(c.txDataPkts) txR\(c.txRepairPkts) txRep\(c.txReportPkts) rxM\(c.rxMemberPkts) rxR\(c.rxRepairPkts) infl\(lane.pv.inFlight) win\(lane.pv.window) pace\(Int(lane.pv.pacing))"
+            let role = lane === mainLane ? "main"
+                : (lane === trial.of ? "trial" : (lane.helps ? "help" : "idle"))
+            let share = lane.helps && lane !== mainLane
+                ? String(format: " y%.2f", lane.yieldsShare(main: mainLane)) : ""
+            return "p\(lane.id)/\(role)\(share) txD\(c.txDataPkts) txR\(c.txRepairPkts) txRep\(c.txReportPkts) rxM\(c.rxMemberPkts) rxR\(c.rxRepairPkts) infl\(lane.pv.inFlight) win\(lane.pv.window) pace\(Int(lane.pv.pacing))"
         }.joined(separator: " ")
         var oooBytes = 0
         var oooSegs = 0

@@ -101,13 +101,18 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Random spread (±30%) applied to each NAT keepalive beat to prevent periodic wire timing signatures.
     private static let keepaliveJitterSpread: Double = 0.30
 
-    /// Active-gear fast-timer period. 8ms (was 25ms): the FEC deadlines it
-    /// drives are 2ms tail flush / 8ms soon horizon / 12ms NACK cadence, so
-    /// a 25ms tick quantized every HARQ ask and tail repair to 25-50ms —
-    /// at high RTT that pushed answers past the re-ask line and fed the
-    /// over-asking the missingLot row deduction now caps. Official Go uses
-    /// precise per-deadline alarms; 8ms is the iOS wakeup-budget compromise
-    /// (active traffic only; idle still disarms to 0 Hz).
+    /// Active-gear fast-timer cap. The timer is a one-shot chain re-armed
+    /// after every tick at the link's aggregated `nextDeadline` (plus the
+    /// reorder hold), clamped to `[1ms, fastTickMs]` — the restricted
+    /// deadline alarm after official Go `link/round.go`. 8ms (was a fixed
+    /// 25ms, then a fixed 8ms tick): the FEC deadlines it drives are 2ms
+    /// tail flush / 8ms soon horizon / 12ms NACK cadence, so a fixed tick
+    /// quantized every HARQ ask and tail repair to the tick grid — at high
+    /// RTT that pushed answers past the re-ask line and fed the
+    /// over-asking the missingLot row deduction now caps. The cap is
+    /// retained (the tick is not fully replaced): periodic work still runs
+    /// at least every 8ms while active, deadlines created mid-interval
+    /// are still bounded by it, and idle still disarms to 0 Hz.
     private static let fastTickMs: Int = 8
 
     /// Seconds of data silence before shifting the fast timer to 0 Hz (`.distantFuture`)
@@ -223,7 +228,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         var staleStreamFarewellAt: [UInt32: ContinuousClock.Instant] = [:]
 
         // Adaptive 2-timer scheduler (all driven on `controlQueue`):
-        // - `fastTimer`: 8ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
+        // - `fastTimer`: one-shot chain, re-armed each tick at the aggregated
+        //   next deadline clamped to [1ms, 8ms] while actively carrying
+        //   traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
         // - `keepaliveTimer`: coarse NAT-pinhole keepalive (25s on iOS / 20s on macOS) with 2s coalescing leeway.
         var fastTimer: DispatchSourceTimer?
         var fastTimerSuspended: Bool = false
@@ -231,7 +238,13 @@ public final class TsubasaEngine: @unchecked Sendable {
         var keepaliveTimerSuspended: Bool = false
         var lastDataActivity: ContinuousClock.Instant = .now
         var lastFecAdaptData: ContinuousClock.Instant?
-        var fastTickCount: Int = 0
+        // Wall-clock gates for the coarse periodic work that used to be
+        // tick-count based (125/250/1250 ticks at a fixed 8ms). The
+        // deadline alarm makes the tick interval variable, so these must
+        // be time-based or they would run early under pulled-in wakes.
+        var lastFailoverTickAt: ContinuousClock.Instant?
+        var lastFecAdaptTickAt: ContinuousClock.Instant?
+        var lastPathsLogAt: ContinuousClock.Instant?
         var fecAdaptRounds: Int = 0
         var fecLastR: Int = 0
         var fecLogLinkID: UInt32 = 0
@@ -554,7 +567,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.announcedHARQLinkID = 0
             st.fastTimerSuspended = false
             st.keepaliveTimerSuspended = false
-            st.fastTickCount = 0
+            st.lastFailoverTickAt = .now
+            st.lastFecAdaptTickAt = .now
+            st.lastPathsLogAt = .now
         }
 
         let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
@@ -1829,7 +1844,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.lastFecAdaptData = nil
             st.allDeadSince = nil
             st.announcedHARQLinkID = 0
-            st.fastTickCount = 0
+            st.lastFailoverTickAt = .now
+            st.lastFecAdaptTickAt = .now
+            st.lastPathsLogAt = .now
             st.udpSessionBytesDown = 0
             st.udpCanaryLinkID = link.id
             st.udpCanaryTargetNum = runCanary ? 4 : 0
@@ -2058,7 +2075,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.lastFecAdaptData = nil
             st.allDeadSince = nil
             st.announcedHARQLinkID = 0
-            st.fastTickCount = 0
+            st.lastFailoverTickAt = .now
+            st.lastFecAdaptTickAt = .now
+            st.lastPathsLogAt = .now
             st.udpSessionBytesDown = 0
             st.udpCanaryLinkID = 0
             st.udpCanaryVerified = true
@@ -2855,8 +2874,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard st.fastTimerSuspended else { return nil }
         st.fastTimerSuspended = false
-        st.fastTickCount = 0
-        st.fastTimer?.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), repeating: .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
+        st.lastFailoverTickAt = .now
+        st.lastFecAdaptTickAt = .now
+        st.lastPathsLogAt = .now
+        // One-shot: the tick re-arms itself at the aggregated deadline.
+        st.fastTimer?.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
         if resumePortHop, case .udp(let wire) = st.transport {
             return wire
         }
@@ -2880,10 +2902,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard cfg != nil else { return }
 
         // 1. Consolidated adaptive fast timer:
-        //    - Active gear: 8ms repeating (FEC flush, HARQ NACK, reorder hold, path probes, ACKs, FEC adapt, failover).
+        //    - Active gear: one-shot chain re-armed per tick at the aggregated
+        //      next deadline clamped to [1ms, 8ms] (FEC flush, HARQ NACK,
+        //      reorder hold, path probes, ACKs, FEC adapt, failover).
         //    - Idle gear: disarmed to `.distantFuture` (0 Hz CPU wakeups) once data is quiet >= 5.5s & queues are drained.
         let fast = DispatchSource.makeTimerSource(queue: controlQueue)
-        fast.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), repeating: .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
+        fast.schedule(deadline: .now() + .milliseconds(Self.fastTickMs), leeway: .milliseconds(1))
         fast.setEventHandler { [weak self] in
             self?.onConsolidatedFastTick()
         }
@@ -2906,7 +2930,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fastTimer = fast
             st.fastTimerSuspended = false
             st.keepaliveTimer = ka
-            st.fastTickCount = 0
+            st.lastFailoverTickAt = .now
+            st.lastFecAdaptTickAt = .now
+            st.lastPathsLogAt = .now
             return (true, pf, pk)
         }
         oldFast?.cancel()
@@ -2920,13 +2946,43 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    /// Re-arms the one-shot fast timer after a tick at the aggregated
+    /// next deadline (link subsystems + reorder hold), clamped to
+    /// `[1ms, fastTickMs]`. No-op once idle-disarmed, stopped, sleeping,
+    /// on a stream transport, or when the tick's link was superseded —
+    /// those paths own the timer state. The deadline is computed outside
+    /// `stateLock` (it takes link locks); only the schedule is inside.
+    private func rearmFastTimer(link: TsubasaLink) {
+        let now: ContinuousClock.Instant = .now
+        let reorderDeadline = reorderLock.withLock { $0?.nextDeadline }
+        let deadline = DeadlineAlarm.earliest([link.nextDeadline(now: now), reorderDeadline])
+        let delayMs = DeadlineAlarm.wakeDelayMs(now: now, deadline: deadline, capMs: Self.fastTickMs)
+        stateLock.withLock { st in
+            guard st.running && !st.sleeping && !st.fastTimerSuspended,
+                  st.transport.isDatagram, st.link === link else { return }
+            // Pulled-in wakes get tight leeway so a 2ms tail deadline is
+            // not blurred by the 1ms coalescing the cap tick tolerates.
+            let leeway: DispatchTimeInterval = delayMs < Self.fastTickMs ? .microseconds(250) : .milliseconds(1)
+            st.fastTimer?.schedule(deadline: .now() + .milliseconds(delayMs), leeway: leeway)
+        }
+    }
+
     private func onConsolidatedFastTick() {
         let now: ContinuousClock.Instant = .now
-        let snap = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, TunnelConfig?, UInt32, Int, ContinuousClock.Instant, ContinuousClock.Instant) in
-            st.fastTickCount &+= 1
-            return (st.link, st.transport, st.config, st.announcedHARQLinkID, st.fastTickCount, st.lastDataActivity, st.lastHS)
+        // Coarse periodic gates are wall-clock (the deadline alarm makes
+        // the tick interval variable); stamp them when they fire.
+        let snap = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, TunnelConfig?, UInt32, Bool, Bool, Bool, ContinuousClock.Instant, ContinuousClock.Instant) in
+            func due(_ last: inout ContinuousClock.Instant?, _ interval: Double) -> Bool {
+                if let prev = last, durationSeconds(now - prev) < interval { return false }
+                last = now
+                return true
+            }
+            let failoverDue = due(&st.lastFailoverTickAt, 1.0)
+            let fecAdaptDue = due(&st.lastFecAdaptTickAt, 2.0)
+            let pathsLogDue = due(&st.lastPathsLogAt, 10.0)
+            return (st.link, st.transport, st.config, st.announcedHARQLinkID, failoverDue, fecAdaptDue, pathsLogDue, st.lastDataActivity, st.lastHS)
         }
-        let (link, transport, cfg, announcedID, tick, lastData, lastHS) = snap
+        let (link, transport, cfg, announcedID, failoverDue, fecAdaptDue, pathsLogDue, lastData, lastHS) = snap
         guard let link, let cfg, transport.isDatagram else {
             stateLock.withLock { st in
                 if !st.fastTimerSuspended {
@@ -2937,7 +2993,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             return
         }
 
-        // 1. FEC flush + initial HARQ announce + HARQ NACK scan (8ms tick)
+        // 1. FEC flush + initial HARQ announce + HARQ NACK scan
         if cfg.fecEnabled {
             for w in link.flush() {
                 sendWire(w, over: transport)
@@ -2985,21 +3041,21 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        // 5. Failover watchdog every 125 ticks (~1.0s at 8ms)
-        if tick % 125 == 0 {
+        // 5. Failover watchdog every ~1.0s (wall-clock gate)
+        if failoverDue {
             onFailoverTick()
         }
 
-        // 6. Adaptive FEC feedback + faketcp-auto AutoWire step every 250 ticks (~2.0s at 8ms)
-        if tick % 250 == 0 {
+        // 6. Adaptive FEC feedback + faketcp-auto AutoWire step every ~2.0s (wall-clock gate)
+        if fecAdaptDue {
             if cfg.fecEnabled {
                 onFECAdaptTick(link: link, transport: transport, cfg: cfg, dataAge: dataAge, lastData: lastData)
             }
             onAutoWireTick(link: link)
         }
 
-        // 7. Log path summary every 1250 ticks (~10s at 8ms) when changed
-        if link.isMultipath && tick % 1250 == 0 {
+        // 7. Log path summary every ~10s (wall-clock gate) when changed
+        if link.isMultipath && pathsLogDue {
             let paths = link.pathsSnapshot()
             let desc = paths.map { p -> String in
                 let star = p.active ? "*" : ""
@@ -3073,6 +3129,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             idleStream?.trimMemory(aggressive: false)
             idleBridge?.trimIdleMemory(aggressive: false)
         }
+
+        // 9. Deadline alarm: re-arm the one-shot at the next aggregated
+        // deadline (clamped to the 8ms cap). No-op if step 8 just
+        // idle-disarmed the timer.
+        rearmFastTimer(link: link)
     }
 
     private func onAutoWireTick(link: TsubasaLink) {

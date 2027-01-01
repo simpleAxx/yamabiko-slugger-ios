@@ -72,8 +72,10 @@ public enum TsubasaCrypto {
     /// v313.33 `CapElsewhere`: server shares spare ports (`fieldSpare = 6`) and answers per-flow look sites.
     public static let capElsewhere: UInt64 = 1 << 22
     // v313.70/313.90 capability bits 23...28 (`crypto/crypto.go` at v313.91).
-    // Defined for peer-capability recognition; none is implemented here yet, so
-    // none is advertised (advertising would invite FieldBrief/FieldCredit etc.).
+    // Defined for peer-capability recognition; of these only CapBrief is
+    // implemented here (FieldBrief encode/decode + whole-number restore in
+    // the link), so only it is advertised. Advertising the rest would
+    // invite FieldCredit etc. that this build does not read.
     public static let capNamed: UInt64 = 1 << 23      // dns:RESOLVER/NAME:PORT streams
     public static let capThirds: UInt64 = 1 << 24     // handshake read in thirds
     public static let capBrief: UInt64 = 1 << 25      // short-form path report (FieldBrief)
@@ -86,13 +88,16 @@ public enum TsubasaCrypto {
     public static let capKnock: UInt64 = 1 << 31
     /// Go v313.91 `crypto.Capabilities` (`0x1FFD_9199`), for reference only.
     public static let officialCapabilities31391: UInt64 = 0x1FFD_9199
-    /// Advertised tunnel capabilities (`0x807D_9199`); add `capAlong` when FEC is enabled.
+    /// Advertised tunnel capabilities (`0x827D_9199`); add `capAlong` when FEC is enabled.
     /// This is the implemented subset of Go v313.91 `crypto.Capabilities`
-    /// (`0x1FFD_9199`): bits 23...28 are not implemented here and are
-    /// deliberately not advertised.
+    /// (`0x1FFD_9199`): of bits 23...28 only CapBrief is implemented and
+    /// advertised; the rest are deliberately not. A session's `caps` is the
+    /// intersection of both ends' announcements, so FieldBrief is used
+    /// exactly where both ends announced CapBrief, and nowhere else.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
-        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere | capKnock
+        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
+        | capBrief | capKnock
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -447,6 +452,26 @@ public final class TsubasaSession: @unchecked Sendable {
 
     public func peerAnnounced(_ cap: UInt64) -> Bool {
         (peerCaps & cap) != 0
+    }
+
+    /// The counter of the last packet sealed for `path` whose number ends in
+    /// the three bytes of `low24`, or `nil` if there is none (official
+    /// `Session.Sent`). Restores a `FieldBrief` report's counter by what
+    /// this end has sent on the path; nothing is guessed past the last
+    /// packet actually sealed.
+    public func sentCounter(path: UInt8, low24: UInt32) -> UInt64? {
+        guard Int(path) < TsubasaCrypto.maxPaths else { return nil }
+        return state.withLock { st -> UInt64? in
+            let ph = st.upgraded ? 1 : 0
+            let next = st.sendNum[ph][Int(path)]
+            guard next > 0 else { return nil }
+            // numberBy(next-1, low): the number at or before next-1 ending so.
+            let by = next - 1
+            let num = by &- ((by &- UInt64(low24 & 0xFF_FFFF)) & (TsubasaCrypto.shortNumbers - 1))
+            guard num < next else { return nil }
+            let phaseMask: UInt64 = ph != 0 ? TsubasaCrypto.phaseBit : 0
+            return phaseMask | (UInt64(path) << TsubasaCrypto.pathShift) | num
+        }
     }
 
     /// Cleartext wire header length for this session (8B when `Cap312` is negotiated, else 12B).

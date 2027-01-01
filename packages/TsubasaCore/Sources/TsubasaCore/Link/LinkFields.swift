@@ -135,6 +135,25 @@ final class LinkControl: @unchecked Sendable {
         flagLock.withLock { $0.roundNs = ns }
     }
 
+    /// Soonest time `tell()` can emit something new: owed reports and
+    /// seen/ask/hops fields are due at once; an unacknowledged declaration
+    /// is due at its `again` retell time (at once if never sent alone).
+    /// `nil` when nothing is owed or declared-but-unseen.
+    func nextTellDeadline(now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        let flags = flagLock.withLock { $0 }
+        if flags.owed != 0 || (flags.due & ~Self.dueDecl) != 0 {
+            return now
+        }
+        return ctlLock.withLock { st in
+            var best: ContinuousClock.Instant?
+            for d in st.mine where d.said && !d.seen {
+                let at = d.again ?? now
+                if best == nil || at < best! { best = at }
+            }
+            return best
+        }
+    }
+
     @discardableResult
     func declare(tag: UInt8, val: [UInt8]) -> Bool {
         guard tag >= FrameCodec.fieldDeclLo && tag <= FrameCodec.fieldDeclHi, val.count <= 253 else {
@@ -229,7 +248,13 @@ extension TsubasaLink {
             return buf
         }
 
-        while out.count + 2 + FrameCodec.ackLen <= room {
+        // CapBrief gate: `session.caps` is both ends' intersection, so a
+        // brief report goes exactly where the peer announced it can read
+        // one and this end announced the same. Otherwise the full report.
+        let brief = session.hasCapability(TsubasaCrypto.capBrief)
+        let reportLen = brief ? FrameCodec.briefLen : FrameCodec.ackLen
+        let reportCameLen = brief ? FrameCodec.briefCameLen : FrameCodec.ackCameLen
+        while out.count + 2 + reportLen <= room {
             let owed = ctl.owedMask
             if owed == 0 { break }
             let targetPath: UInt8
@@ -239,7 +264,7 @@ extension TsubasaLink {
                 targetPath = UInt8(owed.trailingZeroBitCount)
             }
             let bit = UInt32(1) << UInt32(targetPath)
-            let canFitCame = out.count + 2 + FrameCodec.ackCameLen <= room
+            let canFitCame = out.count + 2 + reportCameLen <= room
             let taken: (ack: AckPayload, includeCame: Bool)? = recvLock.withLock { st in
                 let idx = Int(targetPath)
                 guard idx < st.paths.count, ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
@@ -268,9 +293,18 @@ extension TsubasaLink {
                 return (ack, includeCame)
             }
             if let taken {
-                out.append(FrameCodec.fieldReport)
-                out.append(UInt8(taken.includeCame ? FrameCodec.ackCameLen : FrameCodec.ackLen))
-                FrameCodec.appendAck(&out, taken.ack, includeCame: taken.includeCame)
+                // `Came` rides only where it says something (Go appendCame);
+                // the length byte must say what actually follows.
+                let withCame = taken.includeCame && taken.ack.hasCame
+                if brief {
+                    out.append(FrameCodec.fieldBrief)
+                    out.append(UInt8(withCame ? FrameCodec.briefCameLen : FrameCodec.briefLen))
+                    FrameCodec.appendBrief(&out, taken.ack, includeCame: withCame)
+                } else {
+                    out.append(FrameCodec.fieldReport)
+                    out.append(UInt8(withCame ? FrameCodec.ackCameLen : FrameCodec.ackLen))
+                    FrameCodec.appendAck(&out, taken.ack, includeCame: withCame)
+                }
             } else if ctl.owedMask == owed {
                 break
             }
@@ -395,6 +429,47 @@ extension TsubasaLink {
         }
     }
 
+    /// Restores a brief report's whole numbers (official `Link.whole`): of
+    /// the counter by what this end has sent on the path, of the packets by
+    /// how many were missing by the report before, of the bytes by that,
+    /// and of the peer's clock by how long it is by this end's since the
+    /// peer last said it. `nil` where the counter names no packet this end
+    /// has sent on that path: nothing is guessed.
+    func wholeBrief(_ low: AckPayload, now: ContinuousClock.Instant) -> AckPayload? {
+        guard Int(low.path) < TsubasaCrypto.maxPaths,
+              let ctr = session.sentCounter(path: low.path, low24: UInt32(truncatingIfNeeded: low.ctr))
+        else { return nil }
+        let num = TsubasaPacketHeader.parse(counter: ctr).number
+        return recvLock.withLock { st -> AckPayload in
+            let idx = Int(low.path)
+            if st.briefClockSaid == nil {
+                st.briefClockSaid = 1 << 32 // where its zero is does not matter
+                st.briefClockAt = now
+            }
+            let packets = FrameCodec.near(by: num &- st.paths[idx].briefMissing, low: low.packets, bits: 24)
+            let bytes = FrameCodec.near(by: st.paths[idx].briefReached, low: low.bytes, bits: 32)
+            st.paths[idx].briefMissing = num &- packets
+            st.paths[idx].briefReached = max(st.paths[idx].briefReached, bytes)
+            let elapsedUs = UInt64(max(0, durationNanos(now - (st.briefClockAt ?? now)) / 1_000))
+            let then = (st.briefClockSaid ?? 0) &+ elapsedUs
+            let recvAt: UInt64
+            if low.holdMicros == UInt32.max {
+                // Held longer than the field can say: some time before, and
+                // such a report measures nothing. The clock is not moved.
+                recvAt = FrameCodec.near(by: then, low: low.recvAtMicros, bits: 24)
+            } else {
+                recvAt = FrameCodec.near(by: then &- UInt64(low.holdMicros), low: low.recvAtMicros, bits: 24)
+                st.briefClockSaid = recvAt &+ UInt64(low.holdMicros)
+                st.briefClockAt = now
+            }
+            return AckPayload(
+                path: low.path, ctr: ctr, packets: packets, bytes: bytes,
+                recvAtMicros: recvAt, holdMicros: low.holdMicros,
+                came0: low.came0, came1: low.came1
+            )
+        }
+    }
+
     /// Processes trailing TLV fields on an inbound datagram.
     func told(fields rawFields: Data, path: UInt8, now: ContinuousClock.Instant, wake: Bool) -> (events: [LinkEvent], fresh: Bool, repeatDecl: Bool) {
         var fields = rawFields
@@ -406,6 +481,17 @@ extension TsubasaLink {
             fields = rest
             if tag == FrameCodec.fieldReport {
                 if let ack = FrameCodec.parseAck(val) {
+                    reported(ack, now: now, wake: wake)
+                    events.append(.ack(path: ack.path, number: TsubasaPacketHeader.parse(counter: ack.ctr).number))
+                }
+            } else if tag == FrameCodec.fieldBrief {
+                // Read only where both ends announced CapBrief (the caps
+                // intersection). A brief report from a peer that never
+                // announced it is not guessed at: it is passed over, as an
+                // unknown field would be.
+                if session.hasCapability(TsubasaCrypto.capBrief),
+                   let low = FrameCodec.parseBrief(val),
+                   let ack = wholeBrief(low, now: now) {
                     reported(ack, now: now, wake: wake)
                     events.append(.ack(path: ack.path, number: TsubasaPacketHeader.parse(counter: ack.ctr).number))
                 }

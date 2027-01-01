@@ -155,6 +155,9 @@ public enum FrameCodec {
     public static let fieldSeen: UInt8 = 0x02
     public static let fieldWantHops: UInt8 = 0x03
     public static let fieldHops: UInt8 = 0x04
+    /// Short-form `FieldReport` (`frame.FieldBrief`), used only where both
+    /// ends announced `CapBrief`: of each number the last bytes alone.
+    public static let fieldBrief: UInt8 = 0x05
 
     // Versioned declaration tags (0x10...0x19)
     public static let fieldFEC: UInt8 = 0x10
@@ -183,9 +186,15 @@ public enum FrameCodec {
     public static let hopLen = 13
     /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.
     public static let ackLen = 37
+    /// FieldBrief value length: path(1) + ctr(3) + packets(3) + bytes(4) +
+    /// recvAt(3) + hold(3) = 17B, 20B shorter than `ackLen`.
+    public static let briefLen = 17
     /// Extended `FieldReport` trailing `Came` bitmap (`2 * u64 BE = 16B`, total `53B`).
     public static let cameLen = 16
     public static let ackCameLen = ackLen + cameLen // 53
+    public static let briefCameLen = briefLen + cameLen // 33
+    /// Largest value a 24-bit brief field says; a `hold` at it means longer.
+    public static let briefMask: UInt32 = (1 << 24) - 1
 
     public static let dataHdr = 7
     public static let fragHdr = 13
@@ -365,6 +374,71 @@ public enum FrameCodec {
             came0: came0,
             came1: came1
         )
+    }
+
+    /// Encodes `AckPayload` as a 17-byte `FieldBrief` value (official
+    /// `frame.AppendBrief`): path u8 | ctr u24 | packets u24 | bytes u32 |
+    /// recvAt u24 | hold u24 (clamped to `briefMask`), then the `Came`
+    /// bitmap when `includeCame` and it says anything, as Go's `appendCame`.
+    /// Only the last bytes of each number go; the reader restores the rest
+    /// (`near`, and the counter by what it has sent on the path).
+    public static func appendBrief(_ b: inout [UInt8], _ a: AckPayload, includeCame: Bool = false) {
+        appendBE32(&b, (UInt32(a.path) << 24) | (UInt32(truncatingIfNeeded: a.ctr) & briefMask))
+        appendBE32(&b, (UInt32(truncatingIfNeeded: a.packets) << 8)
+            | (UInt32(truncatingIfNeeded: a.bytes >> 24) & 0xff))
+        b.append(UInt8(truncatingIfNeeded: a.bytes >> 16))
+        b.append(UInt8(truncatingIfNeeded: a.bytes >> 8))
+        b.append(UInt8(truncatingIfNeeded: a.bytes))
+        b.append(UInt8(truncatingIfNeeded: a.recvAtMicros >> 16))
+        b.append(UInt8(truncatingIfNeeded: a.recvAtMicros >> 8))
+        b.append(UInt8(truncatingIfNeeded: a.recvAtMicros))
+        let hold = min(a.holdMicros, briefMask)
+        b.append(UInt8(truncatingIfNeeded: hold >> 16))
+        b.append(UInt8(truncatingIfNeeded: hold >> 8))
+        b.append(UInt8(truncatingIfNeeded: hold))
+        if includeCame && a.hasCame {
+            appendBE64(&b, a.came0)
+            appendBE64(&b, a.came1)
+        }
+    }
+
+    /// Decodes a 17-byte (or 33-byte with `Came`) `FieldBrief` value
+    /// (official `frame.ParseBrief`). The numbers are but their last bytes;
+    /// restoring them is the link's work. A `hold` of `briefMask` reads as
+    /// `UInt32.max`: longer than the field can say.
+    public static func parseBrief(_ v: Data) -> AckPayload? {
+        guard v.count >= briefLen else { return nil }
+        let base = v.startIndex
+        func u24(_ i: Int) -> UInt64 {
+            (UInt64(v[base + i]) << 16) | (UInt64(v[base + i + 1]) << 8) | UInt64(v[base + i + 2])
+        }
+        let hold = UInt32(u24(14))
+        let came0: UInt64
+        let came1: UInt64
+        if v.count >= briefCameLen {
+            came0 = readBE64(v, base + briefLen)
+            came1 = readBE64(v, base + briefLen + 8)
+        } else {
+            came0 = 0
+            came1 = 0
+        }
+        return AckPayload(
+            path: v[base],
+            ctr: u24(1),
+            packets: u24(4),
+            bytes: UInt64(readBE32(v, base + 7)),
+            recvAtMicros: u24(11),
+            holdMicros: hold == briefMask ? UInt32.max : hold,
+            came0: came0,
+            came1: came1
+        )
+    }
+
+    /// The number nearest to `by` whose last `bits` bits are those of `low`
+    /// (official `frame.Near`), wrapping as Go's unsigned arithmetic does.
+    public static func near(by: UInt64, low: UInt64, bits: Int) -> UInt64 {
+        let half = UInt64(1) << UInt64(bits - 1)
+        return by &- half &+ ((low &- by &+ half) & (2 &* half &- 1))
     }
 
     // MARK: - Frame Builders

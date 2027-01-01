@@ -24,6 +24,36 @@ enum StreamStripeConstants {
     static let lossSpan = 512
     static let lossRecent = 64
     static let lossHint = 64
+    /// Packets the rate control always lets be on their way (official
+    /// `atOnce`): a waited-for answer no longer than this passes a full
+    /// window, and a sooner stripe of at most this many is made certain.
+    static let atOnce = 4
+}
+
+/// Sooner/beside classification of what a stream sends next (official
+/// `Conn.fill` + `Conn.waited`): a stream that has sent less than half as
+/// much lately as the busiest goes sooner; if somebody waits for it — no
+/// more than one round trip's worth (`worth`, the path's BDP) sent since
+/// the far end last spoke on it — it goes beside a download, in a stripe
+/// of its own (the brief kind on the wire, `BMEMBER`), so a small answer
+/// lost beside a download does not wait for the download stripe's last
+/// packet and its many repairs. Only where the peer reads 312: the brief
+/// stripe kind is a 312 form.
+enum StreamSoonerBeside {
+    static func classify(
+        lately: UInt64, busiest: UInt64, answer: UInt64, worth: UInt64, reads312: Bool
+    ) -> (sooner: Bool, beside: Bool) {
+        let sooner = lately &* 2 < busiest
+        let beside = sooner && reads312 && answer < worth
+        return (sooner, beside)
+    }
+
+    /// Official `Conn.waits`: the next stream's remainder is all there, a
+    /// few packets, and of a stream that sent less than half the busiest.
+    static func waits(lately: UInt64, busiest: UInt64, remaining: UInt64, maxPacket: Int) -> Bool {
+        lately &* 2 < busiest
+            && remaining <= UInt64(StreamStripeConstants.atOnce * max(0, maxPacket))
+    }
 }
 
 // MARK: - Adaptive 512/64 Loss Share Estimator (with Exact Binomial Step-Change Reset)
@@ -529,13 +559,30 @@ struct StreamHaste {
     }
 }
 
-/// Multi-path stream lane scoreboard & shared-bottleneck covariance detector (`lane.go`, v312.25).
+/// Multi-path stream lane scoreboard & shared-bottleneck covariance detector
+/// (`lane.go`): which paths help the main one, which are being tried for
+/// that, and how far one that has come to share the main path's queue gives
+/// way (`yields`). `helps` is persistent state, not re-chosen per turn: a
+/// path earns it by being heard on a line of its own (`beside`) or by a
+/// trial, and loses it only when it gives way all the way for a whole gain
+/// cycle (`pinned`) or its flow is exchanged (`laneGone` in StreamConn).
 final class StreamLane {
     static let outsKept = 128
     static let outsFew = 4
     static let outsEveryNs: Int64 = 4_000_000_000 / Int64(outsKept)
-    static let tryTripSec: Double = 0.040
+    /// Official `tryTrip`: the shortest round trip a few tens of reports
+    /// tell of. Also the floor in `beside`'s seen threshold.
+    static let tryTripSec: Double = 0.020
+    /// Official `tryShare`: of the main path's rate, what a trial is sent.
     static let tryShare: Double = 0.25
+    /// Official `yieldsMost`: a helping path that shares the main queue
+    /// gives way to at most this share of its rate, never to nothing.
+    static let yieldsMost: Double = 1.0 / 16.0
+    /// Official `cc.FullRounds` / `cc.CycleRounds`.
+    static let fullRounds: Double = 3
+    static let cycleRounds: Double = 8
+    /// Official `cc.StartGain` (`bbrHighGain`).
+    static let startGain: Double = 2.885
 
     struct OutSample {
         var atNs: Int64 = 0
@@ -559,9 +606,53 @@ final class StreamLane {
     var seenShared: Bool = false
     var alikeShared: Bool = false
 
+    /// It takes from the end of the line beside the main path (`widen`).
+    var helps: Bool = false
+    /// Since when it has given way all the way (`yields` at the floor).
+    var pinnedAt: ContinuousClock.Instant? = nil
+    /// When it may be tried for helping again, and how long it was not to
+    /// be (official `tryAt`/`tryIn`: 10s, doubling to 10min, in `noHelp`).
+    var tryAt: ContinuousClock.Instant? = nil
+    var tryInSec: Double = 0
+    /// Less to send than fills the path, as its account was last told.
+    var limited: Bool = false
+    /// When the pacing last held back what there was to send on it.
+    var heldAt: ContinuousClock.Instant? = nil
+    /// Shortest queue seen on it within the last round trip (official
+    /// `View.Stood`, which the Swift account does not expose: tracked here
+    /// from `queueNs` samples at each look, reset once a round trip old).
+    var stoodNs: Int64 = 0
+    var stoodAt: ContinuousClock.Instant? = nil
+    /// When the first of what is on its way went, and when a report last
+    /// advanced `delivered` (official `View.Since`/`Heard`, approximated
+    /// from in-flight/delivered changes at each look).
+    var sinceAt: ContinuousClock.Instant? = nil
+    var heardAt: ContinuousClock.Instant? = nil
+    var lastDelivered: UInt64 = 0
+
     init(id: UInt8) {
         self.id = id
     }
+
+    /// The tunnel no longer has it (official `laneGone` state reset):
+    /// the next flow under its number is another.
+    func openReset() {
+        path = nil
+        outN = 0
+        seenShared = false
+        alikeShared = false
+        helps = false
+        pinnedAt = nil
+        tryAt = nil
+        tryInSec = 0
+        sinceAt = nil
+        heardAt = nil
+        stoodAt = nil
+    }
+
+    /// Official `View.Steady`: rate finding is done and its queue is gone
+    /// (`mode == probeBW` in the Go account).
+    var steady: Bool { pv.mode == "probe-bw" }
 
     func recordOut(everyNs: Int64) -> Bool {
         guard here, pv.outKnown else { return false }
@@ -576,6 +667,26 @@ final class StreamLane {
         outs[outN % Self.outsKept] = OutSample(atNs: pv.atNs, outNs: pv.outNs)
         outN += 1
         return true
+    }
+
+    /// Folds the account as it stands into `stoodNs`/`sinceAt`/`heardAt`.
+    func noteAccount(now: ContinuousClock.Instant) {
+        if pv.delivered != lastDelivered {
+            lastDelivered = pv.delivered
+            heardAt = now
+        }
+        if pv.inFlight <= 0 {
+            sinceAt = nil
+        } else if sinceAt == nil {
+            sinceAt = now
+        }
+        let srtt = pv.srttSeconds
+        if let at = stoodAt, srtt <= 0 || durationSeconds(now - at) <= srtt {
+            stoodNs = min(stoodNs, pv.queueNs)
+        } else {
+            stoodNs = pv.queueNs
+            stoodAt = now
+        }
     }
 
     /// Evaluates queue covariance against `main`: `alike == true` indicates a shared bottleneck.
@@ -611,12 +722,367 @@ final class StreamLane {
         return (sqrt(max(0, xx)) > refTrip * Self.tryShare / 2.0, 4.0 * xy > xx + yy)
     }
 
-    /// Estimated delivery completion time for one additional packet on this lane.
-    func etaSeconds(now: ContinuousClock.Instant, packetBytes: Int) -> Double {
+    // MARK: - bring / done (official `lane.bring`/`surely`/`done`/`word`)
+
+    /// What the path carries, bytes/s: seen to, and no less than the first
+    /// window each round trip. The Swift account exposes no `First`; the
+    /// window stands in for it before a rate is known.
+    func rate() -> Double {
+        let rtt = pv.srttSeconds > 0 ? pv.srttSeconds : 0.300
+        return max(pv.bandwidth, Double(max(0, pv.window)) / rtt)
+    }
+
+    func takes(size: Int) -> Double {
+        let r = rate()
+        return r > 0 ? Double(size) / r : 0
+    }
+
+    /// How long until word of the first of what is on its way is due, and
+    /// how overdue silence is beyond round-trip variation (official
+    /// `word`): a path that has died is left within a round trip or two.
+    func word(now: ContinuousClock.Instant) -> (due: Double, late: Double) {
+        guard let since = sinceAt else { return (0, 0) }
+        let due = durationSeconds(since - now) + pv.srttSeconds
+        let heardAge = heardAt.map { durationSeconds(now - $0) } ?? 0
+        let late = max(min(-due, heardAge) - max(4 * pv.rttVarSeconds, pv.srttSeconds / 4), 0)
+        return (max(due, 0), late)
+    }
+
+    /// Seconds from now until `size` more bytes handed to the path are at
+    /// the far end: pacing/queue wait, its own time, the way out, and the
+    /// round trip its loss costs. Compared between paths only.
+    func bring(size: Int, windows: Int, now: ContinuousClock.Instant) -> Double {
+        let (wordDue, late) = word(now: now)
+        var wait = max(durationSeconds(nextSend - now),
+                       Double(pv.outNs - pv.outLeastNs) * 1e-9, late)
+        if pv.window > 0 && pv.inFlight + size > windows * pv.window {
+            wait = max(wait, wordDue)
+        }
+        return wait + takes(size: size)
+            + Double(pv.outLeastNs) * 1e-9
+            + loss.share * pv.srttSeconds
+    }
+
+    /// `bring` for all that is known: while its rate is still to be found,
+    /// what it cannot have carried since the last report may be queued.
+    func surely(size: Int, windows: Int, now: ContinuousClock.Instant) -> Double {
+        var t = bring(size: size, windows: windows, now: now)
+        if !pv.filled, let since = sinceAt {
+            t += max(takes(size: pv.inFlight) - durationSeconds(now - since), 0)
+        }
+        return t
+    }
+
+    /// How long the path is about sending `size` bytes more, if it does as
+    /// well as it may: at its rate, or while that is still to be found at
+    /// the pace it goes at now for a round trip, faster in each after.
+    func done(size: Int) -> Double {
+        if pv.filled || pv.srttSeconds <= 0 || pv.pacing <= 0 {
+            return takes(size: size)
+        }
+        var left = Double(size)
+        var pace = pv.pacing
+        var t = 0.0
+        let trip = pv.srttSeconds
+        while left > pace * trip {
+            left -= pace * trip
+            t += trip
+            pace *= Self.startGain
+        }
+        return t + left / pace
+    }
+
+    // MARK: - yields / shared (official `Conn.yields`/`shared`)
+
+    /// The queue this path has in common with the main one, ns: as much of
+    /// what stood on each all through its last round trip as is more than
+    /// they differ by, beyond what the rate control keeps there. Zero
+    /// unless `beside` hears them waiting in one line.
+    func sharedNs(main: StreamLane) -> Int64 {
+        guard alikeShared else { return 0 }
+        let its = stoodNs
+        let mains = main.stoodNs
+        return min(its, mains) - abs(its - mains) - pv.keepNs
+    }
+
+    /// The share of its rate a helping path is sent at: all of it, but for
+    /// one that helps while as long a queue stands on it as on the main
+    /// path — they wait in one line then, and it gives way, all the way
+    /// (to `yieldsMost`) if the queue is what a rate probe makes.
+    /// share = min(max(1 - 4*shared/(minRTT+1ns), 1/16), 1).
+    func yieldsShare(main: StreamLane?) -> Double {
+        guard helps, let main, self !== main else { return 1 }
+        let shared = Double(sharedNs(main: main))
+        return min(max(1 - 4 * shared / Double(pv.minRTTNs + 1), Self.yieldsMost), 1)
+    }
+
+    // MARK: - pacing (official `lane.paced`/`waits`)
+
+    /// Has the next packet wait until `size` bytes have gone at `rate`.
+    func paced(size: Int, rate: Double, now: ContinuousClock.Instant) {
+        guard rate > 0, size > 0 else { return }
+        let floor = now - .milliseconds(2)
+        if nextSend < floor { nextSend = floor }
+        nextSend = nextSend + streamDurationFromSeconds(Double(size) / rate)
+    }
+
+    /// Sends nothing for `seconds` (a pinned help's shared queue, waited
+    /// out by the main path in `widen`).
+    func waits(seconds: Double, now: ContinuousClock.Instant) {
+        if nextSend < now { nextSend = now }
+        nextSend = nextSend + streamDurationFromSeconds(max(0, seconds))
+    }
+
+    /// Estimated delivery completion time for one additional packet on
+    /// this lane, at `share` of its pacing rate (yields / trial cap).
+    func etaSeconds(now: ContinuousClock.Instant, packetBytes: Int, share: Double = 1) -> Double {
         let wait = max(0.0, durationSeconds(nextSend - now))
         let rtt = pv.srttSeconds > 0 ? pv.srttSeconds : 0.100
         let queue = pv.queueSeconds
-        let rate = pv.pacing > 0 ? pv.pacing : 1_000_000.0
+        let rate = (pv.pacing > 0 ? pv.pacing : 1_000_000.0) * max(share, 0.0001)
         return wait + rtt / 2.0 + queue + Double(packetBytes) / rate
+    }
+}
+
+/// Per-lane quiet/certify state (official `lane.quietDue/quietHeld/
+/// quietDone` + `Conn.certify`, kept per path here so one lane's stop
+/// neither closes another lane's open stripe nor certifies its stripes).
+struct StreamLaneQuiet {
+    var due: ContinuousClock.Instant? = nil
+    var held: Bool = false
+    var done: Bool = false
+    var certify: Bool = false
+
+    /// Notes the sender stopped on this lane: nothing more to send, or
+    /// with `held` the window holds back what it has. Returns false when
+    /// the stop is already acted on or the lane has no stripes.
+    @discardableResult
+    mutating func note(now: ContinuousClock.Instant, held: Bool, hasStripes: Bool) -> Bool {
+        if done || !hasStripes { return false }
+        if due == nil {
+            due = now + streamDurationFromSeconds(StreamStripeConstants.stripeQuietSec)
+            self.held = held
+        } else if !held {
+            self.held = false
+        }
+        return true
+    }
+
+    /// A member went on the lane: the sender has not stopped.
+    mutating func memberWent() {
+        due = nil
+        done = false
+    }
+
+    /// Whether the stop has lasted long enough to act on; consumes it.
+    mutating func fire(now: ContinuousClock.Instant) -> Bool {
+        guard let due, now >= due else { return false }
+        self.due = nil
+        done = true
+        return true
+    }
+}
+
+/// A path being tried as a help to the others (official `trial`): what it
+/// sends goes in place of as much of the main path's (main-charge in
+/// StreamConn), so a line they share is none the fuller for it, until it
+/// carries a quarter of what the main path does or all that it can. Then
+/// in every other round trip it goes on top (`top`, counted as `loan`
+/// instead of charging the main path). If more arrives in the on-top
+/// trips, by half of what the path brings at least, it helps (`says`).
+struct StreamTrial {
+    static let tryPairs = 8
+    static let tryForSec: Double = 5
+    static let tryAgainSec: Double = 10
+    static let tryAgainMostSec: Double = 600
+
+    struct Heard {
+        var lane: StreamLane
+        var ends: Int = 0
+        var then: UInt64 = 0
+        var atNs: Int64 = 0
+    }
+
+    var of: StreamLane? = nil
+    var began: ContinuousClock.Instant? = nil
+    /// When the first measured round trip began; nil while the path is
+    /// still getting to a quarter of the main path's rate.
+    var from: ContinuousClock.Instant? = nil
+    var tripSec: Double = StreamLane.tryTripSec
+    var top: Bool = false
+    var loan: Int = 0
+    var heard: [Heard] = []
+    var got: [(all: Double, its: Double)] = [(Double, Double)](
+        repeating: (0, 0), count: 2 * StreamTrial.tryPairs)
+    var pairs: Int = 0
+    var n: Int = 0
+    var sum: Double = 0
+    var sq: Double = 0
+
+    /// What the pairs say so far: 1 helps, -1 does not, 0 differ too much.
+    func says() -> Int {
+        guard n >= 2 else { return 0 }
+        let nf = Double(n)
+        let mean = sum / nf
+        let off = sqrt(max(sq / nf - mean * mean, 0) / (nf - 1)) * (1 + 2 / (nf - 1))
+        if mean > off { return 1 }
+        if mean < -off { return -1 }
+        return 0
+    }
+
+    /// Begins the measured round trips (official `ask`): the paths in use
+    /// and the trial path, each trip the longest min-RTT among them.
+    mutating func ask(lanes: [StreamLane], main: StreamLane, now: ContinuousClock.Instant) {
+        let keepOf = of
+        let keepBegan = began
+        let keepLoan = loan
+        let keepN = n, keepSum = sum, keepSq = sq
+        self = StreamTrial()
+        of = keepOf
+        began = keepBegan
+        loan = keepLoan
+        n = keepN; sum = keepSum; sq = keepSq
+        from = now
+        tripSec = StreamLane.tryTripSec
+        for lane in lanes where lane.here && (lane === main || lane.helps || lane === of) {
+            heard.append(Heard(lane: lane))
+            tripSec = max(tripSec, lane.pv.minRTTSeconds)
+        }
+    }
+
+    /// Takes what the paths have told of the round trips since (official
+    /// `weigh`): delivered rates per trip from the far end's clock, paired
+    /// beside/on-top, `more = top.all - beside.all - top.its/2`.
+    mutating func weigh(now: ContinuousClock.Instant) {
+        guard let from else { return }
+        var told = got.count
+        for i in heard.indices {
+            while heard[i].ends <= got.count {
+                let end = from + streamDurationFromSeconds(Double(heard[i].ends) * tripSec)
+                let lane = heard[i].lane
+                // Not yet ended, or the lane's last report predates the
+                // end: nothing told of this trip yet. `atNs == 0` is the
+                // Swift account's no-report-yet mark.
+                if now < end { break }
+                if lane.pv.atNs == 0 { break }
+                // No newer report than the last trip told of: wait for
+                // one, rather than consuming trips on stale counts
+                // (official guards this with `View.Since`).
+                if heard[i].ends > 0 && lane.pv.atNs <= heard[i].atNs { break }
+                if heard[i].ends > 0 && lane.pv.atNs > heard[i].atNs {
+                    let dt = Double(lane.pv.atNs - heard[i].atNs) * 1e-9
+                    if dt > 0 && lane.pv.delivered >= heard[i].then {
+                        let rate = Double(lane.pv.delivered - heard[i].then) / dt
+                        got[heard[i].ends - 1].all += rate
+                        if lane === of {
+                            got[heard[i].ends - 1].its = rate
+                        }
+                    }
+                }
+                heard[i].then = lane.pv.delivered
+                heard[i].atNs = lane.pv.atNs
+                heard[i].ends += 1
+            }
+            told = min(told, heard[i].ends - 1)
+        }
+        while 2 * pairs + 2 <= told && n < Self.tryPairs {
+            let beside = got[2 * pairs]
+            let onTop = got[2 * pairs + 1]
+            let more = onTop.all - beside.all - onTop.its / 2
+            n += 1
+            sum += more
+            sq += more * more
+            pairs += 1
+        }
+    }
+
+    /// Fallback verdict when pairs never separated (official `widen`):
+    /// what the paths carry changed by more than the trial did; paths on
+    /// one line see the queue change alike, so alike with no gain is no.
+    func fallbackHelps() -> Bool {
+        guard let of else { return false }
+        return sum > 0 || (!of.alikeShared && of.pv.bandwidth > 0)
+    }
+}
+
+/// Admission of further lanes (official `Conn.gets`/`another`/`pick`/
+/// `noHelp`), as pure decisions over the lane scoreboard.
+enum StreamLaneGate {
+    /// Whether a path other than `first` takes from the end of the line:
+    /// the main path always may; a non-help that is not on trial may only
+    /// when the main path is overdue word of what it sent; and only when
+    /// it surely brings a packet before the main path would have come to
+    /// the end of the backlog.
+    static func gets(
+        _ lane: StreamLane, first: StreamLane?, main: StreamLane?,
+        trialOf: StreamLane?, backlog: UInt64, size: Int,
+        now: ContinuousClock.Instant
+    ) -> Bool {
+        guard lane !== first, lane.here, backlog > 0, let main else { return false }
+        if lane === main { return true }
+        if !lane.helps && lane !== trialOf && main.word(now: now).late == 0 {
+            return false
+        }
+        let all = Int(min(backlog, UInt64(1 << 30)))
+        return lane.surely(size: size, windows: 1, now: now)
+            < main.bring(size: size, windows: 1, now: now) + main.done(size: all)
+    }
+
+    /// A path that has room and gets something, `first` having none: the
+    /// soonest-bringing admitted lane whose pacing is due within two
+    /// quanta; a pacing-held candidate is noted in `heldAt` and skipped.
+    /// Nil for none — the caller then waits for `first`.
+    static func another(
+        lanes: [StreamLane], first: StreamLane?, main: StreamLane?,
+        trialOf: StreamLane?, backlog: UInt64, size: Int,
+        now: ContinuousClock.Instant
+    ) -> StreamLane? {
+        guard lanes.filter(\.here).count > 1 else { return nil }
+        var best: StreamLane? = nil
+        var soonest = Double.greatestFiniteMagnitude
+        for lane in lanes {
+            guard gets(lane, first: first, main: main, trialOf: trialOf,
+                       backlog: backlog, size: size, now: now) else { continue }
+            if lane.pv.window > 0 && lane.pv.inFlight + size > lane.pv.window { continue }
+            if durationSeconds(lane.nextSend - now) > 0.002 {
+                if lane.heldAt == nil { lane.heldAt = now }
+                continue
+            }
+            let t = lane.bring(size: size, windows: 1, now: now)
+            if best == nil || t < soonest {
+                best = lane
+                soonest = t
+            }
+        }
+        return best
+    }
+
+    /// The quickest path that might help: with `own`, of those heard to be
+    /// on a line that is not the main path's. One that was no help is not
+    /// picked again until its `tryAt`.
+    static func pick(
+        lanes: [StreamLane], main: StreamLane, own: Bool,
+        now: ContinuousClock.Instant
+    ) -> StreamLane? {
+        var best: StreamLane? = nil
+        for lane in lanes {
+            guard lane.here, lane !== main, !lane.helps else { continue }
+            if let tryAt = lane.tryAt, now < tryAt { continue }
+            if own && !(lane.seenShared && !lane.alikeShared) { continue }
+            if best == nil || lane.pv.outLeastNs < best!.pv.outLeastNs {
+                best = lane
+            }
+        }
+        return best
+    }
+
+    /// It helps no more, and is not tried again for 10s, twice as long
+    /// each time, to 10min (official `noHelp`).
+    static func noHelp(_ lane: StreamLane, now: ContinuousClock.Instant) {
+        lane.helps = false
+        lane.pinnedAt = nil
+        lane.tryInSec = min(max(2 * lane.tryInSec, StreamTrial.tryAgainSec),
+                            StreamTrial.tryAgainMostSec)
+        lane.tryAt = now + streamDurationFromSeconds(lane.tryInSec)
     }
 }

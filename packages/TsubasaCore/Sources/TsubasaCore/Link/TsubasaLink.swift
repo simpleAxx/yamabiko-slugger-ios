@@ -94,9 +94,9 @@ public final class TsubasaLink: @unchecked Sendable {
     #endif
     private static let harqBurst = 256.0
     private static let harqSparePPM = 30000 // 3%
-    private static let harqCopyGap: Duration = .milliseconds(20)
-    private static let harqMinWait: Duration = .milliseconds(60)
-    private static let nackScanMax = 256 // official Go link.nackScanMax
+    static let harqCopyGap: Duration = .milliseconds(20)
+    static let harqMinWait: Duration = .milliseconds(60)
+    static let nackScanMax = 256 // official Go link.nackScanMax
     private static let nackPerFrame = 32
     private static let wideGen = 128
     private static let busyAt: Double = 16.0
@@ -314,6 +314,11 @@ public final class TsubasaLink: @unchecked Sendable {
         var came1: UInt64 = 0
         var coded: Bool = false
         var inbound = CCTally()
+        // CapBrief restore state (official link path `missing`/`reached`):
+        // of the peer's last brief report on this path, how many of ours it
+        // had not got, and how many of our bytes it had. Wrapping, as Go.
+        var briefMissing: UInt64 = 0
+        var briefReached: UInt64 = 0
     }
 
     struct RecvState {
@@ -321,6 +326,10 @@ public final class TsubasaLink: @unchecked Sendable {
         var retold: UInt32 = 0
         var useGot: UInt64 = 0
         var useOf: UInt64 = 0
+        // The peer's clock as last told in a brief report (official
+        // `Link.clock`): its microseconds, and when here that was said.
+        var briefClockSaid: UInt64? = nil
+        var briefClockAt: ContinuousClock.Instant? = nil
     }
 
     struct ParamsState {
@@ -739,14 +748,18 @@ public final class TsubasaLink: @unchecked Sendable {
         return p.overhead + hdr
     }
 
-    /// Bytes required for currently owed `FieldReport` TLVs (`link.Owed()`, v313.05).
+    /// Bytes required for currently owed report TLVs (`link.Owed()`, v313.05).
     /// Reserved once per send turn on the first cuttable stream packet instead of shrinking `maxStreamPayload()`.
+    /// Where both ends announced CapBrief the report is a FieldBrief, 20B
+    /// shorter, and only that much is reserved.
     public func owedBytes() -> Int {
         let owed = ctl.owedMask
         guard owed != 0 else { return 0 }
-        let repLen = (isAlongFEC || session.hasCapability(TsubasaCrypto.capProbed))
-            ? FrameCodec.ackCameLen
-            : FrameCodec.ackLen
+        let brief = session.hasCapability(TsubasaCrypto.capBrief)
+        let withCame = isAlongFEC || session.hasCapability(TsubasaCrypto.capProbed)
+        let repLen = brief
+            ? (withCame ? FrameCodec.briefCameLen : FrameCodec.briefLen)
+            : (withCame ? FrameCodec.ackCameLen : FrameCodec.ackLen)
         return (2 + repLen) * owed.nonzeroBitCount + 2
     }
 
@@ -1233,7 +1246,7 @@ public final class TsubasaLink: @unchecked Sendable {
         return (wire, ctr)
     }
 
-    private func inboundLossSnapshot() -> [(loss: Double, n: Double)] {
+    func inboundLossSnapshot() -> [(loss: Double, n: Double)] {
         recvLock.withLock { st in
             st.paths.map {
                 let (l, n, _) = $0.inbound.loss()

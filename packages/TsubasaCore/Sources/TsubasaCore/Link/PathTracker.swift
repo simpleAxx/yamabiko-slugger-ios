@@ -834,6 +834,117 @@ public final class PathSet: @unchecked Sendable {
         return (ask, probe)
     }
 
+    /// Soonest time `dueProbes` can emit something new, mirroring its gates:
+    /// an unanswered question at `askedAt + waitNs`, a dead path's busy
+    /// re-probe at `askedAt + probeDead - slack`, an overdue report question
+    /// at `dueFrom + every + questionWait`, and standby measurement probes
+    /// (busy / bootstrap only, per the 0 Hz idle redline) at their cadence.
+    /// `nil` when no probe work is pending. Read-only: unlike `dueProbes`
+    /// it stamps nothing and does not mark paths dead.
+    public func nextProbeDeadline(
+        timed: Bool,
+        retell1Ns: Int64,
+        estimators: [PathEstimator],
+        inboundLosses: [(loss: Double, n: Double)],
+        now: ContinuousClock.Instant = .now
+    ) -> ContinuousClock.Instant? {
+        struct Snap {
+            let idx: Int
+            let open: Bool
+            let dead: Bool
+            let asked: Int
+            let askedAt: ContinuousClock.Instant?
+            let waitNs: Int64
+            let dueFrom: ContinuousClock.Instant?
+            let everyNs: Int64
+            let multi: Bool
+            let busy: Bool
+            let bootstrap: Bool
+            let active: Bool
+            let everAcked: Bool
+            let judged: Bool
+            let carry: Int
+            let lastProbe: ContinuousClock.Instant?
+            let lastSend: ContinuousClock.Instant?
+        }
+        let snaps: [Snap] = lock.withLock { st in
+            let busy: Bool
+            if let ld = st.lastData {
+                busy = durationNanos(now - ld) < Self.busyForNs
+            } else {
+                busy = false
+            }
+            let bootstrap = durationNanos(now - st.createdAt) < 2_500_000_000
+            return (0..<st.send.count).map { i in
+                let ps = st.send[i]
+                // Same dead test as deadLocked, without mutating state.
+                let dead = ps.dead || (ps.asked > 0 && ps.asked >= ps.need
+                    && ps.askedAt.map { durationNanos(now - $0) >= ps.waitNs } == true)
+                return Snap(
+                    idx: i, open: ps.open, dead: dead, asked: ps.asked,
+                    askedAt: ps.askedAt, waitNs: ps.waitNs, dueFrom: ps.dueFrom,
+                    everyNs: st.everyNs, multi: st.multi, busy: busy,
+                    bootstrap: bootstrap, active: st.active.contains(UInt8(i)),
+                    everAcked: ps.everAcked, judged: ps.judged, carry: st.carry,
+                    lastProbe: ps.lastProbe, lastSend: ps.lastSend
+                )
+            }
+        }
+        var best: ContinuousClock.Instant?
+        func consider(_ at: ContinuousClock.Instant?) {
+            guard let at else { return }
+            if best == nil || at < best! { best = at }
+        }
+        for item in snaps where item.open {
+            if item.dead {
+                if timed && item.busy, let at = item.askedAt {
+                    consider(at + .nanoseconds(Int(Self.probeDeadNs - Self.probeSlackNs)))
+                }
+                continue
+            }
+            if item.asked > 0 {
+                if let at = item.askedAt {
+                    consider(at + .nanoseconds(Int(item.waitNs)))
+                }
+            } else if timed, let due = item.dueFrom {
+                let (_, w) = questionTerms(
+                    path: item.idx,
+                    timed: timed,
+                    retell1Ns: retell1Ns,
+                    estimators: estimators,
+                    inboundLosses: inboundLosses
+                )
+                consider(due + .nanoseconds(Int(item.everyNs + max(20_000_000, w))))
+            }
+            guard item.multi else { continue }
+            // Standby measurement probes, same cadence choice as dueProbes.
+            let everyNs: Int64
+            if item.busy {
+                if !item.active && (estimators[item.idx].lossSamples() < Self.joinSamples || (item.carry > 0 && !item.judged)) {
+                    everyNs = Self.probeNewNs
+                } else {
+                    everyNs = Self.probeBusyNs
+                }
+            } else if !item.everAcked && item.bootstrap {
+                everyNs = 500_000_000
+            } else {
+                continue
+            }
+            var last = item.lastProbe
+            if item.active, let lastSend = item.lastSend {
+                if last == nil || lastSend > last! {
+                    last = lastSend
+                }
+            }
+            if let last {
+                consider(last + .nanoseconds(Int(everyNs - Self.probeSlackNs)))
+            } else {
+                consider(now)
+            }
+        }
+        return best
+    }
+
     // MARK: - Path Choice & Load Estimation
 
     public func evaluatePaths(estimators: [PathEstimator], now: ContinuousClock.Instant = .now) {
