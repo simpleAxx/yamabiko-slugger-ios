@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.12"
+AGENT_VERSION = "2.13"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -905,6 +905,27 @@ def ensure_peers_flag(env_path, peers_file, ctl_sock):
     write_env_file(env_path, env)
 
 
+def parse_sha256sums(text, asset):
+    """Return the expected hash for asset from a SHA256SUMS body, or "".
+
+    Official releases use the GNU binary-mode marker: "<hash> *<filename>".
+    Accept that and the plain "<hash>  <filename>" form (optionally with a
+    directory prefix), but stay strict: the hash must be 64 hex chars and
+    the filename must match the asset exactly, so look-alike entries
+    (e.g. "<asset>.sig") never satisfy the check.
+    """
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0].lower(), parts[-1].lstrip("*")
+        if name.rsplit("/", 1)[-1] != asset:
+            continue
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            return digest
+    return ""
+
+
 def download_tsubasa_release(version_tag, dest_path):
     arch = detect_arch()
     if version_tag and version_tag != "latest":
@@ -926,12 +947,8 @@ def download_tsubasa_release(version_tag, dest_path):
         # SHA256SUMS download silently skipped verification entirely.
         sums_p = os.path.join(tmpdir, "SHA256SUMS")
         subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "--max-filesize", str(1024 * 1024), sums_url, "-o", sums_p], check=True)
-        expected = ""
         with open(sums_p, "r", encoding="utf-8") as sf:
-            for line in sf:
-                if line.strip().endswith(f" {asset}"):
-                    expected = line.strip().split()[0]
-                    break
+            expected = parse_sha256sums(sf.read(), asset)
         if not expected:
             raise RuntimeError(f"SHA256SUMS has no entry for {asset}; refusing unverified binary")
         h = hashlib.sha256()

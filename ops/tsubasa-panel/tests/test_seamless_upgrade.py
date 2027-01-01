@@ -201,5 +201,34 @@ class StageButtonVisibilityTest(unittest.TestCase):
         self.assertIn("双端口状态与流量", html)
 
 
+class Sha256SumsParseTest(unittest.TestCase):
+    """Official SHA256SUMS uses GNU binary marker: '<hash> *<filename>'."""
+
+    ASSET = "tsubasa-314.72-linux-amd64.tar.gz"
+    HASH = "a" * 64
+
+    def test_official_binary_marker(self):
+        body = f"{self.HASH} *{self.ASSET}\n"
+        self.assertEqual(agent.parse_sha256sums(body, self.ASSET), self.HASH)
+
+    def test_plain_and_path_forms(self):
+        for name in (self.ASSET, f"./{self.ASSET}", f"dist/{self.ASSET}"):
+            body = f"{self.HASH}  {name}\n"
+            self.assertEqual(agent.parse_sha256sums(body, self.ASSET), self.HASH, name)
+
+    def test_lookalike_and_bad_hash_rejected(self):
+        body = (
+            f"{self.HASH} *{self.ASSET}.sig\n"
+            f"{self.HASH} *x{self.ASSET}\n"
+            f"not-a-hash *{self.ASSET}\n"
+            f"{'g' * 64} *{self.ASSET}\n"
+        )
+        self.assertEqual(agent.parse_sha256sums(body, self.ASSET), "")
+
+    def test_missing_entry_empty(self):
+        body = f"{self.HASH} *tsubasa-314.72-linux-arm64.tar.gz\n"
+        self.assertEqual(agent.parse_sha256sums(body, self.ASSET), "")
+
+
 if __name__ == "__main__":
     unittest.main()
