@@ -159,6 +159,13 @@ final class GeoIPRoutingEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         obs?()
     }
 
+    var resetDescription: String? {
+        lock.lock()
+        let ep = resolved
+        lock.unlock()
+        return ep?.resetDescription
+    }
+
     var availableWriteCapacity: Int {
         lock.lock()
         if let ep = resolved {

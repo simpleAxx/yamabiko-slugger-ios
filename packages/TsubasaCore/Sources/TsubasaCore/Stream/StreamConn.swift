@@ -309,9 +309,29 @@ public final class TsubasaStream: @unchecked Sendable {
         }
     }
 
+    /// Build 98: segments store non-overlapping chunks and contiguous
+    /// arrivals merge into the previous segment. The old per-frame segment
+    /// list hit its 8192-count cap after ~0.23 s of hole at 350 Mbps
+    /// (8192 x ~1200 B) and reset a compliant download — a Swift-only
+    /// fuse official Go does not have (its keepSegment is unbounded,
+    /// bounded naturally by the connection window).
     private struct OutOfOrderSegment {
         let off: UInt64
-        let data: Data
+        var chunks: [Data]
+        var bytes: Int
+        var end: UInt64 { off &+ UInt64(bytes) }
+        /// Pieces of this segment at/after `from` (delivery past a filled hole).
+        func pieces(from: UInt64) -> [Data] {
+            guard from < end else { return [] }
+            var skip = from > off ? Int(from - off) : 0
+            var out: [Data] = []
+            for c in chunks {
+                if skip >= c.count { skip -= c.count; continue }
+                out.append(skip == 0 ? c : c[c.startIndex.advanced(by: skip)...])
+                skip = 0
+            }
+            return out
+        }
     }
 
     public let id: UInt64
@@ -324,10 +344,14 @@ public final class TsubasaStream: @unchecked Sendable {
     private let initialMSS: Int
     private let maxDatagramsInBytes: Int
     private let maxDatagramsYetBytes: Int
-    /// Caps on buffered out-of-order segments. The receive window bounds the
-    /// byte span, but not segment count (many 1-byte segments) nor stored
-    /// bytes when segments overlap with shifted offsets; without these caps
-    /// a peer can amplify extension memory far beyond the window.
+    /// Caps on buffered out-of-order segments, aligned to the connection
+    /// window's natural bound (Build 98): unique OOO bytes are a subset of
+    /// [recvNext, recvHigh) and all streams' held bytes sum to at most
+    /// connWindow, so a compliant peer can never reach the byte cap; the
+    /// count cap only stops sparse 1-byte segment amplification. The old
+    /// 8192-segment / 16 MiB caps reset compliant high-rate downloads
+    /// whenever a hole (loss awaiting repair, or multi-lane skew) lasted
+    /// ~0.23 s at 350 Mbps. Official Go has no such cap.
     private let maxOutOfOrderSegments: Int
     private let maxOutOfOrderBytes: Int
 
@@ -383,6 +407,10 @@ public final class TsubasaStream: @unchecked Sendable {
     var cutRequested: Bool = false
     var resetCode: UInt8 = 0
     var streamErr: StreamError?
+    /// Build 98: why this stream was reset (code + origin/branch), so flow
+    /// close logs say `stream-error code=2 origin=local-ooo-count …`
+    /// instead of a bare `stream-error` that cannot be attributed.
+    var lastResetDescription: String? = nil
 
     private var observer: (@Sendable () -> Void)?
     private var waiterCount: Int = 0
@@ -409,8 +437,8 @@ public final class TsubasaStream: @unchecked Sendable {
         self.initialMSS = conn.cfg.initialMSS
         self.maxDatagramsInBytes = conn.cfg.maxDatagramsInBytes
         self.maxDatagramsYetBytes = conn.cfg.maxDatagramsYetBytes
-        self.maxOutOfOrderSegments = max(1024, conn.cfg.maxRecvSets * 4)
-        self.maxOutOfOrderBytes = Int(min(max(conn.cfg.streamWindow, StreamConfig.protocolInitialStreamWindow), UInt64(Int.max)))
+        self.maxOutOfOrderSegments = max(1024, min(65536, Int(clamping: conn.cfg.connWindow / 512)))
+        self.maxOutOfOrderBytes = Int(clamping: conn.cfg.connWindow)
         self.peerMax = initialPeerWindow
         self.recvMax = conn.cfg.streamWindow
         self.step = max(conn.cfg.connWindow / StreamConn.creditStep, 1)
@@ -639,6 +667,13 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         return (segs.count, segBytes)
+    }
+
+    /// Reset code + origin for flow-close attribution (Build 98).
+    public var resetDescription: String? {
+        cond.lock()
+        defer { cond.unlock() }
+        return lastResetDescription
     }
 
     public func writeNonBlocking(_ data: Data) -> Int {
@@ -1007,52 +1042,59 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.unlock()
     }
 
-    func ingestData(off: UInt64, data: Data, fin: Bool, connRemaining: UInt64 = .max, deferSignal: Bool = false) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool, needWake: Bool) {
+    /// Build 98: ingest order aligned to official Go `onStreamData`:
+    /// stream-past first (no credit), then credit recvHigh/connRecvd,
+    /// then conn-past judged on the credited total (credit is returned
+    /// even when resetting, so connection window never leaks). Every
+    /// reset carries a branch description for attribution; the wire
+    /// code is unchanged (2 = flowControl, as official).
+    func ingestData(off: UInt64, data: Data, fin: Bool, connRemaining: UInt64 = .max, deferSignal: Bool = false) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool, needWake: Bool, resetReason: String?) {
         let (end, overflow) = off.addingReportingOverflow(UInt64(data.count))
         if overflow {
-            return (0, StreamResetCode.flowControl, nil, false, false)
+            return (0, StreamResetCode.flowControl, nil, false, false, "local-overflow off=\(off) len=\(data.count)")
         }
         cond.lock()
+        let grace = max(StreamConfig.protocolInitialStreamWindow, streamWindowLimit) - streamWindowLimit
+        let streamPast = end > recvMax &+ grace
         if resetRecv || resetSent || wantReset {
             var deltaHigh: UInt64 = 0
-            if end > recvHigh {
+            if !streamPast && end > recvHigh {
                 deltaHigh = end - recvHigh
                 recvHigh = end
             }
             writeOffLocked()
             cond.unlock()
-            return (deltaHigh, nil, nil, true, false)
+            return (deltaHigh, nil, nil, true, false, nil)
         }
-        let grace = max(StreamConfig.protocolInitialStreamWindow, streamWindowLimit) - streamWindowLimit
-        if end > recvMax &+ grace {
+        if streamPast {
+            let reason = "local-stream-past off=\(off) end=\(end) recvNext=\(recvNext) recvHigh=\(recvHigh) recvMax=\(recvMax) grace=\(grace) segBytes=\(segBytes) segs=\(segs.count) consumed=\(consumed)"
             cond.unlock()
-            return (0, StreamResetCode.flowControl, nil, false, false)
+            return (0, StreamResetCode.flowControl, nil, false, false, reason)
         }
-        let prospectiveDelta: UInt64 = end > recvHigh ? (end - recvHigh) : 0
-        // PR #41: enforce connection-level receive window BEFORE buffering or advancing recvHigh.
-        if prospectiveDelta > connRemaining {
-            cond.unlock()
-            return (0, StreamResetCode.flowControl, nil, false, false)
-        }
-        // PR #26: always credit recvHigh/connRecvd BEFORE the readClosed reset branch so
-        // trailing data after local Close() never permanently leaks connection window.
         var deltaHigh: UInt64 = 0
         if end > recvHigh {
             deltaHigh = end - recvHigh
             recvHigh = end
         }
+        if deltaHigh > connRemaining {
+            let reason = "local-conn-past off=\(off) end=\(end) deltaHigh=\(deltaHigh) connRemaining=\(connRemaining) recvNext=\(recvNext) recvHigh=\(recvHigh) recvMax=\(recvMax) segBytes=\(segBytes) segs=\(segs.count) consumed=\(consumed)"
+            writeOffLocked()
+            cond.unlock()
+            return (deltaHigh, StreamResetCode.flowControl, nil, false, false, reason)
+        }
         if readClosed && end > recvNext && !data.isEmpty {
             writeOffLocked()
             cond.unlock()
-            return (deltaHigh, StreamResetCode.stopped, nil, true, false) // resetStopped
+            return (deltaHigh, StreamResetCode.stopped, nil, true, false, "local-read-closed off=\(off) end=\(end) recvNext=\(recvNext)")
         }
         var delivered = false
         if end > recvNext && !data.isEmpty {
             if off > recvNext {
-                if !keepSegmentLocked(off: off, data: data) {
+                if let fail = keepSegmentLocked(off: off, data: data) {
+                    let reason = "local-\(fail) off=\(off) end=\(end) recvNext=\(recvNext) recvHigh=\(recvHigh) recvMax=\(recvMax) segBytes=\(segBytes) segs=\(segs.count) segCapBytes=\(maxOutOfOrderBytes) segCapCount=\(maxOutOfOrderSegments) consumed=\(consumed)"
                     writeOffLocked()
                     cond.unlock()
-                    return (deltaHigh, StreamResetCode.flowControl, nil, false, false)
+                    return (deltaHigh, StreamResetCode.flowControl, nil, false, false, reason)
                 }
             } else {
                 let skip = Int(recvNext - off)
@@ -1061,12 +1103,9 @@ public final class TsubasaStream: @unchecked Sendable {
                 delivered = true
                 while let first = segs.first, first.off <= recvNext {
                     segs.removeFirst()
-                    segBytes -= first.data.count
-                    let segEnd = first.off &+ UInt64(first.data.count)
-                    if segEnd > recvNext {
-                        let sSkip = Int(recvNext - first.off)
-                        let tail = sSkip == 0 ? first.data : first.data[first.data.startIndex.advanced(by: sSkip)...]
-                        deliverLocked(tail)
+                    segBytes -= first.bytes
+                    for piece in first.pieces(from: recvNext) {
+                        deliverLocked(piece)
                     }
                 }
             }
@@ -1081,7 +1120,7 @@ public final class TsubasaStream: @unchecked Sendable {
             cond.broadcast()
         }
         cond.unlock()
-        return (deltaHigh, nil, notify, true, needWake && deferSignal)
+        return (deltaHigh, nil, notify, true, needWake && deferSignal, nil)
     }
 
     private func deliverLocked(_ chunk: Data) {
@@ -1094,62 +1133,82 @@ public final class TsubasaStream: @unchecked Sendable {
         recvNext &+= UInt64(chunk.count)
     }
 
-    /// Returns false when buffering would exceed the out-of-order caps.
-    private func keepSegmentLocked(off: UInt64, data: Data) -> Bool {
+    /// Buffer ahead-of-hole bytes as non-overlapping segments, merging
+    /// contiguous/overlapping arrivals into neighbours so segBytes is
+    /// always unique bytes and segment count is the number of holes,
+    /// not the number of frames (Build 98; official Go stores unbounded,
+    /// bounded by the connection window — caps here match that bound).
+    /// Returns a failure branch name, or nil on success.
+    private func keepSegmentLocked(off: UInt64, data: Data) -> String? {
         let newEnd = off &+ UInt64(data.count)
         var lo = 0
         var hi = segs.count
         while lo < hi {
             let mid = (lo + hi) >> 1
-            if segs[mid].off < off {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
+            if segs[mid].off < off { lo = mid + 1 } else { hi = mid }
         }
-        if lo > 0 {
-            let prev = segs[lo - 1]
-            if prev.off &+ UInt64(prev.data.count) >= newEnd {
-                return true
-            }
-        }
-        if lo < segs.count && segs[lo].off == off {
-            if data.count <= segs[lo].data.count {
-                return true
-            }
-            let delta = data.count - segs[lo].data.count
-            var swallowEnd = lo + 1
+        // Merge into previous segment when it overlaps or touches.
+        if lo > 0, segs[lo - 1].end >= off {
+            let prevEnd = segs[lo - 1].end
+            if prevEnd >= newEnd { return nil }
+            var added = Int(newEnd - prevEnd)
+            var mergedEnd = newEnd
+            var swallowEnd = lo
             var swallowedBytes = 0
-            while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
-                swallowedBytes += segs[swallowEnd].data.count
+            var tailPieces: [Data] = []
+            while swallowEnd < segs.count, segs[swallowEnd].off <= mergedEnd {
+                let seg = segs[swallowEnd]
+                if seg.end <= mergedEnd {
+                    swallowedBytes += seg.bytes
+                } else {
+                    tailPieces = seg.pieces(from: mergedEnd)
+                    added += Int(seg.end - mergedEnd)
+                    swallowedBytes += seg.bytes
+                    mergedEnd = seg.end
+                }
                 swallowEnd += 1
             }
-            if segBytes + delta - swallowedBytes > maxOutOfOrderBytes {
-                return false
+            if segBytes + added - swallowedBytes > maxOutOfOrderBytes { return "ooo-bytes" }
+            let tail = data[data.startIndex.advanced(by: Int(prevEnd - off))...]
+            segs[lo - 1].chunks.append(Data(tail))
+            segs[lo - 1].bytes += Int(newEnd - prevEnd)
+            for piece in tailPieces {
+                segs[lo - 1].chunks.append(piece)
+                segs[lo - 1].bytes += piece.count
             }
-            segs[lo] = OutOfOrderSegment(off: off, data: data)
-            if swallowEnd > lo + 1 {
-                segs.removeSubrange((lo + 1)..<swallowEnd)
-            }
-            segBytes += delta - swallowedBytes
-            return true
+            if swallowEnd > lo { segs.removeSubrange(lo..<swallowEnd) }
+            segBytes += added - swallowedBytes
+            return nil
         }
+        // New segment; swallow/merge following segments it covers or touches.
+        var added = data.count
+        var mergedEnd = newEnd
         var swallowEnd = lo
         var swallowedBytes = 0
-        while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
-            swallowedBytes += segs[swallowEnd].data.count
+        var tailPieces: [Data] = []
+        while swallowEnd < segs.count, segs[swallowEnd].off <= mergedEnd {
+            let seg = segs[swallowEnd]
+            if seg.end <= mergedEnd {
+                swallowedBytes += seg.bytes
+            } else {
+                tailPieces = seg.pieces(from: mergedEnd)
+                added += Int(seg.end - mergedEnd)
+                swallowedBytes += seg.bytes
+                mergedEnd = seg.end
+            }
             swallowEnd += 1
         }
-        if segs.count - (swallowEnd - lo) + 1 > maxOutOfOrderSegments
-            || segBytes + data.count - swallowedBytes > maxOutOfOrderBytes {
-            return false
+        if segBytes + added - swallowedBytes > maxOutOfOrderBytes { return "ooo-bytes" }
+        if segs.count - (swallowEnd - lo) + 1 > maxOutOfOrderSegments { return "ooo-count" }
+        var seg = OutOfOrderSegment(off: off, chunks: [data], bytes: data.count)
+        for piece in tailPieces {
+            seg.chunks.append(piece)
+            seg.bytes += piece.count
         }
-        if swallowEnd > lo {
-            segs.removeSubrange(lo..<swallowEnd)
-        }
-        segs.insert(OutOfOrderSegment(off: off, data: data), at: lo)
-        segBytes += data.count - swallowedBytes
-        return true
+        if swallowEnd > lo { segs.removeSubrange(lo..<swallowEnd) }
+        segs.insert(seg, at: lo)
+        segBytes += added - swallowedBytes
+        return nil
     }
 }
 
@@ -1465,6 +1524,14 @@ public final class StreamConn: @unchecked Sendable {
     /// Unsolvable-stripe breaker: 16 within 60s trips; older failures decay.
     private var unsolvableStripes = CircuitBreakerWindow(windowSeconds: 60)
     private var lateResetSentAt: [UInt64: ContinuousClock.Instant] = [:]
+    /// Build 98 reset attribution log throttle (first + every 16th).
+    private var resetLogCount: Int = 0
+    private func logResetThrottled(_ message: String) {
+        resetLogCount += 1
+        if resetLogCount == 1 || resetLogCount % 16 == 0 {
+            cfg.log?("stream: reset #\(resetLogCount) \(message)")
+        }
+    }
 
     private struct GoneStream {
         let at: ContinuousClock.Instant
@@ -2034,11 +2101,19 @@ public final class StreamConn: @unchecked Sendable {
         guard reads312(), cfg.sendOnPath != nil || cfg.sendBatchOnPath != nil, lanes.count > 1, let main = mainLane else {
             return activeLanePath
         }
+        // Build 98 per-lane gating: a lane whose own window is full is
+        // not chosen while another data lane has room (official lane.full
+        // + try another lane), instead of the aggregate sum letting the
+        // main lane overrun its window. Shared-bottleneck (alike) helps
+        // stay excluded, which is stronger than official yields().
+        let mainFull = main.pv.window > 0
+            && main.pv.inFlight + packetBytes + cfg.overhead > main.pv.window
         var best = main
-        var bestETA = main.etaSeconds(now: now, packetBytes: packetBytes)
+        var bestETA = mainFull ? Double.greatestFiniteMagnitude
+            : main.etaSeconds(now: now, packetBytes: packetBytes)
         for lane in lanes.values where lane.here && lane !== main && helpLaneIDs.contains(lane.id) {
             if lane.seenShared && lane.alikeShared { continue }
-            if lane.pv.inFlight + packetBytes + cfg.overhead > lane.pv.window { continue }
+            if lane.pv.window > 0 && lane.pv.inFlight + packetBytes + cfg.overhead > lane.pv.window { continue }
             let eta = lane.etaSeconds(now: now, packetBytes: packetBytes)
             if eta + 0.002 < bestETA {
                 best = lane
@@ -2518,7 +2593,7 @@ public final class StreamConn: @unchecked Sendable {
                     let connGrace = max(StreamConfig.protocolInitialConnWindow, cfg.connWindow) - cfg.connWindow
                     let connLimit = connRecvMax &+ connGrace
                     let connRemaining = connLimit > connRecvd ? (connLimit - connRecvd) : 0
-                    let (deltaHigh, resetCode, notify, _, needWake) = s.ingestData(
+                    let (deltaHigh, resetCode, notify, _, needWake, resetReason) = s.ingestData(
                         off: f.off,
                         data: f.data,
                         fin: f.fin,
@@ -2527,7 +2602,11 @@ public final class StreamConn: @unchecked Sendable {
                     )
                     connRecvd &+= deltaHigh
                     if f.fin { needReap = true }
-                    if let code = resetCode { resetStream(s, code: code) }
+                    if let code = resetCode {
+                        let desc = "code=\(code) origin=\(resetReason ?? "local") id=\(f.id) connRecvd=\(connRecvd) connRecvMax=\(connRecvMax)"
+                        s.withLock { s.lastResetDescription = desc }
+                        resetStream(s, code: code)
+                    }
                     if let notify { notifyByStream[f.id] = notify }
                     if needWake { wakeStreams[f.id] = s }
                 } else {
@@ -2601,11 +2680,14 @@ public final class StreamConn: @unchecked Sendable {
 
             case .reset:
                 if let s = existingStream(for: f.id) {
+                    let desc = "code=\(f.code) origin=peer-reset id=\(f.id)"
                     s.withLock {
                         s.resetRecv = true
+                        s.lastResetDescription = desc
                         s.writeOffLocked()
                         s.resetSendQLocked()
                     }
+                    logResetThrottled(desc)
                     needReap = true
                     s.fail(.reset(code: f.code))
                 }
@@ -3135,6 +3217,25 @@ public final class StreamConn: @unchecked Sendable {
         return loss
     }
 
+    /// Build 98 per-lane repair sizing: a stripe's repairs are sized by
+    /// its own lane's loss/spells (official lane loss sizing), falling
+    /// back to the connection estimate until the lane has samples.
+    /// Sizing every lane by the steady path over-repairs clean lanes
+    /// and under-repairs lossy ones when paths differ.
+    private func sizing(forPath path: UInt8) -> StreamLossShare {
+        if let lane = lanes[path], lane.loss.seen > 0 {
+            return lane.loss
+        }
+        return sizing()
+    }
+
+    private func spellsShare(forPath path: UInt8) -> Double {
+        if let lane = lanes[path], lane.loss.seen > 0 {
+            return lane.spells.share()
+        }
+        return spells.share()
+    }
+
     private func watermark(pn nextPN: UInt64) -> UInt64 {
         var drop = 0
         while drop < stripes.count && stripes[drop].done { drop += 1 }
@@ -3340,13 +3441,14 @@ public final class StreamConn: @unchecked Sendable {
         if s.poke > 0 { return true }
         if s.aim > 0 && s.repFly < 4 * s.members.count + 8 {
             let srcs = s.ahead ? s.fly : 0
-            var p = sizing().sized(margin: s.tail || s.size <= StreamStripeConstants.smallBytes)
-            if s.aim < StreamStripeConstants.sure && pv.lossKnown {
-                p = min(p, pv.lossBelow)
+            var p = sizing(forPath: s.path).sized(margin: s.tail || s.size <= StreamStripeConstants.smallBytes)
+            let lanePV = lanes[s.path]?.pv ?? pv
+            if s.aim < StreamStripeConstants.sure && lanePV.lossKnown {
+                p = min(p, lanePV.lossBelow)
             }
             let cov: Double
             if s.brief {
-                let pSpell = max(p, spells.share())
+                let pSpell = max(p, spellsShare(forPath: s.path))
                 let q = max(pSpell, peerLostAgain)
                 cov = StreamStripeMath.coveredSpells(p: pSpell, q: q, cut: s.cut, need: s.need(), srcs: srcs, reps: s.repFly)
             } else {
@@ -3403,7 +3505,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         let conf = s.sureConfidence()
         if s.aim < conf
-            && StreamStripeMath.covered(p: sizing().sized(margin: false), need: need, srcs: 0, reps: s.repFly) < (1.0 - conf)
+            && StreamStripeMath.covered(p: sizing(forPath: s.path).sized(margin: false), need: need, srcs: 0, reps: s.repFly) < (1.0 - conf)
         {
             stripeAim(s, conf: conf, ahead: false)
         }
@@ -3436,7 +3538,7 @@ public final class StreamConn: @unchecked Sendable {
             if !s.closed { stripeClose(s, now: now, conf: 0) }
             if s.poke == 0 {
                 s.poke = 4
-                let p = sizing().sized(margin: true)
+                let p = sizing(forPath: s.path).sized(margin: true)
                 let target = s.sureConfidence()
                 while s.poke < 16 && StreamStripeMath.covered(p: p, need: 2, srcs: 0, reps: s.poke) < target {
                     s.poke += 1
@@ -3738,7 +3840,9 @@ public final class StreamConn: @unchecked Sendable {
                 }
                 s.readerPaceLocked(now: now, rttSeconds: rtt)
                 s.step = renew
-                if !s.finRecv && !s.resetRecv && !s.resetSent && s.tellDueLocked(maxPacket: mp) {
+                // Build 98: official `!s.stopped` — never tell more window
+                // after local read-close, or the peer sends into a stopped reset.
+                if !s.finRecv && !s.resetRecv && !s.resetSent && !s.readClosed && s.tellDueLocked(maxPacket: mp) {
                     let limit = s.recvLimitLocked(maxPacket: mp)
                     s.recvMax = max(s.recvMax, limit)
                     s.said = s.keptLocked()
@@ -4293,9 +4397,15 @@ public final class StreamConn: @unchecked Sendable {
         let already = s.withLock { () -> Bool in
             let prev = s.resetSent
             s.resetSent = true
+            if s.lastResetDescription == nil {
+                s.lastResetDescription = "code=\(code) origin=local-reset id=\(s.id)"
+            }
             s.writeOffLocked()
             s.resetSendQLocked()
             return prev
+        }
+        if !already {
+            logResetThrottled(s.resetDescription ?? "code=\(code) origin=local-reset id=\(s.id)")
         }
         needReap = true
         if !already {
@@ -4426,7 +4536,14 @@ public final class StreamConn: @unchecked Sendable {
             let role = lane === mainLane ? "main" : (helpLaneIDs.contains(lane.id) ? "help" : "idle")
             return "p\(lane.id)/\(role) txD\(c.txDataPkts) txR\(c.txRepairPkts) txRep\(c.txReportPkts) rxM\(c.rxMemberPkts) rxR\(c.rxRepairPkts) infl\(lane.pv.inFlight) win\(lane.pv.window) pace\(Int(lane.pv.pacing))"
         }.joined(separator: " ")
-        base.diag = "held \(store.held) sets \(sets.count) capDrops \(recvCapDrops) srcIn \(sourcesIn) (\(sourcesInBytes)B) repIn \(repairsIn) (\(repairBytesIn)B) dup \(dupIn) spread \(spreadLimit) lanes[\(laneDesc)]"
+        var oooBytes = 0
+        var oooSegs = 0
+        for s in allStreamsSnapshot() {
+            let b = s.bufferedOutOfOrder
+            oooSegs += b.segments
+            oooBytes += b.bytes
+        }
+        base.diag = "held \(store.held) sets \(sets.count) capDrops \(recvCapDrops) ooo \(oooBytes)B/\(oooSegs)seg srcIn \(sourcesIn) (\(sourcesInBytes)B) repIn \(repairsIn) (\(repairBytesIn)B) dup \(dupIn) spread \(spreadLimit) lanes[\(laneDesc)]"
 
         let permille = UInt32(min(max(loss.share * 1000.0, 0.0), 1000.0))
         let snapshot = base

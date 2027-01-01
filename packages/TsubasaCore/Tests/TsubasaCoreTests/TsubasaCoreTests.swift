@@ -1179,7 +1179,7 @@ final class TsubasaCoreTests: XCTestCase {
         defer { conn.close() }
         let s = try conn.open(addr: "example.com:443")
         try s.write(Data("buffered".utf8))
-        let (_, _, _, ok1, _) = s.ingestData(off: 0, data: Data("hello".utf8), fin: false)
+        let (_, _, _, ok1, _, _) = s.ingestData(off: 0, data: Data("hello".utf8), fin: false)
         XCTAssertTrue(ok1)
 
         s.reset(code: StreamResetCode.stopped)
@@ -1189,7 +1189,7 @@ final class TsubasaCoreTests: XCTestCase {
         } else {
             XCTFail("Expected reset error after reset(code:)")
         }
-        let (deltaHigh, resetCode, notify, accepted, _) = s.ingestData(off: 5, data: Data("world".utf8), fin: true)
+        let (deltaHigh, resetCode, notify, accepted, _, _) = s.ingestData(off: 5, data: Data("world".utf8), fin: true)
         XCTAssertEqual(deltaHigh, 5)
         XCTAssertNil(resetCode)
         XCTAssertNil(notify)
@@ -1998,37 +1998,77 @@ final class CircuitBreakerWindowTests: XCTestCase {
     }
 
     func testOutOfOrderSegmentCountCapResetsStream() throws {
-        // maxRecvSets=8 -> segment cap = max(1024, 32) = 1024.
+        // Build 98: count cap = max(1024, min(65536, connWindow/512));
+        // small connWindow keeps it reachable for sparse-segment abuse.
         let conn = StreamConn(config: StreamConfig(
             send: { _, _ in true }, maxPacket: { 1200 },
-            streamWindow: 1 << 20, maxRecvSets: 8, initialMSS: 1200))
+            streamWindow: 1 << 20, connWindow: 64 << 10, maxRecvSets: 8, initialMSS: 1200))
         defer { conn.close() }
         let s = try conn.open(addr: "ooo.test:443")
         var resetCode: UInt8?
-        // 1-byte segments at sparse offsets past a permanent hole at 0.
+        var resetReason: String?
         for i in 0..<2000 {
             let r = s.ingestData(off: UInt64(2 + i * 2), data: Data([0x41]), fin: false)
-            if let code = r.resetCode { resetCode = code; break }
+            if let code = r.resetCode { resetCode = code; resetReason = r.resetReason; break }
         }
-        XCTAssertNotNil(resetCode)
+        XCTAssertEqual(resetCode, StreamResetCode.flowControl)
+        XCTAssertTrue(resetReason?.contains("local-ooo-count") ?? false, "\(resetReason ?? "nil")")
         XCTAssertLessThanOrEqual(s.bufferedOutOfOrder.segments, 1024)
     }
 
-    func testOutOfOrderOverlappingBytesCapResetsStream() throws {
-        // Shifted overlapping segments must not store more than the byte cap
-        // (max(streamWindow, protocol initial window) = 8 MiB here).
+    func testOutOfOrderOverlappingBytesAreUniqueNotReset() throws {
+        // Build 98: shifted overlapping segments store unique bytes only.
+        // The old accounting double-counted overlaps and reset a compliant
+        // peer; official Go stores them bounded by the connection window.
         let conn = StreamConn(config: StreamConfig(
             send: { _, _ in true }, maxPacket: { 1200 },
             streamWindow: 4096, maxRecvSets: 100_000, initialMSS: 1200))
         defer { conn.close() }
         let s = try conn.open(addr: "ooo2.test:443")
-        var resetCode: UInt8?
         for i in 0..<2000 {
             let r = s.ingestData(off: UInt64(100 + i), data: Data(repeating: 0x42, count: 8000), fin: false)
-            if let code = r.resetCode { resetCode = code; break }
+            XCTAssertNil(r.resetCode, "i=\(i) reason=\(r.resetReason ?? "")")
         }
-        XCTAssertNotNil(resetCode)
-        XCTAssertLessThanOrEqual(s.bufferedOutOfOrder.bytes, 8 << 20)
+        // Unique span is 100..<8100+1999 = 9999 bytes in one merged segment.
+        XCTAssertEqual(s.bufferedOutOfOrder.segments, 1)
+        XCTAssertEqual(s.bufferedOutOfOrder.bytes, 9999)
+    }
+
+    func testOutOfOrderBurstBehindHoleDoesNotReset() throws {
+        // Build 98 regression (Build 96 log id60): 12000 x 1200 B behind a
+        // hole (~14.4 MiB, beyond the old 8192-segment cap) must not reset
+        // under the default 32 MiB conn / 16 MiB stream windows; filling
+        // the hole then delivers everything in order.
+        let conn = StreamConn(config: StreamConfig(
+            send: { _, _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
+        defer { conn.close() }
+        let s = try conn.open(addr: "ooo-burst.test:443")
+        let chunk = Data(repeating: 0x43, count: 1200)
+        for i in 0..<12000 {
+            let r = s.ingestData(off: UInt64(1200 + i * 1200), data: chunk, fin: false)
+            XCTAssertNil(r.resetCode, "i=\(i) reason=\(r.resetReason ?? "")")
+        }
+        XCTAssertEqual(s.bufferedOutOfOrder.segments, 1)
+        XCTAssertEqual(s.bufferedOutOfOrder.bytes, 12000 * 1200)
+        let fill = s.ingestData(off: 0, data: chunk, fin: false)
+        XCTAssertNil(fill.resetCode)
+        XCTAssertEqual(s.bufferedOutOfOrder.segments, 0)
+        XCTAssertEqual(s.bufferedOutOfOrder.bytes, 0)
+    }
+
+    func testStreamPastResetsWithoutCredit() throws {
+        let conn = StreamConn(config: StreamConfig(
+            send: { _, _ in true }, maxPacket: { 1200 },
+            streamWindow: 4096, connWindow: 1 << 20, initialMSS: 1200))
+        defer { conn.close() }
+        let s = try conn.open(addr: "past.test:443")
+        // recvMax starts at streamWindow=4096, grace 0 (4096 < 8 MiB initial
+        // gives grace 8MiB-4096; use an offset beyond both).
+        let beyond = UInt64(8 << 20) + 1
+        let r = s.ingestData(off: beyond, data: Data([0x44]), fin: false)
+        XCTAssertEqual(r.resetCode, StreamResetCode.flowControl)
+        XCTAssertEqual(r.deltaHigh, 0)
+        XCTAssertTrue(r.resetReason?.contains("local-stream-past") ?? false)
     }
 
     func testOutOfOrderWithinCapsStillDelivers() throws {

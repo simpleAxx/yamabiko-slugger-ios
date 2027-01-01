@@ -160,6 +160,8 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.logger = logger ?? engine?.logger
     }
 
+    var resetDescription: String? { upstream.resetDescription }
+
     var availableWriteCapacity: Int {
         lock.lock()
         let cur = mode

@@ -5,12 +5,18 @@ import Foundation
 /// interception (`MitMStreamEndpoint`) on top of `TsubasaStream`.
 public protocol TCPStreamEndpoint: AnyObject, Sendable {
     var availableWriteCapacity: Int { get }
+    /// Reset code + origin for flow-close attribution (Build 98).
+    var resetDescription: String? { get }
     func setEventObserver(_ handler: (@Sendable () -> Void)?)
     func writeNonBlocking(_ data: Data) -> Int
     func readChunkAndState(maxBytes: Int) -> TsubasaStream.ReadAndStateResult
     func closeWrite()
     func close()
     func reset(code: UInt8)
+}
+
+extension TCPStreamEndpoint {
+    public var resetDescription: String? { nil }
 }
 
 extension TsubasaStream: TCPStreamEndpoint {}

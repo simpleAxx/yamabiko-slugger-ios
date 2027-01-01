@@ -1144,7 +1144,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
                 seq: conn.sndNxt, ack: conn.rcvNxt, ackFlag: true
             ))
-            tearDown(conn: conn, resetStream: false, reason: "stream-error")
+            tearDown(conn: conn, resetStream: false, reason: "stream-error \(conn.stream.resetDescription ?? "code=? origin=unknown")")
             return 1
 
         case .wouldBlock:
