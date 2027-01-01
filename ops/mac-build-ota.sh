@@ -4,7 +4,17 @@ export https_proxy=http://10.0.2.2:20808 http_proxy=http://10.0.2.2:20808
 export DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer
 BUILD_NUM="${1:-79}"
 SLUG="${2:?slug required}"
+case "$BUILD_NUM" in
+  *[!0-9]*|"") echo "error: BUILD_NUM must be numeric" >&2; exit 1 ;;
+esac
+case "$SLUG" in
+  *[!A-Za-z0-9._-]*|"."|".."|"") echo "error: SLUG contains illegal characters" >&2; exit 1 ;;
+esac
 cd ~/yamabiko-push
+if [ -n "$(git status --porcelain)" ]; then
+  echo "error: ~/yamabiko-push has uncommitted changes; refusing to build OTA from a dirty tree" >&2
+  exit 1
+fi
 git checkout main -q
 git pull -q
 echo "HEAD $(git rev-parse --short HEAD)"
@@ -50,7 +60,20 @@ if "keychain-access-groups" in pe: ent["keychain-access-groups"]=pe["keychain-ac
 plistlib.dump(ent, open(sys.argv[2],"wb"))
 PY
 KC="$HOME/Library/Keychains/yamabiko-signing.keychain-db"
-security unlock-keychain -p yamabiko-signing "$KC"
+# Keychain password must NOT live in the repo. Provide it via
+# YAMABIKO_KEYCHAIN_PASSWORD or a 0600 file ~/.yamabiko-keychain-pass.
+# (The previously committed password must be rotated: it remains in
+# git history even after this change.)
+KC_PASS="${YAMABIKO_KEYCHAIN_PASSWORD:-}"
+if [ -z "$KC_PASS" ] && [ -f "$HOME/.yamabiko-keychain-pass" ]; then
+  KC_PASS="$(cat "$HOME/.yamabiko-keychain-pass")"
+fi
+if [ -z "$KC_PASS" ]; then
+  echo "error: set YAMABIKO_KEYCHAIN_PASSWORD or create ~/.yamabiko-keychain-pass (chmod 600)" >&2
+  exit 1
+fi
+security unlock-keychain -p "$KC_PASS" "$KC"
+unset KC_PASS
 SIGN_ID=$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Distribution/{print $2; exit}')
 test -n "$SIGN_ID"
 cp ~/certs/profile.mobileprovision "$EXT/embedded.mobileprovision"

@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -56,6 +58,31 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: TsubasaCore tests
         run: swift test --package-path packages/TsubasaCore
 
+
+  windows-manager:
+    # manager.ps1 previously had zero CI: syntax, AST self-check and
+    # the P0 static regression tests run on every PR/push.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: PowerShell syntax check (manager + mesh)
+        shell: pwsh
+        run: |
+          foreach ($f in @("ops/windows-client/manager.ps1", "ops/windows-client/tsubasa-mesh/start-mesh.ps1")) {
+            $tokens = $null; $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) { throw "$f parse error: $($errs[0].Message)" }
+            Write-Host "parse ok: $f"
+          }
+      - name: P0 static regression tests
+        run: python3 ops/windows-client/tests/test_manager_p0.py

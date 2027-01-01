@@ -102,6 +102,15 @@ fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建控制令牌目录失败 ({}): {e}", parent.display()))?;
         reject_symlink_path(parent)?;
+        // The parent may have been pre-created by a standard user
+        // (ProgramData allows creating subdirectories), leaving them
+        // owner with delete/replace rights over the token file.
+        // Tighten the directory itself (owner + protected DACL when
+        // running as SYSTEM) before any token material exists.
+        #[cfg(windows)]
+        restrict_path_acl(parent, true).map_err(|e| {
+            format!("控制令牌目录 ACL 收紧失败，拒绝启动 ({}): {e}", parent.display())
+        })?;
     }
     reject_symlink_path(path)?;
 
@@ -127,6 +136,17 @@ fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
         let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("创建临时控制令牌文件失败 ({}): {e}", tmp_path.display()))?;
+        // Restrict the ACL on the still-empty tmp file BEFORE writing
+        // the token: there is no window where token bytes sit in a
+        // file with inherited (potentially world-readable) ACLs.
+        // Fail closed: an ACL failure aborts startup instead of
+        // exposing a SYSTEM-service control token.
+        #[cfg(windows)]
+        if let Err(e) = restrict_path_acl(&tmp_path, false) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("控制令牌文件 ACL 收紧失败，拒绝启动: {e}"));
+        }
         f.write_all(token.as_bytes())
             .and_then(|_| f.flush())
             .map_err(|e| format!("写入控制令牌失败: {e}"))?;
@@ -143,69 +163,125 @@ fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
     })?;
     #[cfg(windows)]
     {
-        if let Err(e) = restrict_token_file_acl(path) {
-            eprintln!("警告: 控制令牌文件 ACL 收紧失败 ({}): {e}", path.display());
+        // Rename preserves the tmp file's protected DACL; re-assert it
+        // on the final path and fail closed if that does not hold.
+        if let Err(e) = restrict_path_acl(path, false) {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("控制令牌文件 ACL 收紧失败，拒绝启动: {e}"));
         }
     }
     Ok(())
 }
 
-
-/// Restricts the control token file DACL on Windows: SYSTEM and
-/// Administrators full access, the current user full access (user-mode
-/// daemon), and Builtin Users read-only (the GUI app running as the
-/// interactive user must read the service-mode token). Protected DACL:
-/// no inherited ACEs, so Everyone/Guests/anonymous get nothing.
-/// Best-effort: failure is reported but does not block daemon startup.
+/// SID string for a token handle's user.
 #[cfg(windows)]
-fn restrict_token_file_acl(path: &Path) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetNamedSecurityInfoW, SE_FILE_OBJECT,
-    };
-    use windows::Win32::Security::{
-        GetTokenInformation, TokenUser, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    // Current user SID string (SYSTEM in service mode, the user otherwise).
-    let user_sid = unsafe {
-        let mut token = windows::Win32::Foundation::HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return Err("OpenProcessToken failed".into());
-        }
+fn token_user_sid(
+    token: windows::Win32::Foundation::HANDLE,
+) -> Result<String, String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+    unsafe {
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            return Err("GetTokenInformation(TokenUser) size query failed".into());
+        }
         let mut buf = vec![0u8; len as usize];
-        let ok = GetTokenInformation(
+        GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
             len,
             &mut len,
-        );
-        let _ = CloseHandle(token);
-        if ok.is_err() || len == 0 {
-            return Err("GetTokenInformation(TokenUser) failed".into());
-        }
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut sid_str = windows::core::PWSTR::null();
-        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str).is_err() {
-            return Err("ConvertSidToStringSidW failed".into());
-        }
+        ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str)
+            .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
         let sid = sid_str.to_string().map_err(|e| e.to_string())?;
         let _ = LocalFree(Some(HLOCAL(sid_str.0 as *mut core::ffi::c_void)));
+        Ok(sid)
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Result<String, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+        let sid = token_user_sid(token);
+        let _ = CloseHandle(token);
         sid
+    }
+}
+
+/// SID of the user logged on at the physical console, if any. In
+/// service mode this is the GUI user who must read the token; granting
+/// read to that one SID replaces the old Builtin Users (BU) read ACE
+/// that let every local account call the SYSTEM control API. If nobody
+/// is logged on, no read ACE is granted (the GUI picks the token up
+/// after the service restarts or the user logs on and it rewrites).
+#[cfg(windows)]
+fn interactive_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == 0xFFFF_FFFF {
+            return None;
+        }
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        WTSQueryUserToken(session, &mut token).ok()?;
+        let sid = token_user_sid(token).ok();
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+/// Restricts a token file/directory DACL on Windows: SYSTEM and
+/// Administrators full access, the current process user full access
+/// (the user themselves in user mode; SYSTEM in service mode), and
+/// read-only for the interactive console user only -- never Builtin
+/// Users/Everyone. Protected DACL (no inherited ACEs). When running as
+/// SYSTEM the owner is also reset to SYSTEM so a pre-created
+/// user-owned directory cannot be used to delete/replace the token.
+#[cfg(windows)]
+fn restrict_path_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
+        OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
     };
 
-    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})(A;;FR;;;BU)");
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let user_sid = current_user_sid()?;
+    let inherit = if is_dir { "OICI" } else { "" };
+    let mut sddl = format!(
+        "O:SYD:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{user_sid})"
+    );
+    if let Some(interactive) = interactive_user_sid() {
+        if interactive != user_sid {
+            sddl.push_str(&format!("(A;{inherit};FR;;;{interactive})"));
+        }
+    }
     let w_sddl = wide(&sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -216,23 +292,37 @@ fn restrict_token_file_acl(path: &Path) -> Result<(), String> {
             None,
         )
         .map_err(|e| format!("SDDL parse failed: {e}"))?;
-        // Extract the DACL from the security descriptor.
         let mut dacl_present = windows::core::BOOL(0);
         let mut dacl_defaulted = windows::core::BOOL(0);
         let mut dacl: *mut windows::Win32::Security::ACL = std::ptr::null_mut();
-        windows::Win32::Security::GetSecurityDescriptorDacl(
+        let dacl_res = GetSecurityDescriptorDacl(
             sd,
             &mut dacl_present,
             &mut dacl,
             &mut dacl_defaulted,
-        )
-        .map_err(|e| format!("GetSecurityDescriptorDacl failed: {e}"))?;
+        );
+        if let Err(e) = dacl_res {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            return Err(format!("GetSecurityDescriptorDacl failed: {e}"));
+        }
+        // Only SYSTEM may take ownership; in user mode the file is
+        // already owned by the user and setting owner would fail.
+        let mut owner = PSID::default();
+        let mut owner_defaulted = windows::core::BOOL(0);
+        let is_system = user_sid == "S-1-5-18";
+        let (owner_arg, owner_flag) = if is_system
+            && GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted).is_ok()
+        {
+            (Some(owner), OWNER_SECURITY_INFORMATION)
+        } else {
+            (None, OBJECT_SECURITY_INFORMATION(0))
+        };
         let w_path = wide(&path.to_string_lossy());
         let rc = SetNamedSecurityInfoW(
             PCWSTR(w_path.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | owner_flag,
+            owner_arg,
             None,
             Some(dacl),
             None,

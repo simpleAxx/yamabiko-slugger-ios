@@ -28,9 +28,71 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.19"
+$ManagerVersion = "2.20"
 $script:CachedRealIpv4 = ""
-$script:CurlPath = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+# Prefer the System32 curl.exe over PATH lookup (PATH may contain
+# user-writable directories ahead of System32).
+$script:CurlPath = Join-Path $env:WINDIR "System32\curl.exe"
+if (-not (Test-Path $script:CurlPath -PathType Leaf)) {
+    $script:CurlPath = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+}
+$script:PowerShellExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+if (-not (Test-Path $script:PowerShellExe -PathType Leaf)) { $script:PowerShellExe = "powershell.exe" }
+$StoppedFlagFile = Join-Path $BaseDir ".user-stopped"
+$script:ManagerMutex = $null
+$script:OwnerCache = @{}
+
+function Assert-HttpsUrl {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Url, [string]$What = "URL")
+    $uri = $null
+    if (-not [uri]::TryCreate($Url.Trim(), [System.UriKind]::Absolute, [ref]$uri)) {
+        throw "$What 不是合法的绝对 URL，已拒绝"
+    }
+    if ($uri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($uri.Host)) {
+        throw "$What 必须使用 https，已拒绝：$($uri.Scheme)://$($uri.Host)"
+    }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
+        throw "$What 不得包含 userinfo，已拒绝"
+    }
+    return $uri
+}
+
+function Test-ListenerOwner {
+    # The local control plane (9301/9302) and SOCKS (1081) have no auth
+    # token in the core binary, so never trust a response merely because
+    # something listens on the port: the listening process must be the
+    # expected yamabiko.exe (by pid and/or full path). This blocks a
+    # local process from squatting the port and faking secured=true,
+    # and stops /quit or /switch being sent to a foreign process.
+    param([Parameter(Mandatory)][int]$Port, [int]$ExpectedPid = 0, [string]$ExpectedPath = "")
+    $cacheKey = "$Port|$ExpectedPid|$ExpectedPath"
+    $now = Get-Date
+    if ($script:OwnerCache.ContainsKey($cacheKey)) {
+        $hit = $script:OwnerCache[$cacheKey]
+        if (($now - $hit.At).TotalSeconds -lt 5) { return $hit.Ok }
+    }
+    $ok = $false
+    try {
+        $conns = @(Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $Port -State Listen -ErrorAction Stop)
+        foreach ($c in $conns) {
+            $ownerPid = [int]$c.OwningProcess
+            if ($ExpectedPid -gt 0 -and $ownerPid -ne $ExpectedPid) { continue }
+            if ($ExpectedPath) {
+                $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                $pPath = if ($cim) { [string]$cim.ExecutablePath } else { "" }
+                if (-not $pPath) { continue }
+                if ([System.IO.Path]::GetFullPath($pPath) -ine [System.IO.Path]::GetFullPath($ExpectedPath)) { continue }
+            }
+            $ok = $true
+            break
+        }
+    } catch {
+        # Get-NetTCPConnection unavailable: fail closed for control calls.
+        $ok = $false
+    }
+    $script:OwnerCache[$cacheKey] = [PSCustomObject]@{ At = $now; Ok = $ok }
+    return $ok
+}
 
 function Invoke-YamabikoControl {
     param(
@@ -44,6 +106,13 @@ function Invoke-YamabikoControl {
     if (-not $Path.StartsWith("/")) { $Path = "/$Path" }
     $curlExe = if ($script:CurlPath) { $script:CurlPath } else { "curl.exe" }
     $useUnix = (Test-Path $ControlSock -PathType Leaf)
+    if (-not $useUnix) {
+        $coreProc = Get-YamabikoProcess
+        if (-not $coreProc) { throw "核心进程未运行，拒绝调用控制接口 ($Method $Path)" }
+        if (-not (Test-ListenerOwner -Port 9301 -ExpectedPid $coreProc.Id -ExpectedPath $ExePath)) {
+            throw "127.0.0.1:9301 监听进程不是本目录 yamabiko.exe，拒绝调用控制接口 ($Method $Path)"
+        }
+    }
     if ($useUnix) {
         $argsList = @("-sS", "--noproxy", "*", "--max-time", "$TimeoutSec", "-X", $Method, "--unix-socket", $ControlSock, "-w", "`n%{http_code}", "http://localhost$Path")
     } else {
@@ -111,27 +180,126 @@ function Get-State {
         updateFailStreak     = 0
         managedFiles         = @()
         cachedNodes          = @()
+        lastManifestSha256   = ""
+        lastManagerVersion   = ""
+        lastExeVersion       = ""
+        badExeSha256         = ""
+        meshScriptSha256     = ""
+        meshExeSha256        = ""
     }
-    if (-not (Test-Path $StateFile)) {
-        return [PSCustomObject]$default
-    }
-    try {
-        $loaded = Get-Content -Path $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($k in $default.Keys) {
-            if ($null -eq $loaded.PSObject.Properties[$k]) {
-                $loaded | Add-Member -NotePropertyName $k -NotePropertyValue $default[$k]
+    foreach ($candidate in @($StateFile, "$StateFile.bak")) {
+        if (-not (Test-Path $candidate -PathType Leaf)) { continue }
+        try {
+            $loaded = Get-Content -Path $candidate -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($k in $default.Keys) {
+                if ($null -eq $loaded.PSObject.Properties[$k]) {
+                    $loaded | Add-Member -NotePropertyName $k -NotePropertyValue $default[$k]
+                }
             }
+            return $loaded
+        } catch {
+            # Quarantine the corrupt file instead of silently resetting
+            # to defaults (which would lose managedFiles/cachedNodes and
+            # then be overwritten by the next Save-State).
+            try {
+                $stamp = (Get-Date).ToString("yyyyMMddHHmmss")
+                Move-Item -Path $candidate -Destination "$candidate.corrupt-$stamp" -Force -ErrorAction Stop
+            } catch { }
         }
-        return $loaded
-    } catch {
-        return [PSCustomObject]$default
     }
+    return [PSCustomObject]$default
 }
 
 function Save-State {
     param([Parameter(Mandatory)]$State)
     $json = $State | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText($StateFile, $json, $Utf8NoBom)
+    # Atomic write: unique tmp in the same directory, keep the previous
+    # good state as .bak, then replace. A crash mid-write can no longer
+    # truncate .state.json, and concurrent writers cannot share a tmp.
+    $tmp = "$StateFile.tmp.$PID." + [guid]::NewGuid().ToString("N")
+    [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
+    try {
+        if (Test-Path $StateFile -PathType Leaf) {
+            try { Copy-Item -Path $StateFile -Destination "$StateFile.bak" -Force -ErrorAction Stop } catch { }
+            [System.IO.File]::Replace($tmp, $StateFile, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $StateFile)
+        }
+    } finally {
+        if (Test-Path $tmp -PathType Leaf) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Enter-ManagerMutex {
+    # One mutating manager at a time per install directory. Returns the
+    # mutex on success, $null on timeout (caller decides to skip/abort).
+    param([int]$TimeoutMs = 5000)
+    if ($script:ManagerMutex) { return $script:ManagerMutex }
+    $dirHash = (Get-StringHash -Text ([System.IO.Path]::GetFullPath($BaseDir).ToLowerInvariant())).Substring(0, 16)
+    $mutex = New-Object System.Threading.Mutex($false, "Local\YamabikoManager-$dirHash")
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne($TimeoutMs)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        return $null
+    }
+    $script:ManagerMutex = $mutex
+    return $mutex
+}
+
+function Exit-ManagerMutex {
+    if ($script:ManagerMutex) {
+        try { $script:ManagerMutex.ReleaseMutex() } catch { }
+        $script:ManagerMutex.Dispose()
+        $script:ManagerMutex = $null
+    }
+}
+
+function Write-PidFile {
+    # pid|startTimeUtcTicks|fullPath -- a bare pid is not an identity:
+    # pids get reused, and killing by pid+name can hit unrelated
+    # processes. Readers verify start time (and path where known).
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Proc, [string]$ExeFullPath = "")
+    $ticks = ""
+    try { $ticks = [string]$Proc.StartTime.ToUniversalTime().Ticks } catch { }
+    $line = "$($Proc.Id)|$ticks|$ExeFullPath"
+    $tmp = "$Path.tmp.$PID." + [guid]::NewGuid().ToString("N")
+    [System.IO.File]::WriteAllText($tmp, $line, $Utf8NoBom)
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function Read-PidFile {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path $Path -PathType Leaf)) { return $null }
+    try {
+        $raw = ((Get-Content -Path $Path -TotalCount 1 -ErrorAction Stop) -as [string]).Trim()
+    } catch { return $null }
+    $parts = $raw.Split("|")
+    $pidVal = 0
+    if (-not [int]::TryParse($parts[0].Trim(), [ref]$pidVal) -or $pidVal -le 0) { return $null }
+    return [PSCustomObject]@{
+        Pid       = $pidVal
+        Ticks     = if ($parts.Count -gt 1) { $parts[1].Trim() } else { "" }
+        ExePath   = if ($parts.Count -gt 2) { $parts[2].Trim() } else { "" }
+        Legacy    = ($parts.Count -lt 2 -or [string]::IsNullOrWhiteSpace($parts[1]))
+    }
+}
+
+function Test-ProcessIdentity {
+    param([Parameter(Mandatory)]$Proc, [Parameter(Mandatory)]$Record)
+    if ($Proc.HasExited) { return $false }
+    if ($Record.Ticks) {
+        try {
+            $actual = [string]$Proc.StartTime.ToUniversalTime().Ticks
+            # Allow 2s slack for clock granularity between writers.
+            if ([Math]::Abs([int64]$actual - [int64]$Record.Ticks) -gt 20000000) { return $false }
+        } catch { return $false }
+    }
+    return $true
 }
 
 function Write-UpdateLog {
@@ -172,36 +340,73 @@ function Set-UpdateStatus {
 
 function Rotate-FileBackup {
     # Keep the two most recent backups: <file>.bak and <file>.bak2.
+    # Returns $true only when .bak now holds the current file (or there
+    # was nothing to back up). Callers MUST abort the overwrite on
+    # $false: proceeding would make "rollback" restore a stale version.
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path $Path -PathType Leaf)) { return }
+    if (-not (Test-Path $Path -PathType Leaf)) { return $true }
     $bak = "$Path.bak"
     $bak2 = "$Path.bak2"
     try {
         if (Test-Path $bak -PathType Leaf) {
-            Move-Item -Path $bak -Destination $bak2 -Force
+            Move-Item -Path $bak -Destination $bak2 -Force -ErrorAction Stop
         }
-        Copy-Item -Path $Path -Destination $bak -Force
+        Copy-Item -Path $Path -Destination $bak -Force -ErrorAction Stop
+        return $true
     } catch {
         Write-UpdateLog -Message "备份轮换失败 $Path：$($_.Exception.Message)"
+        return $false
     }
 }
 
 function Test-ScriptSelfTest {
-    # Run a candidate manager script with the internal selftest action.
-    # Only scripts >= 2.18 understand it; older ones fail ValidateSet,
-    # which correctly counts as a failed self-check.
+    # Validate a candidate manager script WITHOUT executing it.
+    # Running `candidate selftest` executes every top-level statement of
+    # untrusted code before the switch at the bottom is reached, so the
+    # old "self-check" was not a sandbox at all. Instead: parse the AST,
+    # require the expected function definitions and a literal
+    # $ManagerVersion, and return that version for the monotonicity
+    # check. Combined with the now-mandatory SHA256 pin this is the
+    # pre-replace gate; the script only ever runs after it is installed.
     param([Parameter(Mandatory)][string]$ScriptFile)
-    $psExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
-    if (-not (Test-Path $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
     try {
-        $res = Invoke-SilentProcess -FilePath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $ScriptFile, "selftest", "-Silent") -TimeoutMs 30000
-        $out = ("$($res.StdOut) $($res.StdErr)").Trim()
-        return [PSCustomObject]@{
-            Ok     = ($res.ExitCode -eq 0 -and $out -match 'SELFTEST OK')
-            Output = $out
+        $tokens = $null
+        $parseErrs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptFile, [ref]$tokens, [ref]$parseErrs)
+        if ($parseErrs -and $parseErrs.Count -gt 0) {
+            return [PSCustomObject]@{ Ok = $false; Output = "parse error: $($parseErrs[0].Message)"; Version = "" }
         }
+        $required = @("Sync-Manifest", "Update-SelfScript", "Invoke-CheckUpdate", "Start-WatchLoop", "Start-YamabikoCore", "Write-UpdateLog", "Rotate-FileBackup", "Assert-HttpsUrl", "Enter-ManagerMutex")
+        $defined = @{}
+        $version = ""
+        $nodes = $ast.FindAll({
+            param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+            $n -is [System.Management.Automation.Language.AssignmentStatementAst]
+        }, $true)
+        foreach ($node in $nodes) {
+            if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                $defined[$node.Name] = $true
+            } elseif (-not $version) {
+                $left = $node.Left
+                if ($left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                    $left.VariablePath.UserPath -eq "ManagerVersion" -and
+                    $node.Right -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                    $node.Right.Expression -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $version = [string]$node.Right.Expression.Value
+                }
+            }
+        }
+        $missing = @($required | Where-Object { -not $defined.ContainsKey($_) })
+        if ($missing.Count -gt 0) {
+            return [PSCustomObject]@{ Ok = $false; Output = "missing functions: $($missing -join ', ')"; Version = $version }
+        }
+        if ($version -notmatch '^\d+\.\d+$') {
+            return [PSCustomObject]@{ Ok = $false; Output = "no literal ManagerVersion in candidate"; Version = "" }
+        }
+        return [PSCustomObject]@{ Ok = $true; Output = "AST OK manager $version"; Version = $version }
     } catch {
-        return [PSCustomObject]@{ Ok = $false; Output = $_.Exception.Message }
+        return [PSCustomObject]@{ Ok = $false; Output = $_.Exception.Message; Version = "" }
     }
 }
 
@@ -272,7 +477,7 @@ function ConvertTo-WindowsArg {
 function Ensure-SilentLauncher {
     $vbsLines = @(
         'Option Explicit',
-        'Dim fso, sh, dir, ps, args, i, cmd',
+        'Dim fso, sh, dir, ps, psExe, args, i, cmd',
         'Set fso = CreateObject("Scripting.FileSystemObject")',
         'Set sh = CreateObject("WScript.Shell")',
         'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
@@ -281,7 +486,8 @@ function Ensure-SilentLauncher {
         'For i = 0 To WScript.Arguments.Count - 1',
         '    args = args & " " & """" & Replace(WScript.Arguments(i), """", """""") & """"',
         'Next',
-        'cmd = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & ps & """" & args',
+        'psExe = sh.ExpandEnvironmentStrings("%WINDIR%") & "\System32\WindowsPowerShell\v1.0\powershell.exe"',
+        'cmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & ps & """" & args',
         'sh.Run cmd, 0, False'
     )
     $content = ($vbsLines -join "`r`n") + "`r`n"
@@ -344,10 +550,7 @@ function Start-HiddenPowerShellProcess {
         [Parameter(Mandatory)][string[]]$PsArgs
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe")
-    if (-not (Test-Path $psi.FileName -PathType Leaf)) {
-        $psi.FileName = "powershell.exe"
-    }
+    $psi.FileName = $script:PowerShellExe
     $psi.Arguments = (($PsArgs | ForEach-Object { ConvertTo-WindowsArg -Arg ([string]$_) }) -join " ")
     $psi.WorkingDirectory = $BaseDir
     $psi.UseShellExecute = $false
@@ -862,18 +1065,21 @@ function Register-CheckTask {
 }
 
 function Get-WatchdogProcess {
-    if (-not (Test-Path $WatchPidFile -PathType Leaf)) { return $null }
-    try {
-        $pidVal = (Get-Content -Path $WatchPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($pidVal) { $pidVal = $pidVal.Trim() }
-        if ($pidVal -match '^\d+$') {
-            $proc = Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue
-            if ($proc -and (-not $proc.HasExited) -and ($proc.ProcessName -like "powershell*")) {
-                return $proc
-            }
-        }
-    } catch { }
-    return $null
+    $rec = Read-PidFile -Path $WatchPidFile
+    if (-not $rec) { return $null }
+    $proc = Get-Process -Id $rec.Pid -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.HasExited) { return $null }
+    if ($proc.ProcessName -notlike "powershell*") { return $null }
+    if (-not (Test-ProcessIdentity -Proc $proc -Record $rec)) { return $null }
+    if ($rec.Legacy) {
+        # Legacy bare-pid file: only claim it if the command line proves
+        # it is this install's watchdog (pid reuse must not get an
+        # unrelated PowerShell killed by `stop`).
+        $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$($rec.Pid)" -ErrorAction SilentlyContinue
+        $cmd = if ($cim) { [string]$cim.CommandLine } else { "" }
+        if ($cmd -notlike "*$ScriptPath*" -or $cmd -notmatch '\bwatch\b') { return $null }
+    }
+    return $proc
 }
 
 function Stop-Watchdog {
@@ -891,7 +1097,7 @@ function Ensure-Watchdog {
     if (Get-WatchdogProcess) { return $true }
     try {
         $wp = Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, "watch", "-Silent")
-        [System.IO.File]::WriteAllText($WatchPidFile, [string]$wp.Id, $Utf8NoBom)
+        Write-PidFile -Path $WatchPidFile -Proc $wp -ExeFullPath $ScriptPath
         return $true
     } catch {
         return $false
@@ -978,34 +1184,34 @@ function Test-LocalPort {
 }
 
 function Get-YamabikoProcess {
-    $expectedNorm = [System.IO.Path]::GetFullPath($ExePath).ToLowerInvariant()
-    if (Test-Path $PidFile) {
-        $pidVal = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($pidVal) { $pidVal = $pidVal.Trim() }
-        if ($pidVal -match '^\d+$') {
-            $proc = Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue
-            if ($proc -and $proc.ProcessName -like "yamabiko*") {
-                $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$pidVal)" -ErrorAction SilentlyContinue
-                $pPath = if ($cim -and $cim.ExecutablePath) { $cim.ExecutablePath } else { $proc.Path }
-                $pCmd = if ($cim -and $cim.CommandLine) { $cim.CommandLine } else { "" }
-                $isMesh = ($pPath -and $pPath.ToLowerInvariant().Contains("tsubasa-mesh")) -or ($pCmd -and $pCmd.ToLowerInvariant().Contains("mesh.toml"))
-                if (-not $isMesh) {
-                    if (-not $pPath -or ([System.IO.Path]::GetFullPath($pPath).ToLowerInvariant() -eq $expectedNorm) -or ($pCmd -and $pCmd.ToLowerInvariant().Contains("yamabiko-v2rayn.toml"))) {
-                        return $proc
-                    }
-                }
+    # Identity = pid-file record (pid + start time) AND executable path
+    # exactly equal to this install's yamabiko.exe. The old fallback
+    # (path unavailable, or command line merely containing the config
+    # file name) could claim another copy/user's process and later
+    # Stop-Process -Force it.
+    $expectedNorm = [System.IO.Path]::GetFullPath($ExePath)
+    $rec = Read-PidFile -Path $PidFile
+    if ($rec) {
+        $proc = Get-Process -Id $rec.Pid -ErrorAction SilentlyContinue
+        if ($proc -and (-not $proc.HasExited) -and (Test-ProcessIdentity -Proc $proc -Record $rec)) {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$($rec.Pid)" -ErrorAction SilentlyContinue
+            $pPath = if ($cim -and $cim.ExecutablePath) { [string]$cim.ExecutablePath } elseif ($proc.Path) { [string]$proc.Path } else { "" }
+            if ($pPath -and ([System.IO.Path]::GetFullPath($pPath) -ieq $expectedNorm)) {
+                return $proc
             }
         }
     }
     $cims = Get-CimInstance Win32_Process -Filter "Name='yamabiko.exe'" -ErrorAction SilentlyContinue
     foreach ($c in $cims) {
-        $pPath = if ($c.ExecutablePath) { $c.ExecutablePath } else { "" }
-        $pCmd = if ($c.CommandLine) { $c.CommandLine } else { "" }
-        $isMesh = ($pPath.ToLowerInvariant().Contains("tsubasa-mesh")) -or ($pCmd.ToLowerInvariant().Contains("mesh.toml"))
-        if ($isMesh) { continue }
-        if (($pPath -and ([System.IO.Path]::GetFullPath($pPath).ToLowerInvariant() -eq $expectedNorm)) -or $pCmd.ToLowerInvariant().Contains("yamabiko-v2rayn.toml")) {
+        $pPath = [string]$c.ExecutablePath
+        if (-not $pPath) { continue }
+        # Mesh runs the same exe with mesh-client.toml: never claim it
+        # as the main core (path alone cannot distinguish them).
+        $pCmd = [string]$c.CommandLine
+        if ($pCmd -match '(?i)mesh(-client)?\.toml') { continue }
+        if ([System.IO.Path]::GetFullPath($pPath) -ieq $expectedNorm) {
             $matched = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
-            if ($matched) { return $matched }
+            if ($matched -and (-not $matched.HasExited)) { return $matched }
         }
     }
     return $null
@@ -1019,7 +1225,8 @@ function Wait-ConnectionReady {
         if (-not $proc -or $proc.HasExited) {
             return [PSCustomObject]@{ Connected = $false; Active = ""; Reason = "进程已退出" }
         }
-        if (Test-LocalPort -HostName $SocksHost -Port $SocksPort) {
+        if ((Test-LocalPort -HostName $SocksHost -Port $SocksPort) -and
+            (Test-ListenerOwner -Port $SocksPort -ExpectedPid $proc.Id -ExpectedPath $ExePath)) {
             try {
                 $st = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 2
                 if ($st -and $st.stats -and $st.stats.secured -eq $true) {
@@ -1043,6 +1250,7 @@ function Test-CurrentConnection {
     $proc = Get-YamabikoProcess
     if (-not $proc -or $proc.HasExited) { return $false }
     if (-not (Test-LocalPort -HostName $SocksHost -Port $SocksPort)) { return $false }
+    if (-not (Test-ListenerOwner -Port $SocksPort -ExpectedPid $proc.Id -ExpectedPath $ExePath)) { return $false }
     try {
         $st = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 2
         return ($st -and $st.stats -and $st.stats.secured -eq $true)
@@ -1105,71 +1313,83 @@ function Invoke-CurlHttpsBytes {
         throw "curl.exe not available"
     }
     $maxSec = [Math]::Max(5, [int][Math]::Ceiling($TimeoutMs / 1000.0))
-    $hdrTmp = [System.IO.Path]::GetTempFileName()
-    $bodyTmp = [System.IO.Path]::GetTempFileName()
-    try {
-        $cArgs = @("-sS", "-L", "-D", $hdrTmp, "-o", $bodyTmp, "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", [string]$maxSec)
-        if ($ProxyArgs -and $ProxyArgs.Count -gt 0) {
-            $cArgs += $ProxyArgs
-        }
-        $cArgs += @("-A", "yamabiko-manager/$ManagerVersion", "-H", "Cache-Control: no-cache")
-        if (-not [string]::IsNullOrWhiteSpace($IfNoneMatch)) {
-            $cArgs += @("-H", "If-None-Match: $IfNoneMatch")
-        }
-        foreach ($hk in $HeadersMap.Keys) {
-            $hv = $HeadersMap[$hk]
-            if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
-                $cArgs += @("-H", "${hk}: ${hv}")
+    # Redirects are followed MANUALLY (no curl -L): every hop must stay
+    # https (curl -L would happily downgrade to http), and the custom
+    # X-* client headers must not leak to a different host. curl's
+    # --proto/--proto-redir are belt-and-braces on top.
+    $currentUrl = $Url
+    $currentHeaders = $HeadersMap
+    for ($hop = 0; $hop -le 5; $hop++) {
+        $uri = Assert-HttpsUrl -Url $currentUrl -What "下载地址"
+        $hdrTmp = [System.IO.Path]::GetTempFileName()
+        $bodyTmp = [System.IO.Path]::GetTempFileName()
+        try {
+            $cArgs = @("-sS", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
+                       "--max-filesize", "67108864",
+                       "-D", $hdrTmp, "-o", $bodyTmp, "-w", "%{http_code}",
+                       "--connect-timeout", "5", "--max-time", [string]$maxSec)
+            if ($ProxyArgs -and $ProxyArgs.Count -gt 0) {
+                $cArgs += $ProxyArgs
             }
-        }
-        $cArgs += $Url
-        $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments $cArgs -TimeoutMs (($maxSec + 5) * 1000)
-        $codeStr = if ($res.StdOut) { $res.StdOut.Trim() } else { "" }
-        $rc = $res.ExitCode
-        if ($rc -ne 0) {
-            throw "curl exited with code $rc"
-        }
-        $statusCode = 0
-        [void][int]::TryParse($codeStr, [ref]$statusCode)
-        if ($statusCode -eq 304) {
-            return [PSCustomObject]@{
-                NotModified = $true
-                RawBytes    = [byte[]]@()
-                Headers     = @{}
-                Etag        = $IfNoneMatch
+            $cArgs += @("-A", "yamabiko-manager/$ManagerVersion", "-H", "Cache-Control: no-cache")
+            if (-not [string]::IsNullOrWhiteSpace($IfNoneMatch) -and $hop -eq 0) {
+                $cArgs += @("-H", "If-None-Match: $IfNoneMatch")
             }
-        }
-        if ($statusCode -ne 200) {
-            throw "curl HTTP status $codeStr"
-        }
-        $headers = @{}
-        if (Test-Path $hdrTmp -PathType Leaf) {
-            $hdrText = [System.IO.File]::ReadAllText($hdrTmp, [System.Text.Encoding]::UTF8)
-            $blocks = [regex]::Split($hdrText.Trim(), "(?:\r?\n){2,}") | Where-Object { $_ -match '^HTTP/' }
-            $lastBlock = $blocks | Select-Object -Last 1
-            if ($lastBlock) {
-                foreach ($line in ($lastBlock -split "\r?\n")) {
-                    $idx = $line.IndexOf(':')
-                    if ($idx -gt 0) {
-                        $hk = $line.Substring(0, $idx).Trim().ToLowerInvariant()
-                        $hv = $line.Substring($idx + 1).Trim()
-                        $headers[$hk] = $hv
+            foreach ($hk in $currentHeaders.Keys) {
+                $hv = $currentHeaders[$hk]
+                if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
+                    $cArgs += @("-H", "${hk}: ${hv}")
+                }
+            }
+            $cArgs += $currentUrl
+            $res = Invoke-SilentProcess -FilePath $script:CurlPath -Arguments $cArgs -TimeoutMs (($maxSec + 5) * 1000)
+            $codeStr = if ($res.StdOut) { $res.StdOut.Trim() } else { "" }
+            if ($res.ExitCode -ne 0) {
+                throw "curl exited with code $($res.ExitCode)"
+            }
+            $statusCode = 0
+            [void][int]::TryParse($codeStr, [ref]$statusCode)
+            $headers = @{}
+            if (Test-Path $hdrTmp -PathType Leaf) {
+                $hdrText = [System.IO.File]::ReadAllText($hdrTmp, [System.Text.Encoding]::UTF8)
+                $blocks = [regex]::Split($hdrText.Trim(), "(?:\r?\n){2,}") | Where-Object { $_ -match '^HTTP/' }
+                $lastBlock = $blocks | Select-Object -Last 1
+                if ($lastBlock) {
+                    foreach ($line in ($lastBlock -split "\r?\n")) {
+                        $idx = $line.IndexOf(':')
+                        if ($idx -gt 0) {
+                            $headers[$line.Substring(0, $idx).Trim().ToLowerInvariant()] = $line.Substring($idx + 1).Trim()
+                        }
                     }
                 }
             }
+            if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                if (-not $headers.ContainsKey("location")) { throw "curl HTTP $statusCode without Location" }
+                $next = [uri]::new($uri, [string]$headers["location"])
+                [void](Assert-HttpsUrl -Url $next.AbsoluteUri -What "重定向地址")
+                if ($next.Host -ine $uri.Host) {
+                    # Cross-host: drop all custom client headers.
+                    $currentHeaders = @{}
+                }
+                $currentUrl = $next.AbsoluteUri
+                continue
+            }
+            if ($statusCode -eq 304) {
+                return [PSCustomObject]@{ NotModified = $true; RawBytes = [byte[]]@(); Headers = @{}; Etag = $IfNoneMatch }
+            }
+            if ($statusCode -ne 200) {
+                throw "curl HTTP status $codeStr"
+            }
+            $rawBytes = if (Test-Path $bodyTmp -PathType Leaf) { [System.IO.File]::ReadAllBytes($bodyTmp) } else { [byte[]]@() }
+            if ($rawBytes.Length -gt 67108864) { throw "下载内容超过 64MB 上限" }
+            $etag = if ($headers.ContainsKey("etag")) { $headers["etag"] } else { "" }
+            return [PSCustomObject]@{ NotModified = $false; RawBytes = $rawBytes; Headers = $headers; Etag = $etag }
+        } finally {
+            if (Test-Path $hdrTmp -PathType Leaf) { Remove-Item $hdrTmp -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $bodyTmp -PathType Leaf) { Remove-Item $bodyTmp -Force -ErrorAction SilentlyContinue }
         }
-        $rawBytes = if (Test-Path $bodyTmp -PathType Leaf) { [System.IO.File]::ReadAllBytes($bodyTmp) } else { [byte[]]@() }
-        $etag = if ($headers.ContainsKey("etag")) { $headers["etag"] } else { "" }
-        return [PSCustomObject]@{
-            NotModified = $false
-            RawBytes    = $rawBytes
-            Headers     = $headers
-            Etag        = $etag
-        }
-    } finally {
-        if (Test-Path $hdrTmp -PathType Leaf) { Remove-Item $hdrTmp -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $bodyTmp -PathType Leaf) { Remove-Item $bodyTmp -Force -ErrorAction SilentlyContinue }
     }
+    throw "重定向次数超过 5 次"
 }
 
 function Invoke-DotNetHttpsBytes {
@@ -1181,59 +1401,80 @@ function Invoke-DotNetHttpsBytes {
         [switch]$BypassProxy
     )
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $req = [System.Net.HttpWebRequest]::Create($Url)
-    $req.Method = "GET"
-    $req.Timeout = $TimeoutMs
-    $req.ReadWriteTimeout = $TimeoutMs
-    if ($BypassProxy) {
-        $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
-    }
-    $req.Headers.Add("Cache-Control", "no-cache")
-    $req.UserAgent = "yamabiko-manager/$ManagerVersion"
-    if (-not [string]::IsNullOrWhiteSpace($IfNoneMatch)) {
-        $req.Headers.Add("If-None-Match", $IfNoneMatch)
-    }
-    foreach ($hk in $HeadersMap.Keys) {
-        $hv = $HeadersMap[$hk]
-        if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
-            $req.Headers.Add($hk, [string]$hv)
+    # Manual redirect handling, same rules as the curl path: https only
+    # on every hop, custom headers dropped cross-host, 64MB body cap.
+    $currentUrl = $Url
+    $currentHeaders = $HeadersMap
+    for ($hop = 0; $hop -le 5; $hop++) {
+        $uri = Assert-HttpsUrl -Url $currentUrl -What "下载地址"
+        $req = [System.Net.HttpWebRequest]::Create($uri)
+        $req.Method = "GET"
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $false
+        if ($BypassProxy) {
+            $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
         }
-    }
-    try {
-        $resp = $req.GetResponse()
-    } catch [System.Net.WebException] {
-        $wresp = $_.Exception.Response
-        if ($wresp -and [int]$wresp.StatusCode -eq 304) {
-            $wresp.Close()
-            return [PSCustomObject]@{
-                NotModified = $true
-                RawBytes    = [byte[]]@()
-                Headers     = @{}
-                Etag        = $IfNoneMatch
+        $req.Headers.Add("Cache-Control", "no-cache")
+        $req.UserAgent = "yamabiko-manager/$ManagerVersion"
+        if (-not [string]::IsNullOrWhiteSpace($IfNoneMatch) -and $hop -eq 0) {
+            $req.Headers.Add("If-None-Match", $IfNoneMatch)
+        }
+        foreach ($hk in $currentHeaders.Keys) {
+            $hv = $currentHeaders[$hk]
+            if (-not [string]::IsNullOrWhiteSpace([string]$hv)) {
+                $req.Headers.Add($hk, [string]$hv)
             }
         }
-        throw
-    }
-    try {
-        $headers = @{}
-        foreach ($k in $resp.Headers.AllKeys) {
-            $headers[$k.ToLowerInvariant()] = $resp.Headers[$k]
+        $resp = $null
+        try {
+            $resp = $req.GetResponse()
+        } catch [System.Net.WebException] {
+            $wresp = $_.Exception.Response
+            if ($wresp -and [int]$wresp.StatusCode -eq 304) {
+                $wresp.Close()
+                return [PSCustomObject]@{ NotModified = $true; RawBytes = [byte[]]@(); Headers = @{}; Etag = $IfNoneMatch }
+            }
+            if ($wresp -and [int]$wresp.StatusCode -in @(301, 302, 303, 307, 308)) {
+                $resp = $wresp
+            } else {
+                throw
+            }
         }
-        $stream = $resp.GetResponseStream()
-        $ms = New-Object System.IO.MemoryStream
-        $stream.CopyTo($ms)
-        $rawBytes = $ms.ToArray()
-        $ms.Dispose()
-        $etag = if ($headers.ContainsKey("etag")) { $headers["etag"] } else { "" }
-        return [PSCustomObject]@{
-            NotModified = $false
-            RawBytes    = $rawBytes
-            Headers     = $headers
-            Etag        = $etag
+        try {
+            $statusCode = [int]$resp.StatusCode
+            if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                $loc = $resp.Headers["Location"]
+                if ([string]::IsNullOrWhiteSpace($loc)) { throw "HTTP $statusCode without Location" }
+                $next = [uri]::new($uri, $loc)
+                [void](Assert-HttpsUrl -Url $next.AbsoluteUri -What "重定向地址")
+                if ($next.Host -ine $uri.Host) { $currentHeaders = @{} }
+                $currentUrl = $next.AbsoluteUri
+                continue
+            }
+            if ($statusCode -ne 200) { throw "HTTP status $statusCode" }
+            $headers = @{}
+            foreach ($k in $resp.Headers.AllKeys) {
+                $headers[$k.ToLowerInvariant()] = $resp.Headers[$k]
+            }
+            $stream = $resp.GetResponseStream()
+            $ms = New-Object System.IO.MemoryStream
+            $buffer = New-Object byte[] 65536
+            $total = 0
+            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt 67108864) { $ms.Dispose(); throw "下载内容超过 64MB 上限" }
+                $ms.Write($buffer, 0, $read)
+            }
+            $rawBytes = $ms.ToArray()
+            $ms.Dispose()
+            $etag = if ($headers.ContainsKey("etag")) { $headers["etag"] } else { "" }
+            return [PSCustomObject]@{ NotModified = $false; RawBytes = $rawBytes; Headers = $headers; Etag = $etag }
+        } finally {
+            if ($resp) { $resp.Close() }
         }
-    } finally {
-        $resp.Close()
     }
+    throw "重定向次数超过 5 次"
 }
 
 function Get-ActiveExitInfo {
@@ -1300,6 +1541,7 @@ function Download-HttpsBytes {
         [string]$IfNoneMatch = "",
         [switch]$IncludeClientHeaders
     )
+    [void](Assert-HttpsUrl -Url $Url -What "下载地址")
     $headersMap = @{}
     if ($IncludeClientHeaders) {
         $vi = Get-YamabikoVersionInfo
@@ -1407,6 +1649,15 @@ function Resolve-SafeRelativePath {
     if ([System.IO.Path]::IsPathRooted($norm)) { return $null }
     if ($norm -match '^[a-zA-Z]:') { return $null }
     if ($norm -match '(^|\\)\.\.(\\|$)') { return $null }
+    # ADS (file.ps1::$DATA), trailing dot/space (manager.ps1<space>),
+    # and reserved device names must not alias a protected file past
+    # the name checks below.
+    if ($norm.Contains(":")) { return $null }
+    foreach ($seg in $norm.Split('\')) {
+        if ([string]::IsNullOrWhiteSpace($seg)) { return $null }
+        if ($seg -ne $seg.TrimEnd('.', ' ')) { return $null }
+        if ($seg -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') { return $null }
+    }
 
     $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\') + '\'
     try {
@@ -1418,6 +1669,18 @@ function Resolve-SafeRelativePath {
     }
     if (-not $targetFull.StartsWith($baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $null
+    }
+    # Existing components must not be junctions/symlinks: a reparse
+    # point inside BaseDir would let writes/deletes escape the tree.
+    $walk = $BaseDir
+    foreach ($seg in $targetFull.Substring($baseFull.Length).Split('\')) {
+        $walk = Join-Path $walk $seg
+        if (Test-Path $walk) {
+            $item = Get-Item -Path $walk -Force -ErrorAction SilentlyContinue
+            if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                return $null
+            }
+        } else { break }
     }
     $cleanRel = $targetFull.Substring($baseFull.Length)
     return [PSCustomObject]@{
@@ -1454,6 +1717,9 @@ function Remove-EmptyParentDirs {
     $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\')
     $cur = $StartDir
     while ($cur -and ($cur.TrimEnd('\') -ine $baseFull) -and (Test-Path $cur)) {
+        $curItem = Get-Item -Path $cur -Force -ErrorAction SilentlyContinue
+        if ($curItem -and ($curItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { break }
+        if (-not ([System.IO.Path]::GetFullPath($cur).StartsWith($baseFull + '\', [System.StringComparison]::OrdinalIgnoreCase))) { break }
         $items = Get-ChildItem -Path $cur -Force -ErrorAction SilentlyContinue
         if ($items.Count -gt 0) { break }
         Remove-Item -Path $cur -Force -ErrorAction SilentlyContinue
@@ -1480,10 +1746,28 @@ function Sync-Manifest {
     if ([string]::IsNullOrWhiteSpace($ManifestUrl)) {
         return $result
     }
-    if ($ManifestUrl -notmatch '^https://') {
-        $State.lastManifestStatus = "skipped: only https allowed"
+    try {
+        [void](Assert-HttpsUrl -Url $ManifestUrl -What "清单地址")
+    } catch {
+        $State.lastManifestStatus = "skipped: $($_.Exception.Message)"
         Save-State -State $State
         return $result
+    }
+    # Manifest hash: when the subscription pins it, it is mandatory and
+    # remembered so the 304 path re-verifies against the same pin. (The
+    # panel does not pin the manifest itself yet; every file inside it
+    # is hash-mandatory below, which is the code-bearing part.)
+    $manifestPin = ""
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $manifestPin = $ExpectedSha256.Trim().ToLowerInvariant()
+        if ($manifestPin -notmatch '^[0-9a-f]{64}$') {
+            $State.lastManifestStatus = "skipped: manifest sha256 pin malformed"
+            Save-State -State $State
+            return $result
+        }
+        $State.lastManifestSha256 = $manifestPin
+    } elseif ($State.lastManifestSha256 -match '^[0-9a-f]{64}$') {
+        $manifestPin = [string]$State.lastManifestSha256
     }
 
     $protectedNames = @(
@@ -1492,6 +1776,8 @@ function Sync-Manifest {
         ".state.json",
         ".silent-run.vbs",
         ".silent-check.vbs",
+        ".user-stopped",
+        ".state.json.bak",
         "manager.ps1",
         "manager.ps1.bak",
         "manager.ps1.bak2",
@@ -1511,8 +1797,8 @@ function Sync-Manifest {
         if ([string]::IsNullOrWhiteSpace($dl.Body)) {
             throw "清单内容为空"
         }
-        if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-            if (-not (Test-HashMatchesFile -Bytes $dl.RawBytes -ExpectedSha256 $ExpectedSha256 -Extension ".json")) {
+        if ($manifestPin) {
+            if (-not (Test-HashMatchesFile -Bytes $dl.RawBytes -ExpectedSha256 $manifestPin -Extension ".json")) {
                 throw "清单 SHA256 校验不匹配"
             }
         }
@@ -1520,6 +1806,9 @@ function Sync-Manifest {
         $manifest = $dl.Body | ConvertFrom-Json
         $fileEntries = if ($null -ne $manifest.files) { @($manifest.files) } else { @() }
         $deleteEntries = if ($null -ne $manifest.delete) { @($manifest.delete) } else { @() }
+        if ($fileEntries.Count -gt 200 -or $deleteEntries.Count -gt 200) {
+            throw "清单条目过多（files=$($fileEntries.Count) delete=$($deleteEntries.Count)）"
+        }
 
         # Process other files first, and manager.ps1 last so re-exec happens after everything is synced
         $regularFiles = @()
@@ -1532,14 +1821,20 @@ function Sync-Manifest {
             if ($null -eq $resolved) {
                 throw "非法文件路径：$($fe.path)"
             }
-            if (([string]$fe.url) -notmatch '^https://') {
-                throw "仅允许 https 下载：$($fe.path)"
+            [void](Assert-HttpsUrl -Url ([string]$fe.url) -What "文件下载地址 $($fe.path)")
+            $feSha = if ($fe.sha256) { ([string]$fe.sha256).Trim().ToLowerInvariant() } else { "" }
+            if ($feSha -notmatch '^[0-9a-f]{64}$') {
+                # Hash is mandatory: without it any https host named in a
+                # replaced/redirected manifest could serve arbitrary code.
+                throw "清单文件缺少合法 SHA256，已拒绝整份清单：$($fe.path)"
             }
             $item = [PSCustomObject]@{
-                Relative = $resolved.Relative
-                Full     = $resolved.Full
-                Url      = ([string]$fe.url).Trim()
-                Sha256   = if ($fe.sha256) { ([string]$fe.sha256).Trim().ToLowerInvariant() } else { "" }
+                Relative   = $resolved.Relative
+                Full       = $resolved.Full
+                Url        = ([string]$fe.url).Trim()
+                Sha256     = $feSha
+                Version    = if ($fe.version) { ([string]$fe.version).Trim() } else { "" }
+                Generation = if ($fe.generation) { [int]$fe.generation } else { 0 }
             }
             if ($item.Relative -ieq "manager.ps1") {
                 $selfEntry = $item
@@ -1551,19 +1846,45 @@ function Sync-Manifest {
         $newManaged = New-Object System.Collections.Generic.List[string]
         $errorsList = New-Object System.Collections.Generic.List[string]
 
+        $allowedExts = @(".exe", ".ps1", ".bat", ".cmd", ".txt", ".md", ".json", ".toml", ".ico")
         foreach ($item in $regularFiles) {
-            $newManaged.Add($item.Relative)
             $ext = [System.IO.Path]::GetExtension($item.Relative).ToLowerInvariant()
+            $relLower = $item.Relative.ToLowerInvariant()
+            # Write-side protection: the manifest syncs client files, it
+            # must never overwrite config/state/launcher/pid/log files
+            # (yamabiko.exe is the one protected name it may update, via
+            # the backup+rollback path below), drop DLLs for sideloading,
+            # or plant arbitrary extensions.
+            $writeBlocked = ""
+            if (($protectedNames -contains $relLower) -and $relLower -ne "yamabiko.exe") {
+                $writeBlocked = "受保护文件禁止清单覆盖"
+            } elseif ($relLower -match '\.(bak|bak2|tmp|corrupt-\d+)$' -or $relLower -match '\.tmp\.|\.corrupt-') {
+                $writeBlocked = "备份/临时文件禁止清单覆盖"
+            } elseif ($allowedExts -notcontains $ext) {
+                $writeBlocked = "扩展名不在白名单：$ext"
+            } elseif ($relLower -eq "yamabiko.exe" -and $State.badExeSha256 -and $item.Sha256 -eq ([string]$State.badExeSha256).ToLowerInvariant()) {
+                $writeBlocked = "该 exe 版本此前连接失败已回滚，熔断拒绝重复下发（需发新版）"
+            }
+            if ($writeBlocked) {
+                # Still listed in the manifest: keep it managed so the
+                # disappeared-file cleanup below does not delete it.
+                $newManaged.Add($item.Relative)
+                $errorsList.Add("$($item.Relative): $writeBlocked")
+                Set-UpdateStatus -State $State -Status "error:manifest-write-blocked $($item.Relative)" -IsFailure `
+                    -LogMessage "清单写入被拦截：$($item.Relative)：$writeBlocked"
+                continue
+            }
+            $newManaged.Add($item.Relative)
 
             # Skip download if local file already matches expected SHA256
-            if ($item.Sha256 -and (Test-Path $item.Full -PathType Leaf)) {
+            if (Test-Path $item.Full -PathType Leaf) {
                 $curBytes = [System.IO.File]::ReadAllBytes($item.Full)
                 if (Test-HashMatchesFile -Bytes $curBytes -ExpectedSha256 $item.Sha256 -Extension $ext) {
                     continue
                 }
             }
 
-            $tmpPath = "$($item.Full).tmp"
+            $tmpPath = "$($item.Full).tmp.$PID." + [guid]::NewGuid().ToString("N")
             try {
                 Write-Step "正在下载更新：$($item.Relative)..." "Yellow"
                 $dlTimeout = if ($item.Relative -ieq "yamabiko.exe") { 90000 } else { 30000 }
@@ -1571,7 +1892,7 @@ function Sync-Manifest {
                 if ($fdl.RawBytes.Length -eq 0) {
                     throw "下载内容为空"
                 }
-                if ($item.Sha256 -and (-not (Test-HashMatchesFile -Bytes $fdl.RawBytes -ExpectedSha256 $item.Sha256 -Extension $ext))) {
+                if (-not (Test-HashMatchesFile -Bytes $fdl.RawBytes -ExpectedSha256 $item.Sha256 -Extension $ext)) {
                     throw "SHA256 校验不匹配"
                 }
 
@@ -1614,16 +1935,43 @@ function Sync-Manifest {
                     [System.IO.File]::WriteAllBytes($tmpPath, $fdl.RawBytes)
                 }
 
-                if ($item.Relative -ieq "yamabiko.exe") {
+                $isExeUpdate = ($item.Relative -ieq "yamabiko.exe")
+                if ($isExeUpdate) {
+                    if ($fdl.RawBytes.Length -lt 2 -or $fdl.RawBytes[0] -ne 0x4D -or $fdl.RawBytes[1] -ne 0x5A) {
+                        throw "下载的 yamabiko.exe 不是 PE 文件（无 MZ 头）"
+                    }
+                    # Version monotonicity: never install an exe older
+                    # than the running one or than the highest version
+                    # ever installed here (rollback must not re-open a
+                    # downgrade to a known-vulnerable build).
+                    $curVi = Get-YamabikoVersionInfo
+                    foreach ($floorVer in @($curVi.Version, [string]$State.lastExeVersion)) {
+                        if ($item.Version -match '^\d+(\.\d+)+$' -and $floorVer -match '^\d+(\.\d+)+$' -and
+                            [version]$item.Version -lt [version]$floorVer) {
+                            throw "拒绝降级 yamabiko.exe：清单 $($item.Version) < 已装 $floorVer"
+                        }
+                    }
                     Stop-YamabikoCore -KeepCheckTask
                     Start-Sleep -Milliseconds 400
-                    Rotate-FileBackup -Path $ExePath
+                    if (-not (Rotate-FileBackup -Path $ExePath)) {
+                        throw "yamabiko.exe 备份失败，中止覆盖（保留旧版）"
+                    }
                     Write-UpdateLog -Message "yamabiko.exe 更新前已备份（.bak/.bak2 保留最近 2 版）"
-                    $result.RestartNeeded = $true
-                    $result.ExeUpdated = $true
                 }
 
                 Move-Item -Path $tmpPath -Destination $item.Full -Force
+                if ($relLower -eq "tsubasa-mesh\start-mesh.ps1") {
+                    # Keep the elevation hash pin in step with a
+                    # legitimate manifest update of the Mesh script.
+                    try { $State.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($item.Full)) } catch { }
+                }
+                if ($isExeUpdate) {
+                    # Only claim updated/restart-needed after the move
+                    # actually succeeded.
+                    $result.RestartNeeded = $true
+                    $result.ExeUpdated = $true
+                    if ($item.Version -match '^\d+(\.\d+)+$') { $State.lastExeVersion = $item.Version }
+                }
                 $result.UpdatedCount++
             } catch {
                 if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
@@ -1634,14 +1982,27 @@ function Sync-Manifest {
         }
 
         # Deletions: explicit delete[] + files previously managed that disappeared from files[]
+        $prevManaged = if ($null -ne $State.managedFiles) { @($State.managedFiles) } else { @() }
+        $prevManagedSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($pm0 in $prevManaged) {
+            $res0 = Resolve-SafeRelativePath -RelPath ([string]$pm0)
+            if ($res0) { [void]$prevManagedSet.Add($res0.Relative) }
+        }
         $toDelete = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($d in $deleteEntries) {
             if ([string]::IsNullOrWhiteSpace($d)) { continue }
             $res = Resolve-SafeRelativePath -RelPath ([string]$d)
             if ($null -eq $res) { continue }
+            # Explicit delete[] may only remove files this manager
+            # previously installed (managedFiles). Unmanaged user files
+            # and identity files (e.g. tsubasa-mesh\mesh.toml) are
+            # never deleted on the manifest's say-so.
+            if (-not $prevManagedSet.Contains($res.Relative)) {
+                Write-UpdateLog -Message "清单 delete 指向未托管文件，已拒绝：$($res.Relative)"
+                continue
+            }
             [void]$toDelete.Add($res.Relative)
         }
-        $prevManaged = if ($null -ne $State.managedFiles) { @($State.managedFiles) } else { @() }
         foreach ($pm in $prevManaged) {
             if ([string]::IsNullOrWhiteSpace($pm)) { continue }
             $res = Resolve-SafeRelativePath -RelPath ([string]$pm)
@@ -1654,6 +2015,7 @@ function Sync-Manifest {
 
         foreach ($delRel in $toDelete) {
             if ($protectedNames -contains $delRel.ToLowerInvariant()) { continue }
+            if ($delRel -match '(?i)\.(bak|bak2)$') { continue }
             $delFull = Join-Path $BaseDir $delRel
             if (Test-Path $delFull -PathType Leaf) {
                 try {
@@ -1725,13 +2087,23 @@ function Update-SelfScript {
     if ([string]::IsNullOrWhiteSpace($ScriptUrl)) {
         return $false
     }
-    if ($ScriptUrl -notmatch '^https://') {
-        $State.lastScriptStatus = "skipped: only https allowed"
+    try {
+        [void](Assert-HttpsUrl -Url $ScriptUrl -What "脚本地址")
+    } catch {
+        $State.lastScriptStatus = "skipped: $($_.Exception.Message)"
+        Save-State -State $State
+        return $false
+    }
+    if ($ExpectedSha256.Trim().ToLowerInvariant() -notmatch '^[0-9a-f]{64}$') {
+        # Hash pin is mandatory for self-update: no pin, no replacement.
+        $State.lastScriptStatus = "skipped: script sha256 pin required"
+        Set-UpdateStatus -State $State -Status "error:manager-update-no-hash-pin" -IsFailure `
+            -LogMessage "manager 更新被拒绝：下发未带合法 SHA256 钉扎"
         Save-State -State $State
         return $false
     }
 
-    $tmpPath = Join-Path $BaseDir "manager.ps1.tmp"
+    $tmpPath = Join-Path $BaseDir ("manager.ps1.tmp.$PID." + [guid]::NewGuid().ToString("N"))
     $bakPath = Join-Path $BaseDir "manager.ps1.bak"
 
     try {
@@ -1750,8 +2122,8 @@ function Update-SelfScript {
         $localText = [System.IO.File]::ReadAllText($ScriptPath, [System.Text.Encoding]::UTF8)
         $localNormHash = Get-NormalizedScriptHash -Text $localText
 
-        # Verify optional SHA-256 pinning (matches raw bytes, no-BOM, or normalized LF)
-        if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        # Verify mandatory SHA-256 pinning (raw bytes, no-BOM, or normalized LF)
+        if ($true) {
             $want = $ExpectedSha256.Trim().ToLowerInvariant()
             $sha = [System.Security.Cryptography.SHA256]::Create()
             try {
@@ -1782,41 +2154,50 @@ function Update-SelfScript {
             throw "语法校验失败：$($parseErrors[0].Message)"
         }
 
-        # Startup self-check of the NEW script before it replaces the old
-        # one: a script that cannot even run selftest never goes live.
-        $selftestCopy = Join-Path $BaseDir "manager-selftest.ps1"
-        Copy-Item -Path $tmpPath -Destination $selftestCopy -Force
-        try {
-            $preCheck = Test-ScriptSelfTest -ScriptFile $selftestCopy
-        } finally {
-            Remove-Item $selftestCopy -Force -ErrorAction SilentlyContinue
-        }
+        # Pre-replace validation WITHOUT executing the candidate (AST
+        # only, see Test-ScriptSelfTest) plus version monotonicity:
+        # candidate must be strictly newer than both the running
+        # manager and the highest version ever installed here. Equal
+        # version with different content is rejected too -- a hotfix
+        # must bump the version, otherwise downgrade and hotfix are
+        # indistinguishable.
+        $preCheck = Test-ScriptSelfTest -ScriptFile $tmpPath
         if (-not $preCheck.Ok) {
-            throw "新版 manager 启动自检失败，保留旧版：$($preCheck.Output)"
+            throw "新版 manager 静态校验失败，保留旧版：$($preCheck.Output)"
         }
-        Write-UpdateLog -Message "新版 manager 替换前自检通过：$($preCheck.Output)"
+        foreach ($floorVer in @($ManagerVersion, [string]$State.lastManagerVersion)) {
+            if ($floorVer -match '^\d+\.\d+$' -and [version]$preCheck.Version -le [version]$floorVer) {
+                throw "拒绝 manager 降级/同版替换：候选 $($preCheck.Version) <= 已装 $floorVer"
+            }
+        }
+        Write-UpdateLog -Message "新版 manager 替换前静态校验通过：$($preCheck.Output)"
 
-        # Backup current script (keep .bak/.bak2) and atomically replace
-        Rotate-FileBackup -Path $ScriptPath
+        # Backup current script (keep .bak/.bak2); abort if backup fails.
+        if (-not (Rotate-FileBackup -Path $ScriptPath)) {
+            throw "manager.ps1 备份失败，中止覆盖（保留旧版）"
+        }
         Move-Item -Path $tmpPath -Destination $ScriptPath -Force
 
-        # Post-replace self-check: if the installed copy fails, roll back.
+        # Post-replace static check of the installed copy; roll back on
+        # failure, and only claim rollback when .bak was really restored.
         $postCheck = Test-ScriptSelfTest -ScriptFile $ScriptPath
         if (-not $postCheck.Ok) {
+            $restored = $false
             if (Test-Path $bakPath -PathType Leaf) {
-                Copy-Item -Path $bakPath -Destination $ScriptPath -Force
+                try { Copy-Item -Path $bakPath -Destination $ScriptPath -Force -ErrorAction Stop; $restored = $true } catch { }
             }
-            $State.lastScriptStatus = "rollback: selftest failed after replace"
-            Set-UpdateStatus -State $State -Status "rollback:manager-selftest" -IsFailure `
-                -LogMessage "新版 manager 替换后自检失败，已自动回滚 .bak：$($postCheck.Output)"
+            $State.lastScriptStatus = if ($restored) { "rollback: static check failed after replace" } else { "error: static check failed after replace, NO backup to restore" }
+            Set-UpdateStatus -State $State -Status $(if ($restored) { "rollback:manager-selftest" } else { "error:manager-no-backup" }) -IsFailure `
+                -LogMessage "新版 manager 替换后静态校验失败，$(if ($restored) { '已自动回滚 .bak' } else { '且无可用备份，未能回滚' })：$($postCheck.Output)"
             Save-State -State $State
             return $false
         }
+        $State.lastManagerVersion = $preCheck.Version
 
         $State.lastScriptUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         $State.lastScriptStatus = "updated"
         Set-UpdateStatus -State $State -Status "ok:manager-updated" `
-            -LogMessage "manager 已更新并通过替换后自检：$($postCheck.Output)（旧版备份 .bak/.bak2）"
+            -LogMessage "manager 已更新并通过替换后静态校验：$($postCheck.Output)（旧版备份 .bak/.bak2）"
         Save-State -State $State
         return $true
     } catch {
@@ -1833,7 +2214,7 @@ function Invoke-UpdatedSelf {
     if ($Action -eq "watch") {
         try {
             $wp = Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, "watch", "-Silent", "-SkipSelfUpdate")
-            [System.IO.File]::WriteAllText($WatchPidFile, [string]$wp.Id, $Utf8NoBom)
+            Write-PidFile -Path $WatchPidFile -Proc $wp -ExeFullPath $ScriptPath
         } catch { }
         exit 0
     }
@@ -1870,7 +2251,7 @@ function Invoke-UpdatedSelf {
     }
     $argsList += "-SkipSelfUpdate"
 
-    & powershell.exe @argsList
+    & $script:PowerShellExe @argsList
     exit $LASTEXITCODE
 }
 
@@ -1880,6 +2261,7 @@ function Fetch-CloudConfig {
         [string]$IfNoneMatch = ""
     )
 
+    [void](Assert-HttpsUrl -Url $Url -What "订阅地址")
     $dl = Download-HttpsText -Url $Url -TimeoutMs 15000 -IfNoneMatch $IfNoneMatch -IncludeClientHeaders
     if ($dl.NotModified) {
         return [PSCustomObject]@{
@@ -1911,9 +2293,9 @@ function Fetch-CloudConfig {
     $cloudMessage = ""
     $checkIntervalHours = 0
     $checkIntervalMinutes = 0
-    if ($headers.ContainsKey("x-script-url")) { $scriptUrl = $headers["x-script-url"].Trim() }
+    if ($headers.ContainsKey("x-script-url") -and $headers["x-script-url"].Trim() -match '^https://') { $scriptUrl = $headers["x-script-url"].Trim() }
     if ($headers.ContainsKey("x-script-sha256")) { $scriptSha256 = $headers["x-script-sha256"].Trim() }
-    if ($headers.ContainsKey("x-manifest-url")) { $manifestUrl = $headers["x-manifest-url"].Trim() }
+    if ($headers.ContainsKey("x-manifest-url") -and $headers["x-manifest-url"].Trim() -match '^https://') { $manifestUrl = $headers["x-manifest-url"].Trim() }
     if ($headers.ContainsKey("x-manifest-sha256")) { $manifestSha256 = $headers["x-manifest-sha256"].Trim() }
     if ($headers.ContainsKey("x-tsubasa-status")) { $cloudStatus = $headers["x-tsubasa-status"].Trim().ToLowerInvariant() }
 
@@ -1974,6 +2356,7 @@ function Fetch-CloudConfig {
         }
         if ($trimmed.StartsWith("#")) { continue }
 
+        if ($parsedNodes.Count -ge 500) { continue }
         if ($trimmed -match '^tsubasa://\S+') {
             $pn = Parse-TsubasaNode -RawUri $trimmed -Index $idx
             if ($null -ne $pn) {
@@ -2064,6 +2447,7 @@ function Get-MeshDeviceName {
         return "win-asu"
     }
     return "win-$($env:COMPUTERNAME.ToLowerInvariant())"
+    # (sanitized by caller before use in any command line)
 }
 
 function Ensure-MeshCompanion {
@@ -2074,7 +2458,7 @@ function Ensure-MeshCompanion {
     if (Test-Path $localScript -PathType Leaf) { return $localScript }
     $manifestUrl = ""
     if ($null -ne $Cloud -and $Cloud.ManifestUrl) { $manifestUrl = ([string]$Cloud.ManifestUrl).Trim() }
-    if ([string]::IsNullOrWhiteSpace($manifestUrl) -or $manifestUrl -notmatch '^https://') {
+    if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
         Write-Step "提示：未找到 Mesh 组网脚本 tsubasa-mesh\start-mesh.ps1，且无可用下载地址，Mesh 组网未启动（不影响主代理）。" "Yellow"
         return $null
     }
@@ -2086,12 +2470,16 @@ function Ensure-MeshCompanion {
         foreach ($fe in @($manifest.files)) {
             if ($fe -and ([string]$fe.path).Replace("\", "/") -ieq "tsubasa-mesh/start-mesh.ps1") { $entry = $fe; break }
         }
-        if ($null -eq $entry -or ([string]$entry.url) -notmatch '^https://') {
+        if ($null -eq $entry) {
             throw "更新清单中没有 tsubasa-mesh/start-mesh.ps1"
+        }
+        [void](Assert-HttpsUrl -Url ([string]$entry.url) -What "Mesh 脚本下载地址")
+        if (([string]$entry.sha256).Trim().ToLowerInvariant() -notmatch '^[0-9a-f]{64}$') {
+            throw "Mesh 脚本缺少合法 SHA256 钉扎，已拒绝下载"
         }
         $fdl = Download-HttpsBytes -Url ([string]$entry.url) -TimeoutMs 30000
         if ($fdl.RawBytes.Length -eq 0) { throw "下载内容为空" }
-        if ($entry.sha256 -and (-not (Test-HashMatchesFile -Bytes $fdl.RawBytes -ExpectedSha256 ([string]$entry.sha256) -Extension ".ps1"))) {
+        if (-not (Test-HashMatchesFile -Bytes $fdl.RawBytes -ExpectedSha256 ([string]$entry.sha256) -Extension ".ps1")) {
             throw "SHA256 校验不匹配"
         }
         $meshDir = Split-Path -Parent $localScript
@@ -2108,6 +2496,11 @@ function Ensure-MeshCompanion {
             throw "脚本语法校验失败：$($parseErrs[0].Message)"
         }
         Move-Item -Path $tmpPath -Destination $localScript -Force
+        try {
+            $stPin = Get-State
+            $stPin.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($localScript))
+            Save-State -State $stPin
+        } catch { }
         Write-Step "Mesh 组网脚本下载完成：$localScript" "Green"
         return $localScript
     } catch {
@@ -2117,11 +2510,24 @@ function Ensure-MeshCompanion {
 }
 
 function Test-MeshRunning {
-    # yamabiko 313.90 answers /status but 403s /mesh; either proves the
-    # Mesh control plane is up. Checking only /mesh made us spawn a
-    # duplicate Mesh on every start.
+    # 403 from /mesh also proves the control plane is up (yamabiko
+    # 313.90), but only when the 9302 listener is really a yamabiko.exe
+    # from this install (BaseDir or its tsubasa-mesh subdir) -- a
+    # squatter on 9302 must not count as "Mesh running".
+    $meshExeCandidates = @($ExePath, (Join-Path $BaseDir "tsubasa-mesh\yamabiko.exe"))
+    $ownerOk = $false
+    foreach ($cand in $meshExeCandidates) {
+        if (Test-ListenerOwner -Port 9302 -ExpectedPath $cand) { $ownerOk = $true; break }
+    }
+    if (-not $ownerOk) { return $false }
     foreach ($u in @("http://127.0.0.1:9302/status", "http://127.0.0.1:9302/mesh")) {
-        try { $null = Invoke-RestMethod -Uri $u -TimeoutSec 2; return $true } catch { }
+        try {
+            $null = Invoke-RestMethod -Uri $u -TimeoutSec 2
+            return $true
+        } catch {
+            $resp = $_.Exception.Response
+            if ($resp -and [int]$resp.StatusCode -eq 403) { return $true }
+        }
     }
     return $false
 }
@@ -2141,6 +2547,42 @@ function Start-MeshCompanion {
     if (Test-MeshRunning) { return }
 
     $meshName = Get-MeshDeviceName -MeshDir (Split-Path -Parent $meshScript)
+    if ($meshName -notmatch '^[A-Za-z0-9._-]{1,64}$') {
+        # mesh-name.txt is user-writable and the name lands on an
+        # elevated command line: allowlist it, never interpolate raw.
+        Write-UpdateLog -Message "Mesh 设备名不合法，已改用默认名：$meshName"
+        $meshName = "win-$($env:COMPUTERNAME.ToLowerInvariant() -replace '[^a-z0-9._-]', '-')"
+    }
+    # The Mesh script runs elevated from a user-writable directory.
+    # If we previously downloaded it under a manifest hash pin, refuse
+    # elevation when the on-disk script no longer matches that pin
+    # (tamper evidence). Pre-existing installs without a pin get one
+    # recorded now (TOFU) so later tampering is caught; a full fix
+    # needs the Mesh files in an admin-only directory (installer).
+    try {
+        $stMesh = Get-State
+        $scriptHash = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($meshScript))
+        if ($stMesh.meshScriptSha256 -and $scriptHash -ne ([string]$stMesh.meshScriptSha256).ToLowerInvariant()) {
+            Write-Step "提示：Mesh 脚本与上次钉扎的哈希不一致，拒绝提权启动（不影响主代理）。如为正常更新，请重新同步客户端文件。" "Yellow"
+            Write-UpdateLog -Message "Mesh 脚本哈希与钉扎不一致，拒绝提权：$meshScript"
+            return
+        }
+        if (-not $stMesh.meshScriptSha256) {
+            $stMesh.meshScriptSha256 = $scriptHash
+            Save-State -State $stMesh
+        }
+        if (Test-Path $ExePath -PathType Leaf) {
+            $exeHash = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($ExePath))
+            if ($stMesh.meshExeSha256 -and $exeHash -ne ([string]$stMesh.meshExeSha256).ToLowerInvariant() -and
+                -not ([string]$stMesh.lastManifestStatus -like "synced*")) {
+                Write-UpdateLog -Message "yamabiko.exe 哈希与上次记录不一致（可能为正常更新），已更新记录"
+            }
+            if ($exeHash -ne ([string]$stMesh.meshExeSha256).ToLowerInvariant()) {
+                $stMesh.meshExeSha256 = $exeHash
+                Save-State -State $stMesh
+            }
+        }
+    } catch { }
     Write-Step "正在随代理启动本机 Mesh 组网 ($meshName)..." "Cyan"
     try {
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -2152,8 +2594,9 @@ function Start-MeshCompanion {
             # Elevated launch must stay hidden too (UAC prompt still shows);
             # a visible elevated console was the window whose closing
             # terminated Mesh.
-            $argsList = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$meshScript`" -Name `"$meshName`" -Quiet"
-            Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList $argsList | Out-Null
+            $argsList = (@("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $meshScript, "-Name", $meshName, "-Quiet") |
+                ForEach-Object { ConvertTo-WindowsArg -Arg ([string]$_) }) -join " "
+            Start-Process -FilePath $script:PowerShellExe -Verb RunAs -WindowStyle Hidden -ArgumentList $argsList | Out-Null
         }
     } catch {
         Write-Step "提示：Mesh 组网未启动（$($_.Exception.Message)），不影响主代理。" "Yellow"
@@ -2206,7 +2649,12 @@ function Start-YamabikoCore {
         $corePid = $proc.Id
     }
 
-    Set-Content -Path $PidFile -Value $corePid -Encoding ASCII
+    $startedProc = Get-Process -Id $corePid -ErrorAction SilentlyContinue
+    if ($startedProc) {
+        Write-PidFile -Path $PidFile -Proc $startedProc -ExeFullPath $ExePath
+    } else {
+        Set-Content -Path $PidFile -Value $corePid -Encoding ASCII
+    }
     Start-Sleep -Milliseconds 300
     $proc = Get-Process -Id $corePid -ErrorAction SilentlyContinue
     if (-not $proc -or $proc.HasExited) {
@@ -2228,8 +2676,11 @@ function Stop-YamabikoCore {
             Invoke-YamabikoControl -Method POST -Path "/quit" -TimeoutSec 2 -Raw | Out-Null
             Start-Sleep -Milliseconds 500
         } catch { }
-        if (-not $proc.HasExited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        # Re-verify identity immediately before the force-kill: the
+        # process could have exited and its pid been reused since.
+        $recheck = Get-YamabikoProcess
+        if ($recheck -and $recheck.Id -eq $proc.Id -and (-not $recheck.HasExited)) {
+            Stop-Process -Id $recheck.Id -Force -ErrorAction SilentlyContinue
         }
     }
     if (Test-Path $PidFile) {
@@ -2242,6 +2693,35 @@ function Stop-YamabikoCore {
         Stop-Watchdog
         Unregister-CheckTask
     }
+}
+
+function Invoke-ExeRollback {
+    # Restore yamabiko.exe.bak after the new exe failed, blacklist the
+    # bad build's hash so the next sync does not re-download it into a
+    # fail/rollback loop, and restart the core on the restored binary.
+    param([Parameter(Mandatory)]$State, [string]$Reason = "connect failed", [switch]$NoBlacklist)
+    $exeBak = Join-Path $BaseDir "yamabiko.exe.bak"
+    if (-not (Test-Path $exeBak -PathType Leaf)) { return $false }
+    if (-not $NoBlacklist) {
+        try {
+            if (Test-Path $ExePath -PathType Leaf) {
+                $State.badExeSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($ExePath))
+            }
+        } catch { }
+    }
+    Stop-YamabikoCore -KeepCheckTask
+    Start-Sleep -Milliseconds 300
+    try {
+        Copy-Item -Path $exeBak -Destination $ExePath -Force -ErrorAction Stop
+    } catch {
+        Write-UpdateLog -Message "yamabiko.exe 回滚失败：$($_.Exception.Message)"
+        return $false
+    }
+    $State.lastManifestStatus = "rollback: yamabiko.exe restored ($Reason)"
+    Set-UpdateStatus -State $State -Status "rollback:exe-connect-failed" -IsFailure `
+        -LogMessage "新版 yamabiko.exe $Reason，已自动回滚 .bak 并熔断该版本哈希"
+    Save-State -State $State
+    return $true
 }
 
 function Connect-WithFailover {
@@ -2308,6 +2788,9 @@ function Connect-WithFailover {
 }
 
 function Start-Workflow {
+    if (Test-Path $StoppedFlagFile -PathType Leaf) {
+        Remove-Item $StoppedFlagFile -Force -ErrorAction SilentlyContinue
+    }
     $state = Get-State
     $cfg = Read-TomlInfo
     $isManual = (-not $Silent)
@@ -2332,8 +2815,23 @@ function Start-Workflow {
         $fetchErr = "yamabiko-v2rayn.toml 中未配置 [subscription].url"
     }
 
-    # Sync manifest (add/update/delete directory files) and/or standalone script self-update
+    # A denied account must not receive code updates: check Denied
+    # BEFORE manifest/script sync (previously updates ran first).
     $manifestRes = $null
+    if ($cloud -and $cloud.Denied) {
+        Stop-YamabikoCore -KeepCheckTask
+        Clear-LocalCredentials -SubscriptionUrl $cfg.SubscriptionUrl
+        $state.nodesHash = ""
+        $state.nodesCount = 0
+        $state.cachedNodes = @()
+        $state.lastSyncStatus = "denied ($($cloud.Status)): $($cloud.Error)"
+        Save-State -State $state
+        if ($shouldPrompt) {
+            Show-ResultPrompt -Success $false -Message "无法连接！`n原因：$($cloud.Error)"
+        }
+        exit 1
+    }
+    # Sync manifest (add/update/delete directory files) and/or standalone script self-update
     if ($cloud -and (-not $SkipSelfUpdate)) {
         if (-not [string]::IsNullOrWhiteSpace($cloud.ManifestUrl)) {
             Write-Step "正在检查客户端文件更新..." "Cyan"
@@ -2373,20 +2871,6 @@ function Start-Workflow {
         $state.autostart = Get-AutostartEnabled
     }
 
-    if ($cloud -and $cloud.Denied) {
-        Stop-YamabikoCore -KeepCheckTask
-        Clear-LocalCredentials -SubscriptionUrl $cfg.SubscriptionUrl
-        $state.nodesHash = ""
-        $state.nodesCount = 0
-        $state.cachedNodes = @()
-        $state.lastSyncStatus = "denied ($($cloud.Status)): $($cloud.Error)"
-        Save-State -State $state
-        if ($shouldPrompt) {
-            Show-ResultPrompt -Success $false -Message "无法连接！`n原因：$($cloud.Error)"
-        }
-        exit 1
-    }
-
     $conn = $null
 
     if ($cloud -and $cloud.Ok) {
@@ -2409,14 +2893,7 @@ function Start-Workflow {
             $preferred = if ($nodesChanged) { "" } else { $cfg.Active }
             $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $preferred -DefaultTunAddr $cloud.TunAddr
             # Auto-rollback yamabiko.exe if upgraded binary failed to connect to ALL nodes
-            $exeBak = Join-Path $BaseDir "yamabiko.exe.bak"
-            if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Test-Path $exeBak -PathType Leaf)) {
-                Stop-YamabikoCore -KeepCheckTask
-                Start-Sleep -Milliseconds 300
-                Copy-Item -Path $exeBak -Destination $ExePath -Force
-                $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
-                Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
-                    -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak"
+            if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "连接全部节点失败")) {
                 try {
                     $rbCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
                     if ($rbCloud -and $rbCloud.Ok) { $cloud = $rbCloud }
@@ -2484,7 +2961,10 @@ function Start-Workflow {
 }
 
 function Invoke-CheckUpdate {
-    # Do not start yamabiko if the user has stopped it
+    # Do not start yamabiko if the user has stopped it. The flag covers
+    # the race where stop runs while a check-update is already inside
+    # (entry process check alone cannot see a later stop).
+    if (Test-Path $StoppedFlagFile -PathType Leaf) { return }
     if (-not (Get-YamabikoProcess)) {
         return
     }
@@ -2526,22 +3006,36 @@ function Invoke-CheckUpdate {
             }
             if ($needManifest) {
                 $state.lastManifestCheck = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-                $manifestRes = Sync-Manifest -ManifestUrl $state.lastManifestUrl -State $state
+                $manifestRes = Sync-Manifest -ManifestUrl $state.lastManifestUrl -ExpectedSha256 ([string]$state.lastManifestSha256) -State $state
                 if ($manifestRes.SelfUpdated) {
                     Invoke-UpdatedSelf
                 }
                 if ($manifestRes.RestartNeeded) {
-                    $fullCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
+                    $fullCloud = $null
+                    try { $fullCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl } catch { }
+                    if (-not ($fullCloud -and $fullCloud.Ok)) {
+                        # Exe was replaced and the core stopped, but the
+                        # refetch failed/denied: never leave the core
+                        # down. Restart on local config; roll back the
+                        # exe if the new one cannot connect.
+                        if ($fullCloud -and $fullCloud.Denied) {
+                            [void](Invoke-ExeRollback -State $state -Reason "更新后账号被拒绝" -NoBlacklist)
+                            $state.lastSyncStatus = "denied ($($fullCloud.Status)): $($fullCloud.Error)"
+                            Save-State -State $state
+                            return
+                        }
+                        $restartRes = Start-YamabikoCore
+                        $restartConn = if ($restartRes.Started) { Wait-ConnectionReady -TimeoutSeconds $PerNodeTimeoutSeconds } else { $null }
+                        if ((-not ($restartConn -and $restartConn.Connected)) -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "更新后本地配置连接失败")) {
+                            [void](Start-YamabikoCore)
+                        }
+                        $state.lastSyncStatus = "restarted after file update (cloud refetch unavailable)"
+                        Save-State -State $state
+                        return
+                    }
                     if ($fullCloud -and $fullCloud.Ok) {
                         $conn = Connect-WithFailover -Candidates $fullCloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $cfg.Active -DefaultTunAddr $fullCloud.TunAddr
-                        $exeBak304 = Join-Path $BaseDir "yamabiko.exe.bak"
-                        if ((-not $conn.Connected) -and $manifestRes.ExeUpdated -and (Test-Path $exeBak304 -PathType Leaf)) {
-                            Stop-YamabikoCore -KeepCheckTask
-                            Start-Sleep -Milliseconds 300
-                            Copy-Item -Path $exeBak304 -Destination $ExePath -Force
-                            $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
-                            Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
-                                -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak（304 路径）"
+                        if ((-not $conn.Connected) -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "连接全部节点失败（304 路径）")) {
                             $conn = Connect-WithFailover -Candidates $fullCloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $fullCloud.TunAddr
                         }
                         $state.nodesHash = $fullCloud.NodesHash
@@ -2564,6 +3058,19 @@ function Invoke-CheckUpdate {
         if ($cloud.Etag) { $state.nodesEtag = $cloud.Etag }
         if (-not [string]::IsNullOrWhiteSpace($cloud.ManifestUrl)) {
             $state.lastManifestUrl = $cloud.ManifestUrl
+        }
+
+        # Denied accounts get no code updates (check before sync).
+        if ($cloud.Denied) {
+            Stop-YamabikoCore -KeepCheckTask
+            Clear-LocalCredentials -SubscriptionUrl $cfg.SubscriptionUrl
+            $state.nodesHash = ""
+            $state.nodesCount = 0
+            $state.nodesEtag = ""
+            $state.cachedNodes = @()
+            $state.lastSyncStatus = "denied ($($cloud.Status)): $($cloud.Error)"
+            Save-State -State $state
+            return
         }
 
         # Sync manifest (add/update/delete directory files) and/or standalone script self-update
@@ -2592,19 +3099,16 @@ function Invoke-CheckUpdate {
             }
         }
 
-        if ($cloud.Denied) {
-            Stop-YamabikoCore -KeepCheckTask
-            Clear-LocalCredentials -SubscriptionUrl $cfg.SubscriptionUrl
-            $state.nodesHash = ""
-            $state.nodesCount = 0
-            $state.nodesEtag = ""
-            $state.cachedNodes = @()
-            $state.lastSyncStatus = "denied ($($cloud.Status)): $($cloud.Error)"
-            Save-State -State $state
-            return
-        }
-
         if (-not $cloud.Ok) {
+            # If the manifest already replaced the exe (core stopped),
+            # restart on local config instead of leaving it down.
+            if ($manifestRes -and $manifestRes.RestartNeeded) {
+                $restartRes2 = Start-YamabikoCore
+                $restartConn2 = if ($restartRes2.Started) { Wait-ConnectionReady -TimeoutSeconds $PerNodeTimeoutSeconds } else { $null }
+                if ((-not ($restartConn2 -and $restartConn2.Connected)) -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "更新后连接失败")) {
+                    [void](Start-YamabikoCore)
+                }
+            }
             $state.lastSyncStatus = "error: $($cloud.Error)"
             Save-State -State $state
             return
@@ -2632,6 +3136,9 @@ function Invoke-CheckUpdate {
         if (($cloud.NodesHash -ne $state.nodesHash) -or (-not $isHealthy)) {
             $isFailoverOnly = ($cloud.NodesHash -eq $state.nodesHash) -and (-not $isHealthy)
             $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
+            if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "节点变更后连接全部失败")) {
+                $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
+            }
             $state.nodesHash = $cloud.NodesHash
             $state.nodesCount = $cloud.ParsedNodes.Count
             $prefix = if ($isFailoverOnly) { "failover" } else { "updated" }
@@ -2645,14 +3152,7 @@ function Invoke-CheckUpdate {
             }
         } elseif ($manifestRes -and $manifestRes.RestartNeeded) {
             $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $cfg.Active -DefaultTunAddr $cloud.TunAddr
-            $exeBak = Join-Path $BaseDir "yamabiko.exe.bak"
-            if ((-not $conn.Connected) -and $manifestRes.ExeUpdated -and (Test-Path $exeBak -PathType Leaf)) {
-                Stop-YamabikoCore -KeepCheckTask
-                Start-Sleep -Milliseconds 300
-                Copy-Item -Path $exeBak -Destination $ExePath -Force
-                $state.lastManifestStatus = "rollback: yamabiko.exe restored after connect failure"
-                Set-UpdateStatus -State $state -Status "rollback:exe-connect-failed" -IsFailure `
-                    -LogMessage "新版 yamabiko.exe 连接全部节点失败，已自动回滚 .bak"
+            if ((-not $conn.Connected) -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "连接全部节点失败")) {
                 try {
                     $rbCloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl
                     if ($rbCloud -and $rbCloud.Ok) { $cloud = $rbCloud }
@@ -2683,7 +3183,7 @@ function Start-WatchLoop {
     if ($existing -and $existing.Id -ne $PID) {
         return
     }
-    [System.IO.File]::WriteAllText($WatchPidFile, [string]$PID, $Utf8NoBom)
+    Write-PidFile -Path $WatchPidFile -Proc (Get-Process -Id $PID) -ExeFullPath $ScriptPath
     Write-UpdateLog -Message "watchdog 已启动 (PID $PID)，守护核心进程与定时巡检"
     try {
         $firstIter = $true
@@ -2696,11 +3196,8 @@ function Start-WatchLoop {
             # file: exit instead of fighting the new watchdog / resurrecting
             # a core the user deliberately stopped.
             try {
-                $curPid = ""
-                if (Test-Path $WatchPidFile -PathType Leaf) {
-                    $curPid = ((Get-Content -Path $WatchPidFile -ErrorAction SilentlyContinue | Select-Object -First 1) -as [string]).Trim()
-                }
-                if ($curPid -ne [string]$PID) { return }
+                $curRec = Read-PidFile -Path $WatchPidFile
+                if (-not $curRec -or $curRec.Pid -ne $PID) { return }
             } catch { }
 
             # If manager.ps1 on disk is newer than this watchdog process
@@ -2717,7 +3214,7 @@ function Start-WatchLoop {
                         if ($diskVer -gt [version]$ManagerVersion) {
                             Write-UpdateLog -Message "watchdog 检测到磁盘 manager $diskVer 高于自身 $ManagerVersion，移交新版 watchdog"
                             $wp = Start-HiddenPowerShellProcess -PsArgs @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath, "watch", "-Silent", "-SkipSelfUpdate")
-                            [System.IO.File]::WriteAllText($WatchPidFile, [string]$wp.Id, $Utf8NoBom)
+                            Write-PidFile -Path $WatchPidFile -Proc $wp -ExeFullPath $ScriptPath
                             return
                         }
                     }
@@ -2736,7 +3233,9 @@ function Start-WatchLoop {
                     Write-UpdateLog -Message "检测到核心进程退出，90 秒宽限后自动拉起（区分手动停止/切换节点）"
                 } elseif ((((Get-Date) - $coreAbsentSince).TotalSeconds -ge 90) -and (((Get-Date) - $lastRelaunchAttempt).TotalMinutes -ge 5)) {
                     $stW = Get-State
-                    if ([string]$stW.lastSyncStatus -like "denied*") {
+                    if (Test-Path $StoppedFlagFile -PathType Leaf) {
+                        $lastRelaunchAttempt = Get-Date
+                    } elseif ([string]$stW.lastSyncStatus -like "denied*") {
                         Write-UpdateLog -Message "账号已被面板拒绝（$($stW.lastSyncStatus)），watchdog 不拉起核心进程"
                         $lastRelaunchAttempt = Get-Date
                     } else {
@@ -2764,7 +3263,15 @@ function Start-WatchLoop {
                         $firstIter = $false
                         $script:SkipSelfUpdate = $false
                     }
-                    Invoke-CheckUpdate
+                    # Serialize with start/stop/switch/check-update
+                    # processes; if another manager is mid-update,
+                    # skip this round instead of racing it.
+                    $watchMutex = Enter-ManagerMutex -TimeoutMs 5000
+                    if ($watchMutex) {
+                        try { Invoke-CheckUpdate } finally { Exit-ManagerMutex }
+                    } else {
+                        Write-UpdateLog -Message "另一 manager 进程正在运行，本轮巡检跳过"
+                    }
                 }
                 $st = Get-State
                 $sleepMins = if ([int]$st.checkIntervalMinutes -gt 0) {
@@ -2778,11 +3285,9 @@ function Start-WatchLoop {
         }
     } finally {
         try {
-            if (Test-Path $WatchPidFile -PathType Leaf) {
-                $curPid = (Get-Content -Path $WatchPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-                if ($curPid -and $curPid.Trim() -eq [string]$PID) {
-                    Remove-Item -Path $WatchPidFile -Force -ErrorAction SilentlyContinue
-                }
+            $curRec = Read-PidFile -Path $WatchPidFile
+            if ($curRec -and $curRec.Pid -eq $PID) {
+                Remove-Item -Path $WatchPidFile -Force -ErrorAction SilentlyContinue
             }
         } catch { }
     }
@@ -2884,7 +3389,12 @@ function Switch-Exit {
             $targetName = $pick.Trim()
         }
         if ($targetName -match '^\d+$') {
-            $idx = [int]$targetName - 1
+            $pickNum = 0
+            if (-not [int]::TryParse($targetName, [ref]$pickNum)) {
+                Write-Host "[ERROR] 无效编号: $targetName" -ForegroundColor Red
+                if ($interactive) { continue } else { exit 1 }
+            }
+            $idx = $pickNum - 1
             if ($idx -lt 0 -or $idx -ge $displayItems.Count) {
                 Write-Host "[ERROR] 无效编号: $targetName（请输入 1-$($displayItems.Count)）" -ForegroundColor Red
                 if ($interactive) { continue } else { exit 1 }
@@ -2900,6 +3410,9 @@ function Switch-Exit {
                 Invoke-YamabikoControl -Method POST -Path "/switch?exit=$encTarget" -TimeoutSec 25 -Raw | Out-Null
                 Start-Sleep -Milliseconds 1200
                 $after = Invoke-YamabikoControl -Method GET -Path "/status" -TimeoutSec 3
+                if (-not $after -or [string]$after.active -ine $targetName -or -not ($after.stats -and $after.stats.secured -eq $true)) {
+                    throw "热切换后校验未通过（active=$($after.active)，目标=$targetName）"
+                }
                 $rtt = if ($after.stats -and $after.stats.rtt_ms -gt 0) { " | RTT: $([math]::Round([double]$after.stats.rtt_ms, 1)) ms" } else { "" }
                 Write-Host "[OK] 已切换到: $($after.active)$rtt" -ForegroundColor Green
                 if (-not [string]::IsNullOrWhiteSpace($cfg.SubscriptionUrl)) { Report-ActiveExitToCloud -Url $cfg.SubscriptionUrl -Etag $state.nodesEtag }
@@ -2963,6 +3476,32 @@ if ($Action -in @("start", "restart") -and (-not $Silent)) {
     }
 }
 
+# Serialize all mutating actions per install directory. watch holds the
+# mutex only around each check-update round (inside the loop), status
+# and selftest are read-only. stop/cleanup write the stopped flag
+# BEFORE waiting, so an in-flight check-update sees it and will not
+# resurrect the core after the user stopped it.
+$script:DispatchMutex = $null
+if ($Action -in @("stop", "cleanup")) {
+    try { [System.IO.File]::WriteAllText($StoppedFlagFile, (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"), $Utf8NoBom) } catch { }
+}
+if ($Action -in @("start", "restart", "stop", "cleanup", "switch", "check-update")) {
+    $waitMs = if ($Action -eq "check-update") { 5000 } elseif ($Action -in @("stop", "cleanup")) { 30000 } else { 120000 }
+    $script:DispatchMutex = Enter-ManagerMutex -TimeoutMs $waitMs
+    if (-not $script:DispatchMutex) {
+        if ($Action -in @("stop", "cleanup")) {
+            # User stop must not hang behind a long update/switch: the
+            # stopped flag is already written, so proceed without the
+            # mutex rather than leaving the core running.
+            Write-UpdateLog -Message "等待 manager 互斥锁超时，$Action 仍继续执行（stopped 标志已写入）"
+        } else {
+            Write-UpdateLog -Message "另一 manager 进程正在运行，本次 $Action 跳过"
+            if (-not $Silent) { Write-Host "另一 manager 进程正在运行，本次操作已跳过，请稍后重试。" -ForegroundColor Yellow }
+            exit 0
+        }
+    }
+}
+try {
 switch ($Action) {
     "start" {
         Start-Workflow
@@ -3014,4 +3553,7 @@ switch ($Action) {
     "switch" {
         Switch-Exit -ExitName $Target
     }
+}
+} finally {
+    Exit-ManagerMutex
 }
