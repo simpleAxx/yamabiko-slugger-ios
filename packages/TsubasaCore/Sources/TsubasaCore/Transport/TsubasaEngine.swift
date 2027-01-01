@@ -2217,7 +2217,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
 
         let deadlineSec = max(3.5, min(5.0, (Double(rttMs) / 1000.0) * 8.0))
-        controlQueue.asyncAfter(deadline: .now() + deadlineSec) { [weak self] in
+        // Build 98 canary grace: at the deadline, recheck once after
+        // 1.25 s before recording a dead session. Logs showed the old
+        // session verifying in the same second the deadline fired,
+        // needlessly counting deadUDP and triggering a reconnect.
+        controlQueue.asyncAfter(deadline: .now() + deadlineSec + 1.25) { [weak self] in
             guard let self else { return }
             let action: (escalate: Bool, deadCount: Int, sessionDown: UInt64, mode: String, adaptive: AdaptivePathPolicy.BlackholeDecision, configuredPaths: Int)? = self.stateLock.withLock { st in
                 guard st.sessionGeneration.isCurrent(sessionGen, running: st.running),
@@ -2250,10 +2254,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             if let action {
                 self.logAdaptiveBlackhole(action.adaptive, configuredPaths: action.configuredPaths)
                 if action.escalate {
-                    self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> temporarily switching to TCP/TLS (UDP recovery probe will switch back)", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
+                    self.logger.log(String(format: "UDP post-handshake blackholed (pkt >= 6 unacked after %.1fs, sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> temporarily switching to TCP/TLS (UDP recovery probe will switch back)", deadlineSec + 1.25, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
                     self.handleBlackholeReconnect(reason: "UDP blackholed after handshake", preferStream: true, deadCount: action.deadCount, mode: action.mode)
                 } else {
-                    self.logger.log(String(format: "UDP canary unacked after %.1fs (sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> retrying UDP on fresh port before TCP/TLS", deadlineSec, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
+                    self.logger.log(String(format: "UDP canary unacked after %.1fs (sessionDown=%lluB, deadUDP=%d/%d, mode=%@) -> retrying UDP on fresh port before TCP/TLS", deadlineSec + 1.25, action.sessionDown, action.deadCount, UDPBlackholePolicy.escalationThreshold, action.mode))
                     self.handleBlackholeReconnect(reason: "UDP canary unacked (retry UDP)", preferStream: false, deadCount: action.deadCount, mode: action.mode)
                 }
             }
