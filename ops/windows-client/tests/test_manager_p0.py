@@ -144,8 +144,8 @@ check("exe update stops and restarts mesh",
 check("backups live in backups folder",
       "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
       and '"backups"' in MGR)
-check("manager version bumped to 2.26",
-      '$ManagerVersion = "2.26"' in MGR)
+check("manager version bumped to 2.27",
+      '$ManagerVersion = "2.27"' in MGR)
 # Dual-port migration: ports= must survive parse -> cache -> toml as
 # server-ports, grouped by profile, with drift forcing a rewrite.
 check("ports parsed and validated",
@@ -155,6 +155,9 @@ check("ports carried on node and in profile key",
       "Ports      = $ports" in MGR and "$tunIp`n$ports" in MGR)
 check("toml writes server-ports array",
       '"server-ports = [$portList]"' in MGR)
+check("ports never diffuse across exits group",
+      "$nodePorts -eq $selectedPorts" in MGR
+      and "diffuse 443 trial dials" in MGR)
 check("server-ports drift forces rewrite",
       "function Test-ServerPortsDrift" in MGR
       and MGR.count("Test-ServerPortsDrift -Cfg $cfg") == 2

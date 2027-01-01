@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.26"
+$ManagerVersion = "2.27"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -1033,7 +1033,22 @@ function Write-TomlForNode {
     # yamabiko SOCKS mode only supports exits/password (not nodes = [...]).
     # Group compatible nodes sharing the exact same ProfileKey into exits so mid-session failover stays safe;
     # all cloud nodes are cached in .state.json so Switch-Exit handles cross-profile switching seamlessly.
-    $compatible = @($AllNodes | Where-Object { $_.ProfileKey -eq $SelectedNode.ProfileKey })
+    # Ports are ALSO compared directly, not only via ProfileKey: cached
+    # nodes written by an older manager carry a ProfileKey computed
+    # without ports, and server-ports is global to the whole exits
+    # group -- grouping a ports=443,16100 node with a plain node would
+    # diffuse 443 trial dials onto a server that never opened it.
+    $selectedPorts = ""
+    if ($SelectedNode.PSObject.Properties["Ports"] -and ([string]$SelectedNode.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $selectedPorts = (([string]$SelectedNode.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+    }
+    $compatible = @($AllNodes | Where-Object {
+        $nodePorts = ""
+        if ($_.PSObject.Properties["Ports"] -and ([string]$_.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+            $nodePorts = (([string]$_.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+        }
+        $_.ProfileKey -eq $SelectedNode.ProfileKey -and $nodePorts -eq $selectedPorts
+    })
     if ($compatible.Count -eq 0) {
         $compatible = @($SelectedNode)
     }
