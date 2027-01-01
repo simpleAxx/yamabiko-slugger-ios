@@ -437,21 +437,24 @@ struct NodesView: View {
                 .accessibilityLabel(exitLabel.map { "设置出口，当前\($0)" } ?? "设置出口，当前直连")
             }
 
-            if let probe {
-                Button {
-                    Task { await vpn.probeSingleNode(node) }
-                } label: {
-                    Text(probe.ok ? "\(probe.rttMs)ms" : probe.message)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.ybSuccess : Color.ybWarning) : Color.ybDanger)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(minHeight: YBLayout.compactRowHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("重新测试延迟")
+            // Fixed-width latency column, always reserved (placeholder
+            // when untested) so the exit capsule's right edge stays
+            // aligned across rows whether or not latency is shown,
+            // and regardless of digit count (e.g. 58ms vs 1024ms).
+            Button {
+                Task { await vpn.probeSingleNode(node) }
+            } label: {
+                Text(probe.map { $0.ok ? "\($0.rttMs)ms" : $0.message } ?? "—")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(probe.map { $0.ok ? ($0.rttMs < 150 ? Color.ybSuccess : Color.ybWarning) : Color.ybDanger } ?? Color.secondary.opacity(0.5))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 56, alignment: .trailing)
+                    .frame(minHeight: YBLayout.compactRowHeight)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(probe == nil ? "测试延迟" : "重新测试延迟")
         }
         .frame(minHeight: YBLayout.compactRowHeight)
         .contextMenu {
