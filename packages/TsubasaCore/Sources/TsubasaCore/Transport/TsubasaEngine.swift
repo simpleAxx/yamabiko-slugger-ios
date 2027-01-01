@@ -884,6 +884,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             paths: { [weak self] in
                 self?.currentStreamPaths() ?? []
             },
+            // Build 96: pass the link's spread limit (`most`) through —
+            // it was computed by streamPaths() and discarded here.
+            spread: { [weak self] in
+                self?.currentStreamSpread() ?? 0
+            },
             reads310: { [weak self] in
                 self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap310) ?? false } ?? false
             },
@@ -960,6 +965,17 @@ public final class TsubasaEngine: @unchecked Sendable {
             return [(id: steady, account: link.estimator(on: steady))]
         }
         return link.streamPaths().paths.map { (id: $0, account: link.estimator(on: $0)) }
+    }
+
+    /// Spread limit paired with `currentStreamPaths()` (official `most`).
+    private func currentStreamSpread() -> Int {
+        let (link, isUDP) = stateLock.withLock { st -> (TsubasaLink?, Bool) in
+            guard st.running, st.transport.isDatagram else { return (nil, false) }
+            if case .udp = st.transport { return (st.link, true) }
+            return (st.link, false)
+        }
+        guard let link, isUDP else { return 1 }
+        return link.streamPaths().most
     }
 
     private func reportStreamNow(again: Bool) {
@@ -3099,7 +3115,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.fecAdaptRounds = 0
                 let rep = link.repairStats()
                 let harq = link.harqStats()
-                return String(format: "fec: along streaming | egress sources %llu repairs %llu | harq: %llu nacks, %llu ans-in, %llu ans-out", rep.sources, rep.repairs, harq.nacksSent, harq.answersIn, rep.answered)
+                let diag = st.activeStream?.conn.stats.diag ?? ""
+                return String(format: "fec: along streaming | egress sources %llu repairs %llu | harq: %llu nacks, %llu ans-in, %llu ans-out | stream: %@", rep.sources, rep.repairs, harq.nacksSent, harq.answersIn, rep.answered, diag)
             }
             if let line { logger.log(line) }
             return
@@ -3161,9 +3178,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fecLogRepairs = rep.repairs
             let overhead = ds > 0 ? (100.0 * Double(dr) / Double(ds)) : 0.0
             let harq = link.harqStats()
+            let diag = st.activeStream?.conn.stats.diag ?? ""
             return String(
-                format: "fec: inbound %.2f%% (%d syms, ~%d/gen) -> ask %d/gen | egress overhead %.1f%% (peer asks %d) | harq: %llu nacks, %llu ans-in, %llu ans-out",
-                loss * 100.0, symbols, k, r, overhead, rep.redundancy, harq.nacksSent, harq.answersIn, rep.answered
+                format: "fec: inbound %.2f%% (%d syms, ~%d/gen) -> ask %d/gen | egress overhead %.1f%% (peer asks %d) | harq: %llu nacks, %llu ans-in, %llu ans-out | stream: %@",
+                loss * 100.0, symbols, k, r, overhead, rep.redundancy, harq.nacksSent, harq.answersIn, rep.answered, diag
             )
         }
         if let logLine {

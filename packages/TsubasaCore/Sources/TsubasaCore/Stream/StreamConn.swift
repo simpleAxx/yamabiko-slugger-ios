@@ -82,6 +82,18 @@ public struct StreamStats: Sendable, Equatable {
     public var packetLoss: Double = 0
     public var lossRate: Double = -1
     public var keepMs: Double = 0
+    /// Build 96 diagnostics: inbound sources/repairs, held bytes, recv sets,
+    /// cap drops and per-path stream tx/rx distribution. `diag` is the
+    /// one-line rendering the engine appends to its periodic fec log.
+    public var sourcesIn: UInt64 = 0
+    public var sourcesInBytes: UInt64 = 0
+    public var repairBytesIn: UInt64 = 0
+    public var dupIn: UInt64 = 0
+    public var heldBytes: Int = 0
+    public var recvSets: Int = 0
+    public var recvCapDrops: Int = 0
+    public var spread: Int = 0
+    public var diag: String = ""
 
     public init() {}
 }
@@ -136,6 +148,12 @@ public struct StreamConfig: Sendable {
     public var path: @Sendable () -> PathEstimator
     /// Optional multi-path list returning active `(pathID, PathEstimator)` pairs for `Cap312` lane striping.
     public var paths: (@Sendable () -> [(id: UInt8, account: PathEstimator)])?
+    /// Spread limit (`Link.StreamPaths` second value `most`, official
+    /// `Config.Paths`): at most this many lanes may carry stream data at
+    /// once (main + helps). 0/nil = no limit (legacy callers/tests).
+    /// Build 96: the engine used to discard `most`, so every timed path
+    /// took data regardless of how many the link said could carry it.
+    public var spread: (@Sendable () -> Int)?
     /// Reports whether the peer supports `Cap310` wide tallies.
     public var reads310: (@Sendable () -> Bool)?
     /// Reports whether the peer supports `Cap312` stream frames (`0x10`–`0x1F`), brief stripes, and multi-path lanes.
@@ -181,6 +199,7 @@ public struct StreamConfig: Sendable {
         overhead: Int = 0,
         path: (@Sendable () -> PathEstimator)? = nil,
         paths: (@Sendable () -> [(id: UInt8, account: PathEstimator)])? = nil,
+        spread: (@Sendable () -> Int)? = nil,
         reads310: (@Sendable () -> Bool)? = nil,
         reads312: (@Sendable () -> Bool)? = nil,
         reporting: (@Sendable (Bool) -> Void)? = nil,
@@ -220,6 +239,7 @@ public struct StreamConfig: Sendable {
             self.path = { fallback }
         }
         self.paths = paths
+        self.spread = spread
         self.reads310 = reads310
         self.reads312 = reads312
         self.reporting = reporting
@@ -314,6 +334,10 @@ public final class TsubasaStream: @unchecked Sendable {
     // Sending state (guarded by `cond`)
     private var sendQ = StreamByteQueue()
     var sendNext: UInt64 = 0
+    /// Bytes sent lately (halved periodically) for fair scheduling:
+    /// official `ready` order — the stream that has sent least lately
+    /// goes next, so a bulk download cannot starve small requests.
+    var latelySent: UInt64 = 0
     var unackedBytes: UInt64 = 0
     var writeClosed: Bool = false
     var finSent: Bool = false
@@ -1358,6 +1382,27 @@ public final class StreamConn: @unchecked Sendable {
     private var lanes: [UInt8: StreamLane] = [:]
     private var mainLane: StreamLane? = nil
     private var activeLanePath: UInt8 = 0
+    /// Build 96 lane aggregation: spread limit from the link (0 = unlimited)
+    /// and the help lanes chosen under it in `look()` (official `widen`:
+    /// main + at most spread-1 helps carry data; the rest only report).
+    private var spreadLimit: Int = 0
+    private var helpLaneIDs: Set<UInt8> = []
+    /// Per-path stream counters (diagnostics): prove whether multi-path
+    /// actually spreads, and on which path data/repairs/reports ride.
+    private struct PathCounters {
+        var txDataPkts: UInt64 = 0
+        var txDataBytes: UInt64 = 0
+        var txRepairPkts: UInt64 = 0
+        var txReportPkts: UInt64 = 0
+        var rxMemberPkts: UInt64 = 0
+        var rxMemberBytes: UInt64 = 0
+        var rxRepairPkts: UInt64 = 0
+    }
+    private var pathCounters: [UInt8: PathCounters] = [:]
+    private var sourcesIn: UInt64 = 0
+    private var sourcesInBytes: UInt64 = 0
+    private var repairBytesIn: UInt64 = 0
+    private var dupIn: UInt64 = 0
     private var dgRecv: UInt64 = 0
     private var dgOverrun: UInt64 = 0
     private var newData: Bool = false
@@ -1371,9 +1416,13 @@ public final class StreamConn: @unchecked Sendable {
     private var stripes: [SenderStripe] = []
     private var briefs: [SenderStripe] = []
     private var live: Int = 0
-    private var openStripe: SenderStripe? = nil
-    private var openBrief: SenderStripe? = nil
-    private var briefDue: ContinuousClock.Instant? = nil
+    /// Build 96: open stripe per lane (official `lane.open`). A single
+    /// global open stripe mixed members from every path into one stripe,
+    /// breaking the receiver's same-path/same-kind stripe attribution
+    /// (`setBegun`) and sizing repairs by the wrong path's loss.
+    private var openStripes: [UInt8: SenderStripe] = [:]
+    private var openBriefs: [UInt8: SenderStripe] = [:]
+    private var briefDues: [UInt8: ContinuousClock.Instant] = [:]
     private var briefAt: ContinuousClock.Instant? = nil
     private var briefGapSec: Double = StreamStripeConstants.briefSpanSec
     private var touchedStripes: [SenderStripe] = []
@@ -1933,13 +1982,47 @@ public final class StreamConn: @unchecked Sendable {
                 }
             }
             activeLanePath = mainLane?.id ?? pathList[0].id
+            // Spread limit + help lanes (official `widen` lower bound):
+            // at most `spread` lanes carry data — main plus the best
+            // spread-1 others (non-shared bottleneck first, then lowest
+            // one-way delay). Chosen here once per turn, not per packet,
+            // so the set cannot rotate packet-by-packet past the limit.
+            spreadLimit = cfg.spread?() ?? 0
+            if spreadLimit > 0, let main = mainLane {
+                let candidates = lanes.values
+                    .filter { $0.here && $0 !== main }
+                    .sorted { a, b in
+                        let aShared = a.seenShared && a.alikeShared
+                        let bShared = b.seenShared && b.alikeShared
+                        if aShared != bShared { return !aShared }
+                        return a.pv.outLeastNs < b.pv.outLeastNs
+                    }
+                helpLaneIDs = Set(candidates.prefix(max(0, spreadLimit - 1)).map(\.id))
+            } else {
+                helpLaneIDs = Set(lanes.values.filter { $0.here && $0 !== mainLane }.map(\.id))
+            }
         } else {
+            spreadLimit = 0
+            helpLaneIDs = []
             // Non-Cap312 (or no lanes): still seal on the steady path the
             // paths closure reports, never a hardcoded 0 — with lane
             // senders wired, emit() would otherwise encode on path 0 even
             // when steady != 0.
             activeLanePath = cfg.paths?().first?.id ?? 0
         }
+    }
+
+    /// Lanes allowed to carry stream data now: main + help lanes under the
+    /// spread limit. Empty when lane scheduling is inert (single path /
+    /// non-Cap312), in which case callers fall back to the steady account.
+    private func dataLanes() -> [StreamLane] {
+        guard reads312(), cfg.sendOnPath != nil || cfg.sendBatchOnPath != nil,
+              lanes.count > 1, let main = mainLane, main.here else { return [] }
+        var out = [main]
+        for lane in lanes.values where lane.here && lane !== main && helpLaneIDs.contains(lane.id) {
+            out.append(lane)
+        }
+        return out
     }
 
     /// Selects the best active lane for the next packet, avoiding lanes detected as sharing
@@ -1950,7 +2033,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         var best = main
         var bestETA = main.etaSeconds(now: now, packetBytes: packetBytes)
-        for lane in lanes.values where lane.here && lane !== main {
+        for lane in lanes.values where lane.here && lane !== main && helpLaneIDs.contains(lane.id) {
             if lane.seenShared && lane.alikeShared { continue }
             if lane.pv.inFlight + packetBytes + cfg.overhead > lane.pv.window { continue }
             let eta = lane.etaSeconds(now: now, packetBytes: packetBytes)
@@ -2248,6 +2331,20 @@ public final class StreamConn: @unchecked Sendable {
             }
         }
         let dup = store.got(rxPN)
+        // Build 96 inbound diagnostics: sources vs repairs actually arriving,
+        // per inbound path — distinguishes "held up by source packets" from
+        // "held up by repairs" and shows which path the download rides.
+        if dup {
+            dupIn &+= 1
+        } else if isMember {
+            sourcesIn &+= 1
+            sourcesInBytes &+= UInt64(packet.count)
+            pathCounters[inboundPath, default: PathCounters()].rxMemberPkts &+= 1
+            pathCounters[inboundPath, default: PathCounters()].rxMemberBytes &+= UInt64(packet.count)
+        } else if repairFrame != nil {
+            repairBytesIn &+= UInt64(packet.count)
+            pathCounters[inboundPath, default: PathCounters()].rxRepairPkts &+= 1
+        }
         var gap = false
 
         if !dup {
@@ -3052,17 +3149,20 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
-    private func stripeFor(pn curPN: UInt64, brief: Bool, now: ContinuousClock.Instant) -> (stripe: SenderStripe?, index: Int) {
+    /// Open stripe for the lane the packet will actually ride (Build 96
+    /// per-lane stripes, official `lane.open`): members of one stripe all
+    /// share a path, so receiver attribution and loss sizing stay per-path.
+    private func stripeFor(pn curPN: UInt64, brief: Bool, path: UInt8, now: ContinuousClock.Instant) -> (stripe: SenderStripe?, index: Int) {
         if brief {
-            var s = openBrief
+            var s = openBriefs[path]
             if let active = s, (curPN - active.first >= StreamStripeConstants.maxStripeSpan || active.members.count >= StreamStripeConstants.stripeMax) {
-                briefClose(now: now)
+                briefClose(path: path, now: now)
                 s = nil
             }
             guard let active = s else { return (nil, 0) }
             return (active, active.members.count)
         }
-        var s = openStripe
+        var s = openStripes[path]
         if let active = s, (curPN - active.first >= StreamStripeConstants.maxStripeSpan || active.members.count >= StreamStripeConstants.stripeMax) {
             stripeClose(active, now: now, conf: aheadConf())
             s = nil
@@ -3088,10 +3188,10 @@ public final class StreamConn: @unchecked Sendable {
         return quiet < end ? quiet : end
     }
 
-    private func briefClose(now: ContinuousClock.Instant) {
-        guard let s = openBrief else { return }
-        openBrief = nil
-        briefDue = nil
+    private func briefClose(path: UInt8, now: ContinuousClock.Instant) {
+        guard let s = openBriefs[path] else { return }
+        openBriefs[path] = nil
+        briefDues[path] = nil
         let mp = max(Self.minPacketBytes, cfg.maxPacket())
         if reads312() && s.longest + StreamWireConstants.repairHeader <= (mp * 7) / 8 {
             s.uncut = true
@@ -3101,10 +3201,10 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func briefTimer(now: ContinuousClock.Instant) {
-        if openBrief != nil, let due = briefDue, now >= due {
-            briefClose(now: now)
+        for (path, due) in briefDues where now >= due {
+            briefClose(path: path, now: now)
         }
-        while let oldest = briefs.first, oldest !== openBrief,
+        while let oldest = briefs.first, !openBriefs.values.contains(where: { $0 === oldest }),
               oldest.done || durationSeconds(now - oldest.began) > StreamStripeConstants.datagramLifeSec {
             oldest.must = 0
             oldest.aim = 0
@@ -3137,10 +3237,10 @@ public final class StreamConn: @unchecked Sendable {
             let created = SenderStripe(first: p.pn, brief: brief, path: p.path, now: now)
             stripes.append(created)
             if brief {
-                openBrief = created
+                openBriefs[p.path] = created
                 briefs.append(created)
             } else {
-                openStripe = created
+                openStripes[p.path] = created
             }
             live += 1
             s = created
@@ -3160,9 +3260,9 @@ public final class StreamConn: @unchecked Sendable {
         if brief {
             let due = briefEnd(for: s, now: now)
             if due <= now {
-                briefClose(now: now)
+                briefClose(path: p.path, now: now)
             } else {
-                briefDue = due
+                briefDues[p.path] = due
             }
         } else {
             quietDue = nil
@@ -3170,13 +3270,17 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
-    private func stripeSize() -> Int {
-        let mss = max(1, pv.mss)
-        return min(max(pv.bdp / mss, StreamStripeConstants.stripeMin), StreamStripeConstants.stripeMax)
+    /// Stripe size from the lane's own BDP (official per-lane sizing);
+    /// steady account when the lane is unknown/inert.
+    private func stripeSize(path: UInt8) -> Int {
+        let view = lanes[path]?.pv ?? pv
+        let mss = max(1, view.mss)
+        return min(max(view.bdp / mss, StreamStripeConstants.stripeMin), StreamStripeConstants.stripeMax)
     }
 
     private func stripeFull(now: ContinuousClock.Instant) {
-        if let s = openStripe, (s.members.count >= stripeSize() || (pn &+ 1) - s.first >= StreamStripeConstants.maxStripeSpan) {
+        for (path, s) in openStripes
+        where s.members.count >= stripeSize(path: path) || (pn &+ 1) - s.first >= StreamStripeConstants.maxStripeSpan {
             stripeClose(s, now: now, conf: aheadConf())
         }
     }
@@ -3190,7 +3294,8 @@ public final class StreamConn: @unchecked Sendable {
         s.closed = true
         stripesClosed &+= 1
         stripePackets &+= UInt64(s.members.count)
-        if openStripe === s { openStripe = nil }
+        if openStripes[s.path] === s { openStripes[s.path] = nil }
+        if openBriefs[s.path] === s { openBriefs[s.path] = nil; briefDues[s.path] = nil }
         if conf > 0 { stripeAhead(s, conf: conf) }
         touch(s)
     }
@@ -3379,10 +3484,11 @@ public final class StreamConn: @unchecked Sendable {
         guard let due = quietDue, now >= due else { return }
         quietDue = nil
         quietDone = true
-        let wasOpen = openStripe
-        if let open = wasOpen { stripeClose(open, now: now, conf: 0) }
+        // Sender stopped: close every lane's open stripe (per-lane open).
+        let wasOpen = Array(openStripes.values)
+        for open in wasOpen { stripeClose(open, now: now, conf: 0) }
         if quietHeld {
-            if let open = wasOpen {
+            for open in wasOpen {
                 stripeAhead(open, conf: aheadConf())
                 open.tail = true
             }
@@ -3445,7 +3551,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         consider(ackDue)
         consider(arr.settleDue())
-        consider(briefDue)
+        consider(briefDues.values.min())
         if cfg.idleTimeoutSeconds > 0 {
             consider(lastRecv + streamDurationFromSeconds(cfg.idleTimeoutSeconds + 0.005))
         }
@@ -3496,25 +3602,58 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - Sending, Pacing & Paused-Stream Flow Control
 
-    @inline(__always)
+    /// Build 96 aggregate pacing: with several data lanes, a packet may go
+    /// when ANY lane's pacing clock is due (official per-lane `nextSend`).
+    /// The old single global clock was charged at the steady path's pacing
+    /// rate, capping aggregate multi-path throughput at one path's rate.
     private func paceMaySend(now: ContinuousClock.Instant) -> Bool {
-        durationSeconds(nextSend - now) <= 2.0 * Self.pacingQuantumSec
+        let dl = dataLanes()
+        if dl.count > 1 {
+            return dl.contains { durationSeconds($0.nextSend - now) <= 2.0 * Self.pacingQuantumSec }
+        }
+        return durationSeconds(nextSend - now) <= 2.0 * Self.pacingQuantumSec
     }
 
-    @inline(__always)
     private func paceWake() -> ContinuousClock.Instant {
-        nextSend - streamDurationFromSeconds(Self.pacingQuantumSec)
+        let dl = dataLanes()
+        if dl.count > 1, let earliest = dl.map(\.nextSend).min() {
+            return earliest - streamDurationFromSeconds(Self.pacingQuantumSec)
+        }
+        return nextSend - streamDurationFromSeconds(Self.pacingQuantumSec)
     }
 
+    /// Build 96 aggregate window: sum of the data lanes' windows vs sum of
+    /// their in-flight (official: each lane held to its own window, helps
+    /// add theirs). The old gate used only the steady path's window while
+    /// its in-flight was overwritten by the steady estimator each turn —
+    /// pacing too tight, window inconsistent. `maxInFlightBytes` remains
+    /// the global iOS memory ceiling over the aggregate.
     private func windowOpen(size: Int) -> Bool {
-        var w = pv.window
+        let dl = dataLanes()
+        var w: Int
+        var inFlight: Int
+        if dl.count > 1 {
+            w = dl.reduce(0) { $0 + $1.pv.window }
+            inFlight = dl.reduce(0) { $0 + $1.pv.inFlight }
+        } else {
+            w = pv.window
+            inFlight = pv.inFlight
+        }
         if let first = supply.first, first.tail, !pv.probeRTT {
             w *= 2
         }
         if cfg.maxInFlightBytes > 0 && w > cfg.maxInFlightBytes {
             w = cfg.maxInFlightBytes
         }
-        return pv.inFlight + size + cfg.overhead <= w
+        return inFlight + size + cfg.overhead <= w
+    }
+
+    /// Aggregate pacing rate of the data lanes (steady rate when inert).
+    private func aggregatePacingRate() -> Double {
+        let dl = dataLanes()
+        guard dl.count > 1 else { return pv.pacing }
+        let sum = dl.reduce(0.0) { $0 + max(0, $1.pv.pacing) }
+        return sum > 0 ? sum : pv.pacing
     }
 
     private func hasUnsent(streamsSnapshot: [TsubasaStream]? = nil) -> Bool {
@@ -3619,9 +3758,23 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
+    private var latelyHalvedAt: ContinuousClock.Instant? = nil
+
     private func sendAll(now initialNow: ContinuousClock.Instant) {
         var now = initialNow
-        let streamsSnapshot = allStreamsSnapshot()
+        // Fair scheduling (official `ready`): least-sent-lately first.
+        // Sorted once per turn; lately counters halved about once a second
+        // so old bulk does not permanently deprioritise a stream.
+        var streamsSnapshot = allStreamsSnapshot()
+        if streamsSnapshot.count > 1 {
+            if latelyHalvedAt == nil || durationSeconds(now - latelyHalvedAt!) >= 1.0 {
+                latelyHalvedAt = now
+                for s in streamsSnapshot { s.withLock { s.latelySent /= 2 } }
+            }
+            streamsSnapshot.sort { a, b in
+                a.withLock { a.latelySent } < b.withLock { b.latelySent }
+            }
+        }
         queueWindowUpdates(now: now, streamsSnapshot: streamsSnapshot)
         queueAckFrequency()
         defer {
@@ -3784,6 +3937,9 @@ public final class StreamConn: @unchecked Sendable {
         var isMember = false
         var must = false
         var isBrief = false
+        // Build 96: lane chosen before stripe assignment (per-lane open
+        // stripe); estimated size is enough for ETA/window choice.
+        var chosenPath: UInt8? = nil
 
         if let r = rep {
             let canLastRepair = use312
@@ -3833,7 +3989,9 @@ public final class StreamConn: @unchecked Sendable {
             must = mi.must
             isBrief = use312 && mi.isDatagramOnly
             if isMember {
-                let (st, idx) = stripeFor(pn: curPN, brief: isBrief, now: now)
+                let path = pickSendPath(now: now, packetBytes: txScratch.count + StreamWireConstants.memberRoom + cfg.overhead)
+                chosenPath = path
+                let (st, idx) = stripeFor(pn: curPN, brief: isBrief, path: path, now: now)
                 ofStripe = st
                 let firstPN = st?.first ?? curPN
                 StreamWireCodec.appendMember(&txScratch, index: idx, off: curPN - firstPN, brief: isBrief)
@@ -3851,7 +4009,7 @@ public final class StreamConn: @unchecked Sendable {
             reportsSent(now: now)
         }
         let pktLen = txScratch.count
-        let targetPath = pickSendPath(now: now, packetBytes: pktLen + cfg.overhead)
+        let targetPath = chosenPath ?? pickSendPath(now: now, packetBytes: pktLen + cfg.overhead)
         if frames.isEmpty {
             pn &-= 1
             spoken &+= ownOffset + cfg.overhead
@@ -3866,12 +4024,19 @@ public final class StreamConn: @unchecked Sendable {
                     lane.nextSend = lane.nextSend + streamDurationFromSeconds(Double(ownOffset + cfg.overhead) / laneRate)
                 }
             }
+            pathCounters[targetPath, default: PathCounters()].txReportPkts &+= 1
             emit(Data(txScratch[0..<ownOffset]), filler: true, path: targetPath)
             return (true, false)
         }
 
         let carries = (rep != nil) || frames.contains { $0.type == .stream || $0.type == .datagram }
         let fullPkt = Data(txScratch)
+        if rep != nil {
+            pathCounters[targetPath, default: PathCounters()].txRepairPkts &+= 1
+        } else {
+            pathCounters[targetPath, default: PathCounters()].txDataPkts &+= 1
+            pathCounters[targetPath, default: PathCounters()].txDataBytes &+= UInt64(pktLen)
+        }
         emit(fullPkt, filler: !carries, path: targetPath)
         pingDue = false
         lastSendAt = now
@@ -3906,7 +4071,7 @@ public final class StreamConn: @unchecked Sendable {
         }
         lastEliciting = now
 
-        var rate = pv.pacing
+        var rate = aggregatePacingRate()
         if burstLeft > 0 {
             rate = max(rate, burstRate)
             burstLeft -= pktLen
@@ -4013,12 +4178,11 @@ public final class StreamConn: @unchecked Sendable {
 
         fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
 
+        // Snapshot arrives fair-sorted from sendAll (least-sent-lately
+        // first); a small request fills before bulk streams behind it.
         let ss = streamsSnapshot ?? allStreamsSnapshot()
-        let n = ss.count
-        guard n > 0 else { return }
-        let startIdx = Int(pn % UInt64(n))
-        for k in 0..<n {
-            let s = ss[(startIdx + k) % n]
+        guard !ss.isEmpty else { return }
+        for s in ss {
             let room = maxPacket - b.count - StreamWireConstants.streamFrameOverhead
             if room <= 0 { return }
             fillStream(s, into: &b, maxPacket: maxPacket, frames: &frames)
@@ -4101,6 +4265,7 @@ public final class StreamConn: @unchecked Sendable {
                     off = s.sendNext
                     takeLen = min(end - s.sendNext, UInt64(room))
                     connSent &+= takeLen
+                    s.latelySent &+= takeLen
                     newData = true
                 }
                 if s.finQueuedLocked() && off &+ takeLen == fo {
@@ -4242,6 +4407,20 @@ public final class StreamConn: @unchecked Sendable {
         base.packetLoss = loss.share
         base.lossRate = pv.lossKnown ? pv.lossBelow : -1
         base.keepMs = pv.keepSeconds * 1000.0
+        base.sourcesIn = sourcesIn
+        base.sourcesInBytes = sourcesInBytes
+        base.repairBytesIn = repairBytesIn
+        base.dupIn = dupIn
+        base.heldBytes = store.held
+        base.recvSets = sets.count
+        base.recvCapDrops = recvCapDrops
+        base.spread = spreadLimit
+        let laneDesc = lanes.values.sorted { $0.id < $1.id }.map { lane -> String in
+            let c = pathCounters[lane.id] ?? PathCounters()
+            let role = lane === mainLane ? "main" : (helpLaneIDs.contains(lane.id) ? "help" : "idle")
+            return "p\(lane.id)/\(role) txD\(c.txDataPkts) txR\(c.txRepairPkts) txRep\(c.txReportPkts) rxM\(c.rxMemberPkts) rxR\(c.rxRepairPkts) infl\(lane.pv.inFlight) win\(lane.pv.window) pace\(Int(lane.pv.pacing))"
+        }.joined(separator: " ")
+        base.diag = "held \(store.held) sets \(sets.count) capDrops \(recvCapDrops) srcIn \(sourcesIn) (\(sourcesInBytes)B) repIn \(repairsIn) (\(repairBytesIn)B) dup \(dupIn) spread \(spreadLimit) lanes[\(laneDesc)]"
 
         let permille = UInt32(min(max(loss.share * 1000.0, 0.0), 1000.0))
         let snapshot = base

@@ -3191,6 +3191,12 @@ public final class MeshRuntime: @unchecked Sendable {
                     return link.streamPaths().paths.map { (id: $0, account: link.estimator(on: $0)) }
                 }
             },
+            spread: { [weak self] in
+                guard let self else { return 0 }
+                return self.stateLock.withLock { s in
+                    self.bestSessionLocked(&s, for: peerID, preferredRelay: relayBy)?.link.streamPaths().most ?? 0
+                }
+            },
             reads310: { true },
             reads312: { true },
             reporting: { [weak self] again in

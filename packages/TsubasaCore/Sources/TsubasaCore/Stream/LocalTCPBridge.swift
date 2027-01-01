@@ -436,7 +436,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 return
             }
             // Stale flow on reused ephemeral port -> tear down and open fresh
-            tearDown(conn: existing, resetStream: true)
+            tearDown(conn: existing, resetStream: true, reason: "stale-syn-reuse")
         }
 
         let vdns = virtualDNSIPLock.withLock { $0 }
@@ -856,7 +856,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         conn.lastActivity = now
 
         if (seg.flags & Self.flagRST) != 0 {
-            tearDown(conn: conn, resetStream: true)
+            tearDown(conn: conn, resetStream: true, reason: "rst")
             return (false, false)
         }
 
@@ -906,7 +906,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     conn.closedAt = now
                     return (false, false)
                 } else if conn.state == .lastAck && !conn.hasTxPending {
-                    tearDown(conn: conn, resetStream: false)
+                    tearDown(conn: conn, resetStream: false, reason: "fin-lastack")
                     return (false, false)
                 }
                 // RFC 6582 NewReno + RFC 6675 SACK Partial-ACK continuous recovery
@@ -1144,7 +1144,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
                 seq: conn.sndNxt, ack: conn.rcvNxt, ackFlag: true
             ))
-            tearDown(conn: conn, resetStream: false)
+            tearDown(conn: conn, resetStream: false, reason: "stream-error")
             return 1
 
         case .wouldBlock:
@@ -1152,8 +1152,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         }
     }
 
-    private func tearDown(conn: TCPConn, resetStream: Bool) {
-        FlowTracker.shared.close(id: conn.flowID)
+    private func tearDown(conn: TCPConn, resetStream: Bool, reason: String = "teardown") {
+        FlowTracker.shared.close(id: conn.flowID, reason: reason)
         conn.stream.setEventObserver(nil)
         if resetStream {
             conn.stream.reset(code: 4)
@@ -1171,24 +1171,24 @@ public final class LocalTCPBridge: @unchecked Sendable {
         let now: ContinuousClock.Instant = .now
         var out: [Data] = []
         out.reserveCapacity(Self.maxDeliverBatch)
-        var toDrop: [TCPConn] = []
+        var toDrop: [(TCPConn, String)] = []
 
         for (_, conn) in conns {
             if conn.state == .timeWait {
                 if let at = conn.closedAt, durationSeconds(now - at) >= Self.timeWaitSec {
-                    toDrop.append(conn)
+                    toDrop.append((conn, "timewait-expired"))
                 }
                 continue
             }
             let idleLimit = (conn.state == .closeWait) ? Self.closeWaitIdleSec : Self.idleConnSec
             if durationSeconds(now - conn.lastActivity) >= idleLimit {
-                toDrop.append(conn)
+                toDrop.append((conn, "idle-timeout"))
                 continue
             }
             if conn.zeroWindowBlocked && !conn.hasTxPending && (conn.state == .established || conn.state == .closeWait) {
                 if conn.lastZWPAt == nil || durationSeconds(now - conn.lastZWPAt!) >= Self.zwpIntervalSec {
                     if conn.zwpCount >= Self.maxZWPAttempts {
-                        toDrop.append(conn)
+                        toDrop.append((conn, "zero-window-exhausted"))
                         continue
                     }
                     if out.count < Self.maxDeliverBatch {
@@ -1211,7 +1211,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                         break // txQueue is ordered by original send time
                     }
                     if seg.retries >= Self.maxRetxAttempts {
-                        toDrop.append(conn)
+                        toDrop.append((conn, "retx-exhausted"))
                         break
                     }
                     seg.retries += 1
@@ -1226,8 +1226,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
             }
         }
 
-        for c in toDrop {
-            tearDown(conn: c, resetStream: c.state != .timeWait)
+        for (c, reason) in toDrop {
+            tearDown(conn: c, resetStream: c.state != .timeWait, reason: reason)
         }
         if !out.isEmpty {
             deliverBatched(out)
@@ -1278,7 +1278,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
             }
             for k in purgeKeys {
                 if let c = self.conns[k] {
-                    self.tearDown(conn: c, resetStream: c.state != .timeWait)
+                    self.tearDown(conn: c, resetStream: c.state != .timeWait, reason: "memory-trim")
                 }
             }
             if self.conns.isEmpty {
