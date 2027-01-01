@@ -399,38 +399,42 @@ struct NodesView: View {
             }
             .buttonStyle(.plain)
 
-            // Explicit exit entry (Direction A): visible capsule, no
-            // long-press needed. Shows current exit when one is set.
+            // Explicit exit entry (Direction A prototype): small badge
+            // capsule matching the panel .badge spec (11pt semibold,
+            // 2x7 padding, violet semantic tint), always showing the
+            // current exit state; chevron marks it tappable. Visual
+            // height stays badge-sized, hit area via outer frame.
             if node.nodeType == .tsubasa {
                 let exitLabel = vpn.exitDisplayLabel(for: node)
                 Button {
                     exitPickerNode = node
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(exitLabel ?? "出口")
-                            .font(.caption2.weight(.medium))
+                        Text(exitLabel ?? "出口:直连")
+                            .font(.system(size: 11, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
                     }
                     .foregroundStyle(exitLabel == nil ? Color.secondary : Color.ybViolet)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: 104, minHeight: YBLayout.compactRowHeight)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: 118)
                     .background(
-                        Capsule().fill(exitLabel == nil ? Color.secondary.opacity(0.10) : Color.ybViolet.opacity(0.14))
+                        Capsule().fill(exitLabel == nil ? Color.secondary.opacity(0.08) : Color.ybViolet.opacity(0.15))
                     )
                     .overlay(
                         Capsule().strokeBorder(
-                            exitLabel == nil ? Color.secondary.opacity(0.25) : Color.ybViolet.opacity(0.45),
+                            exitLabel == nil ? Color.ybBorder : Color.ybViolet.opacity(0.34),
                             lineWidth: 0.5
                         )
                     )
-                    .contentShape(Capsule())
+                    .frame(minHeight: YBLayout.compactRowHeight)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(exitLabel.map { "设置出口，当前\($0)" } ?? "设置出口")
+                .accessibilityLabel(exitLabel.map { "设置出口，当前\($0)" } ?? "设置出口，当前直连")
             }
 
             if let probe {
