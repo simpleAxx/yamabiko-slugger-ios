@@ -43,15 +43,23 @@ jobs:
   windows-rust:
     runs-on: windows-latest
     timeout-minutes: 45
+    # Build/test executes repository code (build.rs, tests): it must
+    # never hold a write token, including for same-repo PRs (only fork
+    # PRs get an automatically downgraded token). Publishing lives in
+    # the separate release job below, which runs no repo code.
     permissions:
-      # write is only exercised by the release step (tag push or
-      # workflow_dispatch with create_release); PR tokens stay read-only.
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_release: ${{ steps.meta.outputs.is_release }}
     defaults:
       run:
         working-directory: windows
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -114,13 +122,35 @@ jobs:
             windows/dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: steps.meta.outputs.is_release == 'true'
+  release:
+    needs: windows-rust
+    if: needs.windows-rust.outputs.is_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    # Serialize all release publishing so a tag push and a dispatch
+    # cannot race to create/overwrite the same release.
+    concurrency:
+      group: windows-release
+      cancel-in-progress: false
+    # Configure required reviewers for this environment in repo
+    # settings; until then it exists without protection rules.
+    environment: windows-release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.windows-rust.outputs.version }}
+      RELEASE_TAG: ${{ needs.windows-rust.outputs.release_tag }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: yamabiko-windows-v${{ needs.windows-rust.outputs.version }}
+          path: dist
+
+      - name: Publish GitHub Release (create-only, never clobber)
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @(
             "dist/Yamabiko-Windows-v$env:VERSION-x64-Setup.exe",
@@ -130,7 +160,15 @@ jobs:
           foreach ($asset in $assets) {
             if (-not (Test-Path $asset)) { throw "Missing release asset: $asset" }
           }
-
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+-windows$') {
+            throw "Release tag '$env:RELEASE_TAG' must look like v<major>.<minor>.<patch>-windows"
+          }
+          # A dispatch may only publish from main, at the exact commit
+          # that was built; arbitrary branches cannot mint releases
+          # under an existing tag.
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            throw "workflow_dispatch releases must run from main (got $env:GITHUB_REF)"
+          }
           $sums = Get-Content -Raw dist/SHA256SUMS.txt
           $notes = @"
           Yamabiko Windows v$env:VERSION (x64)
@@ -147,22 +185,23 @@ jobs:
           "@
           Set-Content -Path dist/release-notes.md -Value $notes -Encoding utf8
 
-          gh release view $env:RELEASE_TAG *> $null
+          # Create-only: an existing release is never overwritten.
+          # Re-publishing requires deleting the release deliberately
+          # (and bumping the version), so tag, notes and assets can
+          # never silently diverge from the built commit.
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $env:RELEASE_TAG exists; uploading assets (clobber)."
-            gh release upload $env:RELEASE_TAG @assets --clobber
-          } else {
-            $ghArgs = @(
-              'release', 'create', $env:RELEASE_TAG
-            ) + $assets + @(
-              '--title', "Yamabiko Windows v$env:VERSION",
-              '--notes-file', 'dist/release-notes.md'
-            )
-            # On a tag push the tag already exists; on workflow_dispatch
-            # create it at the exact commit that was built.
-            if ($env:GITHUB_REF_TYPE -ne 'tag') {
-              $ghArgs += @('--target', $env:GITHUB_SHA)
-            }
-            gh @ghArgs
+            throw "Release $env:RELEASE_TAG already exists; refusing to clobber its assets. Bump the version instead."
           }
+          $ghArgs = @(
+            'release', 'create', $env:RELEASE_TAG
+          ) + $assets + @(
+            '--repo', $env:GITHUB_REPOSITORY,
+            '--title', "Yamabiko Windows v$env:VERSION",
+            '--notes-file', 'dist/release-notes.md'
+          )
+          if ($env:GITHUB_REF_TYPE -ne 'tag') {
+            $ghArgs += @('--target', $env:GITHUB_SHA)
+          }
+          gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
