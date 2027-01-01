@@ -25,7 +25,9 @@ if ! command -v xcodegen >/dev/null; then
   if [ -x ~/bin/xcodegen ]; then export PATH="$HOME/bin:$PATH";
   else
     mkdir -p ~/bin
-    curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xg.zip
+    curl -fsSL --max-filesize 67108864 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xg.zip
+    echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xg.zip" | shasum -a 256 -c -
+    python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=[n for n in z.namelist() if n.startswith("/") or ".." in n.split("/")]; sys.exit("unsafe zip entries") if bad else None' /tmp/xg.zip
     unzip -qo /tmp/xg.zip -d /tmp/xg
     cp /tmp/xg/xcodegen/bin/xcodegen ~/bin/; mkdir -p ~/bin/share; cp -R /tmp/xg/xcodegen/share/xcodegen ~/bin/share/ 2>/dev/null || true
     export PATH="$HOME/bin:$PATH"

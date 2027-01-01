@@ -17,14 +17,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install panel dependencies
-        run: pip install cryptography
+        run: pip install -r requirements-ci.txt
       - name: Syntax check panel/agent/db
         run: |
           python3 -m py_compile \
@@ -59,7 +59,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: TsubasaCore tests
@@ -74,13 +74,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: PowerShell syntax check (manager + mesh)
         shell: pwsh
         run: |
-          foreach ($f in @("ops/windows-client/manager.ps1", "ops/windows-client/tsubasa-mesh/start-mesh.ps1")) {
+          foreach ($f in @("ops/windows-client/manager.ps1", "ops/windows-client/tsubasa-mesh/start-mesh.ps1", "windows/scripts/build-release.ps1")) {
             $tokens = $null; $errs = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs) | Out-Null
             if ($errs -and $errs.Count -gt 0) { throw "$f parse error: $($errs[0].Message)" }
@@ -88,3 +88,5 @@ jobs:
           }
       - name: P0 static regression tests
         run: python3 ops/windows-client/tests/test_manager_p0.py
+      - name: P1/P2 static regression tests
+        run: python3 ops/windows-client/tests/test_manager_p1p2.py
