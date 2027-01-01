@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.10"
+AGENT_VERSION = "2.11"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -338,8 +338,8 @@ def detect_mesh_dir(env_path=TUN_ENV):
 
 def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir="", exit_out=""):
     lm = (look_mode or "").strip().lower()
-    ln = (look_name or "").strip() or "www.cloudflare.com"
-    if not _HOSTNAME_RE.match(ln):
+    ln = (look_name or "").strip()  # empty = follow client's chosen site
+    if ln and not _HOSTNAME_RE.match(ln):
         raise ValueError(f"invalid look_name {ln!r}")
     obfs = obfs if obfs in ("tls", "none", "off") else "tls"
     port = int(port)
@@ -368,8 +368,11 @@ def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls
         parts.append(f"-tun {tun_iface}")
     parts.append(f"-tun-addr {tun_addr} -gateway -multi -peers {peers_path} -streams -fec")
     if lm == "quic" and bin_supports_flag(bin_path, "-look"):
-        site = ln if ":" in ln else f"{ln}:443"
-        parts.append(f"-look quic -look-site {site}")
+        if ln:
+            site = ln if ":" in ln else f"{ln}:443"
+            parts.append(f"-look quic -look-site {site}")
+        else:
+            parts.append("-look quic")  # no -look-site: follow client SNI
     elif obfs != "off":
         parts.append(f"-obfs -obfs-prefix {obfs}")
     _, _, cw = compute_mem_tuning()
@@ -1655,7 +1658,7 @@ def sync_user_proxy_exits(server_cfg, user_proxy_exits):
     sc = server_cfg or {}
     obfs = (sc.get("obfs_prefix") or detect_obfs_prefix() or "tls").strip()
     look_mode = (sc.get("look_mode") or "").strip().lower()
-    look_name = (sc.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+    look_name = (sc.get("look_name") or "").strip() if look_mode == "quic" else ""
 
     for item in items:
         pid = int(item.get("proxy_id") or 0)
@@ -2049,7 +2052,7 @@ def execute_task(task):
         iface = (payload.get("interface") or "eth0").strip()
 
         look_mode = (payload.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = (payload.get("look_name") or "").strip() if look_mode == "quic" else ""
         exit_mode = (payload.get("exit_mode") or "direct").strip().lower()
         exit_mesh_node = (payload.get("exit_mesh_node") or "").strip()
         exit_proxy = payload.get("exit_proxy")
@@ -2148,7 +2151,7 @@ def execute_task(task):
         if obfs not in ("tls", "none", "off"):
             obfs = "tls"
         look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = ((payload["look_name"] if "look_name" in payload else srv_cfg.get("look_name")) or "").strip() if look_mode == "quic" else ""
         flags = build_server_flags(NEXT_BIN, stage_port, stage_tun, PEERS_NEXT_PATH, CTL_NEXT_SOCK, obfs, look_mode, look_name, tun_iface="tsubnext0", mesh_dir="")
         gl, gc, _ = compute_mem_tuning()
         write_env_file(NEXT_ENV, {
@@ -2223,7 +2226,7 @@ def execute_task(task):
         os.chmod(MAIN_BIN, 0o755)
 
         look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = ((payload["look_name"] if "look_name" in payload else srv_cfg.get("look_name")) or "").strip() if look_mode == "quic" else ""
         flags = build_server_flags(MAIN_BIN, stage_port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV))
         gl, gc, _ = compute_mem_tuning()
         env = read_env_file(TUN_ENV)

@@ -21,8 +21,8 @@ class CreateDefaultsTest(unittest.TestCase):
         self.assertEqual(sv["hop_range"], "")
         self.assertEqual(sv["obfs_prefix"], "tls")
         self.assertEqual(sv["look_mode"], "quic")
-        self.assertEqual(sv["look_name"], "www.fastly.com")
-        self.assertEqual(sv["enabled"], 0)  # 下架 until agent verified online
+        self.assertEqual(sv["look_name"], "")  # empty = auto-rotate site pool
+        self.assertEqual(sv["enabled"], 1)  # subscription enabled by default
         self.assertEqual(sv["quota_limit_gb"], 1000)
         self.assertEqual(sv["quota_mode"], "both")
         self.assertEqual(sv["quota_reset_day"], 1)
@@ -102,11 +102,44 @@ class FrontendDefaultsTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             html = f.read()
         self.assertIn('port:16100, hop_range:"", obfs_prefix:"tls", '
-                      'look_mode:"quic", look_name:"www.fastly.com"', html)
+                      'look_mode:"quic", look_name:""', html)
         self.assertIn('client_paths:2, client_transport:"auto", '
                       'client_hello:"browser", client_pq:1, client_ports:""', html)
-        self.assertIn('outbound_policy:"auto", enabled:0, sort_order:100', html)
+        self.assertIn('outbound_policy:"auto", enabled:1, sort_order:100', html)
         self.assertIn('quota_limit_gb:1000, quota_mode:"both", quota_reset_day:1', html)
+
+
+class EmptyLookNameTest(unittest.TestCase):
+    def test_subscription_omits_sni_when_empty(self):
+        link = panel.format_tsubasa_link(
+            "pw123456", "1.2.3.4", 16100, "n", look_mode="quic",
+            look_name="", client_cfg={"client_hello": "browser"})
+        self.assertIn("look=quic", link)
+        self.assertIn("hello=browser", link)
+        self.assertNotIn("sni=", link)
+
+    def test_subscription_keeps_explicit_sni(self):
+        link = panel.format_tsubasa_link(
+            "pw123456", "1.2.3.4", 16100, "n", look_mode="quic",
+            look_name="www.example.com", client_cfg={})
+        self.assertIn("sni=www.example.com", link)
+
+    def test_edit_explicit_empty_clears_look_name(self):
+        cur = dict(EditPreservesStoredTest.CUR, look_mode="quic",
+                   look_name="www.fastly.com")
+        sv, err = panel.validate_server_fields(
+            {"name": "old-node", "look_name": ""}, cur)
+        self.assertEqual(err, "")
+        self.assertEqual(sv["look_name"], "")
+        sv, err = panel.validate_server_fields({"name": "old-node"}, cur)
+        self.assertEqual(err, "")
+        self.assertEqual(sv["look_name"], "www.fastly.com")  # omitted keeps
+
+    def test_install_cmd_empty_look_name(self):
+        cmd = panel.build_install_cmd("https://panel.example", "tok", 16100,
+                                      "", "tls", "quic", "")
+        self.assertIn("LOOK_NAME=''", cmd)
+        self.assertNotIn("cloudflare", cmd)
 
 
 if __name__ == "__main__":

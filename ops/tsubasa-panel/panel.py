@@ -1740,7 +1740,8 @@ def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip=""
         q_parts.append("look=quic")
         if cc.get("client_hello"):
             q_parts.append(f"hello={cc['client_hello']}")
-        q_parts.append(f"sni={urllib.parse.quote(ln or 'www.cloudflare.com', safe='')}")
+        if ln:  # empty = client rotates the built-in site pool; omit sni=
+            q_parts.append(f"sni={urllib.parse.quote(ln, safe='')}")
     elif obfs_prefix and obfs_prefix != "off":
         q_parts.append(f"obfs={urllib.parse.quote(obfs_prefix, safe='')}")
     if cc.get("client_transport"):
@@ -3310,8 +3311,8 @@ def validate_server_fields(b, cur=None):
     """Validate/normalize server fields. Returns (dict, error).
 
     Creating a server (cur is None) defaults to the current optimal
-    config (16100, hop off, QUIC look via www.fastly.com, subscription
-    disabled until the agent is verified online). Editing keeps stored
+    config (16100, hop off, QUIC look with empty look_name so clients
+    rotate the built-in site pool, subscription enabled). Editing keeps stored
     values for omitted fields; explicit values always win.
     """
     creating = cur is None
@@ -3344,8 +3345,10 @@ def validate_server_fields(b, cur=None):
     if raw_look_mode is None:
         raw_look_mode = "quic" if creating else ""
     look_mode = "quic" if str(raw_look_mode or "").strip().lower() == "quic" else ""
-    default_look_name = "www.fastly.com" if creating else "www.cloudflare.com"
-    look_name = str(pick("look_name") or "").strip() or (default_look_name if look_mode == "quic" else "")
+    # Empty look_name is meaningful (auto-rotate site pool): never refill
+    # a fixed domain. Omitted on edit keeps the stored value via pick();
+    # an explicit "" clears it.
+    look_name = str(pick("look_name") or "").strip() if look_mode == "quic" else ""
     if look_name and not _HOSTNAME_RE.match(look_name):
         return None, "look_name 必须是合法域名"
     tun_addr = valid_tun_addr(pick("tun_addr", "10.9.0.1/24") or "10.9.0.1/24")
@@ -3366,7 +3369,7 @@ def validate_server_fields(b, cur=None):
         reset_day = int(pick("quota_reset_day", 1) or 1)
         enable_ipv4 = parse_bool01(pick("enable_ipv4", 1), 1)
         enable_ipv6 = parse_bool01(pick("enable_ipv6", 1), 1)
-        enabled = parse_bool01(pick("enabled", 0 if creating else 1), 0 if creating else 1)
+        enabled = parse_bool01(pick("enabled", 1), 1)
     except (TypeError, ValueError) as e:
         return None, str(e)
     if qunits not in (1000, 1024):
@@ -3455,7 +3458,7 @@ def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name=""):
     ]
     if look_mode == "quic":
         parts.append("LOOK_MODE=quic")
-        parts.append(f"LOOK_NAME={shlex.quote(str(look_name or 'www.cloudflare.com'))}")
+        parts.append(f"LOOK_NAME={shlex.quote(str(look_name or ''))}")
     parts.append("bash")
     return " ".join(parts)
 
