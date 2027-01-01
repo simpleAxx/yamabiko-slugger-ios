@@ -5844,7 +5844,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tsubasa-core"
 version = "3.8.9"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
