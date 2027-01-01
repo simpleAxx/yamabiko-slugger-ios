@@ -6,7 +6,11 @@ import hmac
 import http.cookies
 import ipaddress
 import json
+import math
 import mimetypes
+import plistlib
+import posixpath
+import shlex
 import os
 import re
 import secrets
@@ -60,6 +64,180 @@ PROTECTED_RELS = {
     "yamabiko.log.err",
     "yamabiko.pid",
 }
+
+
+# ---- P0 hardening helpers (2027-01-01 boundary audit, panel items) ----
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SUB_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_VERSION_RE = re.compile(r"^[vV]?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?$")
+
+# Sliding-window rate limiter (in-memory; restart resets, audit/DB caps remain).
+_rate_lock = threading.Lock()
+_ota_lock = threading.Lock()
+_client_log_lock = threading.Lock()
+_rate_hits = {}
+
+
+def rate_limit_hit(key, limit, window_s):
+    """Record one hit; return True if within limit, False if exceeded."""
+    now = time.time()
+    with _rate_lock:
+        arr = [t for t in _rate_hits.get(key, []) if now - t < window_s]
+        if len(arr) >= limit:
+            _rate_hits[key] = arr
+            return False
+        arr.append(now)
+        _rate_hits[key] = arr
+        if len(_rate_hits) > 10000:  # bound memory under key-spray
+            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] >= window_s]:
+                _rate_hits.pop(k, None)
+        return True
+
+
+_SECRET_PATTERNS = [
+    (re.compile(r"(/sub/)[^/\s\"']+"), r"\1<redacted>"),
+    (re.compile(r"(/ota/)(?!upload(?:[/?\s\"']|$)|snapshot(?:[/?\s\"']|$))[^/\s\"']+"), r"\1<redacted>"),
+    (re.compile(r"(?<![A-Za-z0-9_/-])/([A-Za-z0-9_-]{20,})(?=/(?:nodes\.txt|manifest\.json|mesh-invite|error-logs|files/|geosite))"), "/<redacted>"),
+    (re.compile(r"([?&](?:token|sub_token|password|passwd|key|slug|secret|auth)=)[^&\s\"']+", re.I), r"\1<redacted>"),
+    (re.compile(r"(tsubasa://)[^@\s\"']+@"), r"\1<redacted>@"),
+    (re.compile(r"tsubasa-join:\S+"), "tsubasa-join:<redacted>"),
+    (re.compile(r"tsubasa-owner:\S+"), "tsubasa-owner:<redacted>"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~-]+", re.I), r"\1<redacted>"),
+]
+
+
+def redact_secrets(text):
+    out = str(text or "")
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def parse_bool01(val, default=0):
+    """Strict boolean: JSON "false" must not be truthy. Raises ValueError on garbage."""
+    if val is None:
+        return int(default)
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return int(val)
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return 1
+        if v in ("0", "false", "no", "off", ""):
+            return 0
+    raise ValueError(f"布尔字段非法: {val!r}")
+
+
+def truthy01(val):
+    try:
+        return parse_bool01(val, 0) == 1
+    except Exception:
+        return False
+
+
+def valid_quota_gb(val):
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0 or f > 10_000_000:
+        return None
+    return f
+
+
+def valid_ipv4(val):
+    try:
+        return str(ipaddress.IPv4Address(str(val or "").strip()))
+    except Exception:
+        return ""
+
+
+def valid_ipv6(val):
+    try:
+        return str(ipaddress.IPv6Address(str(val or "").strip().strip("[]")))
+    except Exception:
+        return ""
+
+
+def valid_host(val):
+    h = str(val or "").strip().strip("[]")
+    return bool(h) and bool(valid_ipv4(h) or valid_ipv6(h) or _HOSTNAME_RE.match(h))
+
+
+def valid_tun_ip(val):
+    """'none' or a plain IPv4 (optionally /32). Returns normalized or ''."""
+    v = str(val or "").strip()
+    if v.lower() == "none":
+        return "none"
+    ip = valid_ipv4(v.split("/")[0])
+    if not ip:
+        return ""
+    if "/" in v and v.split("/", 1)[1] not in ("32", "24"):
+        return ""
+    return ip
+
+
+def valid_tun_addr(val):
+    v = str(val or "").strip()
+    try:
+        net = ipaddress.IPv4Network(v, strict=False)
+    except Exception:
+        return ""
+    if "/" not in v:
+        return ""
+    return f"{v.split('/')[0]}/{net.prefixlen}"
+
+
+def valid_hop_range(val):
+    v = str(val or "").strip()
+    if v in ("", "none"):
+        return v
+    hr = parse_hop_range(v)
+    if not hr or hr[0] < 1 or hr[1] > 65535 or hr[0] > hr[1]:
+        return None
+    return f"{hr[0]}-{hr[1]}"
+
+
+def has_control_chars(val):
+    return any(ord(c) < 32 or ord(c) == 127 for c in str(val or ""))
+
+
+def valid_credential(val, min_len=1, max_len=256):
+    v = str(val or "")
+    return min_len <= len(v) <= max_len and not has_control_chars(v) and not v.startswith("enc:v1:")
+
+
+def toml_escape(val):
+    out = []
+    for c in str(val or ""):
+        if c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            out.append('\\"')
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif c == "\t":
+            out.append("\\t")
+        elif ord(c) < 32 or ord(c) == 127:
+            out.append(f"\\u{ord(c):04X}")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def safe_join(base, name):
+    """Join name under base, rejecting traversal via poisoned DB values."""
+    base_r = os.path.realpath(base)
+    dest = os.path.realpath(os.path.join(base_r, str(name or "")))
+    if dest != base_r and not dest.startswith(base_r + os.sep):
+        return None
+    return dest
 
 
 def check_rate_limit(ip):
@@ -125,26 +303,31 @@ def sha256_file(path):
 
 def safe_rel_path(rel):
     rel = (rel or "").strip().replace("\\", "/").lstrip("/")
-    if not rel or ".." in rel.split("/") or rel.startswith("/"):
+    if not rel or ".." in rel.split("/"):
         return None
     if re.search(r"[\x00-\x1f]", rel):
+        return None
+    # Normalize ./x, x/, x//y variants so protected-name and mesh-strip
+    # exact matches cannot be bypassed with equivalent spellings.
+    rel = posixpath.normpath(rel)
+    if rel in (".", "") or rel.startswith("../") or rel == "..":
         return None
     return rel
 
 
 def user_is_active(u_row):
-    if not u_row["enabled"]:
+    if not truthy01(u_row["enabled"]):
         return False
-    if u_row["quota_exceeded"]:
+    if truthy01(u_row["quota_exceeded"]):
         return False
     exp = (u_row["expires_at"] or "").strip()
     if exp:
         try:
             exp_date = dt.date.fromisoformat(exp[:10])
-            if db.now_dt().date() > exp_date:
-                return False
         except ValueError:
-            pass
+            return False  # malformed expiry: fail closed, not forever-active
+        if db.now_dt().date() > exp_date:
+            return False
     return True
 
 
@@ -236,6 +419,8 @@ def build_proxy_uri_from_row(row):
     if proto not in ("socks5", "http"):
         proto = "socks5"
     host = (row["host"] or "").strip().strip("[]")
+    if not valid_host(host):
+        return ""
     host_fmt = f"[{host}]" if ":" in host else host
     port = int(row["port"] or (1080 if proto == "socks5" else 8080))
     user = (row["username"] or "").strip()
@@ -580,17 +765,21 @@ def record_user_migration(conn, srv_row, upg, u_row, via, client_ver="", stage_b
 def get_allowed_server_ids(u_row):
     try:
         arr = json.loads(u_row["allowed_server_ids"] or "[]")
+        if not isinstance(arr, list):
+            return [-1]
         return [int(x) for x in arr]
     except Exception:
-        return []
+        return [-1]  # corrupt allowlist: no servers, not all servers
 
 
 def get_disabled_endpoints(u_row):
     try:
         arr = json.loads(u_row["disabled_endpoints"] or "[]")
+        if not isinstance(arr, list):
+            return {"*"}
         return {str(x).strip().lower() for x in arr if str(x).strip()}
     except Exception:
-        return set()
+        return {"*"}  # corrupt: all endpoints disabled, not all enabled
 
 
 def get_bound_devices(u_row):
@@ -600,6 +789,16 @@ def get_bound_devices(u_row):
         return arr if isinstance(arr, list) else []
     except Exception:
         return []
+
+
+def bound_devices_corrupt(u_row):
+    try:
+        raw = u_row["bound_devices"] if "bound_devices" in u_row.keys() else "[]"
+        if not raw:
+            return False
+        return not isinstance(json.loads(raw), list)
+    except Exception:
+        return True
 
 
 def parse_iso_dt(val):
@@ -621,7 +820,7 @@ def has_active_prev_password(u_row):
         return False
     until_s = (u_row["prev_password_until"] if "prev_password_until" in keys else "") or ""
     if not until_s:
-        return True
+        return False  # no deadline recorded: grace must not be permanent
     until_dt = parse_iso_dt(until_s)
     if until_dt is None:
         return False
@@ -858,9 +1057,9 @@ def infer_user_server_family(u_row, s_row, bound_devices=None):
     elif ip_mode == "ipv6":
         en_v4 = False
     dis = get_disabled_endpoints(u_row) if "disabled_endpoints" in u_keys else set()
-    if f"{sid}:ipv4" in dis:
+    if "*" in dis or f"{sid}:ipv4" in dis:
         en_v4 = False
-    if f"{sid}:ipv6" in dis:
+    if "*" in dis or f"{sid}:ipv6" in dis:
         en_v6 = False
     if en_v4 and not en_v6:
         return "ipv4", "inferred"
@@ -915,6 +1114,8 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
     act_addr_s = (active_addr or "").strip()[:120]
     now_s = db.now_iso()
     devices = get_bound_devices(u_row)
+    if max_dev != 0 and bound_devices_corrupt(u_row):
+        return "device_limit_exceeded", "该账号设备绑定数据异常，已暂停新设备接入，请联系管理员处理"
     eff_ip = resolve_real_ipv4(conn, ip, real_ipv4) if _eff_ip is None else _eff_ip
     eff_region = (lookup_ipv4_region(conn, eff_ip) if eff_ip else "") if _eff_region is None else _eff_region
 
@@ -951,7 +1152,7 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
                 conn.execute("UPDATE users SET bound_devices=? WHERE id=?", (json.dumps(devices, ensure_ascii=False), u_row["id"]))
                 return "ok", ""
 
-    if max_dev <= 0:
+    if max_dev == 0:
         if dev_id:
             devices.append({
                 "id": dev_id,
@@ -1119,14 +1320,14 @@ def build_user_proxy_exits_for_server(conn, server_row):
         lines = []
         for u in g["users"]:
             uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
-            pw_esc = db.decrypt_field("users.password", u["password"]).replace("\\", "\\\\").replace('"', '\\"')
+            pw_esc = toml_escape(db.decrypt_field("users.password", u["password"]))
             uip = pexit_user_ip(pid, u["id"])
             lines.append(f"[{uname}]")
             lines.append(f'password = "{pw_esc}"')
             lines.append(f'ips = ["{uip}/32"]')
             lines.append("")
             if has_active_prev_password(u):
-                prev_esc = db.decrypt_field("users.password", u["prev_password"]).replace("\\", "\\\\").replace('"', '\\"')
+                prev_esc = toml_escape(db.decrypt_field("users.password", u["prev_password"]))
                 lines.append(f"[{uname}__prev]")
                 lines.append(f'password = "{prev_esc}"')
                 lines.append('ips = "none"')
@@ -1152,10 +1353,11 @@ def build_peers_toml_for_server(conn, server_row):
     srv_mode, _, srv_pid, _ = resolve_server_exit_cfg(conn, server_row)
     lines = []
     count = 0
+    seen_unames = set()
 
     def append_ips_peer(uname, pw_esc, u, u_prev_esc=None):
-        tip = (u["tun_ip"] or "none").strip()
-        if tip != "none" and "/" not in tip:
+        tip = valid_tun_ip(u["tun_ip"] or "none") or "none"
+        if tip != "none":
             tip = f"{tip}/32"
         _, pool_cidr = user_device_pool_info(conn, u["id"])
         lines.append(f"[{uname}]")
@@ -1175,8 +1377,11 @@ def build_peers_toml_for_server(conn, server_row):
         if not user_is_active(u):
             continue
         uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
-        pw_esc = db.decrypt_field("users.password", u["password"]).replace("\\", "\\\\").replace('"', '\\"')
-        prev_esc = db.decrypt_field("users.password", u["prev_password"]).replace("\\", "\\\\").replace('"', '\\"') if has_active_prev_password(u) else None
+        if uname in seen_unames or uname.endswith("__prev"):
+            continue  # sanitized collision: fail closed, no duplicate section
+        seen_unames.add(uname)
+        pw_esc = toml_escape(db.decrypt_field("users.password", u["password"]))
+        prev_esc = toml_escape(db.decrypt_field("users.password", u["prev_password"])) if has_active_prev_password(u) else None
 
         if user_can_use_server(u, server_row):
             ex_src, ex_mode, ex_mesh, ex_proxy, _, _ = resolve_effective_user_server_exit(conn, u, server_row)
@@ -1187,7 +1392,7 @@ def build_peers_toml_for_server(conn, server_row):
             if ex_mode == "mesh" and ex_mesh:
                 target = ex_mesh.split(">")[-1].strip()
                 if target.lower() != srv_name_lc:
-                    to_esc = ex_mesh.replace("\\", "\\\\").replace('"', '\\"')
+                    to_esc = toml_escape(sanitize_exit_mesh_node(ex_mesh))
                     lines.append(f"[{uname}]")
                     lines.append(f'password = "{pw_esc}"')
                     lines.append(f'to = "{to_esc}"')
@@ -1292,12 +1497,20 @@ def server_client_cfg(s):
 def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip="", is_ipv6=False, hop_range="", look_mode="", look_name="", exit_spec="", exit_ip="", server_exit_ip="", server_exit_name="", client_cfg=None):
     enc_pw = urllib.parse.quote(password, safe="")
     enc_name = urllib.parse.quote(name, safe="")
-    h = host.strip().strip("[]")
+    h = str(host or "").strip().strip("[]")
+    if not valid_host(h):
+        return ""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return ""
+    if not (1 <= port <= 65535):
+        return ""
     host_part = f"[{h}]" if (is_ipv6 or ":" in h) else h
     q_parts = []
-    tip = (tun_ip or "").strip()
-    if tip and tip.lower() != "none":
-        tip_cidr = f"{tip.split('/')[0]}/24"
+    tip = valid_tun_ip(tun_ip or "none")
+    if tip and tip != "none":
+        tip_cidr = f"{tip}/24"
         q_parts.append(f"ip={urllib.parse.quote(tip_cidr, safe='')}")
     lm = (look_mode or "").strip().lower()
     ln = (look_name or "").strip()
@@ -1384,7 +1597,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
         en_v6 = bool(int(s["enable_ipv6"]) if "enable_ipv6" in s.keys() and s["enable_ipv6"] is not None else 1)
 
         ep_v4 = f"{s['id']}:ipv4"
-        if s["ipv4"] and en_v4 and ip_mode in ("both", "ipv4") and ep_v4 not in disabled_eps:
+        if s["ipv4"] and valid_ipv4(s["ipv4"]) and en_v4 and ip_mode in ("both", "ipv4") and "*" not in disabled_eps and ep_v4 not in disabled_eps:
             links.append({
                 "server_id": s["id"],
                 "server_name": s["name"],
@@ -1403,7 +1616,7 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
             })
 
         ep_v6 = f"{s['id']}:ipv6"
-        if s["ipv6"] and en_v6 and ip_mode in ("both", "ipv6") and ep_v6 not in disabled_eps:
+        if s["ipv6"] and valid_ipv6(s["ipv6"]) and en_v6 and ip_mode in ("both", "ipv6") and "*" not in disabled_eps and ep_v6 not in disabled_eps:
             label = f"{s['name']}-v6" if s["ipv4"] else s["name"]
             links.append({
                 "server_id": s["id"],
@@ -1565,30 +1778,129 @@ def mesh_get_status(conn=None, include_hidden=False):
     return {"initialized": True, "nodes": visible, "raw": out, "hidden_tombstones": len(all_nodes) - len(visible)}
 
 
+def _mesh_ask_socket(ask):
+    """POST an Ask to the running tsubasa-tun control socket.
+
+    The owner key travels in the JSON body over the unix socket instead of
+    in a child process argv (visible in /proc/<pid>/cmdline). Returns
+    (handled, ok, line_or_error): handled=False only when the socket is
+    absent/refused (server down), so the caller may fall back to the CLI
+    direct-directory path; an HTTP error from a live server is final and
+    must not be retried via CLI (would double-mint)."""
+    sock_path = os.path.join(MESH_DIR, "control.sock")
+    if not os.path.exists(sock_path):
+        return False, False, ""
+    body = json.dumps(ask).encode("utf-8")
+    req = (
+        b"POST /v1/map HTTP/1.1\r\nHost: localhost\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode()
+        + b"Connection: close\r\n\r\n" + body
+    )
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    try:
+        with _db_lock_released():
+            s.connect(sock_path)
+            s.sendall(req)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return False, False, ""
+    except PermissionError:
+        return True, False, (
+            "Mesh 控制套接字权限不足：面板用户连不上运行中 tsubasa-tun 的 "
+            f"{sock_path}（需 root:tspanel 0660）。已拒绝直写 mesh 目录生成无效邀请码，请修复套接字权限后重试。"
+        )
+    except OSError as e:
+        return True, False, f"Mesh 控制套接字通信失败: {e}"
+    finally:
+        s.close()
+    raw = b"".join(chunks)
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    if b"transfer-encoding: chunked" in head.lower():
+        decoded = b""
+        rest = payload
+        while rest:
+            size_line, _, rest = rest.partition(b"\r\n")
+            try:
+                size = int(size_line.strip() or b"0", 16)
+            except ValueError:
+                break
+            if size == 0:
+                break
+            decoded += rest[:size]
+            rest = rest[size + 2:]
+        payload = decoded
+    status_line = head.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+    try:
+        data = json.loads(payload.decode("utf-8")) if payload.strip() else {}
+    except Exception:
+        data = {}
+    if " 200" in status_line:
+        return True, True, str(data.get("Line") or "")
+    err = str(data.get("Error") or data.get("error") or status_line or "mesh ask failed")
+    return True, False, redact_secrets(err)
+
+
+def _mesh_ask(ask, cli_args):
+    handled, ok, out = _mesh_ask_socket(ask)
+    if handled:
+        return ok, out
+    # Server down: CLI direct-directory path is the intended one then.
+    # Residual: owner key is in argv for this fallback only.
+    return _run_mesh_cmd(cli_args)
+
+
 def mesh_generate_invite(rights="open,leave,manage"):
     key = _read_mesh_owner_key()
     if not key:
         print("[mesh-invite] failed: mesh not initialized or owner key unreadable", file=sys.stderr, flush=True)
         return False, "Mesh 未初始化或主密钥缺失"
-    ok, out = _run_mesh_cmd(["invite", MESH_DIR, "-can", rights, "-key", key])
+    ok, out = _mesh_ask(
+        {"Do": "invite", "Can": rights, "Key": key},
+        ["invite", MESH_DIR, "-can", rights, "-key", key],
+    )
     if not ok:
-        # Log server-side: previously the 500 body was the only copy of the error,
-        # so journal showed bare 500s with no cause (e.g. mesh file permissions).
-        print(f"[mesh-invite] failed rights={rights}: {out}", file=sys.stderr, flush=True)
+        print(f"[mesh-invite] failed rights={rights}: {redact_secrets(out)}", file=sys.stderr, flush=True)
         return False, out
     m = re.search(r"tsubasa-join:\S+", out)
-    return (True, m.group(0)) if m else (False, out or "未生成邀请码")
+    if m:
+        return True, m.group(0)
+    return (True, out) if out.startswith("tsubasa-join:") else (False, redact_secrets(out) or "未生成邀请码")
 
 
 def mesh_generate_share(thing):
     key = _read_mesh_owner_key()
     if not key:
         return False, "Mesh 未初始化或主密钥缺失"
-    ok, out = _run_mesh_cmd(["share", MESH_DIR, thing, "-key", key])
+    only = []
+    for part in str(thing).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        of, _, what = part.partition(":")
+        if what == "*":
+            what = ""
+        elif what.startswith("udp:") and what[4:].isdigit():
+            what = "udp::" + what[4:]
+        elif what.isdigit():
+            what = ":" + what
+        only.append({"Of": of, "What": what})
+    ok, out = _mesh_ask(
+        {"Do": "share", "Only": only, "Key": key},
+        ["share", MESH_DIR, thing, "-key", key],
+    )
     if not ok:
         return False, out
     m = re.search(r"tsubasa-join:\S+", out)
-    return (True, m.group(0)) if m else (False, out or "未生成分享码")
+    if m:
+        return True, m.group(0)
+    return (True, out) if out.startswith("tsubasa-join:") else (False, redact_secrets(out) or "未生成分享码")
 
 
 # --- Geosite category file proxy -------------------------------------------
@@ -1831,7 +2143,10 @@ def mesh_revoke_machine(machine):
     key = _read_mesh_owner_key()
     if not key:
         return False, "Mesh 未初始化或主密钥缺失"
-    return _run_mesh_cmd(["out", MESH_DIR, machine, "-key", key])
+    return _mesh_ask(
+        {"Do": "out", "Who": machine, "Key": key},
+        ["out", MESH_DIR, machine, "-key", key],
+    )
 
 
 def load_emergency_switches(conn):
@@ -1874,9 +2189,9 @@ def build_nodes_txt(conn, u_row, sub_prefix, client_gen=0, client_ver="", status
         f"# autostart={'true' if u_row['autostart'] else 'false'}",
         f"# allow-mesh={'true' if user_allows_mesh(u_row) else 'false'}",
     ]
-    tip = (u_row["tun_ip"] or "none").strip()
+    tip = valid_tun_ip(u_row["tun_ip"] or "none")
     if tip and tip != "none":
-        lines.append(f"# tun-addr={tip.split('/')[0]}/24")
+        lines.append(f"# tun-addr={tip}/24")
     lines.append(f"# manifest-url={public_url}{sub_prefix}/manifest.json")
 
     keys = u_row.keys() if hasattr(u_row, "keys") else ()
@@ -1929,8 +2244,8 @@ def get_user_sub_urls(u_row):
 
 
 def build_user_toml(u_row, sub_url, crlf=False):
-    tip_val = (u_row["tun_ip"] or "none").strip()
-    tun_line = f'tun-addr = "{tip_val.split("/")[0]}/24"\n' if (tip_val and tip_val.lower() != "none") else ""
+    tip_val = valid_tun_ip(u_row["tun_ip"] or "none")
+    tun_line = f'tun-addr = "{tip_val}/24"\n' if (tip_val and tip_val != "none") else ""
     text = (
         'password = ""\n'
         'exits = []\n'
@@ -1941,7 +2256,7 @@ def build_user_toml(u_row, sub_url, crlf=False):
         'transport = "udp"\npaths = 4\n\n'
         '[fec]\nenabled = true\n\n[obfs]\nenabled = true\n\n'
         '[streams]\ntcp = true\n\n[route]\ndomestic = "none"\n\n'
-        f'[subscription]\nurl = "{sub_url}"\n'
+        f'[subscription]\nurl = "{toml_escape(sub_url)}"\n'
     )
     if crlf:
         return text.replace("\n", "\r\n")
@@ -2051,8 +2366,8 @@ def build_manifest_for_user(conn, u_row, sub_prefix):
                 continue
         file_sha = r["sha256"]
         if not allow_mesh and rel.lower() == "manager.ps1":
-            fpath = os.path.join(db.FILES_DIR, r["storage_name"])
-            if os.path.isfile(fpath):
+            fpath = safe_join(db.FILES_DIR, r["storage_name"])
+            if fpath and os.path.isfile(fpath):
                 with open(fpath, "rb") as rf:
                     rendered = render_client_file_bytes(rel, rf.read(), allow_mesh=False)
                 file_sha = sha256_bytes(rendered)
@@ -2126,11 +2441,17 @@ def import_client_file_bytes(conn, channel, rel_path, raw_bytes, version="", gen
     rel = safe_rel_path(rel_path)
     if not rel:
         raise ValueError("非法相对路径")
+    if channel not in ("stable", "canary"):
+        raise ValueError("非法通道")
     os.makedirs(db.FILES_DIR, exist_ok=True)
     digest = sha256_bytes(raw_bytes)
-    storage_name = f"{channel}__{rel.replace('/', '__')}"
-    dest = os.path.join(db.FILES_DIR, storage_name)
-    tmp = dest + ".tmp"
+    # Hash suffix: a/b.txt and a__b.txt must not collide on one storage file.
+    rel_hash = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:10]
+    storage_name = f"{channel}__{rel.replace('/', '__')}__{rel_hash}"
+    dest = safe_join(db.FILES_DIR, storage_name)
+    if not dest:
+        raise ValueError("非法存储路径")
+    tmp = dest + f".tmp{os.getpid()}.{secrets.token_hex(4)}"
     with open(tmp, "wb") as f:
         f.write(raw_bytes)
         f.flush()
@@ -2151,7 +2472,7 @@ def import_client_file_bytes(conn, channel, rel_path, raw_bytes, version="", gen
              updated_at=excluded.updated_at""",
         (channel, rel, storage_name, version, int(generation or 0), digest, len(raw_bytes), db.now_iso()),
     )
-    return {"channel": channel, "rel_path": rel, "sha256": digest, "size": len(raw_bytes), "version": version, "generation": generation}
+    return {"channel": channel, "rel_path": rel, "storage_name": storage_name, "sha256": digest, "size": len(raw_bytes), "version": version, "generation": generation}
 
 
 def roll_user_cycle_if_needed(conn, u_row):
@@ -2214,14 +2535,75 @@ def run_retention_cleanup(conn):
         "DELETE FROM server_tasks WHERE created_at < ? AND status NOT IN ('pending','running')",
         (cutoff_90d,),
     )
+    conn.execute("DELETE FROM processed_reports WHERE created_at < ?", (cutoff_90d,))
     conn.execute("DELETE FROM traffic_history WHERE cycle_key < ?", (cutoff_13m,))
     conn.execute("DELETE FROM user_server_traffic WHERE cycle_key < ?", (cutoff_13m,))
 
 
-def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0, flows=0, is_final=False, instance="main", update_presence=True):
+def _counter_val(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        iv = int(v)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(v, float) and not float(v).is_integer():
+        return None
+    if iv < 0 or iv > (1 << 62):
+        return None
+    return iv
+
+
+def authorized_usernames_for_server(conn, srv):
+    """Usernames whose traffic this server may report: exactly the peers
+    the panel would put on it (main + per-user proxy-exit sidecars).
+    A leaked agent token for one node cannot bill users who are not
+    authorized/active on that node."""
+    names = set()
+    try:
+        peers_toml, _ = build_peers_toml_for_server(conn, srv)
+        for m in re.finditer(r"^\[([^\]]+)\]", peers_toml, re.MULTILINE):
+            nm = m.group(1)
+            if nm.endswith("__prev"):
+                nm = nm[:-6]
+            if nm != "_disabled_placeholder":
+                names.add(nm)
+    except Exception:
+        pass
+    try:
+        for item in build_user_proxy_exits_for_server(conn, srv):
+            for m in re.finditer(r"^\[([^\]]+)\]", item.get("peers_toml") or "", re.MULTILINE):
+                nm = m.group(1)
+                names.add(nm[:-6] if nm.endswith("__prev") else nm)
+    except Exception:
+        pass
+    return names
+
+
+def _delta_cap_bytes(prev_updated_at):
+    """Plausibility cap for one counter delta (20 Gbit/s + slack), based on
+    time since the baseline was recorded. Bounds replay/rollback double
+    counting and forged jumps; genuine long-offline accumulation still fits
+    because the window grows with elapsed time."""
+    elapsed = 120.0
+    prev_dt = parse_iso_dt(prev_updated_at)
+    if prev_dt is not None:
+        elapsed = max(120.0, (db.now_dt() - prev_dt).total_seconds())
+    return int(2_500_000_000 * elapsed) + 64 * 1024 * 1024
+
+
+def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0, flows=0, is_final=False, instance="main", update_presence=True, authorized=None):
+    if not isinstance(name, str) or not name or len(name) > 80 or has_control_chars(name):
+        return 0, 0
     is_prev = bool(name and name.endswith("__prev"))
     if is_prev:
         name = name[:-6]
+    if authorized is not None and name not in authorized:
+        return 0, 0
+    ru_v = _counter_val(raw_up)
+    rd_v = _counter_val(raw_down)
+    if ru_v is None or rd_v is None:
+        return 0, 0
     u = conn.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
     if not u:
         return 0, 0
@@ -2230,10 +2612,10 @@ def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0
         "SELECT * FROM user_server_traffic WHERE user_id=? AND server_id=? AND cycle_key=?",
         (u["id"], server_id, ck),
     ).fetchone()
-    ru = max(0, int(raw_up))
-    rd = max(0, int(raw_down))
-    sess = int(sessions or 0)
-    flw = int(flows or 0)
+    ru = ru_v
+    rd = rd_v
+    sess = min(100000, max(0, _counter_val(sessions) or 0))
+    flw = min(1000000, max(0, _counter_val(flows) or 0))
     now = db.now_iso()
 
     if instance == "stage":
@@ -2261,9 +2643,12 @@ def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0
             base_down = int((prev[down_col] if down_col in pkeys else 0) or 0)
             d_up = (ru - base_up) if ru >= base_up else ru
             d_down = (rd - base_down) if rd >= base_down else rd
+            cap = _delta_cap_bytes(prev["updated_at"] if "updated_at" in pkeys else "")
+            d_up = min(d_up, cap)
+            d_down = min(d_down, cap)
         else:
-            d_up = ru
-            d_down = rd
+            d_up = min(ru, 10 * 1000 ** 4)
+            d_down = min(rd, 10 * 1000 ** 4)
         init_cols = {
             "last_raw_up": 0, "last_raw_down": 0,
             "last_prev_raw_up": 0, "last_prev_raw_down": 0,
@@ -2304,6 +2689,9 @@ def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0
         last_down = int((row[down_col] if down_col in rkeys else 0) or 0)
         d_up = (ru - last_up) if ru >= last_up else ru
         d_down = (rd - last_down) if rd >= last_down else rd
+        cap = _delta_cap_bytes(row["updated_at"] if "updated_at" in rkeys else "")
+        d_up = min(d_up, cap)
+        d_down = min(d_down, cap)
         if instance == "stage":
             if update_presence:
                 conn.execute(
@@ -2348,7 +2736,7 @@ def apply_user_traffic_delta(conn, server_id, name, raw_up, raw_down, sessions=0
         "SELECT COALESCE(SUM(bytes_up + bytes_down), 0) AS total FROM user_server_traffic WHERE user_id=? AND cycle_key=?",
         (u["id"], ck),
     ).fetchone()["total"]
-    limit_gb = float(u["quota_limit_gb"] or 0)
+    limit_gb = valid_quota_gb(u["quota_limit_gb"] or 0) or 0
     limit_bytes = int(round(limit_gb * (1000 ** 3))) if limit_gb > 0 else 0
     exceeded = 1 if (limit_bytes > 0 and tot >= limit_bytes) else 0
     conn.execute("UPDATE users SET quota_used_bytes=?, quota_exceeded=? WHERE id=?", (tot, exceeded, u["id"]))
@@ -2524,12 +2912,242 @@ def serialize_user(u, conn=None):
     return d
 
 
+def mesh_invite_rate_ok(conn, username):
+    """Durable invite cap from audit log: 12/hour and 48/day per user.
+    (Clients fetch an invite on every tunnel start as a permission check,
+    so the cap must tolerate reconnect churn while bounding minting.)"""
+    now = db.now_dt()
+    for hours, limit in ((1, 12), (24, 48)):
+        since = (now - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+        row = conn.execute(
+            """SELECT COUNT(*) AS c FROM audit_logs
+               WHERE created_at>=? AND (
+                 (action='sub_mesh_invite' AND actor=?)
+                 OR (action='mesh_invite' AND target=?))""",
+            (since, username, username),
+        ).fetchone()
+        if int(row["c"] or 0) >= limit:
+            return False
+    return True
+
+
+def sanitize_agent_users(raw):
+    """Cap + type-check agent-reported user entries (heartbeat amplification)."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for e in raw[:1000]:
+        if not isinstance(e, dict):
+            continue
+        name = e.get("name")
+        if not isinstance(name, str) or not name or len(name) > 80 or has_control_chars(name):
+            continue
+        up = _counter_val(e.get("bytes_from_client", 0))
+        down = _counter_val(e.get("bytes_to_client", 0))
+        if up is None or down is None:
+            continue
+        out.append({
+            "name": name, "bytes_from_client": up, "bytes_to_client": down,
+            "sessions": min(100000, _counter_val(e.get("sessions", 0)) or 0),
+            "flows": min(1000000, _counter_val(e.get("flows", 0)) or 0),
+        })
+    return out
+
+
+def claim_final_batch(conn, server_id, instance, final_id, entries):
+    """True exactly once per final-traffic batch. New agents send final_id;
+    old agents get a content fingerprint (identical replay within the
+    retention window is dropped)."""
+    if not entries:
+        return False
+    fid = str(final_id or "").strip()
+    if fid and re.match(r"^[A-Za-z0-9_-]{8,64}$", fid):
+        key = f"final:{server_id}:{instance}:{fid}"
+    else:
+        fp = hashlib.sha256(json.dumps(
+            sorted((e["name"], e["bytes_from_client"], e["bytes_to_client"]) for e in entries),
+            separators=(",", ":")).encode()).hexdigest()
+        key = f"finalfp:{server_id}:{instance}:{fp}"
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO processed_reports(report_key, server_id, created_at) VALUES(?,?,?)",
+        (key, server_id, db.now_iso()),
+    )
+    return cur.rowcount > 0
+
+
+def validate_server_fields(b, cur=None):
+    """Validate/normalize server fields. Returns (dict, error)."""
+    cur = cur or {}
+    def pick(k, default=""):
+        return b.get(k, cur.get(k, default))
+    name = str(pick("name") or "").strip()
+    if not name or len(name) > 64 or has_control_chars(name) or '"' in name:
+        return None, "节点名称非法"
+    ipv4 = str(pick("ipv4") or "").strip()
+    if ipv4 and not valid_ipv4(ipv4):
+        return None, "IPv4 地址非法"
+    ipv6 = str(pick("ipv6") or "").strip().strip("[]")
+    if ipv6 and not valid_ipv6(ipv6):
+        return None, "IPv6 地址非法"
+    try:
+        port = int(pick("port", 15300) or 15300)
+    except (TypeError, ValueError):
+        return None, "端口非法"
+    if not (1 <= port <= 65535):
+        return None, "端口非法"
+    hop = valid_hop_range(pick("hop_range", "15000-15999"))
+    if hop is None:
+        return None, "hop_range 非法（应为 起-止 端口范围或 none）"
+    obfs = str(pick("obfs_prefix", "tls") or "tls").strip().lower()
+    if obfs not in ("tls", "none", "off"):
+        return None, "obfs_prefix 必须是 tls/none/off"
+    look_mode = "quic" if str(pick("look_mode") or "").strip().lower() == "quic" else ""
+    look_name = str(pick("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+    if look_name and not _HOSTNAME_RE.match(look_name):
+        return None, "look_name 必须是合法域名"
+    tun_addr = valid_tun_addr(pick("tun_addr", "10.9.0.1/24") or "10.9.0.1/24")
+    if not tun_addr:
+        return None, "tun_addr 必须是 IPv4 CIDR"
+    iface = str(pick("interface", "eth0") or "eth0").strip()
+    if not _IFACE_RE.match(iface):
+        return None, "interface 名称非法"
+    quota = valid_quota_gb(pick("quota_limit_gb", 1000))
+    if quota is None:
+        return None, "quota_limit_gb 必须是有限非负数"
+    qmode = str(pick("quota_mode", "both") or "both").strip().lower()
+    if qmode not in ("rx", "tx", "both"):
+        return None, "quota_mode 必须是 rx/tx/both"
+    try:
+        qunits = int(pick("quota_units", 1000) or 1000)
+        sort_order = int(pick("sort_order", 100) or 0)
+        reset_day = int(pick("quota_reset_day", 1) or 1)
+        enable_ipv4 = parse_bool01(pick("enable_ipv4", 1), 1)
+        enable_ipv6 = parse_bool01(pick("enable_ipv6", 1), 1)
+        enabled = parse_bool01(pick("enabled", 1), 1)
+    except (TypeError, ValueError) as e:
+        return None, str(e)
+    if qunits not in (1000, 1024):
+        return None, "quota_units 必须是 1000 或 1024"
+    group_tag = str(pick("group_tag") or "").strip()
+    notes = str(pick("notes") or "").strip()
+    if has_control_chars(group_tag) or len(group_tag) > 64 or len(notes) > 500:
+        return None, "group_tag/notes 非法"
+    return {
+        "name": name, "ipv4": ipv4, "ipv6": ipv6, "port": port, "hop_range": hop,
+        "obfs_prefix": obfs, "look_mode": look_mode, "look_name": look_name,
+        "tun_addr": tun_addr, "interface": iface, "quota_limit_gb": quota,
+        "quota_mode": qmode, "quota_units": qunits, "sort_order": sort_order,
+        "quota_reset_day": max(1, min(28, reset_day)),
+        "enable_ipv4": enable_ipv4, "enable_ipv6": enable_ipv6, "enabled": enabled,
+        "group_tag": group_tag, "notes": notes,
+    }, ""
+
+
+def validate_user_fields(b, cur=None):
+    """Validate/normalize user fields present in b (or cur). Returns (dict, error)."""
+    cur = cur or {}
+    def pick(k, default=""):
+        return b.get(k, cur.get(k, default))
+    out = {}
+    if "password" in b and str(b.get("password") or "").strip():
+        pw = str(b["password"]).strip()
+        if not valid_credential(pw, min_len=8, max_len=128):
+            return None, "密码非法（至少 8 位、无控制字符、不能以 enc:v1: 开头）"
+        out["password"] = pw
+    if "sub_token" in b and str(b.get("sub_token") or "").strip():
+        tok = str(b["sub_token"]).strip()
+        if not _SUB_TOKEN_RE.match(tok):
+            return None, "sub_token 非法（16-128 位字母/数字/_/-）"
+        out["sub_token"] = tok
+    tip = valid_tun_ip(pick("tun_ip", "none") or "none")
+    if not tip:
+        return None, "tun_ip 非法"
+    out["tun_ip"] = tip
+    exp = str(pick("expires_at") or "").strip()
+    if exp:
+        try:
+            dt.date.fromisoformat(exp[:10])
+        except ValueError:
+            return None, "expires_at 必须是 YYYY-MM-DD 或留空"
+        exp = exp[:10]
+    out["expires_at"] = exp
+    quota = valid_quota_gb(pick("quota_limit_gb", 0))
+    if quota is None:
+        return None, "quota_limit_gb 必须是有限非负数"
+    out["quota_limit_gb"] = quota
+    channel = str(pick("channel", "stable") or "stable").strip().lower()
+    if channel not in ("stable", "canary", "pinned"):
+        return None, "channel 必须是 stable/canary/pinned"
+    out["channel"] = channel
+    try:
+        max_dev = int(pick("max_devices", 1))
+        rot = int(pick("pw_rotate_hours", 0) or 0)
+        out["enabled"] = parse_bool01(pick("enabled", 1), 1)
+        out["autostart"] = parse_bool01(pick("autostart", 1), 1)
+        if "allow_mesh" in b or "allow_mesh" in cur:
+            out["allow_mesh"] = parse_bool01(pick("allow_mesh", 0), 0)
+    except (TypeError, ValueError) as e:
+        return None, str(e)
+    if max_dev < 0 or max_dev > 50:
+        return None, "max_devices 必须是 0-50（0=不限）"
+    if rot < 0 or rot > 24 * 365:
+        return None, "pw_rotate_hours 非法"
+    out["max_devices"] = max_dev
+    out["pw_rotate_hours"] = rot
+    notes = str(pick("notes") or "").strip()
+    if len(notes) > 500:
+        return None, "notes 过长"
+    out["notes"] = notes
+    return out, ""
+
+
+def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name=""):
+    parts = [
+        f"curl -fsSL {shlex.quote(pub + '/agent/install.sh')} | env",
+        f"PANEL_URL={shlex.quote(pub)}",
+        f"AGENT_TOKEN={shlex.quote(tok)}",
+        f"PORT={int(port)}",
+        f"HOP={shlex.quote(str(hop or 'none'))}",
+        f"OBFS_PREFIX={shlex.quote(str(obfs or 'tls'))}",
+    ]
+    if look_mode == "quic":
+        parts.append("LOOK_MODE=quic")
+        parts.append(f"LOOK_NAME={shlex.quote(str(look_name or 'www.cloudflare.com'))}")
+    parts.append("bash")
+    return " ".join(parts)
+
+
+def append_client_error_jsonl(entry):
+    """Append with size rotation: keep current + one rotated file (~5MB each)."""
+    data_root = os.environ.get("TSUBASA_PANEL_DATA", os.path.join(BASE_DIR, "data"))
+    jsonl_path = os.path.join(data_root, "client-errors.jsonl")
+    with _client_log_lock:
+        try:
+            if os.path.isfile(jsonl_path) and os.path.getsize(jsonl_path) > 5 * 1024 * 1024:
+                os.replace(jsonl_path, jsonl_path + ".1")
+        except OSError:
+            pass
+        fd = os.open(jsonl_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as jf:
+            jf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 class PanelHandler(BaseHTTPRequestHandler):
     server_version = "panel"
     sys_version = ""
+    timeout = 30  # socket timeout: slow-trickle bodies/downloads cannot pin a thread forever
+    _json_body_cache = None
+    _json_body_read = False
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"[{db.now_iso()}] {self.client_address[0]} {fmt % args}\n")
+        # Subscription tokens / OTA slugs live in URL paths: never log them.
+        sys.stderr.write(f"[{db.now_iso()}] {self.client_address[0]} {redact_secrets(fmt % args)}\n")
+
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
 
     def client_ip(self):
         # Only trust forwarded headers from the local reverse proxy (Caddy),
@@ -2542,13 +3160,17 @@ class PanelHandler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._security_headers()
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         if headers:
             for k, v in headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         try:
             if code < 400 and self.command in ("POST", "PUT", "DELETE"):
                 p = self.path.split("?", 1)[0]
@@ -2561,6 +3183,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         body = text.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
+        self._security_headers()
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         if headers:
@@ -2570,13 +3193,31 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_json_body(self, max_bytes=32 * 1024 * 1024):
-        cl = int(self.headers.get("Content-Length") or 0)
-        if cl <= 0:
+        # Cached: admin/agent handlers pre-read the body BEFORE taking the
+        # global DB lock, so a slow client cannot stall heartbeats.
+        if self._json_body_read:
+            return self._json_body_cache if isinstance(self._json_body_cache, dict) else {}
+        try:
+            cl = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("Content-Length 非法")
+        if cl < 0:
+            raise ValueError("Content-Length 非法")
+        if cl == 0:
+            self._json_body_cache = {}
+            self._json_body_read = True
             return {}
         if cl > max_bytes:
             raise ValueError("请求体过大")
         raw = self.rfile.read(cl)
-        return json.loads(raw.decode("utf-8"))
+        if len(raw) < cl:
+            raise ValueError("请求体不完整")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON 对象必填")
+        self._json_body_cache = data
+        self._json_body_read = True
+        return data
 
     def get_admin_actor(self):
         ck_header = self.headers.get("Cookie", "")
@@ -2670,12 +3311,13 @@ class PanelHandler(BaseHTTPRequestHandler):
 
         self.send_text(404, "Not Found")
 
-    def _serve_local_file(self, filepath, content_type, is_head=False, etag=""):
-        if not os.path.isfile(filepath):
+    def _serve_local_file(self, filepath, content_type, is_head=False, etag="", extra_headers=None):
+        if not filepath or not os.path.isfile(filepath):
             return self.send_text(404, "Not Found")
-        size = os.path.getsize(filepath)
+        st = os.stat(filepath)
+        size = st.st_size
         if not etag:
-            etag = f'"{sha256_file(filepath)[:16]}"'
+            etag = f'"{size:x}-{st.st_mtime_ns:x}"'
         inm = self.headers.get("If-None-Match", "")
         if inm and inm == etag:
             self.send_response(304)
@@ -2684,6 +3326,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self._security_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.send_header("Cache-Control", "no-store")
         self.send_header("ETag", etag)
         self.send_header("Content-Length", str(size))
@@ -2703,6 +3349,8 @@ class PanelHandler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_text(500, "OTA config error")
         slug = str(cfg.get("slug") or "")
+        if not re.match(r"^[A-Za-z0-9_-]{8,128}$", slug):
+            return self.send_text(404, "Not Found")
         token = str(cfg.get("token") or "")
         if not slug or not token:
             return self.send_text(404, "Not Found")
@@ -2716,16 +3364,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_json(401, {"error": "Unauthorized"})
             if not os.path.isfile(os.path.join(ota_dir, "Yamabiko.ipa")):
                 return self.send_json(200, {"ok": True, "snapshot": False, "reason": "no current IPA"})
-            prev_dir = ota_dir + ".prev"
-            tmp_dir = prev_dir + ".tmp"
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            os.makedirs(tmp_dir, exist_ok=True)
-            for fn in ("Yamabiko.ipa", "manifest.plist", "index.html", "icon.png"):
-                src = os.path.join(ota_dir, fn)
-                if os.path.isfile(src):
-                    shutil.copy2(src, os.path.join(tmp_dir, fn))
-            shutil.rmtree(prev_dir, ignore_errors=True)
-            os.replace(tmp_dir, prev_dir)
+            if not rate_limit_hit(f"ota-snapshot:{self.client_ip()}", 30, 3600):
+                return self.send_json(429, {"error": "Too many requests"})
+            with _ota_lock:
+                prev_dir = ota_dir + ".prev"
+                tmp_dir = prev_dir + f".tmp{os.getpid()}.{secrets.token_hex(4)}"
+                os.makedirs(tmp_dir, exist_ok=True)
+                try:
+                    for fn in ("Yamabiko.ipa", "manifest.plist", "index.html", "icon.png"):
+                        src = os.path.join(ota_dir, fn)
+                        if os.path.isfile(src):
+                            shutil.copy2(src, os.path.join(tmp_dir, fn))
+                    shutil.rmtree(prev_dir, ignore_errors=True)
+                    os.replace(tmp_dir, prev_dir)
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
             return self.send_json(200, {"ok": True, "snapshot": True})
 
         # Authenticated upload endpoint: POST /ota/upload?name=<filename>
@@ -2742,10 +3395,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                 raw_len = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 return self.send_json(400, {"error": "Invalid Content-Length"})
-            if raw_len <= 0 or raw_len > 200 * 1024 * 1024:
+            caps = {"Yamabiko.ipa": 200 * 1024 * 1024, "manifest.plist": 1024 * 1024,
+                    "index.html": 1024 * 1024, "icon.png": 5 * 1024 * 1024}
+            if raw_len <= 0 or raw_len > caps[fname]:
                 return self.send_json(413, {"error": "File size out of bounds"})
+            if not rate_limit_hit(f"ota-upload:{self.client_ip()}", 60, 3600):
+                return self.send_json(429, {"error": "Too many requests"})
             dst = os.path.join(ota_dir, fname)
-            tmp_dst = dst + ".tmp"
+            tmp_dst = dst + f".tmp{os.getpid()}.{secrets.token_hex(4)}"
             remaining = raw_len
             with open(tmp_dst, "wb") as out_f:
                 while remaining > 0:
@@ -2760,7 +3417,26 @@ class PanelHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return self.send_json(400, {"error": "Incomplete upload"})
-            os.replace(tmp_dst, dst)
+            # Content sanity: an OTA token must not turn the panel origin
+            # into arbitrary hosted content beyond the install page shape.
+            try:
+                with open(tmp_dst, "rb") as vf:
+                    head = vf.read(8)
+                if fname == "Yamabiko.ipa" and not head.startswith(b"PK\x03\x04"):
+                    raise ValueError("ipa must be a zip")
+                if fname == "icon.png" and not head.startswith(b"\x89PNG"):
+                    raise ValueError("icon must be png")
+                if fname == "manifest.plist":
+                    with open(tmp_dst, "rb") as vf:
+                        plistlib.load(vf)
+            except Exception as e:
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+                return self.send_json(400, {"error": f"Invalid OTA file: {e}"})
+            with _ota_lock:
+                os.replace(tmp_dst, dst)
             return self.send_json(200, {"ok": True, "file": fname, "size": raw_len})
 
         # Public unguessable slug serving
@@ -2779,7 +3455,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             "Yamabiko.ipa": "application/octet-stream",
             "icon.png": "image/png",
         }
-        return self._serve_local_file(os.path.join(ota_dir, target), ctype_map[target], is_head)
+        extra = None
+        if target == "index.html":
+            extra = {"Content-Security-Policy": "sandbox allow-scripts; frame-ancestors 'none'"}
+        return self._serve_local_file(os.path.join(ota_dir, target), ctype_map[target], is_head, extra_headers=extra)
 
     def _handle_subscription(self, token, rest, sub_prefix, is_head=False):
         conn = db.get_conn()
@@ -2834,7 +3513,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                 allow_m = (1 if is_adm else 0) if raw_m is None else (1 if int(raw_m or 0) != 0 else 0)
                 if not allow_m:
                     return self.send_json(403, {"error": "该用户未开启 Tsubasa Mesh 组网权限"})
-                rights = "open,leave,manage" if is_adm else "leave,open"
+                if not mesh_invite_rate_ok(conn, u["username"]):
+                    return self.send_json(429, {"error": "邀请码生成过于频繁，请稍后再试"})
+                # A subscription token never mints manage rights (not even
+                # for the admin user); manage invites go through the
+                # authenticated admin panel only.
+                rights = "leave,open"
                 ok_m, out_m = mesh_generate_invite(rights)
                 if not ok_m:
                     return self.send_json(500, {"error": out_m})
@@ -2842,6 +3526,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"invite": out_m, "rights": rights, "expires_hours": 24, "username": u["username"]})
 
             if rest in ("error-logs", "error_logs") and self.command == "POST":
+                if not user_is_active(u):
+                    return self.send_json(403, {"error": "用户已禁用或过期"})
+                if not rate_limit_hit(f"error-logs:user:{u['id']}", 30, 3600) or \
+                        not rate_limit_hit(f"error-logs:ip:{self.client_ip()}", 60, 3600):
+                    return self.send_json(429, {"error": "日志上传过于频繁，请稍后再试"})
                 try:
                     raw_len = int(self.headers.get("Content-Length") or "0")
                 except ValueError:
@@ -2856,7 +3545,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self.send_json(400, {"error": f"Invalid JSON: {e}"})
                 device_id = str(body.get("device_id") or c_dev or "")[:120]
                 host = str(body.get("host") or c_host or "")[:120]
-                report = str(body.get("report") or "").strip()
+                report = redact_secrets(str(body.get("report") or "").strip())[:200000]
+                if token:
+                    report = report.replace(token, "<redacted>")
                 if not report:
                     return self.send_json(400, {"error": "Missing report"})
                 now_ts = db.now_iso()
@@ -2868,27 +3559,16 @@ class PanelHandler(BaseHTTPRequestHandler):
                     (u["id"], u["username"], device_id, host, c_ver, client_ip, report, now_ts),
                 )
                 row_id = cur.lastrowid
-                # Keep latest 500 error reports to bound SQLite growth
-                conn.execute(
-                    "DELETE FROM client_error_logs WHERE id NOT IN (SELECT id FROM client_error_logs ORDER BY id DESC LIMIT 500)"
-                )
+                # Keep latest ~500 error reports (id-threshold prune, no scan)
+                conn.execute("DELETE FROM client_error_logs WHERE id <= ?", (row_id - 500,))
                 db.log_audit(conn, u["username"], "client_error_log", device_id or host, f"id={row_id} len={len(report)}", client_ip)
                 conn.commit()
-                # Also append JSONL for fast local/CLI inspection
                 try:
-                    jsonl_path = os.path.join(os.environ.get("TSUBASA_PANEL_DATA", os.path.join(BASE_DIR, "data")), "client-errors.jsonl")
-                    with open(jsonl_path, "a", encoding="utf-8") as jf:
-                        jf.write(json.dumps({
-                            "id": row_id,
-                            "user_id": u["id"],
-                            "username": u["username"],
-                            "device_id": device_id,
-                            "host": host,
-                            "client_version": c_ver,
-                            "ip": client_ip,
-                            "created_at": now_ts,
-                            "report": report,
-                        }, ensure_ascii=False) + "\n")
+                    append_client_error_jsonl({
+                        "id": row_id, "user_id": u["id"], "username": u["username"],
+                        "device_id": device_id, "host": host, "client_version": c_ver,
+                        "ip": client_ip, "created_at": now_ts, "report": report,
+                    })
                 except Exception:
                     pass
                 return self.send_json(200, {"ok": True, "id": row_id})
@@ -2902,7 +3582,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 c_act_addr = (self.headers.get("X-Active-Addr") or "").strip()[:120]
                 c_upd_status = (self.headers.get("X-Update-Status") or "").strip()[:200]
                 c_upd_at = (self.headers.get("X-Update-At") or "").strip()[:40]
-                dev_status, dev_msg = check_and_bind_device(conn, u, c_dev, c_host, self.client_ip(), real_ipv4=c_real_ipv4, manager_ver=c_mgr, client_ver=c_ver, active_node=c_act_node, active_family=c_act_fam, active_addr=c_act_addr, update_status=c_upd_status, update_at=c_upd_at)
+                if user_is_active(u):
+                    dev_status, dev_msg = check_and_bind_device(conn, u, c_dev, c_host, self.client_ip(), real_ipv4=c_real_ipv4, manager_ver=c_mgr, client_ver=c_ver, active_node=c_act_node, active_family=c_act_fam, active_addr=c_act_addr, update_status=c_upd_status, update_at=c_upd_at)
+                else:
+                    dev_status, dev_msg = "ok", ""  # build_nodes_txt renders disabled status; no binding side effects
                 bump_state_rev("sub")
                 u = conn.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
                 if dev_status != "ok":
@@ -2958,7 +3641,29 @@ class PanelHandler(BaseHTTPRequestHandler):
                     self.wfile.write(raw)
                 return
 
+            def _device_gate(strict_device=True):
+                """Active + device-limit gate for manifest/file downloads.
+                Manifest fetchers send X-Device-Id, so omission must not
+                bypass the limit there (same as nodes.txt). File downloads
+                from the current Windows manager do NOT send the header
+                yet, so files enforce the limit only when a device id is
+                presented; strict file gating waits on a manager update
+                adding the header (manager changes need user confirmation)."""
+                if not user_is_active(u):
+                    return 403, {"error": "用户已禁用、过期或流量超额"}
+                max_dev = int(u["max_devices"] or 0) if "max_devices" in u.keys() else 0
+                if max_dev != 0 and (strict_device or c_dev):
+                    if c_dev and any(isinstance(d, dict) and d.get("id") == c_dev for d in get_bound_devices(u)):
+                        return None
+                    st, msg = check_and_bind_device(conn, u, c_dev, c_host, self.client_ip(), manager_ver=c_mgr, client_ver=c_ver)
+                    if st != "ok":
+                        return 403, {"error": msg, "status": st}
+                return None
+
             if rest == "manifest.json":
+                gate = _device_gate()
+                if gate:
+                    return self.send_json(gate[0], gate[1])
                 manifest = build_manifest_for_user(conn, u, sub_prefix)
                 raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
                 etag = f'"{sha256_bytes(raw)[:16]}"'
@@ -2983,6 +3688,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             if rest.startswith("geosite-resolved/") and self.command in ("GET", "HEAD"):
                 if not user_is_active(u):
                     return self.send_json(403, {"error": "用户已禁用或过期"})
+                if not rate_limit_hit(f"geosite:user:{u['id']}", 2000, 3600):
+                    return self.send_json(429, {"error": "请求过于频繁"})
                 gname = urllib.parse.unquote(rest[len("geosite-resolved/"):]).strip().lower()
                 with _db_lock_released():
                     body, gerr, gmissing = geosite_resolved_bytes(gname)
@@ -3003,6 +3710,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             if rest.startswith("geosite/") and self.command in ("GET", "HEAD"):
                 if not user_is_active(u):
                     return self.send_json(403, {"error": "用户已禁用或过期"})
+                if not rate_limit_hit(f"geosite:user:{u['id']}", 2000, 3600):
+                    return self.send_json(429, {"error": "请求过于频繁"})
                 gname = urllib.parse.unquote(rest[len("geosite/"):]).strip().lower()
                 with _db_lock_released():
                     body, gerr = geosite_category_bytes(gname)
@@ -3023,7 +3732,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if not rel:
                 return self.send_text(404, "Not Found")
             if "/" not in rel and (rel in ("rules.json", "china-ip.txt") or rel.endswith((".sgmodule", ".js"))):
-                rule_path = os.path.join(db.DATA_DIR, "rules", rel)
+                if not user_is_active(u):
+                    return self.send_json(403, {"error": "用户已禁用、过期或流量超额"})
+                rule_path = safe_join(os.path.join(db.DATA_DIR, "rules"), rel)
                 if os.path.isfile(rule_path):
                     if rel.endswith(".json"):
                         ctype = "application/json; charset=utf-8"
@@ -3039,11 +3750,32 @@ class PanelHandler(BaseHTTPRequestHandler):
                     # one user never receives another user's token.
                     with open(rule_path, "r", encoding="utf-8") as rf:
                         rendered = rf.read()
+                    public_url = db.get_setting("public_url", "https://serve-sub.999330.xyz").rstrip("/")
+                    # Any scheme/host carrying a /sub/<token>/ segment, and
+                    # the panel host carrying a legacy /<token>/ segment,
+                    # is rewritten to the requester's own prefix. A stale
+                    # or foreign token must never ride along in a module.
                     rendered = re.sub(
-                        r"https://serve-sub\.999330\.xyz/(?:sub/)?[A-Za-z0-9_-]{20,}/",
-                        "https://serve-sub.999330.xyz" + sub_prefix + "/",
+                        r"https?://[^\s\"'<>]+?/sub/[A-Za-z0-9._~-]+/",
+                        public_url + sub_prefix + "/",
                         rendered,
                     )
+                    pub_host = urllib.parse.urlparse(public_url).netloc
+                    if pub_host:
+                        rendered = re.sub(
+                            r"https?://" + re.escape(pub_host) + r"/[A-Za-z0-9._~-]{8,}/",
+                            public_url + sub_prefix + "/",
+                            rendered,
+                        )
+                    # Exact sweep: any other user's token appearing anywhere
+                    # (bare, encoded forms aside) becomes the requester's.
+                    try:
+                        for trow in conn.execute("SELECT sub_token FROM users").fetchall():
+                            other = db.decrypt_field("users.sub_token", trow["sub_token"]) or ""
+                            if other and other != token and len(other) >= 8 and other in rendered:
+                                rendered = rendered.replace(other, token)
+                    except Exception:
+                        pass
                     rendered = rendered.replace("__SUB_PREFIX__", sub_prefix)
                     raw = rendered.encode("utf-8")
                     etag = f'"{sha256_bytes(raw)[:16]}"'
@@ -3063,11 +3795,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return
                 return self.send_text(404, "Not Found")
 
+            gate = _device_gate(strict_device=False)
+            if gate:
+                return self.send_json(gate[0], gate[1])
             allow_mesh = user_allows_mesh(u)
             if not allow_mesh and is_mesh_release_file(rel):
                 return self.send_text(404, "Not Found")
 
             channel = (u["channel"] or "stable").lower()
+            if channel == "pinned":
+                # Pinned = no client updates; direct file links must not
+                # fall back to stable behind the empty manifest's back.
+                return self.send_text(403, "Forbidden")
             r = None
             if channel == "canary":
                 r = conn.execute("SELECT * FROM client_releases WHERE channel='canary' AND rel_path=? AND enabled=1", (rel,)).fetchone()
@@ -3075,8 +3814,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                 r = conn.execute("SELECT * FROM client_releases WHERE channel='stable' AND rel_path=? AND enabled=1", (rel,)).fetchone()
             if not r:
                 return self.send_text(404, "Not Found")
+            if rel.lower() == "yamabiko.exe" and r["generation"]:
+                if not can_push_generation_to_user(conn, u, int(r["generation"])):
+                    return self.send_text(404, "Not Found")
 
-            fpath = os.path.join(db.FILES_DIR, r["storage_name"])
+            fpath = safe_join(db.FILES_DIR, r["storage_name"])
+            if not fpath:
+                return self.send_text(404, "Not Found")
             ctype = mimetypes.guess_type(rel)[0] or "application/octet-stream"
             if rel.lower().endswith((".ps1", ".bat", ".cmd", ".txt", ".toml")):
                 ctype = "text/plain; charset=utf-8"
@@ -3105,14 +3849,18 @@ class PanelHandler(BaseHTTPRequestHandler):
             conn.close()
 
     def _handle_agent_api(self, path):
+        # Read the network body BEFORE the global DB lock: a slow agent
+        # must not stall every other heartbeat/admin write.
+        try:
+            body = self.read_json_body(max_bytes=4 * 1024 * 1024)
+        except Exception as e:
+            return self.send_json(400, {"error": str(e)})
         with db._db_lock:
             conn = db.get_conn()
             try:
                 srv = self.get_agent_server(conn)
                 if not srv:
                     return self.send_json(401, {"error": "unauthorized"})
-
-                body = self.read_json_body(max_bytes=4 * 1024 * 1024)
 
                 # All heartbeat/task_result writes commit atomically: a crash
                 # or error mid-heartbeat must not leave traffic counters,
@@ -3123,54 +3871,80 @@ class PanelHandler(BaseHTTPRequestHandler):
                 if path == "/api/agent/heartbeat" and self.command == "POST":
                     roll_all_user_cycles(conn)
                     run_retention_cleanup(conn)
-                    q = body.get("quota") or {}
+                    q = body.get("quota") if isinstance(body.get("quota"), dict) else {}
                     upg = server_upgrade_info(srv)
+                    # Stage state is created by panel tasks, never by agent
+                    # assertion: a forged stage_status must not fabricate a
+                    # migration or trigger auto-close of the old port.
+                    stage_active = upg.get("stage_status") == "active"
                     st_status = body.get("stage_status") or "none"
-                    if st_status == "active":
-                        upg["stage_status"] = "active"
-                        if body.get("stage_version"):
-                            upg["stage_version"] = body.get("stage_version")
-                        if body.get("stage_generation"):
-                            upg["stage_generation"] = int(body.get("stage_generation") or 0)
-                        if body.get("stage_port"):
-                            upg["stage_port"] = int(body.get("stage_port") or 0)
+                    if stage_active and st_status == "none":
+                        # Agent reports the staging instance is gone.
+                        upg["stage_status"] = "none"
+                        stage_active = False
+                    if stage_active:
                         upg.setdefault("auto_close_old_port", True)
                         upg.setdefault("migrated_users", {})
                         upg.setdefault("stage_bytes_up", 0)
                         upg.setdefault("stage_bytes_down", 0)
-                    elif st_status == "none" and upg.get("stage_status") == "active":
-                        upg["stage_status"] = "none"
 
-                    # Auto-fix NIC name if agent detected default interface and panel still had eth0
-                    det_iface = (body.get("detected_interface") or "").strip()
+                    det_iface = str(body.get("detected_interface") or "").strip()
                     srv_iface = srv["interface"] or "eth0"
-                    if det_iface and det_iface != srv_iface and srv_iface == "eth0":
+                    if det_iface and _IFACE_RE.match(det_iface) and det_iface != srv_iface and srv_iface == "eth0":
                         srv_iface = det_iface
 
-                    # Archive previous server cycle if rotated
-                    new_ck = q.get("cycle_key") or srv["quota_cycle_key"]
+                    # Server quota: panel decides lock from its own limit;
+                    # counters are monotonic within a cycle (no unlock by
+                    # reporting smaller numbers). Cycle key must be a
+                    # plausible recent date.
+                    new_ck = srv["quota_cycle_key"] or ""
+                    ck_raw = str(q.get("cycle_key") or "").strip()
+                    if ck_raw:
+                        try:
+                            ck_date = dt.date.fromisoformat(ck_raw[:10])
+                            if abs((db.now_dt().date() - ck_date).days) <= 62:
+                                new_ck = ck_date.isoformat()
+                        except ValueError:
+                            pass
                     if srv["quota_cycle_key"] and new_ck and new_ck != srv["quota_cycle_key"]:
                         conn.execute(
                             "INSERT INTO traffic_history(entity_type, entity_id, entity_name, cycle_key, bytes_rx, bytes_tx, exceeded, archived_at) VALUES('server',?,?,?,?,?,?,?)",
                             (srv["id"], srv["name"], srv["quota_cycle_key"], srv["quota_rx"], srv["quota_tx"], srv["quota_locked"], db.now_iso()),
                         )
+                    q_rx = _counter_val(q.get("rx", 0)) or 0
+                    q_tx = _counter_val(q.get("tx", 0)) or 0
+                    if new_ck == (srv["quota_cycle_key"] or ""):
+                        q_rx = max(q_rx, int(srv["quota_rx"] or 0))
+                        q_tx = max(q_tx, int(srv["quota_tx"] or 0))
+                    q_limit = valid_quota_gb(srv["quota_limit_gb"]) or 0
+                    q_units = int(srv["quota_units"] or 1000)
+                    if q_units not in (1000, 1024):
+                        q_units = 1000
+                    q_mode = (srv["quota_mode"] or "both").strip().lower()
+                    q_used = q_rx if q_mode == "rx" else (q_tx if q_mode == "tx" else q_rx + q_tx)
+                    q_locked = 1 if (q_limit > 0 and q_used >= int(round(q_limit * (q_units ** 3)))) else 0
 
-                    main_users = body.get("users") or []
-                    stage_users = body.get("stage_users") or []
-                    final_main = body.get("final_users") or []
-                    final_stage = body.get("final_stage_users") or []
-                    main_sessions_total = sum(int(u.get("sessions", 0)) for u in main_users)
-                    stage_sessions_total = sum(int(u.get("sessions", 0)) for u in stage_users)
+                    authorized = authorized_usernames_for_server(conn, srv)
+                    main_users = sanitize_agent_users(body.get("users"))
+                    stage_users = sanitize_agent_users(body.get("stage_users")) if stage_active else []
+                    final_main = sanitize_agent_users(body.get("final_users"))
+                    final_stage = sanitize_agent_users(body.get("final_stage_users")) if stage_active else []
+                    if not claim_final_batch(conn, srv["id"], "main", body.get("final_id"), final_main):
+                        final_main = []
+                    if not claim_final_batch(conn, srv["id"], "stage", body.get("final_id"), final_stage):
+                        final_stage = []
+                    main_sessions_total = sum(u["sessions"] for u in main_users if u["name"].removesuffix("__prev") in authorized)
+                    stage_sessions_total = sum(u["sessions"] for u in stage_users if u["name"].removesuffix("__prev") in authorized)
 
                     # Apply final_users first (from previous reload removal), then active users per instance.
                     # Keep __prev password-rotation grace counters isolated in dedicated columns so they never ping-pong.
                     for fu in final_main:
-                        apply_user_traffic_delta(conn, srv["id"], fu.get("name", ""), fu.get("bytes_from_client", 0), fu.get("bytes_to_client", 0), 0, 0, is_final=True, instance="main", update_presence=False)
+                        apply_user_traffic_delta(conn, srv["id"], fu["name"], fu["bytes_from_client"], fu["bytes_to_client"], 0, 0, is_final=True, instance="main", update_presence=False, authorized=authorized)
 
                     stage_du_total = 0
                     stage_dd_total = 0
                     for fsu in final_stage:
-                        du, dd = apply_user_traffic_delta(conn, srv["id"], fsu.get("name", ""), fsu.get("bytes_from_client", 0), fsu.get("bytes_to_client", 0), 0, 0, is_final=True, instance="stage", update_presence=False)
+                        du, dd = apply_user_traffic_delta(conn, srv["id"], fsu["name"], fsu["bytes_from_client"], fsu["bytes_to_client"], 0, 0, is_final=True, instance="stage", update_presence=False, authorized=authorized)
                         stage_du_total += du
                         stage_dd_total += dd
 
@@ -3182,12 +3956,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if uname:
                             is_prev = uname.endswith("__prev")
                             base_name = uname[:-6] if is_prev else uname
-                            seen_main_base.add(base_name)
-                            if is_prev:
-                                seen_main_prev.add(base_name)
-                            ps, pf = main_presence.get(base_name, (0, 0))
-                            main_presence[base_name] = (ps + int(um.get("sessions", 0) or 0), pf + int(um.get("flows", 0) or 0))
-                        apply_user_traffic_delta(conn, srv["id"], uname, um.get("bytes_from_client", 0), um.get("bytes_to_client", 0), 0, 0, is_final=False, instance="main", update_presence=False)
+                            if base_name in authorized:
+                                seen_main_base.add(base_name)
+                                if is_prev:
+                                    seen_main_prev.add(base_name)
+                            if base_name in authorized:
+                                ps, pf = main_presence.get(base_name, (0, 0))
+                                main_presence[base_name] = (ps + um["sessions"], pf + um["flows"])
+                        apply_user_traffic_delta(conn, srv["id"], uname, um["bytes_from_client"], um["bytes_to_client"], 0, 0, is_final=False, instance="main", update_presence=False, authorized=authorized)
 
                     seen_stage_base = set()
                     seen_stage_prev = set()
@@ -3197,12 +3973,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if uname:
                             is_prev = uname.endswith("__prev")
                             base_name = uname[:-6] if is_prev else uname
-                            seen_stage_base.add(base_name)
-                            if is_prev:
-                                seen_stage_prev.add(base_name)
-                            ps, pf = stage_presence.get(base_name, (0, 0))
-                            stage_presence[base_name] = (ps + int(sm.get("sessions", 0) or 0), pf + int(sm.get("flows", 0) or 0))
-                        du, dd = apply_user_traffic_delta(conn, srv["id"], uname, sm.get("bytes_from_client", 0), sm.get("bytes_to_client", 0), 0, 0, is_final=False, instance="stage", update_presence=False)
+                            if base_name in authorized:
+                                seen_stage_base.add(base_name)
+                                if is_prev:
+                                    seen_stage_prev.add(base_name)
+                            if base_name in authorized:
+                                ps, pf = stage_presence.get(base_name, (0, 0))
+                                stage_presence[base_name] = (ps + sm["sessions"], pf + sm["flows"])
+                        du, dd = apply_user_traffic_delta(conn, srv["id"], uname, sm["bytes_from_client"], sm["bytes_to_client"], 0, 0, is_final=False, instance="stage", update_presence=False, authorized=authorized)
                         stage_du_total += du
                         stage_dd_total += dd
 
@@ -3259,13 +4037,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                         upg["stage_bytes_up"] = int(upg.get("stage_bytes_up") or 0) + stage_du_total
                         upg["stage_bytes_down"] = int(upg.get("stage_bytes_down") or 0) + stage_dd_total
                         upg["stage_sessions"] = stage_sessions_total
-                        upg["stage_flows"] = int(body.get("stage_flows") or 0)
+                        upg["stage_flows"] = min(1000000, _counter_val(body.get("stage_flows")) or 0)
                         for su in (stage_users + final_stage):
-                            raw_b = int(su.get("bytes_from_client", 0)) + int(su.get("bytes_to_client", 0))
-                            su_sess = int(su.get("sessions", 0))
+                            raw_b = su["bytes_from_client"] + su["bytes_to_client"]
+                            su_sess = su["sessions"]
                             if raw_b > 0 or su_sess > 0:
-                                _su_name = su.get("name", "")
+                                _su_name = su["name"]
                                 _su_name = _su_name[:-6] if _su_name.endswith("__prev") else _su_name
+                                if _su_name not in authorized:
+                                    continue
                                 u_row = conn.execute("SELECT * FROM users WHERE username=?", (_su_name,)).fetchone()
                                 if u_row:
                                     record_user_migration(
@@ -3277,6 +4057,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                                         ip=self.client_ip(),
                                     )
 
+                    _hb_version = str(body.get("version") or "").strip()
+                    if not _VERSION_RE.match(_hb_version):
+                        _hb_version = ""
+                    _hb_gen = _counter_val(body.get("generation")) or 0
+                    if _hb_gen > 9999 or (_hb_version and db.parse_generation(_hb_version) not in (0, _hb_gen)):
+                        _hb_gen = db.parse_generation(_hb_version)
+                    _hb_wire = _counter_val(body.get("wire_protocol")) or 0
+                    if _hb_wire > 9999:
+                        _hb_wire = 0
+                    _hb_svc = str(body.get("service_status") or "unknown").strip().lower()
+                    if _hb_svc not in ("active", "inactive", "failed", "activating", "deactivating", "unknown", "none"):
+                        _hb_svc = "unknown"
                     conn.execute(
                         """UPDATE servers SET
                              ipv4=CASE WHEN ?!='' THEN ? ELSE ipv4 END,
@@ -3297,20 +4089,20 @@ class PanelHandler(BaseHTTPRequestHandler):
                              upgrade_json=?
                            WHERE id=?""",
                         (
-                            body.get("ipv4") or "", body.get("ipv4") or "",
-                            body.get("ipv6") or "", body.get("ipv6") or "",
+                            valid_ipv4(body.get("ipv4")), valid_ipv4(body.get("ipv4")),
+                            valid_ipv6(body.get("ipv6")), valid_ipv6(body.get("ipv6")),
                             srv_iface,
-                            body.get("version") or "", body.get("version") or "",
-                            int(body.get("generation") or 0), int(body.get("generation") or 0),
-                            int(body.get("wire_protocol") or 0), int(body.get("wire_protocol") or 0),
-                            body.get("service_status") or "unknown",
+                            _hb_version, _hb_version,
+                            _hb_gen, _hb_gen,
+                            _hb_wire, _hb_wire,
+                            _hb_svc,
                             db.now_iso(),
                             new_ck,
-                            int(q.get("rx") or 0),
-                            int(q.get("tx") or 0),
-                            1 if q.get("locked") else 0,
+                            q_rx,
+                            q_tx,
+                            q_locked,
                             main_sessions_total + stage_sessions_total,
-                            int(body.get("active_flows") or 0),
+                            min(1000000, _counter_val(body.get("active_flows")) or 0),
                             json.dumps(upg, ensure_ascii=False),
                             srv["id"],
                         ),
@@ -3360,13 +4152,35 @@ class PanelHandler(BaseHTTPRequestHandler):
                     user_proxy_exits = build_user_proxy_exits_for_server(conn, srv)
                     hb_exit_mode, hb_exit_mesh, hb_exit_pid, hb_exit_proxy = resolve_server_exit_cfg(conn, srv)
 
+                    # Lease expiry: a running task whose result never came
+                    # back (agent crash / lost report) returns to pending
+                    # for redelivery; the agent dedupes non-idempotent
+                    # tasks by id, so redelivery is safe. After 5 attempts
+                    # the task is failed instead of blocking forever
+                    # (e.g. auto-close waiting on a stuck close task).
+                    lease_cutoff = (db.now_dt() - dt.timedelta(minutes=15)).isoformat(timespec="seconds")
+                    for rt in conn.execute(
+                        "SELECT id, attempts FROM server_tasks WHERE server_id=? AND status='running' AND (started_at='' OR started_at<?)",
+                        (srv["id"], lease_cutoff),
+                    ).fetchall():
+                        if int(rt["attempts"] or 0) >= 5:
+                            conn.execute(
+                                "UPDATE server_tasks SET status='failed', output='任务多次下发无回报，已放弃', finished_at=? WHERE id=?",
+                                (db.now_iso(), rt["id"]),
+                            )
+                            db.log_audit(conn, "system", "task_lease_expired", srv["name"], f"task={rt['id']}", self.client_ip())
+                        else:
+                            conn.execute("UPDATE server_tasks SET status='pending' WHERE id=?", (rt["id"],))
                     tasks = conn.execute(
                         "SELECT id, task_type, payload_json FROM server_tasks WHERE server_id=? AND status='pending' ORDER BY id ASC LIMIT 5",
                         (srv["id"],),
                     ).fetchall()
                     task_list = []
                     for t in tasks:
-                        conn.execute("UPDATE server_tasks SET status='running', started_at=? WHERE id=?", (db.now_iso(), t["id"]))
+                        conn.execute(
+                            "UPDATE server_tasks SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE id=?",
+                            (db.now_iso(), t["id"]),
+                        )
                         task_list.append(dict(t))
 
                     conn.execute("COMMIT")
@@ -3378,7 +4192,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "pexit_reserved_ports": sorted({int(x["port"]) for x in user_proxy_exits}),
                         "quota_cfg": {
                             "interface": srv["interface"] or "eth0",
-                            "limit_gb": float(srv["quota_limit_gb"]),
+                            "limit_gb": valid_quota_gb(srv["quota_limit_gb"]) or 0,
                             "mode": srv["quota_mode"] or "both",
                             "reset_day": int(srv["quota_reset_day"] or 1),
                             "units": int(srv["quota_units"] or 1000),
@@ -3401,24 +4215,33 @@ class PanelHandler(BaseHTTPRequestHandler):
                     })
 
                 if path == "/api/agent/task_result" and self.command == "POST":
-                    tid = int(body.get("task_id") or 0)
-                    status = body.get("status") or "done"
-                    output = str(body.get("output") or "")[:4000]
-                    meta = body.get("meta") or {}
+                    tid = _counter_val(body.get("task_id")) or 0
+                    status = str(body.get("status") or "").strip().lower()
+                    output = redact_secrets(str(body.get("output") or ""))[:4000]
+                    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+                    if status not in ("done", "failed"):
+                        conn.execute("ROLLBACK")
+                        return self.send_json(400, {"error": "status must be done or failed"})
                     t = conn.execute("SELECT * FROM server_tasks WHERE id=? AND server_id=?", (tid, srv["id"])).fetchone()
+                    if t and t["status"] in ("done", "failed"):
+                        # Replay of a finished task: idempotent ack, no
+                        # repeated side effects (port/version/final traffic).
+                        conn.execute("COMMIT")
+                        return self.send_json(200, {"ok": True, "duplicate": True})
                     if t:
+                        authorized = authorized_usernames_for_server(conn, srv)
                         conn.execute(
                             "UPDATE server_tasks SET status=?, output=?, finished_at=? WHERE id=?",
                             (status, output, db.now_iso(), tid),
                         )
                         # Flush final user metrics reported on stop/promotion/abort
-                        for fu in (meta.get("final_main_users") or []):
-                            apply_user_traffic_delta(conn, srv["id"], fu.get("name", ""), fu.get("bytes_from_client", 0), fu.get("bytes_to_client", 0), 0, 0, is_final=True, instance="main")
+                        for fu in sanitize_agent_users(meta.get("final_main_users")):
+                            apply_user_traffic_delta(conn, srv["id"], fu["name"], fu["bytes_from_client"], fu["bytes_to_client"], 0, 0, is_final=True, instance="main", authorized=authorized)
                         upg = server_upgrade_info(srv)
                         stage_du = 0
                         stage_dd = 0
-                        for fsu in (meta.get("final_stage_users") or []):
-                            du, dd = apply_user_traffic_delta(conn, srv["id"], fsu.get("name", ""), fsu.get("bytes_from_client", 0), fsu.get("bytes_to_client", 0), 0, 0, is_final=True, instance="stage")
+                        for fsu in sanitize_agent_users(meta.get("final_stage_users")):
+                            du, dd = apply_user_traffic_delta(conn, srv["id"], fsu["name"], fsu["bytes_from_client"], fsu["bytes_to_client"], 0, 0, is_final=True, instance="stage", authorized=authorized)
                             stage_du += du
                             stage_dd += dd
                         if stage_du or stage_dd:
@@ -3427,10 +4250,11 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                         if t["task_type"] == "stage_major_upgrade" and status == "done":
                             pl = json.loads(t["payload_json"] or "{}")
+                            _sp = _counter_val(pl.get("stage_port")) or 0
                             upg = {
                                 "stage_status": "active",
-                                "stage_port": int(pl.get("stage_port") or suggest_stage_port(srv["port"], srv["hop_range"])),
-                                "stage_version": pl.get("version") or "",
+                                "stage_port": _sp if 1 <= _sp <= 65535 else suggest_stage_port(srv["port"], srv["hop_range"]),
+                                "stage_version": pl.get("version") if _VERSION_RE.match(str(pl.get("version") or "")) else "",
                                 "stage_generation": db.parse_generation(pl.get("version") or ""),
                                 "staged_at": db.now_iso(),
                                 "auto_close_old_port": bool(pl.get("auto_close_old_port", True)),
@@ -3448,9 +4272,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                             )
                         elif t["task_type"] == "close_old_port" and status == "done":
                             old_port = int(srv["port"])
-                            new_port = int(meta.get("new_port") or upg.get("stage_port") or old_port)
-                            new_ver = meta.get("new_version") or upg.get("stage_version") or srv["version"]
-                            new_gen = int(meta.get("new_generation") or upg.get("stage_generation") or srv["generation"] or 0)
+                            stage_port = int(upg.get("stage_port") or 0)
+                            meta_port = _counter_val(meta.get("new_port")) or 0
+                            new_port = stage_port or (meta_port if 1 <= meta_port <= 65535 else old_port)
+                            new_ver = str(meta.get("new_version") or upg.get("stage_version") or srv["version"] or "")
+                            if not _VERSION_RE.match(new_ver):
+                                new_ver = upg.get("stage_version") or srv["version"] or ""
+                            new_gen = int(upg.get("stage_generation") or db.parse_generation(new_ver) or srv["generation"] or 0)
                             mig_cnt = len(upg.get("migrated_users") or {})
                             conn.execute(
                                 "UPDATE servers SET port=?, version=?, generation=?, upgrade_json='{}' WHERE id=?",
@@ -3472,8 +4300,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                             upg["auto_close_error"] = output[:300]
                             conn.execute("UPDATE servers SET upgrade_json=? WHERE id=?", (json.dumps(upg, ensure_ascii=False), srv["id"]))
                         elif t["task_type"] == "finalize_major_upgrade" and status == "done":
-                            new_ver = meta.get("new_version") or upg.get("stage_version") or srv["version"]
-                            new_gen = int(meta.get("new_generation") or upg.get("stage_generation") or srv["generation"] or 0)
+                            new_ver = str(meta.get("new_version") or upg.get("stage_version") or srv["version"] or "")
+                            if not _VERSION_RE.match(new_ver):
+                                new_ver = upg.get("stage_version") or srv["version"] or ""
+                            new_gen = int(upg.get("stage_generation") or db.parse_generation(new_ver) or srv["generation"] or 0)
                             conn.execute(
                                 "UPDATE servers SET version=?, generation=?, upgrade_json='{}' WHERE id=?",
                                 (new_ver, new_gen, srv["id"]),
@@ -3601,6 +4431,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         if route == "/ws" and self.command == "GET":
             return self.handle_websocket()
 
+        # Pre-read request body before the global DB lock (slow-client DoS).
+        if self.command in ("POST", "PUT", "DELETE"):
+            try:
+                self.read_json_body(max_bytes=40 * 1024 * 1024 if route == "/releases/upload" else 4 * 1024 * 1024)
+            except Exception as e:
+                return self.send_json(400, {"error": str(e)})
+
         with db._db_lock:
             conn = db.get_conn()
             try:
@@ -3620,8 +4457,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     conn.commit()
                     try:
                         jsonl_path = os.path.join(os.environ.get("TSUBASA_PANEL_DATA", os.path.join(BASE_DIR, "data")), "client-errors.jsonl")
-                        if os.path.exists(jsonl_path):
-                            open(jsonl_path, "w", encoding="utf-8").close()
+                        for _jp in (jsonl_path, jsonl_path + ".1"):
+                            if os.path.exists(_jp):
+                                open(_jp, "w", encoding="utf-8").close()
                     except Exception:
                         pass
                     db.log_audit(conn, actor, "client_error_logs_clear", "", "cleared", ip)
@@ -3665,9 +4503,10 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                 if route == "/servers" and self.command == "POST":
                     b = self.read_json_body()
-                    name = (b.get("name") or "").strip()
-                    if not name:
-                        return self.send_json(400, {"error": "节点名称不能为空"})
+                    sv, sv_err = validate_server_fields(b)
+                    if sv_err:
+                        return self.send_json(400, {"error": sv_err})
+                    name = sv["name"]
                     ccfg, ccfg_err = normalize_client_cfg(b)
                     if ccfg_err:
                         return self.send_json(400, {"error": ccfg_err})
@@ -3678,36 +4517,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             name, db.encrypt_field("servers.agent_token", tok),
-                            (b.get("ipv4") or "").strip(),
-                            (b.get("ipv6") or "").strip().strip("[]"),
-                            1 if b.get("enable_ipv4", True) else 0,
-                            1 if b.get("enable_ipv6", True) else 0,
-                            int(b.get("port") or 15300),
-                            (b.get("hop_range") or "15000-15999").strip(),
-                            (b.get("obfs_prefix") or "tls").strip(),
-                            ("quic" if (b.get("look_mode") or "").strip().lower() == "quic" else ""),
-                            ((b.get("look_name") or "").strip() or ("www.cloudflare.com" if (b.get("look_mode") or "").strip().lower() == "quic" else "")),
+                            sv["ipv4"], sv["ipv6"], sv["enable_ipv4"], sv["enable_ipv6"],
+                            sv["port"], sv["hop_range"], sv["obfs_prefix"],
+                            sv["look_mode"], sv["look_name"],
                             ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
-                            (b.get("tun_addr") or "10.9.0.1/24").strip(),
-                            (b.get("interface") or "eth0").strip(),
+                            sv["tun_addr"], sv["interface"],
                             normalize_outbound_policy(b.get("outbound_policy")),
-                            1 if b.get("enabled", True) else 0,
-                            int(b.get("sort_order") or 100),
-                            float(b.get("quota_limit_gb", 1000)),
-                            (b.get("quota_mode") or "both").strip(),
-                            max(1, min(28, int(b.get("quota_reset_day") or 1))),
-                            int(b.get("quota_units") or 1000),
-                            (b.get("group_tag") or "").strip(),
-                            (b.get("notes") or "").strip(),
+                            sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
+                            sv["quota_mode"], sv["quota_reset_day"], sv["quota_units"],
+                            sv["group_tag"], sv["notes"],
                             db.now_iso(),
                         ),
                     )
                     sid = cur.lastrowid
                     pub = db.get_setting("public_url").rstrip("/")
-                    _lm = "quic" if (b.get("look_mode") or "").strip().lower() == "quic" else ""
-                    _ln = (b.get("look_name") or "").strip() or ("www.cloudflare.com" if _lm == "quic" else "")
-                    _lk_env = f" LOOK_MODE={_lm} LOOK_NAME={_ln}" if _lm == "quic" else ""
-                    cmd = f"curl -fsSL {pub}/agent/install.sh | env PANEL_URL={pub} AGENT_TOKEN={tok} PORT={int(b.get('port') or 15300)} HOP={b.get('hop_range') or '15000-15999'} OBFS_PREFIX={b.get('obfs_prefix') or 'tls'}{_lk_env} bash"
+                    cmd = build_install_cmd(pub, tok, sv["port"], sv["hop_range"], sv["obfs_prefix"], sv["look_mode"], sv["look_name"])
                     db.log_audit(conn, actor, "create_server", name, f"id={sid}", ip)
                     srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
                     return self.send_json(200, {"server": serialize_server(conn, srv), "install_cmd": cmd})
@@ -3720,15 +4544,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(404, {"error": "节点不存在"})
                     if self.command == "PUT":
                         b = self.read_json_body()
-                        new_port = int(b.get("port", srv["port"]))
-                        new_hop = (b.get("hop_range", srv["hop_range"]) or "").strip()
-                        new_obfs = (b.get("obfs_prefix", srv["obfs_prefix"]) or "tls").strip()
+                        sv, sv_err = validate_server_fields(b, dict(srv))
+                        if sv_err:
+                            return self.send_json(400, {"error": sv_err})
+                        new_port = sv["port"]
+                        new_hop = sv["hop_range"]
+                        new_obfs = sv["obfs_prefix"]
                         cur_lm = (srv["look_mode"] if "look_mode" in srv.keys() else "") or ""
                         cur_ln = (srv["look_name"] if "look_name" in srv.keys() else "") or ""
-                        new_lm = "quic" if (b.get("look_mode", cur_lm) or "").strip().lower() == "quic" else ""
-                        new_ln = (b.get("look_name", cur_ln) or "").strip() or ("www.cloudflare.com" if new_lm == "quic" else "")
-                        new_tun = (b.get("tun_addr", srv["tun_addr"]) or "10.9.0.1/24").strip()
-                        new_iface = (b.get("interface", srv["interface"]) or "eth0").strip()
+                        new_lm = sv["look_mode"]
+                        new_ln = sv["look_name"]
+                        new_tun = sv["tun_addr"]
+                        new_iface = sv["interface"]
                         cur_out = normalize_outbound_policy(srv["outbound_policy"] if "outbound_policy" in srv.keys() else "auto")
                         new_out = normalize_outbound_policy(b.get("outbound_policy", cur_out))
                         cur_emode = normalize_exit_mode(srv["exit_mode"] if "exit_mode" in srv.keys() else "direct")
@@ -3755,23 +4582,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
                             (
-                                (b.get("name") or srv["name"]).strip(),
-                                (b.get("ipv4", srv["ipv4"]) or "").strip(),
-                                (b.get("ipv6", srv["ipv6"]) or "").strip().strip("[]"),
-                                1 if b.get("enable_ipv4", bool(srv["enable_ipv4"] if srv["enable_ipv4"] is not None else 1)) else 0,
-                                1 if b.get("enable_ipv6", bool(srv["enable_ipv6"] if srv["enable_ipv6"] is not None else 1)) else 0,
+                                sv["name"], sv["ipv4"], sv["ipv6"],
+                                sv["enable_ipv4"], sv["enable_ipv6"],
                                 new_port, new_hop, new_obfs, new_lm, new_ln,
                                 ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
                                 new_tun, new_iface, new_out,
                                 new_emode, new_emesh, new_epid,
-                                1 if b.get("enabled", bool(srv["enabled"])) else 0,
-                                int(b.get("sort_order", srv["sort_order"])),
-                                float(b.get("quota_limit_gb", srv["quota_limit_gb"])),
-                                (b.get("quota_mode", srv["quota_mode"]) or "both").strip(),
-                                max(1, min(28, int(b.get("quota_reset_day", srv["quota_reset_day"])))),
-                                int(b.get("quota_units", srv["quota_units"])),
-                                (b.get("group_tag", srv["group_tag"]) or "").strip(),
-                                (b.get("notes", srv["notes"]) or "").strip(),
+                                sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
+                                sv["quota_mode"], sv["quota_reset_day"], sv["quota_units"],
+                                sv["group_tag"], sv["notes"],
                                 sid,
                             ),
                         )
@@ -3798,8 +4617,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     pub = db.get_setting("public_url").rstrip("/")
                     _slm = (srv["look_mode"] if "look_mode" in srv.keys() else "") or ""
                     _sln = (srv["look_name"] if "look_name" in srv.keys() else "") or ""
-                    _slk = f" LOOK_MODE={_slm} LOOK_NAME={_sln}" if _slm == "quic" else ""
-                    cmd = f"curl -fsSL {pub}/agent/install.sh | env PANEL_URL={pub} AGENT_TOKEN={db.decrypt_field('servers.agent_token', srv['agent_token'])} PORT={srv['port']} HOP={srv['hop_range'] or 'none'} OBFS_PREFIX={srv['obfs_prefix']}{_slk} bash"
+                    cmd = build_install_cmd(pub, db.decrypt_field("servers.agent_token", srv["agent_token"]), srv["port"], srv["hop_range"] or "none", srv["obfs_prefix"], _slm, _sln)
                     return self.send_json(200, {"install_cmd": cmd})
 
                 m = re.match(r"^/servers/(\d+)/task$", route)
@@ -4126,14 +4944,17 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                 if route == "/users" and self.command == "POST":
                     b = self.read_json_body()
-                    username = re.sub(r"[^a-zA-Z0-9._-]", "_", (b.get("username") or "").strip())
-                    if not username:
-                        return self.send_json(400, {"error": "用户名不能为空（仅支持字母/数字/._-）"})
-                    pw = (b.get("password") or "").strip() or secrets.token_urlsafe(18)
-                    sub_tok = (b.get("sub_token") or "").strip() or secrets.token_urlsafe(24)
-                    tip = (b.get("tun_ip") or "").strip()
-                    if not tip:
-                        tip = db.next_free_tun_ip(conn)
+                    username = str(b.get("username") or "").strip()
+                    # Strict: sanitized collisions (a/b vs a_b) and the
+                    # __prev grace-peer suffix must not be creatable.
+                    if not _USERNAME_RE.match(username) or username.endswith("__prev") or username == "_disabled_placeholder":
+                        return self.send_json(400, {"error": "用户名非法（字母/数字开头，仅字母/数字/._-，不能以 __prev 结尾）"})
+                    uv, uv_err = validate_user_fields(b)
+                    if uv_err:
+                        return self.send_json(400, {"error": uv_err})
+                    pw = uv.get("password") or secrets.token_urlsafe(18)
+                    sub_tok = uv.get("sub_token") or secrets.token_urlsafe(24)
+                    tip = uv["tun_ip"] if str(b.get("tun_ip") or "").strip() else db.next_free_tun_ip(conn)
                     rday = max(1, min(28, int(b.get("quota_reset_day") or 1)))
                     ck = db.get_cycle_start(db.now_dt().date(), rday).isoformat()
                     allowed = json.dumps([int(x) for x in (b.get("allowed_server_ids") or [])])
@@ -4141,9 +4962,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if ip_mode not in ("both", "ipv4", "ipv6"):
                         ip_mode = "both"
                     pref_node = (b.get("preferred_node") or "").strip().lower()
-                    dis_eps = json.dumps(sorted({str(x).strip().lower() for x in (b.get("disabled_endpoints") or []) if str(x).strip()}))
-                    max_dev = max(0, int(b.get("max_devices", 1) or 0))
-                    rot_hours = max(0, int(b.get("pw_rotate_hours", 0) or 0))
+                    dis_eps = json.dumps(sorted({str(x).strip().lower() for x in (b.get("disabled_endpoints") or []) if str(x).strip() and re.match(r"^\d+:(ipv4|ipv6)$", str(x).strip().lower())}))
+                    max_dev = uv["max_devices"]
+                    rot_hours = uv["pw_rotate_hours"]
                     u_emode = normalize_user_exit_mode(b.get("exit_mode"))
                     u_emesh = sanitize_exit_mesh_node(b.get("exit_mesh_node")) if u_emode == "mesh" else ""
                     u_epid = int(b.get("exit_proxy_id") or 0) if u_emode == "proxy" else 0
@@ -4173,17 +4994,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             username, db.encrypt_field("users.password", pw), db.encrypt_field("users.sub_token", sub_tok), tip,
-                            1 if b.get("enabled", True) else 0,
-                            (b.get("expires_at") or "").strip(),
-                            float(b.get("quota_limit_gb") or 0),
-                            rday, ck,
-                            (b.get("channel") or "stable").strip(),
-                            1 if b.get("autostart", True) else 0,
+                            uv["enabled"], uv["expires_at"], uv["quota_limit_gb"],
+                            rday, ck, uv["channel"], uv["autostart"],
                             allowed, pref_node, ip_mode, dis_eps,
                             max_dev, rot_hours, now_s,
-                            1 if b.get("allow_mesh", username.lower() == "admin") else 0,
+                            uv.get("allow_mesh", 1 if username.lower() == "admin" else 0),
                             u_emode, u_emesh, u_epid, u_node_exits,
-                            (b.get("notes") or "").strip(),
+                            uv["notes"],
                             now_s,
                         ),
                     )
@@ -4200,16 +5017,22 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(404, {"error": "用户不存在"})
                     if self.command == "PUT":
                         b = self.read_json_body()
+                        _cur = dict(u)
+                        if _cur.get("allow_mesh") is None:
+                            _cur["allow_mesh"] = 1 if (u["username"] or "").strip().lower() == "admin" else 0
+                        uv, uv_err = validate_user_fields(b, _cur)
+                        if uv_err:
+                            return self.send_json(400, {"error": uv_err})
                         allowed = json.dumps([int(x) for x in b["allowed_server_ids"]]) if "allowed_server_ids" in b else u["allowed_server_ids"]
                         ip_mode = (b.get("ip_mode", u["ip_mode"] or "both") or "both").strip().lower()
                         if ip_mode not in ("both", "ipv4", "ipv6"):
                             ip_mode = "both"
                         pref_node = (b.get("preferred_node", u["preferred_node"] or "") or "").strip().lower()
-                        dis_eps = json.dumps(sorted({str(x).strip().lower() for x in b["disabled_endpoints"] if str(x).strip()})) if "disabled_endpoints" in b else (u["disabled_endpoints"] or "[]")
-                        new_limit = float(b.get("quota_limit_gb", u["quota_limit_gb"]))
+                        dis_eps = json.dumps(sorted({str(x).strip().lower() for x in b["disabled_endpoints"] if re.match(r"^\d+:(ipv4|ipv6)$", str(x).strip().lower())})) if "disabled_endpoints" in b else (u["disabled_endpoints"] or "[]")
+                        new_limit = uv["quota_limit_gb"]
                         new_exceeded = 1 if (new_limit > 0 and u["quota_used_bytes"] >= int(round(new_limit * (1000 ** 3)))) else 0
-                        max_dev = max(0, int(b.get("max_devices", u["max_devices"] or 0)))
-                        rot_hours = max(0, int(b.get("pw_rotate_hours", u["pw_rotate_hours"] or 0)))
+                        max_dev = uv["max_devices"]
+                        rot_hours = uv["pw_rotate_hours"]
                         uk = u.keys()
                         cur_u_emode = normalize_user_exit_mode(u["exit_mode"] if "exit_mode" in uk else "inherit")
                         cur_u_emesh = sanitize_exit_mesh_node(u["exit_mesh_node"] if "exit_mesh_node" in uk else "")
@@ -4238,27 +5061,27 @@ class PanelHandler(BaseHTTPRequestHandler):
                             u_node_exits = json.dumps(cleaned_ne, ensure_ascii=False)
                         else:
                             u_node_exits = cur_ne or "{}"
+                        _new_pw_plain = uv.get("password")
+                        _pw_changed = bool(_new_pw_plain) and _new_pw_plain != db.decrypt_field("users.password", u["password"])
                         conn.execute(
-                            """UPDATE users SET password=?, tun_ip=?, enabled=?, expires_at=?, quota_limit_gb=?,
+                            """UPDATE users SET password=?, prev_password=CASE WHEN ? THEN '' ELSE prev_password END,
+                               prev_password_until=CASE WHEN ? THEN '' ELSE prev_password_until END,
+                               tun_ip=?, enabled=?, expires_at=?, quota_limit_gb=?,
                                quota_reset_day=?, quota_exceeded=?, channel=?, autostart=?, allowed_server_ids=?,
                                preferred_node=?, ip_mode=?, disabled_endpoints=?, max_devices=?, pw_rotate_hours=?, allow_mesh=?,
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?, node_exits_json=?, notes=?
                                WHERE id=?""",
                             (
-                                db.encrypt_field("users.password", (b.get("password") or u["password"]).strip()),
-                                (b.get("tun_ip", u["tun_ip"]) or "none").strip(),
-                                1 if b.get("enabled", bool(u["enabled"])) else 0,
-                                (b.get("expires_at", u["expires_at"]) or "").strip(),
-                                new_limit,
+                                db.encrypt_field("users.password", _new_pw_plain) if _new_pw_plain else u["password"],
+                                1 if _pw_changed else 0, 1 if _pw_changed else 0,
+                                uv["tun_ip"], uv["enabled"], uv["expires_at"], new_limit,
                                 max(1, min(28, int(b.get("quota_reset_day", u["quota_reset_day"])))),
-                                new_exceeded,
-                                (b.get("channel", u["channel"]) or "stable").strip(),
-                                1 if b.get("autostart", bool(u["autostart"])) else 0,
+                                new_exceeded, uv["channel"], uv["autostart"],
                                 allowed, pref_node, ip_mode, dis_eps,
                                 max_dev, rot_hours,
-                                1 if b.get("allow_mesh", bool(u["allow_mesh"] if "allow_mesh" in uk and u["allow_mesh"] is not None else ((u["username"] or "").strip().lower() == "admin"))) else 0,
+                                uv.get("allow_mesh", _cur["allow_mesh"]),
                                 u_emode, u_emesh, u_epid, u_node_exits,
-                                (b.get("notes", u["notes"]) or "").strip(),
+                                uv["notes"],
                                 uid,
                             ),
                         )
@@ -4280,9 +5103,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if not u:
                         return self.send_json(404, {"error": "用户不存在"})
                     b = self.read_json_body()
-                    new_pw = secrets.token_urlsafe(18) if b.get("password", True) else u["password"]
-                    new_tok = secrets.token_urlsafe(24) if b.get("sub_token", True) else u["sub_token"]
-                    conn.execute("UPDATE users SET password=?, prev_password='', prev_password_until='', pw_rotated_at=?, sub_token=? WHERE id=?", (db.encrypt_field("users.password", new_pw), db.now_iso(), db.encrypt_field("users.sub_token", new_tok), uid))
+                    reset_pw = parse_bool01(b.get("password", True), 1) == 1
+                    reset_tok = parse_bool01(b.get("sub_token", True), 1) == 1
+                    new_pw = secrets.token_urlsafe(18) if reset_pw else db.decrypt_field("users.password", u["password"])
+                    new_tok = secrets.token_urlsafe(24) if reset_tok else db.decrypt_field("users.sub_token", u["sub_token"])
+                    # Credential reset revokes everything old: grace
+                    # password, bound devices and device TUN IPs all go,
+                    # matching the UI promise that old creds die at once.
+                    conn.execute(
+                        "UPDATE users SET password=?, pw_rotated_at=?, sub_token=?, prev_password='', prev_password_until='', bound_devices='[]' WHERE id=?",
+                        (db.encrypt_field("users.password", new_pw), db.now_iso(), db.encrypt_field("users.sub_token", new_tok), uid),
+                    )
+                    conn.execute("DELETE FROM user_device_ips WHERE user_id=?", (uid,))
                     db.log_audit(conn, actor, "reset_creds", u["username"], "", ip)
                     u = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
                     return self.send_json(200, {"user": serialize_user(u)})
@@ -4412,8 +5244,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                     rights = (b.get("rights") or ("open,leave,manage" if is_adm else "leave,open")).strip()
                     if rights == "own":
                         rights = "open,leave,manage"
-                    if not re.match(r"^[a-z,]+$", rights):
+                    _rights_set = {r.strip() for r in rights.split(",") if r.strip()}
+                    if not _rights_set or not _rights_set.issubset({"open", "leave", "manage", "exit", "serve"}):
                         return self.send_json(400, {"error": "rights 参数格式非法"})
+                    if "manage" in _rights_set and not is_adm:
+                        return self.send_json(403, {"error": "仅 admin 用户可生成 manage 邀请"})
+                    rights = ",".join(sorted(_rights_set))
+                    if not mesh_invite_rate_ok(conn, u["username"]):
+                        return self.send_json(429, {"error": "邀请码生成过于频繁，请稍后再试"})
                     ok_m, out_m = mesh_generate_invite(rights)
                     if not ok_m:
                         return self.send_json(500, {"error": out_m})
@@ -4497,8 +5335,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if safe_rel.lower() == "yamabiko.exe" and r.get("generation"):
                             if not can_push_generation_to_user(conn, u, int(r["generation"])):
                                 continue
-                        fpath = os.path.join(db.FILES_DIR, r["storage_name"])
-                        if os.path.isfile(fpath):
+                        fpath = safe_join(db.FILES_DIR, r["storage_name"])
+                        if fpath and os.path.isfile(fpath):
                             pack_items.append((safe_rel, fpath))
 
                     if not pack_items:
@@ -4530,7 +5368,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(size))
                         self.end_headers()
-                        shutil.copyfileobj(spooled, self.wfile)
+                        with _db_lock_released():
+                            shutil.copyfileobj(spooled, self.wfile)
                         return
                     finally:
                         spooled.close()
@@ -4613,7 +5452,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     cr = conn.execute("SELECT * FROM client_releases WHERE channel='canary' AND rel_path=?", (rel_path,)).fetchone()
                     if not cr:
                         return self.send_json(404, {"error": "canary 通道未找到该文件"})
-                    src = os.path.join(db.FILES_DIR, cr["storage_name"])
+                    src = safe_join(db.FILES_DIR, cr["storage_name"]) or ""
                     raw = open(src, "rb").read()
                     info = import_client_file_bytes(conn, "stable", rel_path, raw, cr["version"], cr["generation"])
                     if cr["storage_name"] != info.get("storage_name") and os.path.exists(src):
@@ -4629,7 +5468,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     s_map = {r["rel_path"]: r for r in conn.execute("SELECT * FROM client_releases WHERE channel='stable'").fetchall()}
                     promoted = []
                     for cr in c_rows:
-                        src_fp = os.path.join(db.FILES_DIR, cr["storage_name"])
+                        src_fp = safe_join(db.FILES_DIR, cr["storage_name"]) or ""
                         sr = s_map.get(cr["rel_path"])
                         if (not sr) or (sr["sha256"] != cr["sha256"]):
                             if os.path.exists(src_fp):
@@ -4650,7 +5489,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     rid = int(m.group(1))
                     r = conn.execute("SELECT * FROM client_releases WHERE id=?", (rid,)).fetchone()
                     if r:
-                        fp = os.path.join(db.FILES_DIR, r["storage_name"])
+                        fp = safe_join(db.FILES_DIR, r["storage_name"]) or ""
                         if os.path.exists(fp):
                             os.unlink(fp)
                         conn.execute("DELETE FROM client_releases WHERE id=?", (rid,))
@@ -4690,12 +5529,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                     proto = (b.get("protocol") or "socks5").strip().lower()
                     host = (b.get("host") or "").strip().strip("[]")
                     port = int(b.get("port") or 0)
-                    if not name or not host or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
+                    if not name or len(name) > 64 or has_control_chars(name) or not valid_host(host) or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
                         return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
+                    if not valid_credential(b.get("username") or "", 0, 128) or not valid_credential(b.get("password") or "", 0, 256):
+                        return self.send_json(400, {"error": "代理用户名/密码非法"})
                     cur = conn.execute(
                         """INSERT INTO custom_proxies(name, protocol, host, port, username, password, enabled, notes, created_at)
                            VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (name, proto, host, port, (b.get("username") or "").strip(), db.encrypt_field("custom_proxies.password", b.get("password") or ""), 1 if b.get("enabled", True) else 0, (b.get("notes") or "").strip(), db.now_iso()),
+                        (name, proto, host, port, (b.get("username") or "").strip(), db.encrypt_field("custom_proxies.password", b.get("password") or ""), parse_bool01(b.get("enabled", True), 1), (b.get("notes") or "").strip()[:500], db.now_iso()),
                     )
                     db.log_audit(conn, actor, "create_proxy", name, f"{proto}://{host}:{port}", ip)
                     row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -4714,15 +5555,17 @@ class PanelHandler(BaseHTTPRequestHandler):
                         proto = (b.get("protocol", row["protocol"]) or "socks5").strip().lower()
                         host = (b.get("host", row["host"]) or "").strip().strip("[]")
                         port = int(b.get("port", row["port"]) or 0)
-                        if not name or not host or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
+                        if not name or len(name) > 64 or has_control_chars(name) or not valid_host(host) or port <= 0 or port > 65535 or proto not in ("socks5", "http"):
                             return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
+                        if "password" in b and not valid_credential(b.get("password") or "", 0, 256):
+                            return self.send_json(400, {"error": "代理密码非法"})
                         conn.execute(
                             """UPDATE custom_proxies SET name=?, protocol=?, host=?, port=?, username=?, password=?, enabled=?, notes=? WHERE id=?""",
                             (
                                 name, proto, host, port,
                                 (b.get("username", row["username"]) or "").strip(),
                                 db.encrypt_field("custom_proxies.password", b["password"] if "password" in b else (row["password"] or "")),
-                                1 if b.get("enabled", bool(row["enabled"])) else 0,
+                                parse_bool01(b.get("enabled", row["enabled"]), 1),
                                 (b.get("notes", row["notes"]) or "").strip(),
                                 pid,
                             ),
@@ -4787,7 +5630,10 @@ def run_password_rotation_tick():
                     should_expire = False
                     reason = ""
                     until_dt = parse_iso_dt(u["prev_password_until"])
-                    if until_dt and now >= until_dt:
+                    if until_dt is None:
+                        should_expire = True
+                        reason = "invalid_grace_deadline"
+                    elif now >= until_dt:
                         should_expire = True
                         reason = "grace_timeout"
                     else:
@@ -4968,11 +5814,37 @@ def ws_broadcaster_loop():
             sys.stderr.write(f"[{db.now_iso()}] [ws] broadcast error: {e}\n")
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    _conn_sem = threading.BoundedSemaphore(64)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 def main():
     db.init_db()
     threading.Thread(target=password_rotation_loop, daemon=True).start()
     threading.Thread(target=ws_broadcaster_loop, daemon=True).start()
-    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), PanelHandler)
+    server = BoundedThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), PanelHandler)
     print(f"tsubasa-panel listening on http://{LISTEN_HOST}:{LISTEN_PORT}{PANEL_PREFIX}", flush=True)
     server.serve_forever()
 
