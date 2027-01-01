@@ -1650,7 +1650,7 @@ def build_peers_toml_for_server(conn, server_row):
     return text, sha256_bytes(text.encode("utf-8"))
 
 
-def normalize_client_cfg(b, cur=None):
+def normalize_client_cfg(b, cur=None, server_port=None):
     """Validate per-server client config pushed in subscription links.
 
     Mirrors App NodeConfig.parseImport keys: paths=1..8, transport=
@@ -1685,7 +1685,9 @@ def normalize_client_cfg(b, cur=None):
         return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
     if pq not in (-1, 0, 1):
         return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
-    ports_raw = str(pick("client_ports", "") or "").strip()
+    main_port = server_port or 16100
+    ports_default = f"443,{main_port}" if creating and main_port != 443 else ""
+    ports_raw = str(pick("client_ports", ports_default) or "").strip()
     ports = ""
     if ports_raw:
         parts = [x.strip() for x in ports_raw.replace("，", ",").split(",") if x.strip()]
@@ -3338,7 +3340,11 @@ def validate_server_fields(b, cur=None):
     hop = valid_hop_range(pick("hop_range", "" if creating else "15000-15999"))
     if hop is None:
         return None, "hop_range 非法（应为 起-止 端口范围或 none）"
-    extra_raw = str(pick("extra_udp_ports", "") or "").strip()
+    # New servers default to dual-port 443,16100: UDP 443 redirected to
+    # the main port server-side, clients dial 443 first with 16100 fallback.
+    # Explicit "" opts out; main port 443 needs no redirect.
+    extra_default = "443" if creating and port != 443 else ""
+    extra_raw = str(pick("extra_udp_ports", extra_default) or "").strip()
     extra_ports = ""
     if extra_raw:
         parts = [x.strip() for x in extra_raw.replace("，", ",").split(",") if x.strip()]
@@ -4970,7 +4976,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if sv_err:
                         return self.send_json(400, {"error": sv_err})
                     name = sv["name"]
-                    ccfg, ccfg_err = normalize_client_cfg(b)
+                    ccfg, ccfg_err = normalize_client_cfg(b, server_port=sv["port"])
                     if ccfg_err:
                         return self.send_json(400, {"error": ccfg_err})
                     tok = secrets.token_urlsafe(32)

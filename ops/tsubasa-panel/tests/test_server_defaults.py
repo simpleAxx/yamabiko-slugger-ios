@@ -28,6 +28,7 @@ class CreateDefaultsTest(unittest.TestCase):
         self.assertEqual(sv["quota_reset_day"], 1)
         self.assertEqual(sv["tun_addr"], "10.9.0.1/24")
         self.assertEqual(sv["interface"], "eth0")
+        self.assertEqual(sv["extra_udp_ports"], "443")  # dual-port default
 
     def test_create_client_cfg_optimal(self):
         ccfg, err = panel.normalize_client_cfg({})
@@ -37,7 +38,7 @@ class CreateDefaultsTest(unittest.TestCase):
             "client_transport": "auto",
             "client_hello": "browser",
             "client_pq": 1,
-            "client_ports": "",
+            "client_ports": "443,16100",
         })
 
     def test_explicit_values_and_sentinels_respected_on_create(self):
@@ -55,7 +56,7 @@ class CreateDefaultsTest(unittest.TestCase):
 
         ccfg, err = panel.normalize_client_cfg({
             "client_paths": 0, "client_transport": "",
-            "client_hello": "", "client_pq": -1,
+            "client_hello": "", "client_pq": -1, "client_ports": "",
         })
         self.assertEqual(err, "")
         self.assertEqual(ccfg, {
@@ -104,7 +105,8 @@ class FrontendDefaultsTest(unittest.TestCase):
         self.assertIn('port:16100, hop_range:"", obfs_prefix:"tls", '
                       'look_mode:"quic", look_name:""', html)
         self.assertIn('client_paths:2, client_transport:"auto", '
-                      'client_hello:"browser", client_pq:1, client_ports:""', html)
+                      'client_hello:"browser", client_pq:1, client_ports:"443,16100", '
+                      'extra_udp_ports:"443"', html)
         self.assertIn('outbound_policy:"auto", enabled:1, sort_order:100', html)
         self.assertIn('quota_limit_gb:1000, quota_mode:"both", quota_reset_day:1', html)
 

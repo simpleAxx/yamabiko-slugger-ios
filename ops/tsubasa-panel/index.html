@@ -995,7 +995,7 @@ function outboundPolicyBadge(pol) {
 function openServerModal(id = null) {
   const s = id ? cache.servers.find(x => x.id === id) : {
     name:"", ipv4:"", ipv6:"", enable_ipv4:1, enable_ipv6:1, port:16100, hop_range:"", obfs_prefix:"tls", look_mode:"quic", look_name:"",
-    client_paths:2, client_transport:"auto", client_hello:"browser", client_pq:1, client_ports:"", extra_udp_ports:"",
+    client_paths:2, client_transport:"auto", client_hello:"browser", client_pq:1, client_ports:"443,16100", extra_udp_ports:"443",
     tun_addr:"10.9.0.1/24", interface:"eth0", outbound_policy:"auto", enabled:1, sort_order:100,
     quota_limit_gb:1000, quota_mode:"both", quota_reset_day:1, quota_units:1000, group_tag:"", notes:""
   };

@@ -20,8 +20,11 @@ _spec.loader.exec_module(agent)
 
 
 class PanelExtraPortsTest(unittest.TestCase):
-    def test_default_empty(self):
+    def test_default_443_explicit_empty_opts_out(self):
         sv, err = panel.validate_server_fields({"name": "n"})
+        self.assertEqual(err, "")
+        self.assertEqual(sv["extra_udp_ports"], "443")  # new-node dual-port default
+        sv, err = panel.validate_server_fields({"name": "n", "extra_udp_ports": ""})
         self.assertEqual(err, "")
         self.assertEqual(sv["extra_udp_ports"], "")
 
