@@ -83,8 +83,14 @@ check("TOML control-char escaping", "'\\u{0:X4}'" in MGR and "function ConvertFr
 # 19/20: switch rollback, bat quoting/encoding, mesh logic
 check("switch/failover restore previous config on failure",
       MGR.count("prevConfigText") >= 2 and "prevCfgText" in MGR)
-check("bat quoted pick + utf8 codepage", 'echo "%pick%"' in BAT and "chcp 65001" in BAT
-      and "echo %pick%" not in BAT)
+# 2.5 regression: echo "%pick%" prints the quotes, so ^[0-9] never matched
+# and every number was rejected. Validate via $env:pick instead (also keeps
+# user input off the command line); bat stays pure ASCII (codepoints).
+check("bat numeric pick via env, pure ascii",
+      "$env:pick -match" in BAT and 'echo "%pick%"' not in BAT
+      and "echo %pick%" not in BAT and "findstr" not in BAT
+      and all(ord(c) < 128 for c in BAT)
+      and 'switch "%pick%"' in BAT)
 check("mesh exe hash mismatch refuses elevation",
       "拒绝 Mesh 提权" in MGR)
 check("exe signature/version-resource verified without executing",
