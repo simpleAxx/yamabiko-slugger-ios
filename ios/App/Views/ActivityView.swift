@@ -154,7 +154,7 @@ struct ActivityView: View {
                             }
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
                 }
             }
         }

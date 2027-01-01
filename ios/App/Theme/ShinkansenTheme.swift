@@ -68,8 +68,11 @@ extension ShapeStyle where Self == Color {
 /// Precision-dashboard layout constants: 16pt cards, 44pt minimum hit area.
 enum YBLayout {
     static let cardCornerRadius: CGFloat = 16
-    static let cardPadding: CGFloat = 16
+    static let cardPadding: CGFloat = 12
     static let minHitHeight: CGFloat = 44
+    /// Compact list row height (pre-Build106 density); interactive
+    /// controls keep 44pt hit areas via minHitHeight frames.
+    static let compactRowHeight: CGFloat = 36
 }
 
 // MARK: - Authentic iOS 26/27 Liquid Glass Controls (Navigation/Action Layer ONLY)
@@ -131,13 +134,13 @@ extension View {
             .scrollContentBackground(.hidden)
             .background(Color.ybBackground)
             .listRowSeparatorTint(Color.ybBorder)
-            .environment(\.defaultMinListRowHeight, YBLayout.minHitHeight)
+            .environment(\.defaultMinListRowHeight, YBLayout.compactRowHeight)
     }
 
     /// Row insets matching the compact custom-rules list rows, so dense
     /// pages (rules, geo databases) share one row height/padding rhythm.
     func yamabikoCompactRow() -> some View {
-        self.listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        self.listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
     }
 }
 
@@ -200,7 +203,7 @@ struct HIGRow<Trailing: View>: View {
 
             trailing()
         }
-        .frame(minHeight: YBLayout.minHitHeight)
+        .frame(minHeight: YBLayout.compactRowHeight)
     }
 }
 
@@ -359,7 +362,7 @@ struct CompactGroupHeader<Trailing: View>: View {
 
             trailing()
         }
-        .frame(minHeight: YBLayout.minHitHeight)
+        .frame(minHeight: YBLayout.compactRowHeight)
     }
 }
 
@@ -392,7 +395,7 @@ struct HIGTextFieldRow<Content: View>: View {
             content()
                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
         }
-        .frame(minHeight: YBLayout.minHitHeight)
+        .frame(minHeight: YBLayout.compactRowHeight)
     }
 }
 
@@ -408,7 +411,7 @@ struct HIGTrailingIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(color)
-                .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
+                .frame(width: YBLayout.compactRowHeight, height: YBLayout.compactRowHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)

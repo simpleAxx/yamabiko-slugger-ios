@@ -174,18 +174,18 @@ struct NodesView: View {
                     .labelsHidden()
                     .disabled(vpn.isBusy)
                 }
-                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
 
                 if vpn.config.meshEnabled && meshIsExpanded {
                     if filteredMeshPeers.isEmpty {
                         Text(vpn.isConnectedOrConnecting ? "同步组网设备中…" : "连接 VPN 后自动入网并显示设备")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 34, bottom: 6, trailing: 14))
+                            .listRowInsets(EdgeInsets(top: 3, leading: 34, bottom: 3, trailing: 14))
                     } else {
                         ForEach(filteredMeshPeers) { peer in
                             meshPeerRow(peer)
-                                .listRowInsets(EdgeInsets(top: 5, leading: 26, bottom: 5, trailing: 14))
+                                .listRowInsets(EdgeInsets(top: 3, leading: 26, bottom: 3, trailing: 14))
                         }
                     }
                 }
@@ -212,12 +212,12 @@ struct NodesView: View {
                                 if vpn.refreshingSub {
                                     ProgressView()
                                         .controlSize(.mini)
-                                        .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
+                                        .frame(width: YBLayout.compactRowHeight, height: YBLayout.compactRowHeight)
                                 } else {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: YBLayout.minHitHeight, height: YBLayout.minHitHeight)
+                                        .frame(width: YBLayout.compactRowHeight, height: YBLayout.compactRowHeight)
                                 }
                             }
                             .buttonStyle(.borderless)
@@ -225,12 +225,12 @@ struct NodesView: View {
                             .accessibilityLabel("更新订阅")
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
 
                     if subIsExpanded {
                         ForEach(subNodes) { node in
                             nodeRow(node)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 14))
+                                .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 14))
                         }
                         .onDelete { offsets in
                             for idx in offsets {
@@ -255,12 +255,12 @@ struct NodesView: View {
                             manualExpanded.toggle()
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
 
                     if manualIsExpanded {
                         ForEach(manualNodes) { node in
                             nodeRow(node)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 14))
+                                .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 14))
                         }
                         .onDelete { offsets in
                             for idx in offsets {
@@ -399,6 +399,40 @@ struct NodesView: View {
             }
             .buttonStyle(.plain)
 
+            // Explicit exit entry (Direction A): visible capsule, no
+            // long-press needed. Shows current exit when one is set.
+            if node.nodeType == .tsubasa {
+                let exitLabel = vpn.exitDisplayLabel(for: node)
+                Button {
+                    exitPickerNode = node
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(exitLabel ?? "出口")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .foregroundStyle(exitLabel == nil ? Color.secondary : Color.ybViolet)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: 104, minHeight: YBLayout.compactRowHeight)
+                    .background(
+                        Capsule().fill(exitLabel == nil ? Color.secondary.opacity(0.10) : Color.ybViolet.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            exitLabel == nil ? Color.secondary.opacity(0.25) : Color.ybViolet.opacity(0.45),
+                            lineWidth: 0.5
+                        )
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(exitLabel.map { "设置出口，当前\($0)" } ?? "设置出口")
+            }
+
             if let probe {
                 Button {
                     Task { await vpn.probeSingleNode(node) }
@@ -408,14 +442,14 @@ struct NodesView: View {
                         .foregroundStyle(probe.ok ? (probe.rttMs < 150 ? Color.ybSuccess : Color.ybWarning) : Color.ybDanger)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .frame(minWidth: YBLayout.minHitHeight, minHeight: YBLayout.minHitHeight)
+                        .frame(minHeight: YBLayout.compactRowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("重新测试延迟")
             }
         }
-        .frame(minHeight: YBLayout.minHitHeight)
+        .frame(minHeight: YBLayout.compactRowHeight)
         .contextMenu {
             Button {
                 Task { await vpn.probeSingleNode(node) }

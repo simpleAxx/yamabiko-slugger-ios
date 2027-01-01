@@ -452,7 +452,7 @@ private struct RuleSubscriptionView: View {
             .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
-        .environment(\.defaultMinListRowHeight, 44)
+        .environment(\.defaultMinListRowHeight, 32)
         .navigationTitle("规则订阅与导入")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -674,7 +674,7 @@ private struct CustomRulesListView: View {
             .listRowBackground(Color.ybCard)
         }
         .yamabikoCompactList()
-        .environment(\.defaultMinListRowHeight, 44)
+        .environment(\.defaultMinListRowHeight, 32)
         .searchable(text: $searchText, prompt: "搜索域名、IP 或规则类型")
         .environment(\.editMode, .constant(isReordering && searchText.isEmpty && actionFilter == "all" ? .active : .inactive))
         .navigationTitle("自定义规则")
