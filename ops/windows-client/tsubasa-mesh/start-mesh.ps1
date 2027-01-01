@@ -1,4 +1,5 @@
-﻿param(
+﻿# start-mesh 1.4
+param(
     [string]$Name = "",
     [switch]$Quiet
 )
@@ -74,18 +75,46 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "加入 Mesh 组网失败 (exit $LASTEXITCODE)" }
     }
     $cfgPath = Join-Path $MeshDir "mesh-client.toml"
-    # Control endpoint is a top-level "control" key in this config
-    # format; a [control] table with listen= is rejected as unknown
-    # (314.03, found on ASU). It must precede any [section], and the
-    # main config's own control=9301 line must not be duplicated.
-    $lines = @("control = `"127.0.0.1:9302`"")
-    if (Test-Path $mainCfg -PathType Leaf) {
-        # Explicit UTF8: PS5.1 Get-Content defaults to ANSI and would
-        # corrupt non-ASCII node names/passwords in the copy.
-        $lines += @([System.IO.File]::ReadAllLines($mainCfg, [System.Text.Encoding]::UTF8) |
-            Where-Object { $_ -notmatch '^\s*control\s*=' })
+    # Build the Mesh config from mesh.toml (the panel-written,
+    # mesh-only config: own tun-addr, no exit, no SOCKS), NOT by
+    # copying the main client config. A main-config copy makes the
+    # Mesh process a second full client fighting the running core
+    # for socks-listen 1081 and the same tun-addr; it exited
+    # immediately on ASU (2027-01-01) with no log to show why.
+    # Only two lines are rewritten: control (top-level key; a
+    # [control] table is rejected as unknown) and [mesh] dir
+    # (identity lives directly in $MeshDir under scheme A, while
+    # mesh.toml still says dir = "mesh" from the sibling layout).
+    $meshToml = Join-Path $MeshDir "mesh.toml"
+    if (Test-Path $meshToml -PathType Leaf) {
+        $srcLines = [System.IO.File]::ReadAllLines($meshToml, [System.Text.Encoding]::UTF8)
+        $lines = @()
+        $inMesh = $false
+        $sawControl = $false
+        $sawDir = $false
+        foreach ($ln in $srcLines) {
+            if ($ln -match '^\s*\[([^\]]+)\]') {
+                $inMesh = ($matches[1].Trim() -ieq "mesh")
+                $lines += $ln
+                continue
+            }
+            if (-not $inMesh -and $ln -match '^\s*control\s*=') {
+                if (-not $sawControl) { $lines += "control = `"127.0.0.1:9302`""; $sawControl = $true }
+                continue
+            }
+            if ($inMesh -and $ln -match '^\s*dir\s*=') {
+                if (-not $sawDir) { $lines += "dir = `"$($MeshDir.Replace('\','/'))`""; $sawDir = $true }
+                continue
+            }
+            $lines += $ln
+        }
+        if (-not $sawControl) { $lines = @("control = `"127.0.0.1:9302`"") + $lines }
+        if (-not $sawDir) { $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"") }
+    } else {
+        # No mesh.toml yet (join above should have created one):
+        # minimal mesh-only config, never a main-config copy.
+        $lines = @("control = `"127.0.0.1:9302`"", "", "[mesh]", "find = true", "dir = `"$($MeshDir.Replace('\','/'))`"")
     }
-    $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"")
     [System.IO.File]::WriteAllText($cfgPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
     # mesh-client.toml carries node passwords + subscription URL:
     # restrict to Administrators + SYSTEM + the current user.
@@ -94,7 +123,9 @@ try {
         & $icacls $cfgPath /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" "$($env:USERDOMAIN)\$($env:USERNAME):F" | Out-Null
     } catch { }
     Say "正在启动 Mesh 组网..."
-    $proc = Start-Process -FilePath $exe -ArgumentList @("-config", "`"$cfgPath`"") -WindowStyle Hidden -WorkingDirectory $MeshDir -PassThru
+    # Redirect stdout/stderr to mesh.out/err.log (1.3 dropped this
+    # and a Mesh that exited instantly left no evidence at all).
+    $proc = Start-Process -FilePath $exe -ArgumentList @("-config", "`"$cfgPath`"") -WindowStyle Hidden -WorkingDirectory $MeshDir -RedirectStandardOutput (Join-Path $MeshDir "mesh.out.log") -RedirectStandardError (Join-Path $MeshDir "mesh.err.log") -PassThru
     $deadline = (Get-Date).AddSeconds(10)
     $up = $false
     while ((Get-Date) -lt $deadline) {
@@ -103,7 +134,14 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if (-not $up) {
-        throw "Mesh 进程启动后控制端口 9302 未就绪（进程已退出=$($proc.HasExited)）"
+        $errTail = ""
+        try {
+            $errFile = Join-Path $MeshDir "mesh.err.log"
+            if (Test-Path $errFile -PathType Leaf) {
+                $errTail = ((Get-Content $errFile -Tail 3 -Encoding UTF8 -ErrorAction Stop) -join " | ")
+            }
+        } catch { }
+        throw "Mesh 进程启动后控制端口 9302 未就绪（进程已退出=$($proc.HasExited)）$errTail"
     }
     Say "Mesh 组网已启动。"
 } catch {

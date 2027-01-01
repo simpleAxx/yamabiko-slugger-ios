@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.22"
+$ManagerVersion = "2.23"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -2029,6 +2029,9 @@ function Sync-Manifest {
                     # Keep the elevation hash pin in step with a
                     # legitimate manifest update of the Mesh script.
                     try { $State.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($item.Full)) } catch { }
+                    # A new Mesh script must retry immediately, not
+                    # sit out the 15-minute keep-alive throttle.
+                    try { $State.lastMeshStartAttempt = "" } catch { }
                 }
                 if ($isExeUpdate) {
                     if ($meshWasRunning) {

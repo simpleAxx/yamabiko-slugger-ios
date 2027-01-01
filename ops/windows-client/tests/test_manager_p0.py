@@ -144,8 +144,8 @@ check("exe update stops and restarts mesh",
 check("backups live in backups folder",
       "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
       and '"backups"' in MGR)
-check("manager version bumped to 2.22",
-      '$ManagerVersion = "2.22"' in MGR)
+check("manager version bumped to 2.23",
+      '$ManagerVersion = "2.23"' in MGR)
 # Mesh keep-alive: periodic rounds must relaunch a dead Mesh on their
 # own (ASU 2027-01-01: config fixed by sync, Mesh stayed down because
 # only the start flow ever invoked Start-MeshCompanion).
@@ -171,6 +171,14 @@ _stripped = re.sub(r"[ \t]*# <MESH_COMPANION_BEGIN>.*?# <MESH_COMPANION_END>[ \t
 check("stripped manager has no mesh keep-alive references",
       "Ensure-MeshCompanionRunning" not in _stripped
       and "lastMeshEnsure" not in _stripped.split("lastMeshEnsure = [datetime]")[0].split("function Start-WatchLoop")[-1])
+
+check("start-mesh builds config from mesh.toml, not main copy",
+      "mesh-only config" in MESH and "ReadAllLines($meshToml" in MESH
+      and "Where-Object { $_ -notmatch" not in MESH)
+check("start-mesh redirects mesh logs",
+      "RedirectStandardError" in MESH and "mesh.err.log" in MESH)
+check("mesh script update clears keep-alive throttle",
+      MGR.count('lastMeshStartAttempt = ""') >= 2)
 
 print()
 if FAILURES:
