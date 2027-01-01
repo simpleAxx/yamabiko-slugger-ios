@@ -106,7 +106,7 @@ public struct StreamConfig: Sendable {
     /// Platform default receive & send bounds: tuned on iOS for 500–1000+ Mbps bidirectional BDP
     /// (32 MiB connWindow unlocks full 8 MiB single-stream server fairShare = left/4; 16 MiB streamWindow;
     /// 4 MiB sendBuffer; 14 MiB max in-flight upload cap prevents BBR Startup 2.885x overshoot from
-    /// retaining >14 MiB of SenderStripe ownBytes), while `iosRecvCapLimit` (24 MiB) + MemoryPressure
+    /// retaining >14 MiB of SenderStripe ownBytes), while `iosRecvCapLimit` (32 MiB, Build 97) + MemoryPressure
     /// trimming keep NE peak RSS below Apple's 50 MiB Jetsam ceiling. Build 94: recvCap raised
     /// 16→24 MiB and span/sets doubled toward official Go (68 MiB / 262144 / 4096 at 32 MiB
     /// connWindow) — at jp-cloud-v6 RTT ~270 ms with 8–12% loss, a single hole held >16 MiB
@@ -158,8 +158,11 @@ public struct StreamConfig: Sendable {
     public var reads310: (@Sendable () -> Bool)?
     /// Reports whether the peer supports `Cap312` stream frames (`0x10`–`0x1F`), brief stripes, and multi-path lanes.
     public var reads312: (@Sendable () -> Bool)?
-    /// Called immediately before `maxPacket()` when a stream report is due (`again` = repeating with no new arrivals).
-    public var reporting: (@Sendable (Bool) -> Void)?
+    /// Called immediately before `maxPacket()` when a stream report is due, with the lane
+    /// at hand (`again` = repeating with no new arrivals). Official Go `Config.Reporting
+    /// func(path uint8, again bool)`: the tunnel report rides the same path so the peer's
+    /// per-path account is not credited on a path the report never travelled.
+    public var reporting: (@Sendable (UInt8, Bool) -> Void)?
     /// Bytes owed for tunnel-layer `FieldReport` TLVs (`link.owedBytes()`, v313.05).
     /// Reserved once per send turn on the first cuttable data packet.
     public var owed: (@Sendable () -> Int)?
@@ -202,7 +205,7 @@ public struct StreamConfig: Sendable {
         spread: (@Sendable () -> Int)? = nil,
         reads310: (@Sendable () -> Bool)? = nil,
         reads312: (@Sendable () -> Bool)? = nil,
-        reporting: (@Sendable (Bool) -> Void)? = nil,
+        reporting: (@Sendable (UInt8, Bool) -> Void)? = nil,
         owed: (@Sendable () -> Int)? = nil,
         sendDatagramPacket: (@Sendable (_ streamID: UInt64, _ payload: Data) -> Bool)? = nil,
         maxDatagramPacket: (@Sendable () -> Int)? = nil,
@@ -2114,11 +2117,14 @@ public final class StreamConn: @unchecked Sendable {
     // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
     /// iOS ceiling on `recvCap()` (official Go: `2*ConnWindow + 4 MiB` = 68 MiB at the
-    /// 32 MiB default window, no ceiling). 24 MiB balances hole tolerance on high-RTT
+    /// 32 MiB default window, no ceiling). Build 97: 24→32 MiB — field logs show
+    /// ~35 MiB headroom under the 50 MiB ceiling during speed tests, so the extra
+    /// 8 MiB of hole tolerance is affordable; past the cap packets still drop
+    /// unacknowledged (official behaviour), never GONE. 32 MiB balances hole tolerance on high-RTT
     /// lossy paths against the 50 MiB NE Jetsam limit (held stripe bytes + reader
     /// buffers + sender in-flight share that budget; MemoryPressure trimming sheds
     /// caches first). Past the cap, member packets drop unacknowledged — never GONE.
-    public static let iosRecvCapLimit: Int = 24 << 20
+    public static let iosRecvCapLimit: Int = 32 << 20
 
     public static func computeRecvCap(connWindow: UInt64, isIOS: Bool) -> Int {
         let raw = Int(clamping: (connWindow &* 2) &+ UInt64(4 << 20))
@@ -3668,7 +3674,7 @@ public final class StreamConn: @unchecked Sendable {
 
     private func reporting() {
         if let repFn = cfg.reporting, (ackNow || ackDue != nil) {
-            repFn(repeating && !news)
+            repFn(activeLanePath, repeating && !news)
         }
     }
 

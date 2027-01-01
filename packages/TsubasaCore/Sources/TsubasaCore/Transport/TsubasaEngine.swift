@@ -895,8 +895,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             reads312: { [weak self] in
                 self?.stateLock.withLock { $0.link?.hasCapability(TsubasaCrypto.cap312) ?? false } ?? false
             },
-            reporting: { [weak self] again in
-                self?.reportStreamNow(again: again)
+            reporting: { [weak self] path, again in
+                self?.reportStreamNow(path: path, again: again)
             },
             owed: { [weak self] in
                 self?.stateLock.withLock { $0.link?.owedBytes() ?? 0 } ?? 0
@@ -978,12 +978,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         return link.streamPaths().most
     }
 
-    private func reportStreamNow(again: Bool) {
+    private func reportStreamNow(path: UInt8, again: Bool) {
         let link = stateLock.withLock { st -> TsubasaLink? in
             guard st.running, st.transport.isDatagram else { return nil }
             return st.link
         }
-        link?.reportNow(again: again)
+        link?.reportNow(path: path, again: again)
     }
 
     private func maxStreamPacket() -> Int {
@@ -1765,6 +1765,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         // Always declare Wire v2 FieldEvery(250ms) so unified PathEstimator & PathSet track RTT/loss/delivery.
         link.wantReports(0.250)
+        // Build 97: declare carry (official `SayCarry(carryOf)` + local `Carry`).
+        // Without it the server spread downloads over every timed path unbounded,
+        // while local spread limiting (Build 96) only bound our own sending.
+        link.carry(effectivePaths)
+        link.sayCarry(effectivePaths)
 
         let needReorder = cfg.reorder || wire.pathCount > 1
         let rb: ReorderBuffer? = needReorder ? {
@@ -2019,6 +2024,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             link.enableObfs(overhead: wire.shaperOverhead)
         }
         link.wantReports(0.250)
+        link.sayCarry(1) // single-flow transport: official carryOf = 1
 
         let rb: ReorderBuffer? = cfg.reorder ? {
             let b = ReorderBuffer(start: 0, maxDepth: 256, hold: .milliseconds(40))
@@ -2313,6 +2319,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         )
 
         link.wantReports(0.250)
+        link.sayCarry(1) // single-flow transport: official carryOf = 1
 
         let installed: (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int)? = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, LocalTCPBridge?, UInt64, UInt64, Int)? in
             // Stale TCP/TLS escalation: the dial has no cancellation, so

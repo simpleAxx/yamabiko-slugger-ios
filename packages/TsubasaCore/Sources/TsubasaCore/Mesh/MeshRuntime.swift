@@ -2198,18 +2198,26 @@ public final class MeshRuntime: @unchecked Sendable {
                 let half = halfLocked(&st, for: pid)
                 for sess in targets {
                     sess.link.sayHave(digest: digest.raw, half: half)
-                    for pkt in sess.link.tell() {
-                        w.toSend.append((pkt, sess))
-                    }
-                    for probe in sess.link.pathProbes() {
-                        w.toSend.append((probe, sess))
-                    }
-                    // `CapProbed` PMTU bursts queued on this link (see Engine fast tick).
-                    for probe in sess.link.reachProbes() {
-                        w.toSend.append((probe.wire, sess))
-                    }
                     let txAge = now.timeIntervalSince(sess.lastTX)
                     let rxAge = now.timeIntervalSince(sess.lastRX)
+                    // Build 97 Mesh idle gate (official 314.67: an unused mesh
+                    // stops spraying packets): with no data crossing and nothing
+                    // due to declare, skip tell/probes this tick — the 10 s
+                    // keepalive below still proves liveness, and a digest change
+                    // makes the link due, so gossip is not delayed.
+                    let idle = !sess.link.isBusy && !sess.link.isDue && rxAge < 12.0 && txAge < 10.0
+                    if !idle {
+                        for pkt in sess.link.tell() {
+                            w.toSend.append((pkt, sess))
+                        }
+                        for probe in sess.link.pathProbes() {
+                            w.toSend.append((probe, sess))
+                        }
+                        // `CapProbed` PMTU bursts queued on this link (see Engine fast tick).
+                        for probe in sess.link.reachProbes() {
+                            w.toSend.append((probe.wire, sess))
+                        }
+                    }
                     if txAge >= 10.0 || (rxAge >= 12.0 && txAge >= 2.0) {
                         w.toSend.append((sess.link.keepaliveOn(path: 0).wire, sess))
                     }
@@ -2217,8 +2225,12 @@ public final class MeshRuntime: @unchecked Sendable {
                 let rttNs = Int64(max(best.link.minRTTSeconds(), best.link.handshakeRTTSeconds()) * 1e9)
                 m.measured(MeshLink(to: pid, rttNs: rttNs, loss: best.link.inboundLoss(), rate: best.link.btlBwBytesPerSec(), via: !best.isDirect), now: now)
 
-                // NAT / IPv6 firewall hole-punching knock every 5s when relayed-only
-                if !best.isDirect && now.timeIntervalSince(best.lastKnockAt) >= 5.0 {
+                // NAT / IPv6 firewall hole-punching knock when relayed-only.
+                // Build 97: 5 s unconditional → 10 s, and only while a talk is
+                // open or the peer was heard from recently (idle mesh power).
+                let talkBusy = (st.talks[pid]?.conn.openStreamCount ?? 0) > 0
+                if !best.isDirect && now.timeIntervalSince(best.lastKnockAt) >= 10.0
+                    && (talkBusy || now.timeIntervalSince(best.lastRX) < 30.0) {
                     best.lastKnockAt = now
                     if let node = m.node(pid) {
                         w.knocks.append(contentsOf: directCandidatesLocked(&st, for: node))
@@ -3199,10 +3211,10 @@ public final class MeshRuntime: @unchecked Sendable {
             },
             reads310: { true },
             reads312: { true },
-            reporting: { [weak self] again in
+            reporting: { [weak self] path, again in
                 guard let self else { return }
                 self.stateLock.withLock { s in
-                    self.bestSessionLocked(&s, for: peerID, preferredRelay: relayBy)?.link.reportNow(again: again)
+                    self.bestSessionLocked(&s, for: peerID, preferredRelay: relayBy)?.link.reportNow(path: path, again: again)
                 }
             },
             owed: { [weak self] in

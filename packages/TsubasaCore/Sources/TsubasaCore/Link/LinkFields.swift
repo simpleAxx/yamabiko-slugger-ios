@@ -361,14 +361,25 @@ extension TsubasaLink {
         onReportLock.withLock { $0.callbacks.append(callback) }
     }
 
-    /// Marks every path that received packets since its last report (or `retold` on `again: true`)
-    /// so the next outbound datagram carries a `FieldReport`.
-    public func reportNow(again: Bool) {
+    /// Marks paths that received application data since their last report (or `retold`
+    /// on `again: true`) so the next outbound datagram carries a `FieldReport`.
+    /// Official Go `Link.ReportNow(path, again)`: a path that carried keepalives alone
+    /// (no data since it was last told) is not sprayed into this report — it is
+    /// reported when due, on itself, so its round trip stays its own. The path the
+    /// stream report itself goes on is always included.
+    public func reportNow(path: UInt8, again: Bool) {
         guard ctl.everyNanos != 0 else { return }
         let news: UInt32 = recvLock.withLock { st in
             var bits: UInt32 = 0
             for i in 0..<st.paths.count {
-                if st.paths[i].pkts != st.paths[i].toldPkts {
+                let p = st.paths[i]
+                let dataSinceTold: Bool
+                if let dataAt = p.dataAt, let toldAt = p.toldAt {
+                    dataSinceTold = dataAt >= toldAt
+                } else {
+                    dataSinceTold = true
+                }
+                if p.pkts != p.toldPkts && (i == Int(path) || dataSinceTold) {
                     bits |= (UInt32(1) << UInt32(i))
                 }
             }
@@ -694,6 +705,17 @@ extension TsubasaLink {
         FrameCodec.appendBE16(&v, Self.u16Clamp(maxWire))
         return ctl.declare(tag: FrameCodec.fieldShape, val: v)
     }
+
+    /// Sets how many paths may carry this end's traffic at once locally
+    /// (official Go `Link.Carry`); `sayCarry` tells the peer the same number so
+    /// its sending keeps to it too. Build 97: neither was ever called, so the
+    /// server spread downloads over every timed path without bound.
+    public func carry(_ n: Int) {
+        pathSet.setCarry(n)
+    }
+
+    /// Whether application data crossed recently (official `Link.Busy`).
+    public var isBusy: Bool { pathSet.isBusy() }
 
     @discardableResult
     public func sayCarry(_ carry: Int) -> Bool {

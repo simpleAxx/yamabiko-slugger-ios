@@ -10,11 +10,11 @@ import XCTest
 /// Go clients (recvCap 68 MiB, no fuse) on the same path did not.
 final class RecvCapTests: XCTestCase {
     func testIOSRecvCapRaisedTo24MiB() {
-        XCTAssertEqual(StreamConn.iosRecvCapLimit, 24 << 20)
+        XCTAssertEqual(StreamConn.iosRecvCapLimit, 32 << 20)
         // Default 32 MiB window: raw official formula is 68 MiB, iOS caps at 24.
         XCTAssertEqual(
             StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true),
-            24 << 20)
+            32 << 20)
     }
 
     func testNonIOSRecvCapMatchesOfficialFormula() {
