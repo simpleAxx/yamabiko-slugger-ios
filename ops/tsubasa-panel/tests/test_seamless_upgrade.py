@@ -186,15 +186,16 @@ class PanelBatchHttpTest(unittest.TestCase):
 
 
 class StageButtonVisibilityTest(unittest.TestCase):
-    """双端口启动按钮仅跨代显示；最新代际未知时保留；并行中不重复启动。"""
+    """双端口启动按钮常显（同代/已最新也可手动设置）；并行中不重复启动。"""
 
-    def test_stage_button_only_cross_gen(self):
+    def test_stage_button_always_visible(self):
         path = os.path.join(os.path.dirname(__file__), "..", "index.html")
         with open(path, encoding="utf-8") as f:
             html = f.read()
         self.assertIn(
-            '${(isMajor || !latestGen) && !isStaging ? `<button class="btn btn-sm btn-warn" '
+            '${!isStaging ? `<button class="btn btn-sm btn-warn" '
             'onclick="openStageModal(', html)
+        self.assertNotIn('(isMajor || !latestGen) && !isStaging', html)
         # 状态列/筛选/迁移进度保留不动
         self.assertIn('["staging","双端口并行中"]', html)
         self.assertIn("双端口状态与流量", html)
