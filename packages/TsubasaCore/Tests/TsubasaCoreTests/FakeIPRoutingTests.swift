@@ -132,6 +132,22 @@ final class FakeIPRoutingTests: XCTestCase {
         XCTAssertTrue(bridge.interceptOutbound([syn(dstIP: unmappedFake, srcPort: 51002)], allowNewStreams: false).isEmpty)
         // Mapped FakeIP still routes by hostname as before.
         XCTAssertTrue(bridge.interceptOutbound([syn(dstIP: mappedFake, srcPort: 51003)], allowNewStreams: true).isEmpty)
+        // Regression (Build 110): the handshake ACK / payload for a
+        // mapped FakeIP flow must stay captured by the bridge. If the
+        // SYN did not register its flow key, these packets leaked to
+        // passthrough and every domain flow died retx-exhausted.
+        let handshakeAck = Self.buildTCP(
+            srcIP: 0x0A09_002A, srcPort: 51003, dstIP: mappedFake,
+            dstPort: 443, seq: 1001, flags: 0x10)
+        XCTAssertTrue(
+            bridge.interceptOutbound([handshakeAck], allowNewStreams: true).isEmpty,
+            "mapped FakeIP ACK must be captured, not passthrough")
+        let payload = Self.buildTCP(
+            srcIP: 0x0A09_002A, srcPort: 51003, dstIP: mappedFake,
+            dstPort: 443, seq: 1001, flags: 0x18)
+        XCTAssertTrue(
+            bridge.interceptOutbound([payload], allowNewStreams: true).isEmpty,
+            "mapped FakeIP payload must be captured, not passthrough")
 
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline,

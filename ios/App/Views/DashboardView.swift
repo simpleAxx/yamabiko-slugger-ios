@@ -88,6 +88,9 @@ struct DashboardView: View {
                         if node.paths > 1 {
                             capabilityChip("\(node.paths) 路并发", highlighted: false)
                         }
+                        if !node.serverPorts.isEmpty {
+                            capabilityChip("ports \(node.serverPorts)", highlighted: false)
+                        }
                         if !node.portHop.isEmpty {
                             capabilityChip("端口跳跃", highlighted: false)
                         }

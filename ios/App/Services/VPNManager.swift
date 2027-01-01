@@ -709,6 +709,10 @@ final class VPNManager {
             }
             do {
                 _ = try ConfigParsers.parsePortRange(node.portHop)
+                _ = try ConfigParsers.parsePorts(node.serverPorts)
+                if !node.serverPorts.isEmpty && (node.transport == "tcp" || node.transport == "faketcp") {
+                    throw NSError(domain: "Yamabiko", code: 14, userInfo: [NSLocalizedDescriptionKey: "ports= 仅支持 UDP / auto / faketcp-auto 传输"])
+                }
             } catch {
                 return (nil, error.localizedDescription)
             }
@@ -1307,6 +1311,7 @@ final class VPNManager {
         node.lookName = node.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         node.hello = node.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.serverPorts = node.serverPorts.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard ServerEndpoint.parse(node.server) != nil else {
             throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "服务器地址必须为 主机:端口"])
@@ -1331,6 +1336,13 @@ final class VPNManager {
                 throw NSError(domain: "Yamabiko", code: 13, userInfo: [NSLocalizedDescriptionKey: "Fake-TCP 端口必须为 0-65535"])
             }
             _ = try ConfigParsers.parsePortRange(node.portHop)
+            // Normalize ports= (443,16100); invalid input is rejected
+            // here instead of silently dialing the main port.
+            node.serverPorts = try ConfigParsers.parsePorts(node.serverPorts)
+                .map(String.init).joined(separator: ",")
+            if !node.serverPorts.isEmpty && (node.transport == "tcp" || node.transport == "faketcp") {
+                throw NSError(domain: "Yamabiko", code: 14, userInfo: [NSLocalizedDescriptionKey: "ports= 仅支持 UDP / auto / faketcp-auto 传输"])
+            }
         } else {
             node.pqEnabled = false
             node.obfsEnabled = false
