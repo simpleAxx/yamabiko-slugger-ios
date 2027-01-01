@@ -44,6 +44,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Persistence file for domain-probe verdicts: App Group container when
     /// entitled, otherwise the extension's private Application Support.
+    private static func fakeIPCacheFileURL() -> URL? {
+        let fm = FileManager.default
+        if let group = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.\(mainBundleID)") {
+            return group.appendingPathComponent("fakeip-cache.json")
+        }
+        return fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("fakeip-cache.json")
+    }
+
     private static func domainProbeCacheFileURL() -> URL? {
         let fm = FileManager.default
         if let group = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.\(mainBundleID)") {
@@ -196,7 +205,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let isStandalone = (config.standaloneProxy != nil)
         let needsMeshExit = !config.meshExitSpec.isEmpty || CustomRuleEngine.shared.hasLaneRules
         let useFakeIP = isStandalone || needsMeshExit || ((config.isRuleMode || config.isDirectMode) && configuredFakeIPEnabled)
-        FakeIPPool.shared.reset()
+        FakeIPPool.shared.configurePersistence(fileURL: Self.fakeIPCacheFileURL())
         FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: customPayload.fakeIPFilter)
         engine.logExternal("rules: custom=\(CustomRuleEngine.shared.rulesCount) directCIDRs=\(CustomRuleEngine.shared.directCIDRs.count) geoipCN=\(CustomRuleEngine.shared.geoipCNCount) geosite=\(CustomRuleEngine.shared.geositeCategoryCount)cat/\(CustomRuleEngine.shared.geositeEntryCount) fakeip=\(useFakeIP) mode=\(config.routingPolicy)")
         if CustomRuleEngine.shared.geoipCNIsBuiltinFallback {
@@ -627,7 +636,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     || !(prevConfig?.meshExitSpec.isEmpty ?? true)
                     || CustomRuleEngine.shared.hasLaneRules
                     || (((prevConfig?.isRuleMode ?? false) || (prevConfig?.isDirectMode ?? false)) && prevFakeIPEnabled)
-                FakeIPPool.shared.reset()
                 FakeIPPool.shared.configure(enabled: prevUseFakeIP,
                                             filterPatterns: prevPayload?.fakeIPFilter ?? [])
                 self.engine.logExternal("tunnel: hotSwitch rules/MitM rolled back")
@@ -647,7 +655,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let useFakeIP = isStandalone || needsMeshExit || ((newConfig.isRuleMode || newConfig.isDirectMode) && self.configuredFakeIPEnabled)
             let useSelectiveFastPath = !isStandalone && !needsMeshExit && useFakeIP
             if envelopeApplied, let payload = envelopePayload {
-                FakeIPPool.shared.reset()
                 FakeIPPool.shared.configure(enabled: useFakeIP, filterPatterns: payload.fakeIPFilter)
             }
             if prevConfig?.standaloneProxy != newConfig.standaloneProxy || prevConfig?.meshExitSpec != newConfig.meshExitSpec || self.activeSettingsIncludeFakeIP != useFakeIP {

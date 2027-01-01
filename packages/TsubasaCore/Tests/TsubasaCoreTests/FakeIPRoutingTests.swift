@@ -64,6 +64,21 @@ final class FakeIPRoutingTests: XCTestCase {
         XCTAssertFalse(engine.shouldFakeIPForMitM(host: "other.example.net"))
     }
 
+    func testPersistenceRestoresMappingsAcrossPoolInstances() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fakeip-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // Seed cache file as a previous extension process would have saved it.
+        let seeded: [String: String] = [String(0xC612_1020): "www.example.com", String(0xC612_1021): "api.example.net"]
+        try JSONSerialization.data(withJSONObject: seeded).write(to: url)
+        let pool = FakeIPPool()
+        pool.configurePersistence(fileURL: url)
+        XCTAssertEqual(pool.lookupDomain(forIPv4: 0xC612_1020), "www.example.com")
+        XCTAssertEqual(pool.allocate(domain: "www.example.com"), 0xC612_1020,
+                       "restored domain keeps its cached FakeIP")
+        XCTAssertNotEqual(pool.allocate(domain: "new.example.org"), 0xC612_1020)
+    }
+
     // MARK: - Unmapped FakeIP fails closed
 
     func testBridgeRSTsUnmappedFakeIPWithoutDialing() {

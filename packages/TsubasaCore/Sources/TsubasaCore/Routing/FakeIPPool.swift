@@ -44,7 +44,11 @@ public final class FakeIPPool: @unchecked Sendable {
         var ring: [UInt32] = []
         var ringHead: Int = 0
         var nextIP: UInt32 = FakeIPPool.poolStart
+        var persistenceURL: URL? = nil
+        var saveScheduled: Bool = false
+        var dirtySinceSave: Int = 0
     }
+    private let saveQueue = DispatchQueue(label: "fakeip-pool-save", qos: .utility)
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
@@ -69,6 +73,53 @@ public final class FakeIPPool: @unchecked Sendable {
         lock.withLock { st in
             st.enabled = enabled
             st.filterPatterns = merged
+        }
+    }
+
+    /// Persist mappings so OS-cached FakeIPs survive extension restarts and
+    /// subscription-refresh hotSwitches. Without this, every reset orphans
+    /// cached 198.18.x.x answers and TCP flows RST as "mapping missing"
+    /// while real-IP UDP (e.g. Google QUIC) keeps working (log id78).
+    public func configurePersistence(fileURL: URL?) {
+        guard let fileURL else { return }
+        var loaded: [(UInt32, String)] = []
+        if let data = try? Data(contentsOf: fileURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+            for (k, v) in obj {
+                if let ip = UInt32(k), Self.isFakeIP(ip), !v.isEmpty { loaded.append((ip, v)) }
+            }
+        }
+        loaded.sort { $0.0 < $1.0 }
+        lock.withLock { st in
+            st.persistenceURL = fileURL
+            for (ip, domain) in loaded.suffix(Self.maxEntries) {
+                let host = Self.normalizeDomain(domain)
+                guard !host.isEmpty, st.ipToDomain[ip] == nil, st.domainToIP[host] == nil else { continue }
+                st.ipToDomain[ip] = host
+                st.domainToIP[host] = ip
+                st.ring.append(ip)
+                if ip >= st.nextIP { st.nextIP = ip >= Self.poolEnd ? Self.poolStart : ip + 1 }
+            }
+        }
+    }
+
+    private func scheduleSaveLocked(_ st: inout State) {
+        guard st.persistenceURL != nil else { return }
+        st.dirtySinceSave += 1
+        guard !st.saveScheduled, st.dirtySinceSave >= 16 else { return }
+        st.saveScheduled = true
+        st.dirtySinceSave = 0
+        saveQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            let snapshot: (URL, [String: String])? = self.lock.withLock { st in
+                st.saveScheduled = false
+                guard let url = st.persistenceURL else { return nil }
+                return (url, Dictionary(uniqueKeysWithValues: st.ipToDomain.map { (String($0.key), $0.value) }))
+            }
+            guard let (url, dict) = snapshot,
+                  let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
         }
     }
 
@@ -131,6 +182,7 @@ public final class FakeIPPool: @unchecked Sendable {
             st.domainToIP[host] = candidate
             st.ipToDomain[candidate] = host
             st.ring.append(candidate)
+            scheduleSaveLocked(&st)
             return candidate
         }
     }
