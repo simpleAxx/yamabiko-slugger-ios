@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.25"
+$ManagerVersion = "2.26"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -907,9 +907,29 @@ function Parse-TsubasaNode {
             $tunIp = "$tunIp/24"
         }
 
+        # ports=443,16100 (dual-port migration): the core dials these
+        # UDP ports of the server instead of only the link port. Parse,
+        # validate and carry through; dropping it silently pinned
+        # Windows to the main port while iOS already used 443.
+        $ports = ""
+        if ($q.ContainsKey("ports") -and $q["ports"]) {
+            if ($transport -in @("tcp", "faketcp")) { return $null }
+            $portNums = @()
+            foreach ($part in ($q["ports"] -split ",")) {
+                $pn = 0
+                if (-not [int]::TryParse($part.Trim(), [ref]$pn) -or $pn -lt 1 -or $pn -gt 65535) { return $null }
+                if ($portNums -contains $pn) { return $null }
+                $portNums += $pn
+            }
+            if ($portNums.Count -lt 1 -or $portNums.Count -gt 8) { return $null }
+            $ports = ($portNums -join ",")
+        }
+
         $hostPart = if ($u.Host.Contains(':') -and -not $u.Host.StartsWith('[')) { "[$($u.Host)]" } else { $u.Host }
         $addr = "${hostPart}:$($u.Port)"
-        $profileKey = Get-StringHash -Text ("$pw`n$transport`n$obfs`n$look`n$sni`n$tunIp")
+        # Ports join the profile key: server-ports is a global core
+        # setting, so exits grouped into one config must share it.
+        $profileKey = Get-StringHash -Text ("$pw`n$transport`n$obfs`n$look`n$sni`n$tunIp`n$ports")
 
         return [PSCustomObject]@{
             Name       = $frag
@@ -922,6 +942,7 @@ function Parse-TsubasaNode {
             Look       = $look
             Sni        = $sni
             TunAddr    = $tunIp
+            Ports      = $ports
             ProfileKey = $profileKey
         }
     } catch {
@@ -981,6 +1002,26 @@ function Read-TomlInfo {
     return $info
 }
 
+function Test-ServerPortsDrift {
+    param($Cfg, [object[]]$Nodes)
+    # True when the active node's subscription ports= differs from the
+    # server-ports already written in the toml. Without this, a manager
+    # upgrade that newly learns ports= would never rewrite a healthy
+    # config (subscription hash unchanged, connection healthy).
+    if (-not $Cfg -or -not $Nodes -or $Nodes.Count -eq 0) { return $false }
+    $active = $Nodes | Where-Object { $_.Name -eq $Cfg.Active } | Select-Object -First 1
+    if (-not $active) { return $false }
+    $want = ""
+    if ($active.PSObject.Properties["Ports"] -and ([string]$active.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $want = (([string]$active.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+    }
+    $have = ""
+    if ($Cfg.RawText -match '(?m)^server-ports\s*=\s*\[([0-9,\s]*)\]') {
+        $have = (($matches[1] -split ",") | Where-Object { $_.Trim() -ne "" } | ForEach-Object { [int]$_.Trim() }) -join ","
+    }
+    return ($want -ne $have)
+}
+
 function Write-TomlForNode {
     param(
         [Parameter(Mandatory)]$SelectedNode,
@@ -1032,6 +1073,14 @@ function Write-TomlForNode {
 
     if ($SelectedNode.Transport -eq "udp") {
         $lines.Add("paths = 4")
+    }
+
+    # Dual-port: core asks for a session at each listed UDP port and
+    # routes by whichever answers, so 443-first with the main port as
+    # fallback is safe even where 443 is not open yet.
+    if ($SelectedNode.PSObject.Properties["Ports"] -and ([string]$SelectedNode.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $portList = (([string]$SelectedNode.Ports) -split "," | ForEach-Object { [int]$_ }) -join ", "
+        $lines.Add("server-ports = [$portList]")
     }
 
     $lines.Add("")
@@ -3172,7 +3221,8 @@ function Start-Workflow {
         $desiredTun = if ($cloud.TunAddr) { $cloud.TunAddr } else { "" }
         if ($desiredTun -and $desiredTun.ToLowerInvariant() -ne "none" -and $desiredTun -notmatch '/') { $desiredTun = "$desiredTun/24" }
         $tunChanged = [bool]($desiredTun -and $desiredTun.ToLowerInvariant() -ne "none" -and $cfg.TunAddr -ne $desiredTun)
-        $nodesChanged = ($cloud.NodesHash -ne $state.nodesHash) -or ($cfg.Exits.Count -eq 0) -or [string]::IsNullOrWhiteSpace($cfg.Password) -or $tunChanged
+        $portsDrift = Test-ServerPortsDrift -Cfg $cfg -Nodes $cloud.ParsedNodes
+        $nodesChanged = ($cloud.NodesHash -ne $state.nodesHash) -or ($cfg.Exits.Count -eq 0) -or [string]::IsNullOrWhiteSpace($cfg.Password) -or $tunChanged -or $portsDrift
         $alreadyHealthy = Test-CurrentConnection
 
         if ($alreadyHealthy -and (-not $nodesChanged)) {
@@ -3184,7 +3234,7 @@ function Start-Workflow {
             $conn = [PSCustomObject]@{ Connected = $true; Active = $cfg.Active; Reason = "" }
         } else {
             # Nodes changed or not currently healthy: try nodes in order with automatic failover
-            $preferred = if ($nodesChanged) { "" } else { $cfg.Active }
+            $preferred = if ($nodesChanged -and (-not $portsDrift)) { "" } else { $cfg.Active }
             $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $preferred -DefaultTunAddr $cloud.TunAddr
             # Auto-rollback yamabiko.exe if upgraded binary failed to connect to ALL nodes
             if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "连接全部节点失败")) {
@@ -3286,7 +3336,11 @@ function Invoke-CheckUpdate {
         # <MESH_COMPANION_BEGIN>
         $meshAllowUnknown = ($null -eq $state.allowMesh)
         # <MESH_COMPANION_END>
-        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull) -and (-not $meshAllowUnknown)) { $state.nodesEtag } else { "" }
+        # Cached nodes from a manager that dropped ports= have no Ports
+        # property; a 304 round would never learn them. Fetch in full
+        # once so the cache (and then the toml) picks ports up.
+        $portsUnknown = ($state.cachedNodes -and @($state.cachedNodes).Count -gt 0 -and -not @($state.cachedNodes)[0].PSObject.Properties["Ports"])
+        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull) -and (-not $meshAllowUnknown) -and (-not $portsUnknown)) { $state.nodesEtag } else { "" }
         $cloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl -IfNoneMatch $useEtag
 
         if ($cloud.NotModified) {
@@ -3434,9 +3488,10 @@ function Invoke-CheckUpdate {
             $state.autostart = Get-AutostartEnabled
         }
 
-        if (($cloud.NodesHash -ne $state.nodesHash) -or (-not $isHealthy)) {
-            $isFailoverOnly = ($cloud.NodesHash -eq $state.nodesHash) -and (-not $isHealthy)
-            $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
+        $portsDrift = Test-ServerPortsDrift -Cfg $cfg -Nodes $cloud.ParsedNodes
+        if (($cloud.NodesHash -ne $state.nodesHash) -or (-not $isHealthy) -or $portsDrift) {
+            $isFailoverOnly = ($cloud.NodesHash -eq $state.nodesHash) -and (-not $isHealthy) -and (-not $portsDrift)
+            $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $cfg.Active -DefaultTunAddr $cloud.TunAddr
             if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "节点变更后连接全部失败")) {
                 $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
             }
