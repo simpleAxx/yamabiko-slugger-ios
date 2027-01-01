@@ -60,6 +60,7 @@ final class VPNManager {
     private static let desiredConnectedKey = "yamabiko.vpn.desiredConnected"
     private static let lastLaunchedBuildKey = "yamabiko.app.lastLaunchedBuild"
     private static let lastSubCheckAtKey = "yamabiko.subscription.lastCheckAt"
+    private static let lastRuleDataCheckAtKey = "yamabiko.ruleData.lastCheckAt"
 
     /// Resolves the embedded Packet Tunnel extension's actual signed `CFBundleIdentifier`
     /// (supports Enterprise/ad-hoc re-signers that assign arbitrary extension IDs).
@@ -192,6 +193,11 @@ final class VPNManager {
     @ObservationIgnored private var cachedGeosite: [String: GeositeData.CacheEntry] = [:]
     @ObservationIgnored private var ruleDataRefreshing = false
     @ObservationIgnored private var lastRuleDataAutoCheckAt: Date?
+    /// Single in-flight automatic-refresh transaction (subscription then
+    /// rule data). Launch and foreground both schedule through here, so
+    /// the two triggers coalesce instead of racing each other (and the
+    /// `isBusy` hot-switch guard) with duplicate checks.
+    @ObservationIgnored private var autoRefreshTask: Task<Void, Never>?
     @ObservationIgnored private let localCertServer = LocalCertServer()
     /// Last MitM CA key storage outcome (shared/private Keychain vs plaintext
     /// fallback), refreshed by `resolveMitMCAKey()`.
@@ -236,6 +242,12 @@ final class VPNManager {
         // subscription (and, via the UUID fingerprint bug, reconnected).
         let lastSubCheck = UserDefaults.standard.double(forKey: Self.lastSubCheckAtKey)
         self.lastSubCheckAt = lastSubCheck > 0 ? Date(timeIntervalSince1970: lastSubCheck) : nil
+        // Same persistence for the rule-data auto-check: it used to live
+        // only in memory, so every cold start re-checked immediately and
+        // a changed list/geosite payload tore the tunnel down on launch
+        // or on the first foregrounding (log id=74).
+        let lastRuleDataCheck = UserDefaults.standard.double(forKey: Self.lastRuleDataCheckAtKey)
+        self.lastRuleDataAutoCheckAt = lastRuleDataCheck > 0 ? Date(timeIntervalSince1970: lastRuleDataCheck) : nil
         let curBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let prevBuild = UserDefaults.standard.string(forKey: Self.lastLaunchedBuildKey) ?? ""
         if !curBuild.isEmpty && curBuild != prevBuild {
@@ -261,11 +273,7 @@ final class VPNManager {
         appliedRulesFingerprint = currentRulesFingerprint
         appliedModulesFingerprint = modulesFingerprint
         appliedMitMFingerprint = mitmFingerprint
-        Task {
-            await loadOrRefreshManager()
-            await autoRefreshSubscriptionIfNeeded()
-            await autoRefreshRuleDataIfNeeded()
-        }
+        scheduleAutoRefresh(source: "launch")
     }
 
     var activeNode: NodeConfig? { config.activeNode }
@@ -305,13 +313,90 @@ final class VPNManager {
         if isSceneActive {
             syncStatusFromCachedManager()
             startTelemetryLoopIfNeeded()
-            Task { await autoRefreshSubscriptionIfNeeded() }
-            Task { await autoRefreshRuleDataIfNeeded() }
+            scheduleAutoRefresh(source: "foreground")
             Task { await resumeDesiredConnectionIfNeeded() }
         } else {
             telemetryTask?.cancel()
             telemetryTask = nil
         }
+    }
+
+    /// Coalesced automatic-refresh entry for launch and foregrounding.
+    /// A second trigger while one transaction is in flight is dropped:
+    /// the in-flight run already covers both checks, and running them
+    /// twice raced the hot-switch `isBusy` guard into a full reconnect.
+    private func scheduleAutoRefresh(source: String) {
+        guard autoRefreshTask == nil else { return }
+        autoRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runAutoRefresh(source: source)
+            self.autoRefreshTask = nil
+        }
+    }
+
+    private func runAutoRefresh(source: String) async {
+        // The real tunnel status must be known before deciding whether
+        // a change needs applying to a running tunnel; the placeholder
+        // .disconnected would silently defer it.
+        if !managerLoaded {
+            await loadOrRefreshManager()
+        }
+        await autoRefreshSubscriptionIfNeeded(source: source)
+        await autoRefreshRuleDataIfNeeded(source: source)
+    }
+
+    /// Persists one app-side diagnostic line into the system-log history
+    /// (uploaded with the report), so an automatic refresh that applies
+    /// a change can be attributed after the fact: which task ran, what
+    /// changed, and whether it went through hot-switch or a full
+    /// reconnect. Previously none of this was recorded (log id=74).
+    private func appendAppDiagnosticLine(_ line: String) {
+        guard config.logSettings.systemEnabled else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        logState = LogHistory.appendingCoreLine("[\(ts)] app: \(line)", to: logState)
+        persistLogs()
+    }
+
+    /// Applies a config/rule-data change to the running tunnel:
+    /// hot-switch first (tunnel interface and Mesh stay up), full
+    /// reconnect only as fallback. Waits briefly for an in-flight
+    /// connect/switch transaction instead of failing the hot-switch on
+    /// `isBusy` and then no-op'ing the fallback connect on the same
+    /// guard, which left the change silently unapplied.
+    private func applyConfigChange(to node: NodeConfig, reason: String,
+                                   skipIfRulesAlreadyApplied: Bool = false) async {
+        guard isConnectedOrConnecting else {
+            appendAppDiagnosticLine("\(reason): change deferred, tunnel not connected")
+            return
+        }
+        var waitedMs = 0
+        while isBusy && waitedMs < 10_000 {
+            try? await Task.sleep(for: .milliseconds(500))
+            waitedMs += 500
+        }
+        guard isConnectedOrConnecting else {
+            appendAppDiagnosticLine("\(reason): change deferred, tunnel disconnected while waiting")
+            return
+        }
+        // A concurrent connect/hot-switch may already have shipped the
+        // new rule data; re-applying would reset the engine session
+        // for nothing.
+        if skipIfRulesAlreadyApplied && !appliedRulesFingerprint.isEmpty && !hasPendingRuleChanges {
+            appendAppDiagnosticLine("\(reason): already applied by concurrent connect/switch, skipping")
+            return
+        }
+        if vpnStatus == .connected && !isBusy {
+            appendAppDiagnosticLine("\(reason): applying via hotSwitch node=\(node.name)")
+            if await tryHotSwitch(to: node) {
+                appendAppDiagnosticLine("\(reason): applied via hotSwitch")
+                return
+            }
+            appendAppDiagnosticLine("\(reason): hotSwitch failed (rolledBack=\(lastHotSwitchRolledBack) busy=\(isBusy) pendingRecycle=\(pendingPostUpdateRecycle)), falling back to full reconnect")
+        } else {
+            appendAppDiagnosticLine("\(reason): hotSwitch unavailable (status=\(Self.statusName(vpnStatus)) busy=\(isBusy)), full reconnect")
+        }
+        await connect(node: node)
+        appendAppDiagnosticLine("\(reason): full reconnect issued status=\(Self.statusName(vpnStatus))")
     }
 
     // MARK: - VPN Control
@@ -1293,17 +1378,18 @@ final class VPNManager {
 
     // MARK: - Subscription Sync (Panel Protocol + Layer 1 Device Binding + Layer 2 Rotation)
 
-    private func autoRefreshSubscriptionIfNeeded() async {
+    private func autoRefreshSubscriptionIfNeeded(source: String) async {
         let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !urlStr.isEmpty else { return }
         let interval = Double(max(1, min(168, config.checkIntervalHours))) * 3600.0
-        if let last = lastSubCheckAt, Date().timeIntervalSince(last) < interval {
+        guard AutoRefreshPolicy.isDue(lastCheckAt: lastSubCheckAt, now: Date(), interval: interval) else {
             return
         }
-        await refreshSubscription(silent: true)
+        appendAppDiagnosticLine("auto-refresh source=\(source) task=subscription due intervalHours=\(config.checkIntervalHours)")
+        await refreshSubscription(silent: true, trigger: "auto-\(source)")
     }
 
-    func refreshSubscription(silent: Bool = false) async {
+    func refreshSubscription(silent: Bool = false, trigger: String = "manual") async {
         let urlStr = config.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: urlStr), url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else {
             if !silent { reportProblem("订阅地址无效，请输入正确的 https://.../nodes.txt") }
@@ -1344,6 +1430,7 @@ final class VPNManager {
             config.checkIntervalHours = parsed.checkIntervalHours
 
             if parsed.isDenied {
+                appendAppDiagnosticLine("subscription trigger=\(trigger) denied status=\(parsed.status), disconnecting")
                 let reason = parsed.message.isEmpty ? "订阅已被面板拒绝 (\(parsed.status))" : parsed.message
                 config.nodes.removeAll { $0.source == .subscription }
                 if config.activeNode == nil { config.activeID = config.nodes.first?.id ?? "" }
@@ -1408,19 +1495,17 @@ final class VPNManager {
             if !silent {
                 showToast("已更新 \(parsed.nodes.count) 个订阅节点")
             }
-            if needReconnect || resourcesChanged, let nextNode = activeNode,
-               isConnectedOrConnecting {
-                // B: hot-switch first — the IPC `switch:` channel swaps
-                // the running config without tearing the tunnel down,
-                // so an in-flight speed test / download survives a real
-                // subscription change. Full reconnect only as fallback
-                // (not connected yet, post-update recycle, IPC failure).
-                showToast("检测到订阅配置变更，正在热切换…")
-                if !(await tryHotSwitch(to: nextNode)) {
-                    await connect(node: nextNode)
+            if needReconnect || resourcesChanged {
+                appendAppDiagnosticLine("subscription trigger=\(trigger) changed nodeConfig=\(needReconnect) resources=\(resourcesChanged) connected=\(isConnectedOrConnecting)")
+                if let nextNode = activeNode, isConnectedOrConnecting {
+                    showToast("检测到订阅配置变更，正在热切换…")
+                    await applyConfigChange(to: nextNode, reason: "subscription trigger=\(trigger)")
                 }
+            } else {
+                appendAppDiagnosticLine("subscription trigger=\(trigger) unchanged")
             }
         } catch {
+            appendAppDiagnosticLine("subscription trigger=\(trigger) failed: \(error.localizedDescription)")
             if !silent {
                 recordError("更新订阅失败：\(error.localizedDescription)")
             }
@@ -2016,9 +2101,9 @@ final class VPNManager {
             showToast("没有可下载的 Geosite 分类", kind: .warning)
         } else if result.loadedGeosite == 0 {
             showToast("Geosite 下载失败，请检查网络后重试", kind: .error)
-        } else if result.changed && isConnectedOrConnecting {
-            showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类，正在重连应用…")
-            await reconnect()
+        } else if result.changed && isConnectedOrConnecting, let node = activeNode {
+            showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类，正在热切换应用…")
+            await applyConfigChange(to: node, reason: "rule-data trigger=manual-geosite-download", skipIfRulesAlreadyApplied: true)
         } else {
             showToast("已下载 \(result.loadedGeosite)/\(result.totalGeosite) 个 Geosite 分类")
         }
@@ -2145,9 +2230,9 @@ final class VPNManager {
             let loaded = result.loadedLists + result.loadedGeosite
             if total == 0 {
                 showToast("没有需要刷新的远程列表或 Geosite 分类")
-            } else if result.changed && isConnectedOrConnecting {
-                showToast("已刷新 \(loaded)/\(total) 个远程列表/Geosite 分类，正在重连应用…")
-                await reconnect()
+            } else if result.changed && isConnectedOrConnecting, let node = activeNode {
+                showToast("已刷新 \(loaded)/\(total) 个远程列表/Geosite 分类，正在热切换应用…")
+                await applyConfigChange(to: node, reason: "rule-data trigger=manual-refresh", skipIfRulesAlreadyApplied: true)
             } else {
                 showToast("已刷新 \(loaded)/\(total) 个远程列表/Geosite 分类")
             }
@@ -2156,16 +2241,25 @@ final class VPNManager {
 
     /// Daily auto-refresh: only stale (>24 h) or missing list/geosite data,
     /// checked on launch and when the scene becomes active (throttled to
-    /// hourly checks). Silent; reconnects only if data actually changed
-    /// while connected, since the extension reads rules at tunnel start.
-    private func autoRefreshRuleDataIfNeeded() async {
-        if let last = lastRuleDataAutoCheckAt, Date().timeIntervalSince(last) < 3600 {
+    /// hourly checks, persisted across launches). Silent; a change while
+    /// connected is applied via hot-switch first — the payload carries
+    /// the expanded lists/geosite — with a full reconnect only as
+    /// fallback. This path used to reconnect() unconditionally, which
+    /// tore the tunnel down on foregrounding (log id=74).
+    private func autoRefreshRuleDataIfNeeded(source: String) async {
+        guard AutoRefreshPolicy.isDue(lastCheckAt: lastRuleDataAutoCheckAt, now: Date(), interval: 3600) else {
             return
         }
+        // Stamp (and persist) before fetching: a kill mid-fetch then
+        // retries at the next hourly check instead of on every launch.
         lastRuleDataAutoCheckAt = Date()
+        UserDefaults.standard.set(lastRuleDataAutoCheckAt!.timeIntervalSince1970,
+                                  forKey: Self.lastRuleDataCheckAtKey)
+        appendAppDiagnosticLine("auto-refresh source=\(source) task=rule-data due")
         let result = await refreshRuleData(force: false)
-        if result.changed && isConnectedOrConnecting {
-            await reconnect()
+        appendAppDiagnosticLine("rule-data trigger=auto-\(source) changed=\(result.changed) lists=\(result.loadedLists)/\(result.totalLists) geosite=\(result.loadedGeosite)/\(result.totalGeosite) connected=\(isConnectedOrConnecting)")
+        if result.changed, let node = activeNode {
+            await applyConfigChange(to: node, reason: "rule-data trigger=auto-\(source)", skipIfRulesAlreadyApplied: true)
         }
     }
 
