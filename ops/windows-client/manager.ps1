@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.23"
+$ManagerVersion = "2.24"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -1920,7 +1920,15 @@ function Sync-Manifest {
                 $writeBlocked = "Mesh 共用主 yamabiko.exe，禁止清单下发重复副本"
             } elseif ($relLower -match '\.(bak|bak2|tmp|corrupt-\d+)$' -or $relLower -match '\.tmp\.|\.corrupt-') {
                 $writeBlocked = "备份/临时文件禁止清单覆盖"
-            } elseif ($allowedExts -notcontains $ext) {
+            } elseif ($ext -eq ".dll" -and $relLower -ne "wintun.dll") {
+                # The one DLL the manifest may plant is wintun.dll
+                # beside the shared exe: Mesh TUN loads it from
+                # beside the executable and nowhere else (ASU
+                # 2027-01-01: scheme A shared exe had no wintun.dll
+                # next to it, Mesh exited instantly). Any other DLL
+                # is still sideloading and stays blocked.
+                $writeBlocked = "DLL 禁止清单下发（仅允许根目录 wintun.dll）"
+            } elseif ($allowedExts -notcontains $ext -and $relLower -ne "wintun.dll") {
                 $writeBlocked = "扩展名不在白名单：$ext"
             } elseif ($relLower -eq "yamabiko.exe" -and $State.badExeSha256 -and $item.Sha256 -eq ([string]$State.badExeSha256).ToLowerInvariant()) {
                 $writeBlocked = "该 exe 版本此前连接失败已回滚，熔断拒绝重复下发（需发新版）"
@@ -2024,7 +2032,21 @@ function Sync-Manifest {
                     Write-UpdateLog -Message "yamabiko.exe 更新前已备份（backups\ 保留最近 2 版）"
                 }
 
+                $isWintunUpdate = ($relLower -eq "wintun.dll")
+                if ($isWintunUpdate) {
+                    if ($fdl.RawBytes.Length -lt 2 -or $fdl.RawBytes[0] -ne 0x4D -or $fdl.RawBytes[1] -ne 0x5A) {
+                        throw "下载的 wintun.dll 不是 PE 文件（无 MZ 头）"
+                    }
+                    # A running Mesh locks the DLL; stop it so the
+                    # overwrite cannot fail half-way. Keep-alive
+                    # restarts it (throttle cleared below).
+                    $meshWasRunningW = [bool](Get-Command Test-MeshRunning -ErrorAction SilentlyContinue) -and (Test-MeshRunning)
+                    if ($meshWasRunningW) { Stop-MeshCompanion; Start-Sleep -Milliseconds 600 }
+                }
                 Move-Item -Path $tmpPath -Destination $item.Full -Force
+                if ($isWintunUpdate) {
+                    try { $State.lastMeshStartAttempt = "" } catch { }
+                }
                 if ($relLower -eq "tsubasa-mesh\start-mesh.ps1") {
                     # Keep the elevation hash pin in step with a
                     # legitimate manifest update of the Mesh script.

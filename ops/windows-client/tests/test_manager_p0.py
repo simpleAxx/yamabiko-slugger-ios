@@ -144,8 +144,8 @@ check("exe update stops and restarts mesh",
 check("backups live in backups folder",
       "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
       and '"backups"' in MGR)
-check("manager version bumped to 2.23",
-      '$ManagerVersion = "2.23"' in MGR)
+check("manager version bumped to 2.24",
+      '$ManagerVersion = "2.24"' in MGR)
 # Mesh keep-alive: periodic rounds must relaunch a dead Mesh on their
 # own (ASU 2027-01-01: config fixed by sync, Mesh stayed down because
 # only the start flow ever invoked Start-MeshCompanion).
@@ -179,6 +179,9 @@ check("start-mesh redirects mesh logs",
       "RedirectStandardError" in MESH and "mesh.err.log" in MESH)
 check("mesh script update clears keep-alive throttle",
       MGR.count('lastMeshStartAttempt = ""') >= 2)
+
+check("only root wintun.dll may be planted by manifest",
+      '仅允许根目录 wintun.dll' in MGR and "isWintunUpdate" in MGR)
 
 print()
 if FAILURES:
