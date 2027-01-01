@@ -162,7 +162,12 @@ def _load_master_key():
         _master_key_cache = key
         return key
     mode = os.stat(path).st_mode & 0o777
-    if mode & 0o077:
+    if mode & 0o007:
+        raise SystemExit(
+            f"master key file {path} is world-accessible (mode {oct(mode)}); "
+            "refusing to start. chmod 0600 it (group read for the panel "
+            "service group is tolerated with a warning).")
+    if mode & 0o070:
         _sys.stderr.write(f"[panel] WARNING master key file {path} mode {oct(mode)}, should be 0600\n")
     raw = open(path, "rb").read().strip()
     key = None
@@ -189,14 +194,26 @@ def _load_master_key():
     return key
 
 
+# Fields never looked up by equality get a random nonce (enc:v2:) so equal
+# plaintexts do not produce equal ciphertexts. Lookup fields (agent token,
+# sub token, encrypted settings) keep deterministic enc:v1: — equality
+# leakage there is the documented trade-off for indexed token lookup.
+RANDOM_NONCE_CONTEXTS = {"users.password", "custom_proxies.password"}
+ENC_PREFIX_V2 = "enc:v2:"
+
+
 def encrypt_field(context, value):
     if value is None or value == "":
         return value
     value = str(value)
-    if value.startswith(ENC_PREFIX):
+    if value.startswith((ENC_PREFIX, ENC_PREFIX_V2)):
         return value
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     key = _load_master_key()
+    if context in RANDOM_NONCE_CONTEXTS:
+        nonce = secrets.token_bytes(12)
+        ct = AESGCM(key).encrypt(nonce, value.encode("utf-8"), context.encode("utf-8"))
+        return ENC_PREFIX_V2 + _b64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
     nonce = hmac.new(key, f"nonce:{context}:{value}".encode("utf-8"), hashlib.sha256).digest()[:12]
     ct = AESGCM(key).encrypt(nonce, value.encode("utf-8"), context.encode("utf-8"))
     return ENC_PREFIX + _b64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
@@ -206,11 +223,15 @@ def decrypt_field(context, value):
     if value is None or value == "":
         return value
     value = str(value)
-    if not value.startswith(ENC_PREFIX):
+    if value.startswith(ENC_PREFIX_V2):
+        prefix = ENC_PREFIX_V2
+    elif value.startswith(ENC_PREFIX):
+        prefix = ENC_PREFIX
+    else:
         return value  # pre-migration plaintext
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     key = _load_master_key()
-    blob = _b64.urlsafe_b64decode(value[len(ENC_PREFIX):] + "=" * (-len(value[len(ENC_PREFIX):]) % 4))
+    blob = _b64.urlsafe_b64decode(value[len(prefix):] + "=" * (-len(value[len(prefix):]) % 4))
     return AESGCM(key).decrypt(blob[:12], blob[12:], context.encode("utf-8")).decode("utf-8")
 
 
@@ -224,8 +245,14 @@ def migrate_encrypted_fields(conn):
             continue
         for r in rows:
             v = r[col]
-            if v and not str(v).startswith(ENC_PREFIX):
+            if v and not str(v).startswith((ENC_PREFIX, ENC_PREFIX_V2)):
                 conn.execute(f"UPDATE {table} SET {col}=? WHERE id=?", (encrypt_field(ctx, v), r["id"]))
+                changed += 1
+            elif v and ctx in RANDOM_NONCE_CONTEXTS and str(v).startswith(ENC_PREFIX):
+                # Upgrade deterministic v1 -> random-nonce v2 in place.
+                plain = decrypt_field(ctx, v)
+                conn.execute(f"UPDATE {table} SET {col}=? WHERE id=?",
+                             (encrypt_field(ctx, plain), r["id"]))
                 changed += 1
     for key in ENCRYPTED_SETTINGS:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -252,7 +279,10 @@ def revoke_session(nonce, expires_at):
 
 
 def is_session_revoked(nonce):
-    conn = get_conn()
+    try:
+        conn = get_conn()
+    except Exception:
+        return True  # fail closed
     try:
         row = conn.execute(
             "SELECT 1 FROM revoked_sessions WHERE nonce_hash=? AND expires_at>=?",
@@ -260,7 +290,7 @@ def is_session_revoked(nonce):
         ).fetchone()
         return row is not None
     except Exception:
-        return False
+        return True  # fail closed: DB error must not resurrect revoked sessions
     finally:
         conn.close()
 
@@ -268,6 +298,12 @@ def is_session_revoked(nonce):
 def get_conn():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(FILES_DIR, exist_ok=True)
+    for _d in (DATA_DIR, FILES_DIR):
+        try:
+            if os.stat(_d).st_mode & 0o007:
+                os.chmod(_d, 0o750)
+        except OSError:
+            pass
     conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -277,6 +313,31 @@ def get_conn():
 
 
 def init_db():
+    """Serialize schema/seed across processes (double-instance start used
+    to race session_secret/admin password/legacy token seeding)."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    lock_path = os.path.join(DATA_DIR, ".init.lock")
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            pass  # non-POSIX fallback: in-process lock still applies
+        _init_db_locked()
+        # Tighten DB file permissions (contains encrypted credentials,
+        # audit/device/traffic data).
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                if os.path.exists(DB_PATH + suffix):
+                    os.chmod(DB_PATH + suffix, 0o600)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _init_db_locked():
     with _db_lock:
         conn = get_conn()
         try:
@@ -542,6 +603,28 @@ def init_db():
                 server_id INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL
             )""")
+            # Stable TUN device-IP pools: pool assignment must not drift when
+            # a user is deleted (index-based pools collided with live IPs).
+            conn.execute("""CREATE TABLE IF NOT EXISTS user_tun_pools (
+                user_id INTEGER PRIMARY KEY,
+                base_octet INTEGER NOT NULL UNIQUE
+            )""")
+            # Stable per-proxy-exit allocations (port offset / fwd offset /
+            # subnet octet / per-user host octet) seeded from the legacy
+            # modulo formulas, probed on collision.
+            conn.execute("""CREATE TABLE IF NOT EXISTS pexit_proxy_slots (
+                proxy_id INTEGER PRIMARY KEY,
+                port_off INTEGER NOT NULL,
+                fwd_off INTEGER NOT NULL,
+                subnet_idx INTEGER NOT NULL
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS pexit_user_hosts (
+                proxy_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                host_octet INTEGER NOT NULL,
+                PRIMARY KEY (proxy_id, user_id),
+                UNIQUE (proxy_id, host_octet)
+            )""")
             conn.execute("UPDATE users SET allow_mesh=1 WHERE lower(username)='admin' AND allow_mesh IS NULL")
             conn.execute("UPDATE users SET allow_mesh=0 WHERE lower(username)!='admin' AND allow_mesh IS NULL")
 
@@ -557,9 +640,12 @@ def init_db():
                 _set_setting(conn, "admin_password_hash", hash_password(init_pw))
                 # Write initial password once to data/.initial_admin_password (0600) so operator can read it
                 pw_file = os.path.join(DATA_DIR, ".initial_admin_password")
-                with open(pw_file, "w", encoding="utf-8") as f:
+                fd = os.open(pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(init_pw + "\n")
                 os.chmod(pw_file, 0o600)
+                # Deleted by panel.py on first successful login / password
+                # change; it must not linger as a plaintext credential.
             if not _get_setting(conn, "github_cache_json"):
                 _set_setting(conn, "github_cache_json", "{}")
             migrate_encrypted_fields(conn)
@@ -618,6 +704,12 @@ def next_free_tun_ip(conn):
         ip = (r["tun_ip"] or "").strip().split("/")[0]
         if ip and ip != "none":
             used.add(ip)
+    try:
+        for r in conn.execute("SELECT tun_ip FROM user_device_ips").fetchall():
+            if r["tun_ip"]:
+                used.add(str(r["tun_ip"]).strip().split("/")[0])
+    except Exception:
+        pass  # table may not exist in minimal test DBs
     for host in range(2, 255):
         cand = f"10.9.0.{host}"
         if cand not in used:

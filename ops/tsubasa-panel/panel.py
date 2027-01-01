@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -94,6 +95,39 @@ def rate_limit_hit(key, limit, window_s):
             for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] >= window_s]:
                 _rate_hits.pop(k, None)
         return True
+
+
+class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects that leave the original host or downgrade to http.
+    GitHub release assets legitimately redirect github.com ->
+    objects.githubusercontent.com, so callers may allow extra hosts."""
+    def __init__(self, allowed_hosts):
+        self._allowed = allowed_hosts
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u = urllib.parse.urlparse(newurl)
+        if u.scheme != "https" or (u.hostname or "") not in self._allowed:
+            raise urllib.error.URLError(f"refused redirect to {u.scheme}://{u.hostname}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def safe_urlopen(req, timeout=15, extra_redirect_hosts=()):
+    """urlopen for panel outbound fetches: https only (loopback exempt),
+    redirects pinned to the original host (+ explicit extras)."""
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    u = urllib.parse.urlparse(url)
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" and host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"refusing non-https outbound URL host={host}")
+    allowed = {host} | {h.lower() for h in extra_redirect_hosts}
+    opener = urllib.request.build_opener(_SameHostRedirectHandler(allowed))
+    return opener.open(req, timeout=timeout)
+
+
+def read_capped(resp, cap):
+    body = resp.read(cap + 1)
+    if len(body) > cap:
+        raise ValueError(f"outbound response exceeds {cap} bytes")
+    return body
 
 
 _SECRET_PATTERNS = [
@@ -208,7 +242,7 @@ def has_control_chars(val):
 
 def valid_credential(val, min_len=1, max_len=256):
     v = str(val or "")
-    return min_len <= len(v) <= max_len and not has_control_chars(v) and not v.startswith("enc:v1:")
+    return min_len <= len(v) <= max_len and not has_control_chars(v) and not v.startswith(("enc:v1:", "enc:v2:"))
 
 
 def toml_escape(val):
@@ -240,18 +274,54 @@ def safe_join(base, name):
     return dest
 
 
-def check_rate_limit(ip):
+LOGIN_WINDOW_S = 300
+LOGIN_MAX_PER_IP = 10
+LOGIN_MAX_GLOBAL = 100  # bounds distributed guessing; per-IP cap is primary
+
+
+def _prune_login_attempts(now):
+    for k in [k for k, v in _login_attempts.items()
+              if not [t for t in v if now - t < LOGIN_WINDOW_S]]:
+        _login_attempts.pop(k, None)
+    for k, v in list(_login_attempts.items()):
+        _login_attempts[k] = [t for t in v if now - t < LOGIN_WINDOW_S]
+
+
+def reserve_login_attempt(ip):
+    """Atomically check AND record one login attempt before password
+    verification. The old check-then-record-after-PBKDF2 let N parallel
+    requests all pass the check. Returns a reservation timestamp, or
+    None when rate-limited. Release it on success."""
     now = time.time()
     with _login_lock:
-        arr = [t for t in _login_attempts.get(ip, []) if now - t < 300]
-        _login_attempts[ip] = arr
-        return len(arr) < 10
+        _prune_login_attempts(now)
+        if len(_login_attempts.get(ip, [])) >= LOGIN_MAX_PER_IP:
+            return None
+        if sum(len(v) for v in _login_attempts.values()) >= LOGIN_MAX_GLOBAL:
+            return None
+        _login_attempts.setdefault(ip, []).append(now)
+        return now
+
+
+def release_login_attempt(ip, reservation):
+    with _login_lock:
+        arr = _login_attempts.get(ip, [])
+        if reservation in arr:
+            arr.remove(reservation)
+        if not arr:
+            _login_attempts.pop(ip, None)
+
+
+def check_rate_limit(ip):  # kept for compatibility; prefer reserve_*
+    now = time.time()
+    with _login_lock:
+        _prune_login_attempts(now)
+        return len(_login_attempts.get(ip, [])) < LOGIN_MAX_PER_IP
 
 
 def record_login_fail(ip):
     with _login_lock:
-        arr = _login_attempts.setdefault(ip, [])
-        arr.append(time.time())
+        _login_attempts.setdefault(ip, []).append(time.time())
 
 
 def clear_login_fail(ip):
@@ -262,7 +332,7 @@ def clear_login_fail(ip):
 def make_session_token(actor="admin"):
     secret = db.get_setting("session_secret").encode("utf-8")
     exp = int(time.time()) + 3 * 86400
-    payload = f"{actor}.{exp}.{secrets.token_hex(8)}"
+    payload = f"{actor}.{exp}.{secrets.token_hex(16)}"
     sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
@@ -274,6 +344,8 @@ def verify_session_token(token):
     if len(parts) != 4:
         return None
     actor, exp_s, nonce, sig = parts
+    if actor != "admin":
+        return None
     try:
         if int(exp_s) < int(time.time()):
             return None
@@ -489,30 +561,108 @@ def validate_mesh_exit_target(conn, raw_spec):
     return True, spec
 
 
-def pexit_port_for_server(server_row, proxy_id):
+def _pexit_slot(conn, proxy_id):
+    """Stable (port_off, fwd_off, subnet_idx) for a proxy exit.
+
+    Legacy formulas were pure modulo (proxy_id % 50 / % 800 / % 250), so
+    ids 50/800/250 apart collided on port/fwd/subnet. Now seeded from the
+    legacy values (existing deployments keep their addressing) and probed
+    to the next free value on collision, persisted in pexit_proxy_slots."""
+    pid = int(proxy_id or 0)
+    seed = (pid % 50, pid % 800, pid % 250)
+    if conn is None:
+        return seed
+    try:
+        row = conn.execute("SELECT * FROM pexit_proxy_slots WHERE proxy_id=?", (pid,)).fetchone()
+        if row:
+            return int(row["port_off"]), int(row["fwd_off"]), int(row["subnet_idx"])
+        taken = conn.execute("SELECT port_off, fwd_off, subnet_idx FROM pexit_proxy_slots").fetchall()
+    except Exception:
+        return seed  # table absent (minimal DB): legacy behaviour
+    used_p = {int(r["port_off"]) for r in taken}
+    used_f = {int(r["fwd_off"]) for r in taken}
+    used_s = {int(r["subnet_idx"]) for r in taken}
+    def probe(seed_v, used, mod):
+        v = seed_v
+        for _ in range(mod):
+            if v not in used:
+                return v
+            v = (v + 1) % mod
+        return seed_v  # space exhausted; caller scale is far below this
+    slot = (probe(seed[0], used_p, 50), probe(seed[1], used_f, 800),
+            probe(seed[2], used_s, 250 * 8))
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO pexit_proxy_slots(proxy_id, port_off, fwd_off, subnet_idx) VALUES(?,?,?,?)",
+            (pid, slot[0], slot[1], slot[2]))
+        row = conn.execute("SELECT * FROM pexit_proxy_slots WHERE proxy_id=?", (pid,)).fetchone()
+        if row:
+            return int(row["port_off"]), int(row["fwd_off"]), int(row["subnet_idx"])
+    except Exception:
+        pass
+    return slot
+
+
+def pexit_port_for_server(server_row, proxy_id, conn=None):
     keys = server_row.keys() if hasattr(server_row, "keys") else ()
     hop = (server_row["hop_range"] if "hop_range" in keys else "") or ""
     hr = parse_hop_range(hop)
-    pid = int(proxy_id or 0)
+    port_off, fwd_off, _ = _pexit_slot(conn, proxy_id)
     if hr and (hr[1] - hr[0] >= 100):
-        return hr[1] - (pid % 50)
-    return 16200 + (pid % 800)
+        return hr[1] - port_off
+    return 16200 + fwd_off
 
 
-def pexit_local_fwd_port(proxy_id):
-    return 19100 + (int(proxy_id or 0) % 800)
+def pexit_local_fwd_port(proxy_id, conn=None):
+    return 19100 + _pexit_slot(conn, proxy_id)[1]
 
 
-def pexit_tun_subnet_octet(proxy_id):
-    return 1 + (int(proxy_id or 0) % 250)
+def pexit_tun_subnet_octet(proxy_id, conn=None):
+    return 1 + (_pexit_slot(conn, proxy_id)[2] % 250)
 
 
-def pexit_tun_addr(proxy_id):
-    return f"10.98.{pexit_tun_subnet_octet(proxy_id)}.1/24"
+def pexit_tun_addr(proxy_id, conn=None):
+    idx = _pexit_slot(conn, proxy_id)[2]
+    return f"10.{98 + idx // 250}.{1 + idx % 250}.1/24"
 
 
-def pexit_user_ip(proxy_id, user_id):
-    return f"10.98.{pexit_tun_subnet_octet(proxy_id)}.{2 + (int(user_id or 0) % 250)}"
+def pexit_user_ip(proxy_id, user_id, conn=None):
+    """Unique host octet per (proxy, user); seeded from legacy modulo."""
+    pid, uid = int(proxy_id or 0), int(user_id or 0)
+    idx = _pexit_slot(conn, pid)[2]
+    prefix = f"10.{98 + idx // 250}.{1 + idx % 250}"
+    seed = 2 + (uid % 250)
+    if conn is None:
+        return f"{prefix}.{seed}"
+    try:
+        row = conn.execute(
+            "SELECT host_octet FROM pexit_user_hosts WHERE proxy_id=? AND user_id=?",
+            (pid, uid)).fetchone()
+        if row:
+            return f"{prefix}.{int(row['host_octet'])}"
+        used = {int(r["host_octet"]) for r in conn.execute(
+            "SELECT host_octet FROM pexit_user_hosts WHERE proxy_id=?", (pid,)).fetchall()}
+    except Exception:
+        return f"{prefix}.{seed}"
+    host = seed
+    for _ in range(253):
+        if host not in used and 2 <= host <= 254:
+            break
+        host = 2 + (host - 1) % 253
+    else:
+        return "none"  # >253 users on one proxy exit: fail closed, no collision
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO pexit_user_hosts(proxy_id, user_id, host_octet) VALUES(?,?,?)",
+            (pid, uid, host))
+        row = conn.execute(
+            "SELECT host_octet FROM pexit_user_hosts WHERE proxy_id=? AND user_id=?",
+            (pid, uid)).fetchone()
+        if row:
+            host = int(row["host_octet"])
+    except Exception:
+        pass
+    return f"{prefix}.{host}"
 
 
 def resolve_effective_user_server_exit(conn, u_row, s_row, mesh_ip_map=None):
@@ -911,6 +1061,10 @@ def lookup_ipv4_region(conn, ip_str):
     ent = geo_cache.get(ip)
     if isinstance(ent, dict) and ent.get("region") and (now_ts - int(ent.get("ts") or 0)) < 14 * 86400:
         return str(ent["region"])
+    if isinstance(ent, dict) and not ent.get("region") and (now_ts - int(ent.get("ts") or 0)) < 3600:
+        return ""  # negative cache: spoofed header IPs must not re-trigger lookups
+    if not rate_limit_hit("ip-geo:miss", 120, 60):
+        return ""
 
     region = ""
     # Primary: pconline (accurate China province/city + ISP)
@@ -919,8 +1073,8 @@ def lookup_ipv4_region(conn, ip_str):
             f"https://whois.pconline.com.cn/ipJson.jsp?ip={urllib.parse.quote(ip)}&json=true",
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        with _db_lock_released(), urllib.request.urlopen(req, timeout=2.5) as resp:
-            raw_b = resp.read()
+        with _db_lock_released(), safe_urlopen(req, timeout=2.5) as resp:
+            raw_b = read_capped(resp, 65536)
         txt = raw_b.decode("gb18030", errors="ignore").strip()
         j = json.loads(txt)
         pro = (j.get("pro") or "").strip()
@@ -938,18 +1092,18 @@ def lookup_ipv4_region(conn, ip_str):
     except Exception:
         pass
 
-    # Fallback: ip-api (zh-CN, handles overseas IPv4 too)
+    # Fallback: ipwho.is over HTTPS (ip-api free tier is http-only)
     if not region:
         try:
             req = urllib.request.Request(
-                f"http://ip-api.com/json/{urllib.parse.quote(ip)}?lang=zh-CN&fields=status,country,regionName,city,isp",
+                f"https://ipwho.is/{urllib.parse.quote(ip)}?lang=zh-CN",
                 headers={"User-Agent": "Mozilla/5.0"},
             )
-            with _db_lock_released(), urllib.request.urlopen(req, timeout=2.5) as resp:
-                j = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if j.get("status") == "success":
+            with _db_lock_released(), safe_urlopen(req, timeout=2.5) as resp:
+                j = json.loads(read_capped(resp, 65536).decode("utf-8", errors="ignore"))
+            if j.get("success"):
                 country = (j.get("country") or "").strip()
-                prov = (j.get("regionName") or "").strip()
+                prov = (j.get("region") or "").strip()
                 city = (j.get("city") or "").strip()
                 parts = []
                 if country and country not in ("中国", "China"):
@@ -962,7 +1116,7 @@ def lookup_ipv4_region(conn, ip_str):
         except Exception:
             pass
 
-    if region:
+    if True:  # cache misses too (negative cache, see above)
         geo_cache[ip] = {"region": region, "ts": now_ts}
         if len(geo_cache) > 500:
             oldest = sorted(geo_cache.items(), key=lambda kv: int((kv[1] or {}).get("ts") or 0))
@@ -1178,8 +1332,10 @@ def _check_and_bind_device_locked(conn, u_row, device_id, host, ip, real_ipv4=""
             conn.execute("UPDATE users SET bound_devices=? WHERE id=?", (json.dumps(devices, ensure_ascii=False), u_row["id"]))
         return "ok", ""
 
-    if not dev_id:
+    if not dev_id or not re.match(r"^[A-Za-z0-9._-]{8,80}$", dev_id):
         return "upgrade_required", "请先升级管理脚本后重试（该账号已开启设备绑定校验）"
+    if not rate_limit_hit(f"device-bind:user:{u_row['id']}", 20, 86400):
+        return "device_limit_exceeded", "新设备绑定过于频繁，请稍后再试或联系管理员"
 
     if len(devices) < max_dev:
         devices.append({
@@ -1232,16 +1388,40 @@ def server_is_online(s_row):
 
 
 def user_device_pool_info(conn, user_id):
-    """Return (base_octet, pool_cidr) for a user's /27 device IP pool (30 devices each)."""
-    ids = [r["id"] for r in conn.execute("SELECT id FROM users ORDER BY id ASC").fetchall()]
-    if user_id not in ids:
+    """Return (base_octet, pool_cidr) for a user's /27 device IP pool.
+
+    Assignment is persisted in user_tun_pools (seeded from the legacy
+    index order on first sight) so deleting a user no longer shifts every
+    later user's pool into collisions with live device IPs. Only 7 pools
+    fit in 10.9.0.0/24; further users get (None, None) and fall back to
+    globally-unique single device IPs (see _get_or_alloc...)."""
+    try:
+        row = conn.execute("SELECT base_octet FROM user_tun_pools WHERE user_id=?",
+                           (user_id,)).fetchone()
+        if row:
+            base = int(row["base_octet"])
+            return base, f"10.9.0.{base}/27"
+        ids = [r["id"] for r in conn.execute("SELECT id FROM users ORDER BY id ASC").fetchall()]
+        if user_id not in ids:
+            return None, None
+        taken = {int(r["base_octet"]) for r in
+                 conn.execute("SELECT base_octet FROM user_tun_pools").fetchall()}
+        # Seed preference: legacy index pool if free, else lowest free pool.
+        pref = (ids.index(user_id) + 1) * 32
+        candidates = [pref] + [b for b in range(32, 256, 32) if b != pref]
+        for base in candidates:
+            if base > 224 or base in taken:
+                continue
+            conn.execute("INSERT OR IGNORE INTO user_tun_pools(user_id, base_octet) VALUES(?,?)",
+                         (user_id, base))
+            row = conn.execute("SELECT base_octet FROM user_tun_pools WHERE user_id=?",
+                               (user_id,)).fetchone()
+            if row:
+                base = int(row["base_octet"])
+                return base, f"10.9.0.{base}/27"
         return None, None
-    idx = ids.index(user_id)
-    # 10.9.0.32/27 (33..62), 64/27 (65..94), 96/27 (97..126), 128/27, 160/27, 192/27, 224/27 (max 7 pools)
-    if idx >= 7:
-        return None, None
-    base_octet = (idx + 1) * 32
-    return base_octet, f"10.9.0.{base_octet}/27"
+    except Exception:
+        return None, None  # table absent (minimal DB)
 
 
 def get_or_alloc_device_tun_ip(conn, u_row, device_id, host=""):
@@ -1276,19 +1456,37 @@ def _get_or_alloc_device_tun_ip_locked(conn, u_row, dev, host, fallback):
             (host, host, now_ts, row["id"]),
         )
         return row["tun_ip"]
+    # Global uniqueness: never hand out an IP another user/device holds,
+    # nor any user's primary tun_ip, nor the gateway.
+    used = {r["tun_ip"] for r in conn.execute("SELECT tun_ip FROM user_device_ips").fetchall()}
+    for r in conn.execute("SELECT tun_ip FROM users").fetchall():
+        tip = (r["tun_ip"] or "").strip().split("/")[0]
+        if tip and tip != "none":
+            used.add(tip)
+    used.add("10.9.0.1")
     base_octet, _ = user_device_pool_info(conn, u_row["id"])
-    if base_octet is None:
-        return fallback
-    used = {
-        r["tun_ip"]
-        for r in conn.execute("SELECT tun_ip FROM user_device_ips WHERE user_id=?", (u_row["id"],)).fetchall()
-    }
     chosen = None
-    for off in range(1, 31):
-        cand = f"10.9.0.{base_octet + off}"
-        if cand not in used:
-            chosen = cand
-            break
+    if base_octet is not None:
+        for off in range(1, 31):
+            cand = f"10.9.0.{base_octet + off}"
+            if cand not in used:
+                chosen = cand
+                break
+    if not chosen:
+        # No pool (8th+ user) or pool full: single globally-unique IP
+        # outside every assigned pool range; peers.toml lists it as /32.
+        try:
+            pool_bases = [int(r["base_octet"]) for r in
+                          conn.execute("SELECT base_octet FROM user_tun_pools").fetchall()]
+        except Exception:
+            pool_bases = []
+        for host_octet in range(2, 255):
+            if any(b <= host_octet <= b + 31 for b in pool_bases):
+                continue
+            cand = f"10.9.0.{host_octet}"
+            if cand not in used:
+                chosen = cand
+                break
     if not chosen:
         return fallback
     conn.execute(
@@ -1321,7 +1519,7 @@ def build_user_proxy_exits_for_server(conn, server_row):
         for u in g["users"]:
             uname = re.sub(r"[^a-zA-Z0-9._-]", "_", u["username"])
             pw_esc = toml_escape(db.decrypt_field("users.password", u["password"]))
-            uip = pexit_user_ip(pid, u["id"])
+            uip = pexit_user_ip(pid, u["id"], conn)
             lines.append(f"[{uname}]")
             lines.append(f'password = "{pw_esc}"')
             lines.append(f'ips = ["{uip}/32"]')
@@ -1335,10 +1533,10 @@ def build_user_proxy_exits_for_server(conn, server_row):
         ptxt = "\n".join(lines).rstrip() + "\n"
         result.append({
             "proxy_id": pid,
-            "port": pexit_port_for_server(server_row, pid),
-            "local_fwd_port": pexit_local_fwd_port(pid),
+            "port": pexit_port_for_server(server_row, pid, conn),
+            "local_fwd_port": pexit_local_fwd_port(pid, conn),
             "tun_iface": f"tsubp{pid}",
-            "tun_addr": pexit_tun_addr(pid),
+            "tun_addr": pexit_tun_addr(pid, conn),
             "peers_toml": ptxt,
             "peers_hash": sha256_bytes(ptxt.encode("utf-8")),
             "proxy": g["proxy"],
@@ -1362,10 +1560,28 @@ def build_peers_toml_for_server(conn, server_row):
         _, pool_cidr = user_device_pool_info(conn, u["id"])
         lines.append(f"[{uname}]")
         lines.append(f'password = "{pw_esc}"')
-        if tip != "none" and pool_cidr:
-            lines.append(f'ips = ["{tip}", "{pool_cidr}"]')
+        ip_list = []
+        if tip != "none":
+            ip_list.append(tip)
+        if pool_cidr:
+            ip_list.append(pool_cidr)
         else:
-            lines.append(f'ips = "{tip}"')
+            # Pool-less user: whitelist each allocated device IP as /32.
+            try:
+                for r in conn.execute(
+                        "SELECT tun_ip FROM user_device_ips WHERE user_id=? ORDER BY id ASC LIMIT 30",
+                        (u["id"],)).fetchall():
+                    dv = valid_tun_ip(r["tun_ip"] or "")
+                    if dv and dv != "none":
+                        ip_list.append(f"{dv}/32")
+            except Exception:
+                pass
+        if len(ip_list) > 1:
+            lines.append("ips = [" + ", ".join(f'"{x}"' for x in ip_list) + "]")
+        elif ip_list:
+            lines.append(f'ips = "{ip_list[0]}"')
+        else:
+            lines.append('ips = "none"')
         lines.append("")
         if u_prev_esc is not None:
             lines.append(f"[{uname}__prev]")
@@ -1582,9 +1798,9 @@ def build_user_links(conn, u_row, client_gen=0, client_ver="", tun_ip_override="
         server_exit_name_val = ex_name if ex_mode in ("mesh", "proxy") else ""
 
         if ex_src == "user" and ex_mode == "proxy" and ex_proxy and (srv_mode != "proxy" or int(ex_proxy["id"]) != srv_pid):
-            use_port = pexit_port_for_server(s, ex_proxy["id"])
+            use_port = pexit_port_for_server(s, ex_proxy["id"], conn)
             use_hop = ""
-            use_tun_ip = pexit_user_ip(ex_proxy["id"], u_row["id"])
+            use_tun_ip = pexit_user_ip(ex_proxy["id"], u_row["id"], conn)
         else:
             p_exits = build_user_proxy_exits_for_server(conn, s)
             if p_exits and use_hop:
@@ -1919,68 +2135,108 @@ GEOSITE_UPSTREAMS = (
 # so resolving `cn` (363 files) through the proxy took 363 sequential
 # upstream round trips and clients timed out long before it finished.
 _geosite_locks_guard = threading.Lock()
-_geosite_locks = {}
+_geosite_locks = {}  # name -> [lock, refcount]; entries removed at refcount 0
+GEOSITE_NEG_TTL_S = 600        # negative cache: unknown names stop amplifying
+GEOSITE_STALE_MAX_S = 7 * 86400  # stale cache served at most a week
+GEOSITE_UPSTREAM_BUDGET = (900, 60)  # uncached upstream fetches per minute, global
 
 
+@contextmanager
 def _geosite_lock(name):
     with _geosite_locks_guard:
-        lock = _geosite_locks.get(name)
-        if lock is None:
-            lock = threading.Lock()
-            _geosite_locks[name] = lock
-        return lock
+        ent = _geosite_locks.get(name)
+        if ent is None:
+            ent = [threading.Lock(), 0]
+            _geosite_locks[name] = ent
+        ent[1] += 1
+        lock = ent[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _geosite_locks_guard:
+            ent[1] -= 1
+            if ent[1] <= 0 and _geosite_locks.get(name) is ent:
+                _geosite_locks.pop(name, None)
+
+
+def _geosite_cache_read(cache_path, max_age_s, cap=4 * 1024 * 1024):
+    try:
+        if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < max_age_s:
+            with open(cache_path, "rb") as f:
+                return f.read(cap + 1)
+    except OSError:
+        pass
+    return None
+
+
+def _geosite_cache_write(cache_dir, cache_path, body):
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = cache_path + f".tmp{os.getpid()}.{secrets.token_hex(4)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
 
 
 def geosite_category_bytes(name):
     """Returns (bytes, error) for one v2fly category file, 24h disk cache
-    under the panel data dir. Stale cache is served when upstream fails."""
+    under the panel data dir. Stale cache (<=7d) is served when upstream
+    fails; failures are negative-cached 10min so random category names
+    cannot amplify into 3 upstream fetches per request."""
     if not GEOSITE_NAME_RE.match(name or ""):
         return None, "invalid geosite category"
     cache_dir = os.path.join(db.DATA_DIR, "geosite-cache")
     cache_path = os.path.join(cache_dir, name)
-    try:
-        if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
-            with open(cache_path, "rb") as f:
-                return f.read(), ""
-    except OSError:
-        pass
+    neg_path = cache_path + ".neg"
+    body = _geosite_cache_read(cache_path, 24 * 3600)
+    if body is not None:
+        return body, ""
+    if _geosite_cache_read(neg_path, GEOSITE_NEG_TTL_S) is not None:
+        stale = _geosite_cache_read(cache_path, GEOSITE_STALE_MAX_S)
+        return (stale, "") if stale is not None else (None, "geosite category not found (negative cache)")
     with _geosite_lock(name):
-        # Re-check inside the lock: a concurrent request may have filled it.
-        try:
-            if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
-                with open(cache_path, "rb") as f:
-                    return f.read(), ""
-        except OSError:
-            pass
+        body = _geosite_cache_read(cache_path, 24 * 3600)
+        if body is not None:
+            return body, ""
+        if _geosite_cache_read(neg_path, GEOSITE_NEG_TTL_S) is not None:
+            stale = _geosite_cache_read(cache_path, GEOSITE_STALE_MAX_S)
+            return (stale, "") if stale is not None else (None, "geosite category not found (negative cache)")
+        if not rate_limit_hit("geosite:upstream", *GEOSITE_UPSTREAM_BUDGET):
+            stale = _geosite_cache_read(cache_path, GEOSITE_STALE_MAX_S)
+            return (stale, "") if stale is not None else (None, "geosite upstream budget exhausted, retry later")
         last_err = "upstream unavailable"
         for tpl in GEOSITE_UPSTREAMS:
             url = tpl.format(name=urllib.parse.quote(name, safe=""))
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "yamabiko-panel"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    body = resp.read(4 * 1024 * 1024 + 1)
-                if resp.status != 200 or not body or len(body) > 4 * 1024 * 1024:
+                with safe_urlopen(req, timeout=10) as resp:
+                    body = read_capped(resp, 4 * 1024 * 1024)
+                if resp.status != 200 or not body:
                     last_err = f"upstream HTTP {resp.status}"
+                    continue
+                # Sanity: category files are plain text lines; refuse binary
+                # junk so a poisoned mirror cannot pin garbage for 24h.
+                if b"\x00" in body:
+                    last_err = "upstream returned non-text content"
                     continue
             except Exception as e:
                 last_err = str(e)
                 continue
+            _geosite_cache_write(cache_dir, cache_path, body)
             try:
-                os.makedirs(cache_dir, exist_ok=True)
-                tmp = cache_path + f".tmp{os.getpid()}"
-                with open(tmp, "wb") as f:
-                    f.write(body)
-                os.replace(tmp, cache_path)
+                os.unlink(neg_path)
             except OSError:
                 pass
             return body, ""
-        # Upstream down: stale cache beats no category data.
-        try:
-            if os.path.isfile(cache_path):
-                with open(cache_path, "rb") as f:
-                    return f.read(), ""
-        except OSError:
-            pass
+        _geosite_cache_write(cache_dir, neg_path, b"")
+        stale = _geosite_cache_read(cache_path, GEOSITE_STALE_MAX_S)
+        if stale is not None:
+            return stale, ""
         return None, last_err
 
 
@@ -1988,7 +2244,7 @@ GEOSITE_RESOLVED_MAX_FILES = 512
 GEOSITE_RESOLVED_MAX_DEPTH = 8
 GEOSITE_RESOLVED_MAX_ENTRIES = 400_000
 GEOSITE_RESOLVED_MAX_BYTES = 16 * 1024 * 1024
-GEOSITE_RESOLVED_CONCURRENCY = 16
+GEOSITE_RESOLVED_CONCURRENCY = 8
 
 
 def _parse_geosite_file(text):
@@ -2039,7 +2295,7 @@ def geosite_resolved_bytes(name):
         try:
             if os.path.isfile(cache_path) and time.time() - os.path.getmtime(cache_path) < 24 * 3600:
                 with open(cache_path, "rb") as f:
-                    return f.read()
+                    return f.read(GEOSITE_RESOLVED_MAX_BYTES + 1)
         except OSError:
             pass
         return None
@@ -2117,25 +2373,15 @@ def geosite_resolved_bytes(name):
                 break
             level = nxt
         if not out_lines:
-            try:
-                if os.path.isfile(cache_path):
-                    with open(cache_path, "rb") as f:
-                        return f.read(), "", len(missing_names)
-            except OSError:
-                pass
+            stale = _geosite_cache_read(cache_path, GEOSITE_STALE_MAX_S, cap=GEOSITE_RESOLVED_MAX_BYTES)
+            if stale is not None and len(stale) <= GEOSITE_RESOLVED_MAX_BYTES:
+                return stale, "", len(missing_names)
             return None, root_error or "geosite resolution produced no entries", len(missing_names)
         body = ("\n".join(out_lines) + "\n").encode("utf-8")
         if len(body) > GEOSITE_RESOLVED_MAX_BYTES:
             return None, "resolved geosite category too large", len(missing_names)
         if not missing_names:
-            try:
-                os.makedirs(cache_dir, exist_ok=True)
-                tmp = cache_path + f".tmp{os.getpid()}"
-                with open(tmp, "wb") as f:
-                    f.write(body)
-                os.replace(tmp, cache_path)
-            except OSError:
-                pass
+            _geosite_cache_write(cache_dir, cache_path, body)
         return body, "", len(missing_names)
 
 
@@ -2159,7 +2405,14 @@ def load_emergency_switches(conn):
 
 
 def save_emergency_switches(conn, items):
-    db._set_setting(conn, "emergency_switches", json.dumps(list(items)[:20], ensure_ascii=False))
+    # Active records are never evicted (an evicted active switch could
+    # never be rolled back); keep all active + newest 20 inactive.
+    items = list(items)
+    active = [x for x in items if isinstance(x, dict) and x.get("active")]
+    inactive = [x for x in items if not (isinstance(x, dict) and x.get("active"))]
+    keep_ids = {id(x) for x in active + inactive[:20]}
+    kept = [x for x in items if id(x) in keep_ids]
+    db._set_setting(conn, "emergency_switches", json.dumps(kept, ensure_ascii=False))
 
 
 def get_active_emergency_switches(conn):
@@ -2390,14 +2643,22 @@ def build_manifest_for_user(conn, u_row, sub_prefix):
 def fetch_github_latest(repo):
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "tsubasa-panel/1.0"})
-    with _db_lock_released(), urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    with _db_lock_released(), safe_urlopen(req, timeout=15) as resp:
+        data = json.loads(read_capped(resp, 2 * 1024 * 1024).decode("utf-8"))
     tag = data.get("tag_name", "")
     ver = tag.lstrip("v")
-    assets = [
-        {"name": a["name"], "size": a["size"], "url": a["browser_download_url"]}
-        for a in (data.get("assets") or [])
-    ]
+    assets = []
+    for a in (data.get("assets") or []):
+        # Asset URLs come from the API response: only accept https URLs on
+        # GitHub-owned hosts so a poisoned response cannot point the panel
+        # (and then every client) at an arbitrary download.
+        au = urllib.parse.urlparse(str(a.get("browser_download_url") or ""))
+        if au.scheme != "https" or (au.hostname or "") not in (
+                "github.com", "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com"):
+            continue
+        assets.append({"name": a["name"], "size": a.get("size", 0),
+                       "url": a["browser_download_url"]})
     return {
         "repo": repo,
         "tag": tag,
@@ -2445,9 +2706,12 @@ def import_client_file_bytes(conn, channel, rel_path, raw_bytes, version="", gen
         raise ValueError("非法通道")
     os.makedirs(db.FILES_DIR, exist_ok=True)
     digest = sha256_bytes(raw_bytes)
-    # Hash suffix: a/b.txt and a__b.txt must not collide on one storage file.
+    # Content-addressed storage name: a/b.txt vs a__b.txt cannot collide,
+    # and a new import never overwrites the file the DB still points at —
+    # the row flips to the new name only after the bytes are durable, so
+    # a concurrent download gets old-file+old-sha or new-file+new-sha.
     rel_hash = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:10]
-    storage_name = f"{channel}__{rel.replace('/', '__')}__{rel_hash}"
+    storage_name = f"{channel}__{rel.replace('/', '__')}__{rel_hash}__{digest[:16]}"
     dest = safe_join(db.FILES_DIR, storage_name)
     if not dest:
         raise ValueError("非法存储路径")
@@ -2459,6 +2723,9 @@ def import_client_file_bytes(conn, channel, rel_path, raw_bytes, version="", gen
     os.replace(tmp, dest)
     if version and not generation:
         generation = db.parse_generation(version)
+    prev_row = conn.execute(
+        "SELECT storage_name FROM client_releases WHERE channel=? AND rel_path=?",
+        (channel, rel)).fetchone()
     conn.execute(
         """INSERT INTO client_releases(channel, rel_path, storage_name, version, generation, sha256, size, enabled, updated_at)
            VALUES(?,?,?,?,?,?,?,1,?)
@@ -2472,29 +2739,58 @@ def import_client_file_bytes(conn, channel, rel_path, raw_bytes, version="", gen
              updated_at=excluded.updated_at""",
         (channel, rel, storage_name, version, int(generation or 0), digest, len(raw_bytes), db.now_iso()),
     )
+    # Best-effort cleanup of the superseded file once no row references it.
+    if prev_row and prev_row["storage_name"] != storage_name:
+        still = conn.execute("SELECT 1 FROM client_releases WHERE storage_name=?",
+                             (prev_row["storage_name"],)).fetchone()
+        if not still:
+            old_path = safe_join(db.FILES_DIR, prev_row["storage_name"])
+            if old_path:
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
     return {"channel": channel, "rel_path": rel, "storage_name": storage_name, "sha256": digest, "size": len(raw_bytes), "version": version, "generation": generation}
 
 
 def roll_user_cycle_if_needed(conn, u_row):
+    """Atomically roll one user's quota cycle.
+
+    Conditional UPDATE ... WHERE quota_cycle_key=<old> is the claim:
+    exactly one concurrent caller archives + resets; losers observe the
+    new key and do nothing. Previously two subscription fetches (or a
+    fetch racing heartbeat billing) could double-archive and zero out
+    freshly billed usage."""
     today = db.now_dt().date()
     rday = int(u_row["quota_reset_day"] or 1)
     ck = db.get_cycle_start(today, rday).isoformat()
-    if u_row["quota_cycle_key"] != ck:
-        if u_row["quota_cycle_key"]:
-            # Archive previous cycle
-            tot = conn.execute(
-                "SELECT COALESCE(SUM(bytes_up),0) AS up, COALESCE(SUM(bytes_down),0) AS down FROM user_server_traffic WHERE user_id=? AND cycle_key=?",
-                (u_row["id"], u_row["quota_cycle_key"]),
-            ).fetchone()
+    old_ck = u_row["quota_cycle_key"]
+    if old_ck == ck:
+        return ck
+    cur = conn.execute(
+        "UPDATE users SET quota_cycle_key=?, quota_used_bytes=0, quota_exceeded=0 "
+        "WHERE id=? AND quota_cycle_key IS ?",
+        (ck, u_row["id"], old_ck),
+    )
+    if cur.rowcount == 0:
+        # Another caller rolled first (or the row changed): report current.
+        row = conn.execute("SELECT quota_cycle_key FROM users WHERE id=?",
+                           (u_row["id"],)).fetchone()
+        return row["quota_cycle_key"] if row else ck
+    if old_ck:
+        tot = conn.execute(
+            "SELECT COALESCE(SUM(bytes_up),0) AS up, COALESCE(SUM(bytes_down),0) AS down FROM user_server_traffic WHERE user_id=? AND cycle_key=?",
+            (u_row["id"], old_ck),
+        ).fetchone()
+        # Archive once per (user, cycle): guard against any legacy dupes.
+        exists = conn.execute(
+            "SELECT 1 FROM traffic_history WHERE entity_type='user' AND entity_id=? AND cycle_key=?",
+            (u_row["id"], old_ck)).fetchone()
+        if not exists:
             conn.execute(
                 "INSERT INTO traffic_history(entity_type, entity_id, entity_name, cycle_key, bytes_rx, bytes_tx, exceeded, archived_at) VALUES('user',?,?,?,?,?,?,?)",
-                (u_row["id"], u_row["username"], u_row["quota_cycle_key"], tot["down"], tot["up"], u_row["quota_exceeded"], db.now_iso()),
+                (u_row["id"], u_row["username"], old_ck, tot["down"], tot["up"], u_row["quota_exceeded"], db.now_iso()),
             )
-        conn.execute(
-            "UPDATE users SET quota_cycle_key=?, quota_used_bytes=0, quota_exceeded=0 WHERE id=?",
-            (ck, u_row["id"]),
-        )
-        return ck
     return ck
 
 
@@ -2819,13 +3115,21 @@ def serialize_server(conn, s):
     return d
 
 
-def serialize_user(u, conn=None):
+def serialize_user(u, conn=None, include_secrets=False):
+    """User dict for the admin UI. Plaintext password/sub_token are NOT
+    included by default (they used to sit in browser memory for every
+    user); fetch one user's via GET /users/<id>/secrets when needed."""
     d = dict(u)
     d.pop("prev_password", None)
-    if d.get("password"):
-        d["password"] = db.decrypt_field("users.password", d["password"])
-    if d.get("sub_token"):
-        d["sub_token"] = db.decrypt_field("users.sub_token", d["sub_token"])
+    d["has_password"] = bool(d.get("password"))
+    if include_secrets:
+        if d.get("password"):
+            d["password"] = db.decrypt_field("users.password", d["password"])
+        if d.get("sub_token"):
+            d["sub_token"] = db.decrypt_field("users.sub_token", d["sub_token"])
+    else:
+        d["password"] = ""
+        d["sub_token"] = ""
     d["allowed_server_ids"] = get_allowed_server_ids(u)
     d["disabled_endpoints"] = sorted(get_disabled_endpoints(u)) if "disabled_endpoints" in u.keys() else []
     bdevs = get_bound_devices(u)
@@ -3052,7 +3356,7 @@ def validate_user_fields(b, cur=None):
     if "password" in b and str(b.get("password") or "").strip():
         pw = str(b["password"]).strip()
         if not valid_credential(pw, min_len=8, max_len=128):
-            return None, "密码非法（至少 8 位、无控制字符、不能以 enc:v1: 开头）"
+            return None, "密码非法（至少 8 位、无控制字符、不能以 enc:v1:/enc:v2: 开头）"
         out["password"] = pw
     if "sub_token" in b and str(b.get("sub_token") or "").strip():
         tok = str(b["sub_token"]).strip()
@@ -3143,18 +3447,57 @@ class PanelHandler(BaseHTTPRequestHandler):
         # Subscription tokens / OTA slugs live in URL paths: never log them.
         sys.stderr.write(f"[{db.now_iso()}] {self.client_address[0]} {redact_secrets(fmt % args)}\n")
 
-    def _security_headers(self):
+    def _security_headers(self, csp=None):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", csp or "frame-ancestors 'none'")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
     def client_ip(self):
         # Only trust forwarded headers from the local reverse proxy (Caddy),
         # which overwrites X-Real-IP with the verified client IP.
         if self.client_address[0] in ("127.0.0.1", "::1"):
-            return self.headers.get("X-Real-IP") or self.client_address[0]
+            xri = (self.headers.get("X-Real-IP") or "").strip()
+            # Only a syntactically valid IP may override; anything else is
+            # ignored so a misconfigured forwarder cannot mint rate-limit
+            # identities / poison audit IPs with arbitrary strings.
+            try:
+                return str(ipaddress.ip_address(xri))
+            except ValueError:
+                return self.client_address[0]
         return self.client_address[0]
+
+    def _allowed_hosts(self):
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        try:
+            pub = db.get_setting("public_url", "")
+            h = urllib.parse.urlparse(pub).hostname
+            if h:
+                hosts.add(h.lower())
+        except Exception:
+            pass
+        for h in os.environ.get("TSUBASA_PANEL_ALLOWED_HOSTS", "").split(","):
+            if h.strip():
+                hosts.add(h.strip().lower())
+        return hosts
+
+    def _origin_ok(self, required=True):
+        """CSRF: Origin must be same-host AND the Host must be an allowed
+        panel host (public_url host / loopback / env allowlist), so a
+        rebinding or Host-passthrough proxy cannot fabricate same-origin."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host.rsplit(":", 1)[0].strip("[]") if host else ""
+        if hostname not in self._allowed_hosts():
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return not required
+        ou = urllib.parse.urlparse(origin)
+        return (ou.netloc or "").lower() == host and ou.scheme in ("https", "http")
 
     def send_json(self, code, obj, headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -3168,7 +3511,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
         try:
-            self.wfile.write(body)
+            with _db_lock_released():
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             return
         try:
@@ -3190,7 +3534,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             for k, v in headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        with _db_lock_released():
+            self.wfile.write(body)
 
     def read_json_body(self, max_bytes=32 * 1024 * 1024):
         # Cached: admin/agent handlers pre-read the body BEFORE taking the
@@ -3271,6 +3616,12 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._serve_local_file(os.path.join(AGENT_DIR, "agent_install.sh"), "text/x-shellscript; charset=utf-8", is_head)
         if path == "/agent/agent.py":
             return self._serve_local_file(os.path.join(AGENT_DIR, "agent.py"), "text/x-python; charset=utf-8", is_head)
+        if path == "/agent/agent.py.sha256":
+            try:
+                digest = sha256_file(os.path.join(AGENT_DIR, "agent.py"))
+            except OSError:
+                return self.send_text(404, "Not Found")
+            return self.send_text(200, digest + "  agent.py\n")
 
         # Agent API
         if path.startswith("/api/agent/"):
@@ -3285,11 +3636,11 @@ class PanelHandler(BaseHTTPRequestHandler):
             # CSRF defence-in-depth: state-changing admin calls (login
             # excepted) must carry a same-origin Origin header. Bearer
             # routes (agent/sub/ota) are handled elsewhere, unaffected.
-            if self.command in ("POST", "PUT", "DELETE") and path != PANEL_PREFIX + "/api/login":
-                origin = self.headers.get("Origin", "")
-                host = self.headers.get("Host", "")
-                origin_host = urllib.parse.urlparse(origin).netloc if origin else ""
-                if not origin_host or origin_host != host:
+            if self.command in ("POST", "PUT", "DELETE"):
+                # Login included: Origin required when present (login CSRF);
+                # other mutations always require a same-origin Origin.
+                is_login = path == PANEL_PREFIX + "/api/login"
+                if not self._origin_ok(required=not is_login):
                     return self.send_json(403, {"error": "CSRF check failed: missing or cross-origin Origin"})
             return self._handle_admin_api(path[len(PANEL_PREFIX + "/api"):], qs)
 
@@ -3321,21 +3672,33 @@ class PanelHandler(BaseHTTPRequestHandler):
         inm = self.headers.get("If-None-Match", "")
         if inm and inm == etag:
             self.send_response(304)
+            self._security_headers()
             self.send_header("ETag", etag)
             self.end_headers()
             return
         self.send_response(200)
         self.send_header("Content-Type", content_type)
-        self._security_headers()
+        if content_type.startswith("text/html") and not (extra_headers or {}).get("Content-Security-Policy"):
+            # Panel UI: inline script/style are used, but no external origins,
+            # no framing, no plugins/base hijack.
+            self._security_headers(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+                "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        else:
+            self._security_headers(csp=(extra_headers or {}).get("Content-Security-Policy"))
         if extra_headers:
             for k, v in extra_headers.items():
+                if k.lower() == "content-security-policy":
+                    continue  # already sent via _security_headers
                 self.send_header(k, v)
         self.send_header("Cache-Control", "no-store")
         self.send_header("ETag", etag)
         self.send_header("Content-Length", str(size))
         self.end_headers()
         if not is_head:
-            with open(filepath, "rb") as f:
+            with open(filepath, "rb") as f, _db_lock_released():
                 shutil.copyfileobj(f, self.wfile)
 
     def _handle_ota(self, rest, is_head=False):
@@ -3461,6 +3824,24 @@ class PanelHandler(BaseHTTPRequestHandler):
         return self._serve_local_file(os.path.join(ota_dir, target), ctype_map[target], is_head, extra_headers=extra)
 
     def _handle_subscription(self, token, rest, sub_prefix, is_head=False):
+        # Pre-read the only request body (error-logs) before the DB lock so
+        # a slow uploader cannot stall heartbeats; then serialize all
+        # subscription DB work with agent/admin writers (cycle roll vs
+        # billing, device binding, file import vs download). Network
+        # fetches and response writes release the lock internally.
+        self._pre_read_raw = None
+        if rest in ("error-logs", "error_logs") and self.command == "POST":
+            try:
+                raw_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return self.send_json(400, {"error": "Invalid Content-Length"})
+            if raw_len <= 0 or raw_len > 262144:
+                return self.send_json(413, {"error": "Report size must be between 1 and 262144 bytes"})
+            self._pre_read_raw = self.rfile.read(raw_len)
+        with db._db_lock:
+            return self._handle_subscription_locked(token, rest, sub_prefix, is_head)
+
+    def _handle_subscription_locked(self, token, rest, sub_prefix, is_head=False):
         conn = db.get_conn()
         try:
             u = conn.execute("SELECT * FROM users WHERE sub_token=?", (db.encrypt_field("users.sub_token", token),)).fetchone()
@@ -3522,6 +3903,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 ok_m, out_m = mesh_generate_invite(rights)
                 if not ok_m:
                     return self.send_json(500, {"error": out_m})
+                fresh = conn.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+                if not fresh or not user_is_active(fresh) or not user_allows_mesh(fresh):
+                    return self.send_json(403, {"error": "用户状态已变更，邀请码已作废"})
                 db.log_audit(conn, u["username"], "sub_mesh_invite", u["username"], f"rights={rights}", self.client_ip())
                 return self.send_json(200, {"invite": out_m, "rights": rights, "expires_hours": 24, "username": u["username"]})
 
@@ -3532,13 +3916,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                         not rate_limit_hit(f"error-logs:ip:{self.client_ip()}", 60, 3600):
                     return self.send_json(429, {"error": "日志上传过于频繁，请稍后再试"})
                 try:
-                    raw_len = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    return self.send_json(400, {"error": "Invalid Content-Length"})
-                if raw_len <= 0 or raw_len > 262144:
-                    return self.send_json(413, {"error": "Report size must be between 1 and 262144 bytes"})
-                try:
-                    body = json.loads(self.rfile.read(raw_len).decode("utf-8", errors="replace"))
+                    raw_body = getattr(self, "_pre_read_raw", None)
+                    if raw_body is None:
+                        raw_len = int(self.headers.get("Content-Length") or "0")
+                        if raw_len <= 0 or raw_len > 262144:
+                            return self.send_json(413, {"error": "Report size must be between 1 and 262144 bytes"})
+                        raw_body = self.rfile.read(raw_len)
+                    body = json.loads(raw_body.decode("utf-8", errors="replace"))
                     if not isinstance(body, dict):
                         return self.send_json(400, {"error": "JSON object required"})
                 except Exception as e:
@@ -3632,6 +4016,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 raw = body.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self._security_headers()
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("ETag", etag)
                 self.send_header("X-Autostart", "true" if u["autostart"] else "false")
@@ -3697,6 +4082,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self.send_json(502, {"error": f"geosite-resolved {gname}: {gerr}"})
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self._security_headers()
                 self.send_header("Cache-Control", "no-store")
                 if gmissing:
                     self.send_header("X-Geosite-Missing-Files", str(gmissing))
@@ -3719,6 +4105,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self.send_json(502, {"error": f"geosite {gname}: {gerr}"})
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self._security_headers()
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -3781,11 +4168,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                     etag = f'"{sha256_bytes(raw)[:16]}"'
                     if self.headers.get("If-None-Match", "") == etag:
                         self.send_response(304)
+                        self._security_headers()
                         self.send_header("ETag", etag)
                         self.end_headers()
                         return
                     self.send_response(200)
                     self.send_header("Content-Type", ctype)
+                    self._security_headers()
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("ETag", etag)
                     self.send_header("Content-Length", str(len(raw)))
@@ -3837,6 +4226,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
+                self._security_headers()
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("ETag", etag)
                 self.send_header("Content-Length", str(len(rendered)))
@@ -4334,6 +4724,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 conn.close()
 
     def handle_websocket(self):
+        if not self._origin_ok(required=True):
+            return self.send_json(403, {"error": "CSRF check failed: websocket Origin"})
         upgrade = (self.headers.get("Upgrade") or "").lower()
         ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if upgrade != "websocket" or not ws_key:
@@ -4390,7 +4782,8 @@ class PanelHandler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         # Public login/logout
         if route == "/login" and self.command == "POST":
-            if not check_rate_limit(ip):
+            reservation = reserve_login_attempt(ip)
+            if reservation is None:
                 return self.send_json(429, {"error": "尝试过于频繁，请 5 分钟后再试"})
             try:
                 body = self.read_json_body()
@@ -4399,15 +4792,21 @@ class PanelHandler(BaseHTTPRequestHandler):
             pw = str(body.get("password") or "")
             stored = db.get_setting("admin_password_hash", "")
             if not db.verify_password(pw, stored):
-                record_login_fail(ip)
                 return self.send_json(401, {"error": "密码错误"})
+            release_login_attempt(ip, reservation)
             clear_login_fail(ip)
+            # Initial-password file has served its purpose once the admin
+            # can log in; do not leave a plaintext credential on disk.
+            try:
+                os.unlink(os.path.join(db.DATA_DIR, ".initial_admin_password"))
+            except OSError:
+                pass
             tok = make_session_token("admin")
             with db._db_lock:
                 c = db.get_conn()
                 db.log_audit(c, "admin", "login", "", "登录成功", ip)
                 c.close()
-            cookie = f"tsb_session={tok}; Path={PANEL_PREFIX}; HttpOnly; SameSite=Lax; Secure; Max-Age=604800"
+            cookie = f"tsb_session={tok}; Path={PANEL_PREFIX}; HttpOnly; SameSite=Lax; Secure; Max-Age=259200"
             return self.send_json(200, {"ok": True}, headers={"Set-Cookie": cookie})
 
         if route == "/logout" and self.command == "POST":
@@ -4415,7 +4814,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             try:
                 _ck.load(self.headers.get("Cookie", ""))
                 _m = _ck.get("tsb_session")
-                if _m:
+                if _m and verify_session_token(_m.value):
                     _parts = _m.value.split(".")
                     if len(_parts) == 4:
                         db.revoke_session(_parts[2], int(_parts[1]))
@@ -4847,6 +5246,22 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 (from_id, "reload_peers", "{}", now_s),
                             )
 
+                        # Post-switch state, so rollback can tell its own
+                        # changes apart from later manual edits and avoid
+                        # clobbering those.
+                        applied = {"users": [], "servers": []}
+                        for _uid in affected_ids:
+                            _r = conn.execute(
+                                "SELECT id, allowed_server_ids, preferred_node, disabled_endpoints FROM users WHERE id=?",
+                                (_uid,)).fetchone()
+                            if _r:
+                                applied["users"].append(dict(_r))
+                        for _sid in (from_id, to_id):
+                            _r = conn.execute(
+                                "SELECT id, enabled, sort_order FROM servers WHERE id=?",
+                                (_sid,)).fetchone()
+                            if _r:
+                                applied["servers"].append(dict(_r))
                         sw_id = f"esw_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(2)}"
                         rec = {
                             "id": sw_id,
@@ -4867,6 +5282,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             "created_at": now_s,
                             "created_by": actor,
                             "snapshot": snapshot,
+                            "applied": applied,
                         }
                         switches = load_emergency_switches(conn)
                         switches.insert(0, rec)
@@ -4891,18 +5307,43 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if not rec:
                         return self.send_json(404, {"error": "未找到生效中的紧急切换记录"})
                     snap = rec.get("snapshot") or {}
+                    applied = rec.get("applied") or {}
+                    applied_users = {int(x["id"]): x for x in (applied.get("users") or [])}
+                    applied_servers = {int(x["id"]): x for x in (applied.get("servers") or [])}
+                    skipped = []
                     now_s = db.now_iso()
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         for us in (snap.get("users") or []):
+                            uid_r = int(us["id"])
+                            au = applied_users.get(uid_r)
+                            if au is not None:
+                                cur = conn.execute(
+                                    "SELECT allowed_server_ids, preferred_node, disabled_endpoints FROM users WHERE id=?",
+                                    (uid_r,)).fetchone()
+                                if cur and (cur["allowed_server_ids"] != au.get("allowed_server_ids")
+                                            or (cur["preferred_node"] or "") != (au.get("preferred_node") or "")
+                                            or cur["disabled_endpoints"] != au.get("disabled_endpoints")):
+                                    skipped.append(f"user:{uid_r}")
+                                    continue  # manual edit since switch: keep it
                             conn.execute(
                                 "UPDATE users SET allowed_server_ids=?, preferred_node=?, disabled_endpoints=? WHERE id=?",
-                                (us.get("allowed_server_ids", "[]"), us.get("preferred_node", ""), us.get("disabled_endpoints", "[]"), int(us["id"])),
+                                (us.get("allowed_server_ids", "[]"), us.get("preferred_node", ""), us.get("disabled_endpoints", "[]"), uid_r),
                             )
                         for ss in (snap.get("servers") or []):
+                            sid_r2 = int(ss["id"])
+                            asv = applied_servers.get(sid_r2)
+                            if asv is not None:
+                                cur = conn.execute(
+                                    "SELECT enabled, sort_order FROM servers WHERE id=?",
+                                    (sid_r2,)).fetchone()
+                                if cur and (int(cur["enabled"] or 0) != int(asv.get("enabled", 1))
+                                            or int(cur["sort_order"] or 100) != int(asv.get("sort_order", 100))):
+                                    skipped.append(f"server:{sid_r2}")
+                                    continue
                             conn.execute(
                                 "UPDATE servers SET enabled=?, sort_order=? WHERE id=?",
-                                (int(ss.get("enabled", 1)), int(ss.get("sort_order", 100)), int(ss["id"])),
+                                (int(ss.get("enabled", 1)), int(ss.get("sort_order", 100)), sid_r2),
                             )
                         for sid_r in (rec.get("from_server_id"), rec.get("to_server_id")):
                             if sid_r and conn.execute("SELECT 1 FROM servers WHERE id=?", (int(sid_r),)).fetchone():
@@ -4914,13 +5355,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                         rec["status"] = "rolled_back"
                         rec["ended_at"] = now_s
                         rec["ended_by"] = actor
+                        rec["rollback_skipped"] = skipped
                         save_emergency_switches(conn, switches)
-                        db.log_audit(conn, actor, "emergency_switch_rollback", f"{rec.get('from_server_name')}<-{rec.get('to_server_name')}", f"id={sw_id}", ip)
+                        db.log_audit(conn, actor, "emergency_switch_rollback", f"{rec.get('from_server_name')}<-{rec.get('to_server_name')}", f"id={sw_id} skipped={','.join(skipped)}", ip)
                         conn.execute("COMMIT")
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
-                    return self.send_json(200, {"ok": True, "switch": rec})
+                    return self.send_json(200, {"ok": True, "switch": rec, "skipped": skipped})
 
                 m = re.match(r"^/emergency_switch/([a-zA-Z0-9_-]+)/dismiss$", route)
                 if m and self.command == "POST":
@@ -5095,6 +5537,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                         conn.execute("DELETE FROM user_server_traffic WHERE user_id=?", (uid,))
                         db.log_audit(conn, actor, "delete_user", u["username"], "", ip)
                         return self.send_json(200, {"ok": True})
+
+                m = re.match(r"^/users/(\d+)/secrets$", route)
+                if m and self.command == "GET":
+                    # On-demand single-user secrets (list endpoints omit them).
+                    uid = int(m.group(1))
+                    u = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+                    if not u:
+                        return self.send_json(404, {"error": "用户不存在"})
+                    if not rate_limit_hit(f"secrets:{actor}:{ip}", 60, 3600):
+                        return self.send_json(429, {"error": "查看凭据过于频繁"})
+                    db.log_audit(conn, actor, "view_user_secrets", u["username"], "", ip)
+                    return self.send_json(200, {
+                        "password": db.decrypt_field("users.password", u["password"]) or "",
+                        "sub_token": db.decrypt_field("users.sub_token", u["sub_token"]) or "",
+                    })
 
                 m = re.match(r"^/users/(\d+)/reset_creds$", route)
                 if m and self.command == "POST":
@@ -5364,6 +5821,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         db.log_audit(conn, actor, "export_client_zip", u["username"], f"files={len(pack_items)+1} size={size}", ip)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/zip")
+                        self._security_headers()
                         self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(size))
@@ -5431,17 +5889,54 @@ class PanelHandler(BaseHTTPRequestHandler):
                     asset = next((a for a in gh["assets"] if "windows-amd64" in a["name"] and a["name"].endswith(".zip")), None)
                     if not asset:
                         return self.send_json(404, {"error": "未找到 windows-amd64 发布包"})
+                    # Re-check after the lock-released network fetch: refuse
+                    # silent downgrade of an already-newer channel build.
+                    cur_row = conn.execute(
+                        "SELECT version, generation FROM client_releases WHERE channel=? AND rel_path='yamabiko.exe'",
+                        (channel,)).fetchone()
+                    if cur_row and int(cur_row["generation"] or 0) > int(gh["generation"] or 0) \
+                            and not parse_bool01(b.get("force"), 0):
+                        return self.send_json(409, {"error": f"{channel} 已有更高代数 {cur_row['version']}，拒绝降级到 {gh['version']}（force=true 可强制）"})
                     import io
+                    if int(asset.get("size") or 0) > 300 * 1024 * 1024:
+                        return self.send_json(500, {"error": "发布包过大，已拒绝"})
                     req = urllib.request.Request(asset["url"], headers={"User-Agent": "tsubasa-panel/1.0"})
-                    with _db_lock_released(), urllib.request.urlopen(req, timeout=120) as resp:
-                        zdata = resp.read()
+                    with _db_lock_released(), safe_urlopen(
+                            req, timeout=120,
+                            extra_redirect_hosts=("objects.githubusercontent.com",
+                                                  "release-assets.githubusercontent.com")) as resp:
+                        zdata = read_capped(resp, 300 * 1024 * 1024)
+                    # Verify against the release SHA256SUMS when published;
+                    # a mismatch is fatal, absence is noted in the audit log.
+                    sums_asset = next((a for a in gh["assets"]
+                                       if a["name"].upper().startswith("SHA256SUMS")), None)
+                    sums_verified = False
+                    if sums_asset:
+                        sreq = urllib.request.Request(sums_asset["url"], headers={"User-Agent": "tsubasa-panel/1.0"})
+                        with _db_lock_released(), safe_urlopen(
+                                sreq, timeout=30,
+                                extra_redirect_hosts=("objects.githubusercontent.com",
+                                                      "release-assets.githubusercontent.com")) as resp:
+                            sums_txt = read_capped(resp, 1024 * 1024).decode("utf-8", "replace")
+                        want = ""
+                        for line in sums_txt.splitlines():
+                            parts = line.strip().split()
+                            if len(parts) >= 2 and parts[-1].lstrip("*").endswith(asset["name"]):
+                                want = parts[0].lower()
+                                break
+                        if want and not hmac.compare_digest(want, sha256_bytes(zdata)):
+                            return self.send_json(500, {"error": "发布包 SHA256 与 SHA256SUMS 不一致，已拒绝"})
+                        sums_verified = bool(want)
                     with zipfile.ZipFile(io.BytesIO(zdata)) as zf:
-                        exe_name = next((n for n in zf.namelist() if n.endswith("/yamabiko.exe") or n == "yamabiko.exe"), None)
-                        if not exe_name:
+                        exe_info = next((i for i in zf.infolist()
+                                         if i.filename.endswith("/yamabiko.exe") or i.filename == "yamabiko.exe"), None)
+                        if not exe_info:
                             return self.send_json(500, {"error": "压缩包内未找到 yamabiko.exe"})
-                        exe_bytes = zf.read(exe_name)
+                        if exe_info.file_size > 300 * 1024 * 1024:
+                            return self.send_json(500, {"error": "yamabiko.exe 解压后过大，已拒绝"})
+                        exe_bytes = zf.read(exe_info.filename)
                     info = import_client_file_bytes(conn, channel, "yamabiko.exe", exe_bytes, gh["version"], gh["generation"])
-                    db.log_audit(conn, actor, "pull_yamabiko", f"{channel}:yamabiko.exe", f"ver={gh['version']} size={len(exe_bytes)}", ip)
+                    db.log_audit(conn, actor, "pull_yamabiko", f"{channel}:yamabiko.exe", f"ver={gh['version']} size={len(exe_bytes)} sums_verified={sums_verified}", ip)
                     return self.send_json(200, {"ok": True, "file": info, "release": gh})
 
                 if route == "/releases/promote" and self.command == "POST":
@@ -5455,9 +5950,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                     src = safe_join(db.FILES_DIR, cr["storage_name"]) or ""
                     raw = open(src, "rb").read()
                     info = import_client_file_bytes(conn, "stable", rel_path, raw, cr["version"], cr["generation"])
-                    if cr["storage_name"] != info.get("storage_name") and os.path.exists(src):
-                        os.unlink(src)
                     conn.execute("DELETE FROM client_releases WHERE id=?", (cr["id"],))
+                    if cr["storage_name"] != info.get("storage_name") and os.path.exists(src) \
+                            and not conn.execute("SELECT 1 FROM client_releases WHERE storage_name=?", (cr["storage_name"],)).fetchone():
+                        os.unlink(src)
                     db.log_audit(conn, actor, "promote_release", rel_path, f"ver={cr['version']}", ip)
                     return self.send_json(200, {"ok": True, "file": info})
 
@@ -5474,13 +5970,16 @@ class PanelHandler(BaseHTTPRequestHandler):
                             if os.path.exists(src_fp):
                                 raw = open(src_fp, "rb").read()
                                 info = import_client_file_bytes(conn, "stable", cr["rel_path"], raw, cr["version"], cr["generation"])
-                                if cr["storage_name"] != info.get("storage_name") and os.path.exists(src_fp):
+                                conn.execute("DELETE FROM client_releases WHERE id=?", (cr["id"],))
+                                if cr["storage_name"] != info.get("storage_name") and os.path.exists(src_fp) \
+                                        and not conn.execute("SELECT 1 FROM client_releases WHERE storage_name=?", (cr["storage_name"],)).fetchone():
                                     os.unlink(src_fp)
                                 promoted.append(cr["rel_path"])
-                        else:
-                            if cr["storage_name"] != sr["storage_name"] and os.path.exists(src_fp):
-                                os.unlink(src_fp)
+                                continue
                         conn.execute("DELETE FROM client_releases WHERE id=?", (cr["id"],))
+                        if sr and cr["storage_name"] != sr["storage_name"] and os.path.exists(src_fp) \
+                                and not conn.execute("SELECT 1 FROM client_releases WHERE storage_name=?", (cr["storage_name"],)).fetchone():
+                            os.unlink(src_fp)
                     db.log_audit(conn, actor, "promote_all_releases", f"{len(promoted)} files", ",".join(promoted), ip)
                     return self.send_json(200, {"ok": True, "promoted": promoted, "count": len(promoted)})
 
@@ -5490,9 +5989,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                     r = conn.execute("SELECT * FROM client_releases WHERE id=?", (rid,)).fetchone()
                     if r:
                         fp = safe_join(db.FILES_DIR, r["storage_name"]) or ""
-                        if os.path.exists(fp):
-                            os.unlink(fp)
                         conn.execute("DELETE FROM client_releases WHERE id=?", (rid,))
+                        if fp and os.path.exists(fp) \
+                                and not conn.execute("SELECT 1 FROM client_releases WHERE storage_name=?", (r["storage_name"],)).fetchone():
+                            os.unlink(fp)
                         db.log_audit(conn, actor, "delete_client_file", f"{r['channel']}:{r['rel_path']}", "", ip)
                     return self.send_json(200, {"ok": True})
 
@@ -5518,7 +6018,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                     out = []
                     for r in rows:
                         d = dict(r)
-                        d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
+                        d["has_password"] = bool(d.get("password"))
+                        d["password"] = ""  # on-demand via /proxies/<id>/secret
                         d["has_auth"] = bool((d.get("username") or "").strip())
                         out.append(d)
                     return self.send_json(200, {"proxies": out})
@@ -5533,6 +6034,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
                     if not valid_credential(b.get("username") or "", 0, 128) or not valid_credential(b.get("password") or "", 0, 256):
                         return self.send_json(400, {"error": "代理用户名/密码非法"})
+                    if len(str(b.get("username") or "").encode()) > 255 or len(str(b.get("password") or "").encode()) > 255:
+                        return self.send_json(400, {"error": "代理用户名/密码超过 SOCKS5 255 字节上限"})
                     cur = conn.execute(
                         """INSERT INTO custom_proxies(name, protocol, host, port, username, password, enabled, notes, created_at)
                            VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -5540,8 +6043,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                     )
                     db.log_audit(conn, actor, "create_proxy", name, f"{proto}://{host}:{port}", ip)
                     row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (cur.lastrowid,)).fetchone()
-                    d = dict(row); d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
+                    d = dict(row); d["has_password"] = bool(d.get("password")); d["password"] = ""
                     return self.send_json(200, {"proxy": d})
+
+                mp = re.match(r"^/proxies/(\d+)/secret$", route)
+                if mp and self.command == "GET":
+                    pid = int(mp.group(1))
+                    row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (pid,)).fetchone()
+                    if not row:
+                        return self.send_json(404, {"error": "自定义代理不存在"})
+                    if not rate_limit_hit(f"secrets:{actor}:{ip}", 60, 3600):
+                        return self.send_json(429, {"error": "查看凭据过于频繁"})
+                    db.log_audit(conn, actor, "view_proxy_secret", row["name"], "", ip)
+                    return self.send_json(200, {
+                        "password": db.decrypt_field("custom_proxies.password", row["password"]) or "",
+                    })
 
                 mp = re.match(r"^/proxies/(\d+)$", route)
                 if mp:
@@ -5559,12 +6075,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                             return self.send_json(400, {"error": "请填写有效的名称、协议 (socks5/http)、地址与端口"})
                         if "password" in b and not valid_credential(b.get("password") or "", 0, 256):
                             return self.send_json(400, {"error": "代理密码非法"})
+                        if not valid_credential(b.get("username", row["username"]) or "", 0, 128):
+                            return self.send_json(400, {"error": "代理用户名非法"})
+                        _px_user = (b.get("username", row["username"]) or "").strip()
+                        _px_pw_new = b.get("password") if ("password" in b and str(b.get("password") or "") != "") else None
+                        if len(_px_user.encode()) > 255 or (_px_pw_new and len(str(_px_pw_new).encode()) > 255):
+                            return self.send_json(400, {"error": "代理用户名/密码超过 SOCKS5 255 字节上限"})
                         conn.execute(
                             """UPDATE custom_proxies SET name=?, protocol=?, host=?, port=?, username=?, password=?, enabled=?, notes=? WHERE id=?""",
                             (
                                 name, proto, host, port,
-                                (b.get("username", row["username"]) or "").strip(),
-                                db.encrypt_field("custom_proxies.password", b["password"] if "password" in b else (row["password"] or "")),
+                                _px_user,
+                                db.encrypt_field("custom_proxies.password", _px_pw_new) if _px_pw_new is not None else (row["password"] or ""),
                                 parse_bool01(b.get("enabled", row["enabled"]), 1),
                                 (b.get("notes", row["notes"]) or "").strip(),
                                 pid,
@@ -5574,7 +6096,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             enqueue_server_config_update(conn, sref)
                         db.log_audit(conn, actor, "update_proxy", name, f"{proto}://{host}:{port}", ip)
                         new_row = conn.execute("SELECT * FROM custom_proxies WHERE id=?", (pid,)).fetchone()
-                        d = dict(new_row); d["password"] = db.decrypt_field("custom_proxies.password", d.get("password")) or ""
+                        d = dict(new_row); d["has_password"] = bool(d.get("password")); d["password"] = ""
                         return self.send_json(200, {"proxy": d})
                     if self.command == "DELETE":
                         refs = conn.execute("SELECT id FROM servers WHERE exit_mode='proxy' AND exit_proxy_id=?", (pid,)).fetchall()
@@ -5600,11 +6122,24 @@ class PanelHandler(BaseHTTPRequestHandler):
 
                 if route == "/settings/password" and self.command == "POST":
                     b = self.read_json_body()
+                    if not rate_limit_hit(f"change-pw:{actor}:{ip}", 10, 3600):
+                        return self.send_json(429, {"error": "尝试过于频繁"})
+                    cur_pw = str(b.get("current_password") or "")
+                    stored = db._get_setting(conn, "admin_password_hash", "")
+                    if not db.verify_password(cur_pw, stored):
+                        db.log_audit(conn, actor, "change_admin_password_denied", "admin", "current password mismatch", ip)
+                        return self.send_json(403, {"error": "当前密码不正确"})
                     new_pw = str(b.get("new_password") or "")
-                    if len(new_pw) < 8:
-                        return self.send_json(400, {"error": "新密码至少 8 位"})
+                    if len(new_pw) < 12 or has_control_chars(new_pw):
+                        return self.send_json(400, {"error": "新密码至少 12 位且不能含控制字符"})
+                    if new_pw == cur_pw:
+                        return self.send_json(400, {"error": "新密码不能与当前密码相同"})
                     db._set_setting(conn, "admin_password_hash", db.hash_password(new_pw))
                     db._set_setting(conn, "session_secret", secrets.token_hex(32))
+                    try:
+                        os.unlink(os.path.join(db.DATA_DIR, ".initial_admin_password"))
+                    except OSError:
+                        pass
                     db.log_audit(conn, actor, "change_admin_password", "admin", "", ip)
                     return self.send_json(200, {"ok": True})
 
