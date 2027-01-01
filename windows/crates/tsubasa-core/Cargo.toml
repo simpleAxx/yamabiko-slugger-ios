@@ -8,7 +8,7 @@ repository.workspace = true
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 base64 = "0.22"
 chrono = "0.4"
 ctr = "0.9"
