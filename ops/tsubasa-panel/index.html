@@ -1668,7 +1668,7 @@ function renderUpgrade() {
   const dist = cache.dash?.client_gen_dist || {};
   document.getElementById("tab-upgrade").innerHTML = `
     <div class="alert alert-info">
-      <b>双端口平滑升级机制：</b>同代版本可原地升级（含 SHA256 校验与自动回滚）；跨代升级面板会强制拦截原地覆盖，改为<b>双端口并行</b>。面板会<b>独立统计新旧端口流量</b>并记录已切换到新版本的用户；开启<b>自动关旧端口</b>后，当该节点下全部活跃用户切换完毕且旧端口 0 会话时，将自动关闭旧端口并保留新端口继续服务。
+      <b>无中断升级：</b>同代版本走 tsubasa 自带升级（签名校验、同进程交接保留连接、试运行验证后确认保留，失败自动回滚且不降级为停服升级）；勾选多台可批量下发，均需手动点击。跨代升级面板会强制拦截原地覆盖，改为<b>双端口并行</b>。面板会<b>独立统计新旧端口流量</b>并记录已切换到新版本的用户；开启<b>自动关旧端口</b>后，当该节点下全部活跃用户切换完毕且旧端口 0 会话时，将自动关闭旧端口并保留新端口继续服务。
     </div>
     <div class="card" style="margin-bottom:14px">
       <div class="toolbar">
@@ -1680,8 +1680,12 @@ function renderUpgrade() {
     <div class="card">
       <h3>各节点版本与升级操作</h3>
       ${filterBar("upgrade", "搜索节点 / 版本 / 兼容性状态", [["all","全部状态"],["latest","已是最新"],["same","同代可升级"],["major","跨代需双端口"],["staging","双端口并行中"]])}
+      <div class="toolbar" style="margin-bottom:8px">
+        <button class="btn btn-sm" id="batch-upgrade-btn" onclick="confirmBatchUpgrade(${arg(latestVer)})" disabled>批量无中断升级选中节点 (0)</button>
+        <span class="muted">仅同代可升级节点可勾选；点击后逐台下发，连接保留、失败自动回滚。</span>
+      </div>
       <div class="table-wrap"><table>
-        <tr><th>节点</th><th>当前版本</th><th>兼容性判断</th><th>双端口状态与流量</th><th>升级操作</th></tr>
+        <tr><th style="width:36px"><input type="checkbox" id="upgrade-check-all" onchange="toggleUpgradeCheckAll(this)" aria-label="全选可升级节点"></th><th>节点</th><th>当前版本</th><th>兼容性判断</th><th>双端口状态与流量</th><th>升级操作</th></tr>
         ${cache.servers.map(s => {
           const isMajor = latestGen && s.generation && latestGen !== s.generation;
           const upToDate = latestVer && s.version === latestVer;
@@ -1694,7 +1698,7 @@ function renderUpgrade() {
           const isStaging = upg.stage_status === 'active';
           const migRow = isStaging && mig ? `
             <tr data-filter-child="upgrade" style="background:color-mix(in srgb, var(--warn) 6%, transparent)">
-              <td colspan="5" style="padding:10px 14px">
+              <td colspan="6" style="padding:10px 14px">
                 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
                   <div>
                     <span class="badge ${mig.all_migrated ? 'b-ok' : 'b-warn'}">用户切换进度：${mig.migrated_count} / ${mig.eligible_total}</span>
@@ -1721,13 +1725,14 @@ function renderUpgrade() {
             </tr>` : "";
           return `
           <tr data-filter-row="upgrade" data-filter-value="${upToDate ? "latest" : isMajor ? "major" : "same"}${isStaging ? " staging" : ""}" data-search="${esc([s.name, s.port, s.version, s.generation, upToDate ? "已是最新 latest" : isMajor ? "跨代 双端口 major" : "同代可升级 same", isStaging ? "并行中 staging" : ""].join(" "))}">
+            <td><input type="checkbox" class="upgrade-check" value="${s.id}" data-name="${esc(s.name)}" ${(!isMajor && !upToDate && !isStaging) ? "" : "disabled"} onchange="updateBatchUpgradeBtn()" aria-label="选中 ${esc(s.name)} 批量升级"></td>
             <td><b>${esc(s.name)}</b><div class="muted mono">主端口 :${s.port}</div></td>
             <td class="mono">${esc(s.version || "-")} (gen ${s.generation || 0})</td>
             <td>${upToDate ? '<span class="badge b-ok">已是最新</span>' : isMajor ? `<span class="badge b-err">跨代 ${s.generation}→${latestGen}（需双端口）</span>` : '<span class="badge b-warn">同代可升级</span>'}</td>
             <td>${isStaging ? `<span class="badge b-warn">并行中 :${upg.stage_port} (${esc(upg.stage_version)})</span><div class="muted mono" style="margin-top:3px">新端口 ${fmtGB(stageTotal)} · 会话 ${upg.stage_sessions || 0}</div>` : '<span class="muted">无</span>'}</td>
             <td>
               <div class="actions row-actions">
-                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="confirmUpgradeSameGen(${s.id}, ${arg(latestVer)}, ${arg(s.name)})">同代升级到 ${esc(latestVer)}</button>` : ""}
+                ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="confirmUpgradeSameGen(${s.id}, ${arg(latestVer)}, ${arg(s.name)})">无中断升级到 ${esc(latestVer)}</button>` : ""}
                 <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, ${arg(latestVer)}, ${arg(s.hop_range || "")})">启动双端口灰度</button>
                 ${isStaging ? `<span class="action-menu-wrap">
                   <button type="button" class="btn btn-sm btn-ghost action-more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(s.name)} 升级更多操作" onclick="toggleActionMenu(event,this)">···</button>
@@ -1741,7 +1746,7 @@ function renderUpgrade() {
               </div>
             </td>
           </tr>${migRow}`;
-        }).join("") || '<tr><td colspan="5" class="muted">暂无节点</td></tr>'}
+        }).join("") || '<tr><td colspan="6" class="muted">暂无节点</td></tr>'}
       </table></div>
       ${filterEmpty("upgrade")}
     </div>`;
@@ -1766,8 +1771,30 @@ function openStageModal(sid, defPort, defVer, hopRange = "") {
     </div>`);
 }
 async function confirmUpgradeSameGen(sid, version, name) {
-  if (!await confirmWarn("同代升级节点", `确定将节点「${name}」原地升级到 v${version}？升级含 SHA256 校验与自动回滚，期间连接可能短暂中断。`, "确认升级")) return;
+  if (!await confirmWarn("无中断升级节点", `确定将节点「${name}」无中断升级到 v${version}？走 tsubasa 自带升级：签名校验、同进程交接保留现有连接、试运行验证通过才确认保留，失败自动回滚且不会停服。`, "确认升级")) return;
   await sendTask(sid, "upgrade_same_gen", { version });
+}
+function updateBatchUpgradeBtn() {
+  const n = document.querySelectorAll(".upgrade-check:checked").length;
+  const btn = document.getElementById("batch-upgrade-btn");
+  if (btn) { btn.disabled = n === 0; btn.textContent = `批量无中断升级选中节点 (${n})`; }
+}
+function toggleUpgradeCheckAll(box) {
+  document.querySelectorAll(".upgrade-check:not(:disabled)").forEach(c => { c.checked = box.checked; });
+  updateBatchUpgradeBtn();
+}
+async function confirmBatchUpgrade(version) {
+  const checked = [...document.querySelectorAll(".upgrade-check:checked")];
+  if (!checked.length) return;
+  const names = checked.map(c => c.dataset.name).join("、");
+  if (!await confirmWarn("批量无中断升级", `确定对选中的 ${checked.length} 台节点（${names}）逐台无中断升级到 v${version}？每台走 tsubasa 自带升级保留连接，试运行验证失败自动回滚；跨代/已最新/双端口并行中的节点会被跳过并说明原因。`, "确认批量升级")) return;
+  try {
+    const r = await api("/servers/batch_upgrade", { method: "POST", body: JSON.stringify({ server_ids: checked.map(c => Number(c.value)), version }) });
+    const ok = (r.results || []).filter(x => x.ok);
+    const skip = (r.results || []).filter(x => !x.ok);
+    toast(`已下发 ${ok.length} 台无中断升级${skip.length ? `，跳过 ${skip.length} 台：` + skip.map(x => `${x.name || x.server_id}（${x.error}）`).join("；") : ""}`, skip.length ? "warn" : "ok");
+    await refreshAll();
+  } catch (e) { toast(e.message || "批量升级下发失败", "err"); }
 }
 async function confirmStageUpgrade(sid) {
   const version = document.getElementById("stg_ver").value;

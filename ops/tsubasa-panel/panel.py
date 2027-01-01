@@ -2671,6 +2671,28 @@ def fetch_github_latest(repo):
     }
 
 
+def plan_same_gen_upgrade(srv, target_ver):
+    """Decide seamless (tsubasa self-update, newest only) vs legacy pinned.
+
+    Returns (payload, error). Seamless is the default when the target is
+    empty/latest/equal to GitHub latest; a pinned non-latest version keeps
+    the old stop-and-replace path and is flagged mode=legacy so the UI can
+    warn it interrupts. Cross-generation is always rejected here.
+    """
+    gh = get_github_cache()
+    latest = str((gh.get("tsubasa") or {}).get("version") or "")
+    target = str(target_ver or "").strip().lstrip("v")
+    if not target or target == "latest":
+        target = latest
+    if target and not _VERSION_RE.match(target):
+        return None, f"目标版本格式不正确: {target}"
+    tgen = db.parse_generation(target)
+    if srv["generation"] and tgen and tgen != int(srv["generation"]):
+        return None, f"检测到跨代升级 ({srv['generation']} -> {tgen})，已阻止原地覆盖！请使用“跨代双端口升级”向导。"
+    mode = "seamless" if (not latest or target == latest) else "legacy"
+    return {"version": target, "mode": mode}, ""
+
+
 def get_github_cache(force=False):
     raw = db.get_setting("github_cache_json", "{}")
     try:
@@ -4638,7 +4660,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                             upg["stage_bytes_up"] = int(upg.get("stage_bytes_up") or 0) + stage_du
                             upg["stage_bytes_down"] = int(upg.get("stage_bytes_down") or 0) + stage_dd
 
-                        if t["task_type"] == "stage_major_upgrade" and status == "done":
+                        if t["task_type"] == "upgrade_same_gen" and status == "done":
+                            new_ver = str(meta.get("new_version") or "")
+                            if _VERSION_RE.match(new_ver):
+                                conn.execute(
+                                    "UPDATE servers SET version=?, generation=? WHERE id=?",
+                                    (new_ver, db.parse_generation(new_ver) or srv["generation"], srv["id"]),
+                                )
+                        elif t["task_type"] == "stage_major_upgrade" and status == "done":
                             pl = json.loads(t["payload_json"] or "{}")
                             _sp = _counter_val(pl.get("stage_port")) or 0
                             upg = {
@@ -5019,6 +5048,49 @@ class PanelHandler(BaseHTTPRequestHandler):
                     cmd = build_install_cmd(pub, db.decrypt_field("servers.agent_token", srv["agent_token"]), srv["port"], srv["hop_range"] or "none", srv["obfs_prefix"], _slm, _sln)
                     return self.send_json(200, {"install_cmd": cmd})
 
+                if route == "/servers/batch_upgrade" and self.command == "POST":
+                    # Manual batch seamless upgrade: admin selects nodes in
+                    # the UI and clicks; one upgrade_same_gen task per node.
+                    # Cross-gen / already-latest / staging nodes are skipped
+                    # with a reason, never silently upgraded another way.
+                    b = self.read_json_body()
+                    ids = b.get("server_ids") or []
+                    if not isinstance(ids, list) or not ids or len(ids) > 50:
+                        return self.send_json(400, {"error": "server_ids 需为 1-50 个节点 id"})
+                    gh = get_github_cache()
+                    latest = str((gh.get("tsubasa") or {}).get("version") or "")
+                    results = []
+                    for raw_id in ids:
+                        try:
+                            sid = int(raw_id)
+                        except (TypeError, ValueError):
+                            results.append({"server_id": raw_id, "ok": False, "error": "id 不正确"})
+                            continue
+                        srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+                        if not srv:
+                            results.append({"server_id": sid, "ok": False, "error": "节点不存在"})
+                            continue
+                        if latest and (srv["version"] or "") == latest:
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": "已是最新版"})
+                            continue
+                        if (server_upgrade_info(srv).get("stage_status") or "") == "active":
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": "双端口升级并行中，跳过"})
+                            continue
+                        payload, _err = plan_same_gen_upgrade(srv, b.get("version"))
+                        if _err:
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": _err})
+                            continue
+                        cur = conn.execute(
+                            "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
+                            (sid, "upgrade_same_gen", json.dumps(payload, ensure_ascii=False), db.now_iso()),
+                        )
+                        db.log_audit(conn, actor, "task:upgrade_same_gen", srv["name"],
+                                     json.dumps({**payload, "batch": True}, ensure_ascii=False), ip)
+                        results.append({"server_id": sid, "name": srv["name"], "ok": True,
+                                        "task_id": cur.lastrowid, "mode": payload["mode"],
+                                        "version": payload["version"]})
+                    return self.send_json(200, {"ok": True, "results": results})
+
                 m = re.match(r"^/servers/(\d+)/task$", route)
                 if m and self.command == "POST":
                     sid = int(m.group(1))
@@ -5037,15 +5109,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if ttype not in allowed_types:
                         return self.send_json(400, {"error": f"不支持的任务类型: {ttype}"})
                     # Block direct same-gen upgrade across generations!
+                    # Default: seamless self-update to newest; pinned
+                    # non-latest keeps legacy stop-and-replace.
                     if ttype == "upgrade_same_gen":
-                        target_ver = payload.get("version") or ""
-                        if not target_ver or target_ver == "latest":
-                            gh = get_github_cache()
-                            target_ver = (gh.get("tsubasa") or {}).get("version", "")
-                            payload["version"] = target_ver
-                        tgen = db.parse_generation(target_ver)
-                        if srv["generation"] and tgen and tgen != int(srv["generation"]):
-                            return self.send_json(400, {"error": f"检测到跨代升级 ({srv['generation']} -> {tgen})，已阻止原地覆盖！请使用“跨代双端口升级”向导。"})
+                        payload, _err = plan_same_gen_upgrade(srv, payload.get("version"))
+                        if _err:
+                            return self.send_json(400, {"error": _err})
                     if ttype == "stage_major_upgrade":
                         if not payload.get("version"):
                             gh = get_github_cache()

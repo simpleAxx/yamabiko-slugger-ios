@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.9"
+AGENT_VERSION = "2.10"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -114,11 +114,11 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def unix_req(sock_path, method, path):
+def unix_req(sock_path, method, path, timeout=5):
     if not os.path.exists(sock_path):
         return None, None
     try:
-        conn = UnixHTTPConnection(sock_path, timeout=5)
+        conn = UnixHTTPConnection(sock_path, timeout=timeout)
         conn.request(method, path)
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
@@ -1875,6 +1875,83 @@ def _record_done_task(task_id, status):
         log(f"[TASK] failed to persist done-task record: {e}")
 
 
+def _ver_tuple(v):
+    m = re.match(r"^(\d+)\.(\d+)$", str(v or "").strip().lstrip("v"))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _ctl_json(method, path, timeout=5):
+    code, body = unix_req(CTL_SOCK, method, path, timeout=timeout)
+    try:
+        data = json.loads(body) if body else {}
+    except Exception:
+        data = {}
+    return code, data if isinstance(data, dict) else {}
+
+
+def seamless_upgrade(target_ver):
+    """Scheme A: tsubasa's own in-place update via the unix control socket.
+
+    Same PID exec handover keeps client connections/sockets; the new release
+    runs on trial (~60s) and auto-rolls-back unless we POST keep after
+    verifying /v1/about + /v1/users. Never falls back to stop-and-replace:
+    any failure is reported and the running version is left untouched.
+    Only the newest release can be installed this way; a pinned older
+    target must use the legacy path (panel decides via payload mode).
+    """
+    if os.path.exists(QUOTA_LOCK):
+        return False, "节点处于配额锁定停服状态，无法无中断升级（未做任何改动）"
+    if systemctl_state("tsubasa-tun.service") != "active":
+        return False, "tsubasa-tun 未运行，无法无中断升级（未做任何改动）"
+    code, about = _ctl_json("GET", "/v1/about")
+    if code != 200:
+        return False, f"control socket /v1/about 无响应 ({code})，无法无中断升级（未做任何改动）"
+    old_ver = str(about.get("version") or "")
+    if about.get("on_trial"):
+        return False, f"当前版本 {old_ver} 仍在试运行期，等试运行结束后再升级"
+    code, upd = _ctl_json("GET", "/v1/update", timeout=30)
+    if code != 200:
+        return False, f"查询最新版本失败 ({code}: {upd.get('error') or ''})，未做任何改动"
+    release = str(upd.get("release") or "")
+    rel_t, old_t = _ver_tuple(release), _ver_tuple(old_ver)
+    if not upd.get("newer") or not rel_t:
+        return False, f"官方最新版 {release or '?'} 不比当前 {old_ver} 新（已是最新或跨代需双端口升级），未做任何改动"
+    if old_t and rel_t[0] != old_t[0]:
+        return False, f"最新版 {release} 与当前 {old_ver} 跨代，已阻止无中断原地升级，请用双端口升级"
+    tgt_t = _ver_tuple(target_ver) if target_ver and target_ver != "latest" else None
+    if tgt_t and rel_t < tgt_t:
+        return False, f"官方最新版 {release} 低于面板目标 {target_ver}，未做任何改动"
+    # POST downloads + signature-checks + -check + trial handover; may be slow.
+    code, res = _ctl_json("POST", "/v1/update", timeout=240)
+    if code != 200 or not res.get("release"):
+        return False, f"自带升级未启动 ({code}: {res.get('error') or res})，旧版本继续运行"
+    release = str(res["release"])
+    trial_s = max(20.0, (res.get("trial_ms") or 60000) / 1000.0)
+    deadline = time.time() + min(trial_s - 10, 50)
+    verified = False
+    while time.time() < deadline:
+        code, about = _ctl_json("GET", "/v1/about", timeout=3)
+        if code == 200 and str(about.get("version") or "") == release:
+            ucode, _users = _ctl_json("GET", "/v1/users", timeout=3)
+            if ucode == 200 and systemctl_state("tsubasa-tun.service") == "active":
+                verified = True
+                break
+        time.sleep(0.5)
+    if not verified:
+        return False, (f"新版 {release} 试运行期内未通过验证，未确认保留，"
+                       f"将自动回滚到 {old_ver}（连接由官方交接机制保留）")
+    code, res = _ctl_json("POST", "/v1/settings/keep", timeout=10)
+    if code != 200:
+        return False, f"确认保留新版失败 ({code}: {res.get('error') or ''})，试运行到期将自动回滚到 {old_ver}"
+    code, about = _ctl_json("GET", "/v1/about", timeout=5)
+    if code != 200 or str(about.get("version") or "") != release or about.get("on_trial"):
+        return False, f"已确认保留但复查异常 (about={code} {about})，请人工核查节点版本"
+    return True, f"已无中断升级: {old_ver} -> {release}（同进程交接，连接保留）", {
+        "new_version": release,
+        "new_generation": rel_t[0],
+        "seamless": True,
+    }
+
 def execute_task(task):
     ttype = task.get("task_type", "")
     payload = json.loads(task.get("payload_json") or "{}")
@@ -2020,6 +2097,8 @@ def execute_task(task):
 
     if ttype == "upgrade_same_gen":
         target_ver = payload.get("version") or "latest"
+        if (payload.get("mode") or "seamless") != "legacy":
+            return seamless_upgrade(target_ver)
         bak = MAIN_BIN + ".bak"
         old_ver, old_gen, _ = get_bin_version(MAIN_BIN)
         if os.path.exists(MAIN_BIN):
@@ -2036,7 +2115,11 @@ def execute_task(task):
                 time.sleep(2.5)
                 if systemctl_state("tsubasa-tun.service") != "active":
                     raise RuntimeError("新版本启动失败，执行自动回滚")
-            return True, f"已升级: {old_ver} -> {new_ver}"
+            return True, f"已升级（停服替换）: {old_ver} -> {new_ver}", {
+                "new_version": new_ver,
+                "new_generation": (_ver_tuple(new_ver) or (old_gen, 0))[0],
+                "seamless": False,
+            }
         except Exception as e:
             if os.path.exists(bak):
                 shutil.copy2(bak, MAIN_BIN)
