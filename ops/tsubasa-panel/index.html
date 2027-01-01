@@ -1733,7 +1733,7 @@ function renderUpgrade() {
             <td>
               <div class="actions row-actions">
                 ${!isMajor && !upToDate ? `<button class="btn btn-sm" onclick="confirmUpgradeSameGen(${s.id}, ${arg(latestVer)}, ${arg(s.name)})">无中断升级到 ${esc(latestVer)}</button>` : ""}
-                <button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, ${arg(latestVer)}, ${arg(s.hop_range || "")})">启动双端口灰度</button>
+                ${(isMajor || !latestGen) && !isStaging ? `<button class="btn btn-sm btn-warn" onclick="openStageModal(${s.id}, ${defPort}, ${arg(latestVer)}, ${arg(s.hop_range || "")})">启动双端口灰度</button>` : ""}
                 ${isStaging ? `<span class="action-menu-wrap">
                   <button type="button" class="btn btn-sm btn-ghost action-more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(s.name)} 升级更多操作" onclick="toggleActionMenu(event,this)">···</button>
                   <span class="action-menu hidden" role="menu">
