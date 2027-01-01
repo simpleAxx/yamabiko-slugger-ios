@@ -1056,7 +1056,7 @@ function openServerModal(id = null) {
       </div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>多端口 ports（留空不下发，逗号分隔 ≤8）</label><input id="sv_client_ports" value="${esc(s.client_ports || '')}" placeholder="如 443,16100"><div class="muted" style="font-size:11px;margin-top:3px">双端口迁移：先在右侧加 443 重定向并验证，再下发 ports=443,16100；旧客户端仍走主端口，不断连。</div></div>
+      <div class="form-group"><label>多端口 ports（留空不下发，逗号分隔 ≤8）</label><input id="sv_client_ports" value="${esc(s.client_ports || '')}" placeholder="如 443,16100"><div class="muted" style="font-size:11px;margin-top:3px">双端口迁移：先在右侧加 443 重定向并验证，再下发 ports=443,16100；旧客户端仍走主端口，不断连。注：下发 ports 后新版客户端只按 ports 连接，订阅链接里的主端口失效（仅协议格式必填、旧客户端回落用），改主端口不影响新版客户端实际连接端口。</div></div>
       <div class="form-group"><label>额外 UDP 重定向端口（服务端 nft 转发到主端口，≤4）</label><input id="sv_extra_udp_ports" value="${esc(s.extra_udp_ports || '')}" placeholder="如 443"><div class="muted" style="font-size:11px;margin-top:3px">仅 UDP；心跳同步 nft，不重启节点。端口已被其他程序占用 UDP 时 agent 会跳过。</div></div>
       <div class="form-group"><label>hello / 抗量子 pq（订阅下发）</label>
         <div style="display:flex;gap:6px">
