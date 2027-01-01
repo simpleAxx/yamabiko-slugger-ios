@@ -19,8 +19,7 @@ function Test-MeshAlreadyRunning {
             $pPath = if ($cim) { [string]$cim.ExecutablePath } else { "" }
             if (-not $pPath) { continue }
             $full = [System.IO.Path]::GetFullPath($pPath)
-            if ($full -ieq [System.IO.Path]::GetFullPath((Join-Path $ParentDir "yamabiko.exe")) -or
-                $full -ieq [System.IO.Path]::GetFullPath((Join-Path $MeshDir "yamabiko.exe"))) {
+            if ($full -ieq [System.IO.Path]::GetFullPath((Join-Path $ParentDir "yamabiko.exe"))) {
                 $ownerOk = $true
                 break
             }
@@ -41,13 +40,11 @@ function Test-MeshAlreadyRunning {
 
 try {
     if (Test-MeshAlreadyRunning) { Say "Mesh 组网已在运行。"; exit 0 }
-    # Only the exe next to the main install (or in the Mesh dir itself):
-    # searching the grandparent directory widens the plant-an-exe surface
-    # for this elevated script.
-    $exe = $null
-    foreach ($c in @((Join-Path $ParentDir "yamabiko.exe"), (Join-Path $MeshDir "yamabiko.exe"))) {
-        if (Test-Path $c -PathType Leaf) { $exe = $c; break }
-    }
+    # Scheme A: Mesh shares the main install's yamabiko.exe (parent
+    # dir). No second copy in the Mesh dir, and searching wider would
+    # widen the plant-an-exe surface for this elevated script.
+    $exe = Join-Path $ParentDir "yamabiko.exe"
+    if (-not (Test-Path $exe -PathType Leaf)) { $exe = $null }
     if (-not $exe) { throw "未找到 yamabiko.exe，无法启动 Mesh 组网" }
     if ($Name) {
         if ($Name -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "Mesh 设备名不合法" }
@@ -77,13 +74,18 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "加入 Mesh 组网失败 (exit $LASTEXITCODE)" }
     }
     $cfgPath = Join-Path $MeshDir "mesh-client.toml"
-    $lines = @()
+    # Control endpoint is a top-level "control" key in this config
+    # format; a [control] table with listen= is rejected as unknown
+    # (314.03, found on ASU). It must precede any [section], and the
+    # main config's own control=9301 line must not be duplicated.
+    $lines = @("control = `"127.0.0.1:9302`"")
     if (Test-Path $mainCfg -PathType Leaf) {
         # Explicit UTF8: PS5.1 Get-Content defaults to ANSI and would
         # corrupt non-ASCII node names/passwords in the copy.
-        $lines += [System.IO.File]::ReadAllLines($mainCfg, [System.Text.Encoding]::UTF8)
+        $lines += @([System.IO.File]::ReadAllLines($mainCfg, [System.Text.Encoding]::UTF8) |
+            Where-Object { $_ -notmatch '^\s*control\s*=' })
     }
-    $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"", "", "[control]", "listen = `"127.0.0.1:9302`"")
+    $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"")
     [System.IO.File]::WriteAllText($cfgPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
     # mesh-client.toml carries node passwords + subscription URL:
     # restrict to Administrators + SYSTEM + the current user.

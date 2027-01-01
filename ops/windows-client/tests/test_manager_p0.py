@@ -123,6 +123,30 @@ check("control plane listener owner verified",
 check("user-stopped flag prevents resurrection",
       ".user-stopped" in MGR)
 
+# Scheme A mesh layout + backups folder (2027-01-01, user confirmed)
+check("mesh local layout preferred, sibling migration only",
+      "function Sync-MeshIdentityToLocal" in MGR and "拒绝合并" in MGR
+      and 'if (Test-Path $siblingScript' not in MGR)
+check("mesh identity conflict refuses merge",
+      "Mesh 身份冲突" in MGR)
+check("duplicate mesh exe removed/parked",
+      "function Remove-DuplicateMeshExe" in MGR)
+check("manifest cannot plant duplicate mesh exe",
+      "禁止清单下发重复副本" in MGR)
+check("start-mesh uses shared parent exe only",
+      'Join-Path $MeshDir "yamabiko.exe"' not in MESH
+      and 'Join-Path $ParentDir "yamabiko.exe"' in MESH)
+check("test-mesh-running shared exe only",
+      "$meshExeCandidates" not in MGR)
+check("exe update stops and restarts mesh",
+      MGR.count("$meshWasRunning =") >= 2 and "Get-Command Test-MeshRunning" in MGR
+      and "Start-MeshCompanion" in MGR)
+check("backups live in backups folder",
+      "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
+      and '"backups"' in MGR)
+check("manager version bumped to 2.21",
+      '$ManagerVersion = "2.21"' in MGR)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} FAILURES: {FAILURES}")
