@@ -144,8 +144,33 @@ check("exe update stops and restarts mesh",
 check("backups live in backups folder",
       "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
       and '"backups"' in MGR)
-check("manager version bumped to 2.21",
-      '$ManagerVersion = "2.21"' in MGR)
+check("manager version bumped to 2.22",
+      '$ManagerVersion = "2.22"' in MGR)
+# Mesh keep-alive: periodic rounds must relaunch a dead Mesh on their
+# own (ASU 2027-01-01: config fixed by sync, Mesh stayed down because
+# only the start flow ever invoked Start-MeshCompanion).
+check("mesh keep-alive ensure exists with throttle",
+      "function Ensure-MeshCompanionRunning" in MGR
+      and "lastMeshStartAttempt" in MGR
+      and "巡检发现 Mesh 未运行" in MGR)
+check("allowMesh persisted for 304 rounds",
+      "allowMesh            = $null" in MGR
+      and "meshAllowUnknown" in MGR)
+check("check-update ensures mesh in finally",
+      MGR.count("Ensure-MeshCompanionRunning -Cloud $cloud") == 1)
+check("watchdog ensures mesh periodically",
+      "lastMeshEnsure" in MGR
+      and MGR.count("Ensure-MeshCompanionRunning") >= 3)
+# Stripped (allow_mesh=0) manager must not reference mesh functions:
+# every Ensure call site sits inside MESH_COMPANION markers.
+_stripped = re.sub(r"[ \t]*# <MESH_COMPANION_BEGIN>.*?# <MESH_COMPANION_END>[ \t]*\r?\n?",
+                   "", MGR, flags=re.S)
+# Pre-existing exe-update/rollback sites reference mesh helpers only
+# behind Get-Command guards; the new keep-alive call sites must be
+# fully inside markers so the stripped manager never calls them.
+check("stripped manager has no mesh keep-alive references",
+      "Ensure-MeshCompanionRunning" not in _stripped
+      and "lastMeshEnsure" not in _stripped.split("lastMeshEnsure = [datetime]")[0].split("function Start-WatchLoop")[-1])
 
 print()
 if FAILURES:

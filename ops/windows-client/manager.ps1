@@ -29,7 +29,7 @@ $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.21"
+$ManagerVersion = "2.22"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -187,6 +187,8 @@ function Get-State {
         badExeSha256         = ""
         meshScriptSha256     = ""
         meshExeSha256        = ""
+        allowMesh            = $null
+        lastMeshStartAttempt = ""
     }
     foreach ($candidate in @($StateFile, (Join-Path $BackupDir ".state.json.bak"), "$StateFile.bak")) {
         if (-not (Test-Path $candidate -PathType Leaf)) { continue }
@@ -2686,6 +2688,21 @@ function Start-MeshCompanion {
     param([object]$Cloud = $null)
     if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
         $script:CloudAllowMesh = [bool]$Cloud.AllowMesh
+        # Persist so periodic check-update / watchdog rounds (which
+        # usually get a 304 and never see allow-mesh) can still keep
+        # Mesh running without a manual start flow.
+        try {
+            $stAllow = Get-State
+            if ($stAllow.allowMesh -ne $script:CloudAllowMesh) {
+                $stAllow.allowMesh = $script:CloudAllowMesh
+                Save-State -State $stAllow
+            }
+        } catch { }
+    } elseif (-not $script:CloudAllowMesh) {
+        try {
+            $stAllow2 = Get-State
+            if ($stAllow2.allowMesh -eq $true) { $script:CloudAllowMesh = $true }
+        } catch { }
     }
     if (-not $script:CloudAllowMesh) {
         return
@@ -2754,6 +2771,50 @@ function Start-MeshCompanion {
         }
     } catch {
         Write-Step "提示：Mesh 组网未启动（$($_.Exception.Message)），不影响主代理。" "Yellow"
+    }
+}
+
+function Ensure-MeshCompanionRunning {
+    # Periodic rounds must keep Mesh up on their own: previously only
+    # the start/restart flow called Start-MeshCompanion, so a Mesh
+    # that died (bad config, crash) stayed down forever while the
+    # core kept passing every check (found on ASU 2027-01-01: config
+    # fixed by manifest sync at 21:22, Mesh still down at 21:29
+    # check because nothing ever invoked the start again).
+    param([object]$Cloud = $null, [object]$State = $null)
+    try {
+        if (Test-Path $StoppedFlagFile -PathType Leaf) { return }
+        $allow = $null
+        if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
+            $allow = [bool]$Cloud.AllowMesh
+        } elseif ($null -ne $State -and $null -ne $State.allowMesh) {
+            $allow = [bool]$State.allowMesh
+        } else {
+            try {
+                $stAllow3 = Get-State
+                if ($null -ne $stAllow3.allowMesh) { $allow = [bool]$stAllow3.allowMesh }
+            } catch { }
+        }
+        if ($allow -ne $true) { return }
+        if ($null -ne $State -and ([string]$State.lastSyncStatus -like "denied*")) { return }
+        if (Test-MeshRunning) { return }
+        # Throttle start attempts: a persistently failing Mesh must
+        # not spawn an elevated process (and possibly a UAC prompt)
+        # every check round.
+        $stMesh2 = Get-State
+        if (-not [string]::IsNullOrWhiteSpace([string]$stMesh2.lastMeshStartAttempt)) {
+            try {
+                $lastTry = [datetime]::Parse([string]$stMesh2.lastMeshStartAttempt)
+                if (((Get-Date) - $lastTry).TotalMinutes -lt 15) { return }
+            } catch { }
+        }
+        $stMesh2.lastMeshStartAttempt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        Save-State -State $stMesh2
+        Write-UpdateLog -Message "巡检发现 Mesh 未运行，正在自动拉起"
+        $script:CloudAllowMesh = $true
+        Start-MeshCompanion -Cloud $Cloud
+    } catch {
+        try { Write-UpdateLog -Message "Mesh 自动拉起失败：$($_.Exception.Message)" } catch { }
     }
 }
 
@@ -3193,7 +3254,14 @@ function Invoke-CheckUpdate {
         if ($forceFull) {
             Write-UpdateLog -Message "距上次成功同步已超 24 小时（lastSuccessfulSync=$($state.lastSuccessfulSync)），强制全量同步：忽略 304 与 15 分钟清单限制"
         }
-        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull)) { $state.nodesEtag } else { "" }
+        # allowMesh is only present in a full subscription body; a
+        # 304 round cannot learn it. Until it is persisted once,
+        # fetch in full so periodic Mesh keep-alive can bootstrap.
+        $meshAllowUnknown = $false
+        # <MESH_COMPANION_BEGIN>
+        $meshAllowUnknown = ($null -eq $state.allowMesh)
+        # <MESH_COMPANION_END>
+        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull) -and (-not $meshAllowUnknown)) { $state.nodesEtag } else { "" }
         $cloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl -IfNoneMatch $useEtag
 
         if ($cloud.NotModified) {
@@ -3383,6 +3451,10 @@ function Invoke-CheckUpdate {
     } catch {
         $state.lastSyncStatus = "error: $($_.Exception.Message)"
         Save-State -State $state
+    } finally {
+        # <MESH_COMPANION_BEGIN>
+        try { Ensure-MeshCompanionRunning -Cloud $cloud -State $state } catch { }
+        # <MESH_COMPANION_END>
     }
 }
 
@@ -3399,6 +3471,7 @@ function Start-WatchLoop {
         $coreAbsentSince = $null
         $lastRelaunchAttempt = [datetime]::MinValue
         $nextCheck = (Get-Date).AddMinutes(1)
+        $lastMeshEnsure = [datetime]::MinValue
         while ($true) {
             # Another watch took over (self-update) or stop removed our pid
             # file: exit instead of fighting the new watchdog / resurrecting
@@ -3430,6 +3503,12 @@ function Start-WatchLoop {
             }
 
             $core = Get-YamabikoProcess
+            # <MESH_COMPANION_BEGIN>
+            if ($core -and (((Get-Date) - $lastMeshEnsure).TotalSeconds -ge 60)) {
+                $lastMeshEnsure = Get-Date
+                try { Ensure-MeshCompanionRunning } catch { }
+            }
+            # <MESH_COMPANION_END>
             if ($core) {
                 if ($null -ne $coreAbsentSince) {
                     Write-UpdateLog -Message "核心进程已恢复运行 (PID $($core.Id))"
