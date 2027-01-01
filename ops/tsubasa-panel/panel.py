@@ -1657,25 +1657,30 @@ def normalize_client_cfg(b, cur=None):
     auto|udp|tcp, hello=browser|legacy, pq=0|1, ports=a,b (<=8).
     Sentinels (paths 0, transport/hello/ports "", pq -1) mean "do not
     push" so existing subscriptions keep App defaults unchanged.
+    Creating a server (cur is None) defaults to the current optimal
+    client config; explicit sentinel values are still respected, and
+    editing (cur given) keeps the stored values when fields are omitted.
     Returns (dict, error_message).
     """
+    creating = cur is None
     cur = cur or {}
     def pick(key, default):
-        return b.get(key, cur.get(key, default))
+        value = b.get(key, cur.get(key, default))
+        return default if value is None else value
     try:
-        paths = int(pick("client_paths", 0) or 0)
+        paths = int(pick("client_paths", 2 if creating else 0) or 0)
     except (TypeError, ValueError):
         return None, "多路径并发必须是 0（不下发）或 1-8"
     if paths != 0 and not (1 <= paths <= 8):
         return None, "多路径并发必须是 0（不下发）或 1-8"
-    transport = str(pick("client_transport", "") or "").strip().lower()
+    transport = str(pick("client_transport", "auto" if creating else "") or "").strip().lower()
     if transport not in ("", "auto", "udp", "tcp"):
         return None, "传输策略必须是 auto / udp / tcp 或留空不下发"
-    hello = str(pick("client_hello", "") or "").strip().lower()
+    hello = str(pick("client_hello", "browser" if creating else "") or "").strip().lower()
     if hello not in ("", "browser", "legacy"):
         return None, "hello 必须是 browser / legacy 或留空不下发"
     try:
-        pq = int(pick("client_pq", -1))
+        pq = int(pick("client_pq", 1 if creating else -1))
     except (TypeError, ValueError):
         return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
     if pq not in (-1, 0, 1):
@@ -3302,7 +3307,14 @@ def claim_final_batch(conn, server_id, instance, final_id, entries):
 
 
 def validate_server_fields(b, cur=None):
-    """Validate/normalize server fields. Returns (dict, error)."""
+    """Validate/normalize server fields. Returns (dict, error).
+
+    Creating a server (cur is None) defaults to the current optimal
+    config (16100, hop off, QUIC look via www.fastly.com, subscription
+    disabled until the agent is verified online). Editing keeps stored
+    values for omitted fields; explicit values always win.
+    """
+    creating = cur is None
     cur = cur or {}
     def pick(k, default=""):
         return b.get(k, cur.get(k, default))
@@ -3315,20 +3327,25 @@ def validate_server_fields(b, cur=None):
     ipv6 = str(pick("ipv6") or "").strip().strip("[]")
     if ipv6 and not valid_ipv6(ipv6):
         return None, "IPv6 地址非法"
+    default_port = 16100 if creating else 15300
     try:
-        port = int(pick("port", 15300) or 15300)
+        port = int(pick("port", default_port) or default_port)
     except (TypeError, ValueError):
         return None, "端口非法"
     if not (1 <= port <= 65535):
         return None, "端口非法"
-    hop = valid_hop_range(pick("hop_range", "15000-15999"))
+    hop = valid_hop_range(pick("hop_range", "" if creating else "15000-15999"))
     if hop is None:
         return None, "hop_range 非法（应为 起-止 端口范围或 none）"
     obfs = str(pick("obfs_prefix", "tls") or "tls").strip().lower()
     if obfs not in ("tls", "none", "off"):
         return None, "obfs_prefix 必须是 tls/none/off"
-    look_mode = "quic" if str(pick("look_mode") or "").strip().lower() == "quic" else ""
-    look_name = str(pick("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+    raw_look_mode = pick("look_mode", "quic" if creating else "")
+    if raw_look_mode is None:
+        raw_look_mode = "quic" if creating else ""
+    look_mode = "quic" if str(raw_look_mode or "").strip().lower() == "quic" else ""
+    default_look_name = "www.fastly.com" if creating else "www.cloudflare.com"
+    look_name = str(pick("look_name") or "").strip() or (default_look_name if look_mode == "quic" else "")
     if look_name and not _HOSTNAME_RE.match(look_name):
         return None, "look_name 必须是合法域名"
     tun_addr = valid_tun_addr(pick("tun_addr", "10.9.0.1/24") or "10.9.0.1/24")
@@ -3349,7 +3366,7 @@ def validate_server_fields(b, cur=None):
         reset_day = int(pick("quota_reset_day", 1) or 1)
         enable_ipv4 = parse_bool01(pick("enable_ipv4", 1), 1)
         enable_ipv6 = parse_bool01(pick("enable_ipv6", 1), 1)
-        enabled = parse_bool01(pick("enabled", 1), 1)
+        enabled = parse_bool01(pick("enabled", 0 if creating else 1), 0 if creating else 1)
     except (TypeError, ValueError) as e:
         return None, str(e)
     if qunits not in (1000, 1024):
