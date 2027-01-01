@@ -1537,6 +1537,15 @@ public final class TsubasaLink: @unchecked Sendable {
         sealAsWithCounter(path: pathSet.pick(), payload: FrameCodec.buildKeepOver(anew: anew), flags: 0, traffic: false, kind: .filler).wire
     }
 
+    /// Build 103: keepOver on every open path (official `link.Farewell`:
+    /// "a datagram for each open path"). A single picked path could be the
+    /// dead one, leaving the peer speaking on a session we let go.
+    public func encodeKeepOverAllPaths(anew: Bool) -> [Data] {
+        pathSet.openIDs().map {
+            sealAsWithCounter(path: $0, payload: FrameCodec.buildKeepOver(anew: anew), flags: 0, traffic: false, kind: .filler).wire
+        }
+    }
+
     /// Encodes mesh map sync messages (`kindCert` / `kindRecord` / `kindList`) into a `TypeMap (0x11)` datagram.
     public func encodeMap(_ messages: [Data]) throws -> Data {
         if isPQPending { throw TsubasaLinkError.notReady }

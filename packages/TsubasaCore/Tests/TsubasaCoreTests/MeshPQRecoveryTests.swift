@@ -42,16 +42,21 @@ final class MeshPQRecoveryTests: XCTestCase {
 
     func testPQRecoveryAction() {
         // Not pending: nothing to drive, however old / errored.
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: false, hasError: false, age: 0), .none)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: false, hasError: true, age: 60), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: false, hasError: false, age: 0, mine: true), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: false, hasError: true, age: 60, mine: true), .none)
         // Pending inside the official 8 s window: keep ticking.
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 0), .tick)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 7.9), .tick)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 0, mine: true), .tick)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 7.9, mine: true), .tick)
         // Pending past the window, or PQ error: retire and re-dial.
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 8.0), .retire)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30), .retire)
-        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 0.5), .retire)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 8.0, mine: true), .retire)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30, mine: true), .retire)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 0.5, mine: true), .retire)
         XCTAssertEqual(MeshPQRecovery.pendingTimeout, TsubasaLink.pqTimeoutSeconds)
+        // Build 103: the responder never ticks or retires on the PQ clock —
+        // it waits for the initiator's KEM flight, however long that takes.
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 0, mine: false), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: false, age: 30, mine: false), .none)
+        XCTAssertEqual(MeshPQRecovery.action(isPQPending: true, hasError: true, age: 30, mine: false), .none)
     }
 
     func testPQTickThrottle() {
