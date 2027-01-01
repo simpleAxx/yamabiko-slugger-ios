@@ -94,14 +94,20 @@ public struct StreamConfig: Sendable {
     /// Platform default receive & send bounds: tuned on iOS for 500–1000+ Mbps bidirectional BDP
     /// (32 MiB connWindow unlocks full 8 MiB single-stream server fairShare = left/4; 16 MiB streamWindow;
     /// 4 MiB sendBuffer; 14 MiB max in-flight upload cap prevents BBR Startup 2.885x overshoot from
-    /// retaining >14 MiB of SenderStripe ownBytes), while `iosRecvCapLimit` (16 MiB) + MemoryPressure
-    /// trimming keep NE peak RSS safely around ~20–30 MiB (well below Apple's 50 MiB Jetsam ceiling).
+    /// retaining >14 MiB of SenderStripe ownBytes), while `iosRecvCapLimit` (24 MiB) + MemoryPressure
+    /// trimming keep NE peak RSS below Apple's 50 MiB Jetsam ceiling. Build 94: recvCap raised
+    /// 16→24 MiB and span/sets doubled toward official Go (68 MiB / 262144 / 4096 at 32 MiB
+    /// connWindow) — at jp-cloud-v6 RTT ~270 ms with 8–12% loss, a single hole held >16 MiB
+    /// behind it, cap drops widened the hole, and downloads collapsed while official Go
+    /// clients on the same path did not. 24 MiB is the iOS-memory-safe step; the wedged
+    /// GONE fuse (which Go never had) is removed below, so past the cap packets are simply
+    /// dropped unacknowledged until the stripe is whole, exactly like upstream.
     public static let iosDefaultConnWindow: UInt64 = 32 << 20
     public static let iosDefaultStreamWindow: UInt64 = 16 << 20
     public static let iosDefaultSendBuffer: Int = 4 << 20
     public static let iosMaxInFlightBytes: Int = 14 << 20
-    public static let iosDefaultMaxRecvSpan: Int = 65536
-    public static let iosDefaultMaxRecvSets: Int = 1024
+    public static let iosDefaultMaxRecvSpan: Int = 131072
+    public static let iosDefaultMaxRecvSets: Int = 2048
     public static let macDefaultMaxRecvSpan: Int = 1 << 18
     public static let macDefaultMaxRecvSets: Int = 1 << 12
     /// Byte-bounded datagram receive queue ceilings (`CapDatagramPacket`, v313.05).
@@ -2020,7 +2026,12 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
-    public static let iosRecvCapLimit: Int = 16 << 20
+    /// iOS ceiling on `recvCap()` (official Go: `2*ConnWindow + 4 MiB` = 68 MiB at the
+    /// 32 MiB default window, no ceiling). 24 MiB balances hole tolerance on high-RTT
+    /// lossy paths against the 50 MiB NE Jetsam limit (held stripe bytes + reader
+    /// buffers + sender in-flight share that budget; MemoryPressure trimming sheds
+    /// caches first). Past the cap, member packets drop unacknowledged — never GONE.
+    public static let iosRecvCapLimit: Int = 24 << 20
 
     public static func computeRecvCap(connWindow: UInt64, isIOS: Bool) -> Int {
         let raw = Int(clamping: (connWindow &* 2) &+ UInt64(4 << 20))
@@ -2250,9 +2261,15 @@ public final class StreamConn: @unchecked Sendable {
                     recvCapDropSince = now
                     recvCapDropBase = store.base
                 }
-                if recvCapDrops >= 128, let since = recvCapDropSince, durationSeconds(now - since) >= 4.0 {
-                    cfg.log?("stream: recv buffer wedged (drops=\(recvCapDrops) held=\(store.held) sets=\(sets.count) base=\(store.base)) -> sending GONE and closing")
-                    gone()
+                // Build 94: no wedged GONE fuse. Official Go has none — past recvCap
+                // packets drop unacknowledged, as a path would, until the oldest
+                // stripe is whole and the watermark advances. The old fuse
+                // (>=128 drops over >=4 s at one watermark -> GONE + close) turned
+                // a recoverable hole on high-RTT lossy paths (jp-cloud-v6) into a
+                // hard download interruption. Log throttled for diagnosis instead.
+                if recvCapDrops == 128 || (recvCapDrops > 128 && recvCapDrops % 4096 == 0) {
+                    let sinceSec = recvCapDropSince.map { durationSeconds(now - $0) } ?? 0
+                    cfg.log?("stream: recv cap drops (drops=\(recvCapDrops) held=\(store.held) cap=\(recvCap()) sets=\(sets.count) base=\(store.base) wedgedSec=\(String(format: "%.1f", sinceSec))) dropping unacked, waiting for stripe repair")
                 }
                 return
             }
