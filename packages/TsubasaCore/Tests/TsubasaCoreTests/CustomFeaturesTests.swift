@@ -245,6 +245,56 @@ final class CustomFeaturesTests: XCTestCase {
         XCTAssertEqual(TLSSNIExtractor.extract(from: record), "example.com")
     }
 
+    /// Build 116 regression: today-ha.xhey.top was on the MitM list
+    /// and the bridge knew the host, but the ClientHello carried no
+    /// extractable SNI, so the flow silently passthrough as proxy.
+    /// Missing SNI + known host on the list must intercept via the
+    /// known-host fallback; a present-but-different SNI must never
+    /// be force-intercepted under the known host (shared IP).
+    func testMitMKnownHostFallbackWhenSNIMissing() {
+        // ClientHello with no extensions at all -> no SNI.
+        var body: [UInt8] = [0x03, 0x03] + [UInt8](repeating: 0xAA, count: 32)
+        body += [0x00] // session id len
+        body += [0x00, 0x02, 0x13, 0x01] // cipher suites
+        body += [0x01, 0x00] // compression methods
+        body += [0x00, 0x00] // extensions len = 0
+        let hs: [UInt8] = [0x01, 0x00, UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)] + body
+        let record = Data([0x16, 0x03, 0x01, UInt8((hs.count >> 8) & 0xFF), UInt8(hs.count & 0xFF)] + hs)
+        XCTAssertNil(TLSSNIExtractor.extract(from: record))
+
+        let onList: (String) -> Bool = { $0 == "today-ha.xhey.top" }
+
+        // SNI missing + known host on list -> fallback intercept.
+        let fallback = MitMStreamEndpoint.mitmDecision(
+            sni: TLSSNIExtractor.extract(from: record),
+            knownHost: "today-ha.xhey.top",
+            shouldMitM: onList)
+        XCTAssertEqual(fallback?.host, "today-ha.xhey.top")
+        XCTAssertEqual(fallback?.knownHostFallback, true)
+
+        // SNI missing + known host not on list -> no intercept.
+        XCTAssertNil(MitMStreamEndpoint.mitmDecision(
+            sni: nil, knownHost: "other.example.com", shouldMitM: onList))
+        // SNI missing + no known host -> no intercept.
+        XCTAssertNil(MitMStreamEndpoint.mitmDecision(
+            sni: nil, knownHost: nil, shouldMitM: onList))
+
+        // SNI present but different and not on list: known host on
+        // the list must NOT force interception.
+        XCTAssertNil(MitMStreamEndpoint.mitmDecision(
+            sni: "shared.example.com",
+            knownHost: "today-ha.xhey.top",
+            shouldMitM: onList))
+
+        // SNI present and on list -> intercept under SNI itself.
+        let bySNI = MitMStreamEndpoint.mitmDecision(
+            sni: "today-ha.xhey.top",
+            knownHost: "shared.example.com",
+            shouldMitM: onList)
+        XCTAssertEqual(bySNI?.host, "today-ha.xhey.top")
+        XCTAssertEqual(bySNI?.knownHostFallback, false)
+    }
+
     func testSingleHostCIDRAndTelemetrySnapshotsEncodeCleanly() throws {
         XCTAssertEqual(TsubasaEngine.singleHostCIDR("10.9.0.2/24"), "10.9.0.2/32")
         XCTAssertEqual(TsubasaEngine.singleHostCIDR("10.9.0.2"), "10.9.0.2/32")

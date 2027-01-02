@@ -726,7 +726,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     openLane: openLane,
                     upstreamLaneSpec: laneSpec,
                     enforceCustomRules: enforceCustomRules,
-                    defaultDirect: defaultDirectForMitM
+                    defaultDirect: defaultDirectForMitM,
+                    knownHost: resolvedHost.isEmpty ? nil : resolvedHost
                 )
             } else if enforceCustomRules && CustomRuleEngine.shared.rulesCount > 0 {
                 stream = MitMStreamEndpoint(
@@ -740,6 +741,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     upstreamLaneSpec: laneSpec,
                     enforceCustomRules: true,
                     defaultDirect: defaultDirectForMitM,
+                    knownHost: resolvedHost.isEmpty ? nil : resolvedHost,
                     logger: logger
                 )
             } else {

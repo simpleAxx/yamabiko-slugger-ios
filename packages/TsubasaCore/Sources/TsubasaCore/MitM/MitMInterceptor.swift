@@ -47,7 +47,8 @@ public final class MitMEngine: @unchecked Sendable {
         openLane: LaneTCPDialer? = nil,
         upstreamLaneSpec: String? = nil,
         enforceCustomRules: Bool = false,
-        defaultDirect: Bool = false
+        defaultDirect: Bool = false,
+        knownHost: String? = nil
     ) -> any TCPStreamEndpoint {
         guard isActive || enforceCustomRules else { return stream }
         return MitMStreamEndpoint(
@@ -61,6 +62,7 @@ public final class MitMEngine: @unchecked Sendable {
             upstreamLaneSpec: upstreamLaneSpec,
             enforceCustomRules: enforceCustomRules,
             defaultDirect: defaultDirect,
+            knownHost: knownHost,
             logger: logger
         )
     }
@@ -107,6 +109,13 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
     private let upstreamLaneSpec: String?
     private let enforceCustomRules: Bool
     private let defaultDirect: Bool
+    /// Domain the bridge already resolved for this flow (FakeIP /
+    /// DNS mapping), when known. Used only as a MitM fallback when
+    /// the ClientHello carries no extractable SNI (ECH, stripped
+    /// or unparsable server_name): without it such flows silently
+    /// passthrough even though the host is on the MitM list
+    /// (today-ha.xhey.top, Build 115).
+    private let knownHost: String?
     private let logger: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
@@ -156,6 +165,7 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         upstreamLaneSpec: String? = nil,
         enforceCustomRules: Bool = false,
         defaultDirect: Bool = false,
+        knownHost: String? = nil,
         logger: (@Sendable (String) -> Void)? = nil
     ) {
         self.engine = engine
@@ -168,10 +178,30 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
         self.upstreamLaneSpec = upstreamLaneSpec
         self.enforceCustomRules = enforceCustomRules
         self.defaultDirect = defaultDirect
+        let trimmedKnown = knownHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.knownHost = trimmedKnown.isEmpty ? nil : HostnameMatcher.normalizeHost(trimmedKnown)
         self.logger = logger ?? engine?.logger
     }
 
     var resetDescription: String? { upstream.resetDescription }
+
+    /// Which host to MitM-intercept, if any. A present SNI always
+    /// decides on its own: a mismatched knownHost never forces
+    /// interception (shared-IP vhosts must not be mis-intercepted
+    /// under the wrong name). Only a missing/unparsable SNI falls
+    /// back to the bridge-known host, and only when that host is
+    /// itself on the MitM list.
+    static func mitmDecision(
+        sni: String?,
+        knownHost: String?,
+        shouldMitM: (String) -> Bool
+    ) -> (host: String, knownHostFallback: Bool)? {
+        if let sni, !sni.isEmpty {
+            return shouldMitM(sni) ? (sni, false) : nil
+        }
+        guard let knownHost, !knownHost.isEmpty, shouldMitM(knownHost) else { return nil }
+        return (knownHost, true)
+    }
 
     var availableWriteCapacity: Int {
         lock.lock()
@@ -336,6 +366,15 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                 if snap[snap.startIndex] == 0x16 {
                     // TLS ClientHello: wait for full header/SNI up to 8192B (handles PQ ClientHello splits)
                     if let sni = TLSSNIExtractor.extract(from: snap) {
+                        if let knownHost, knownHost != sni {
+                            // Diagnostic only (async: logger must not
+                            // run under lock): SNI decides, knownHost
+                            // never overrides a present SNI.
+                            let log = logger
+                            queue.async {
+                                log?("mitm sni mismatch sni=\(sni) knownHost=\(knownHost) — following SNI")
+                            }
+                        }
                         let wantsMitM = engine?.shouldMitM(sni: sni) == true
                         if enforceCustomRules, let hit = CustomRuleEngine.shared.matchDomain(sni) {
                             if hit.action == "block" {
@@ -414,6 +453,24 @@ final class MitMStreamEndpoint: TCPStreamEndpoint, @unchecked Sendable {
                         // deciding early lets a fragmented hello
                         // bypass MitM/block/lane (R9/H7).
                         lock.unlock()
+                        return accepted
+                    } else if let decision = Self.mitmDecision(
+                        sni: nil,
+                        knownHost: knownHost,
+                        shouldMitM: { engine?.shouldMitM(sni: $0) == true }
+                    ) {
+                        // Complete ClientHello but no extractable
+                        // SNI (ECH / stripped / unparsable), while
+                        // the bridge already knows this flow's host
+                        // and it is on the MitM list: intercept
+                        // under the known host instead of silently
+                        // passthrough (today-ha.xhey.top).
+                        mode = .mitmTLS(sni: decision.host)
+                        sniffBuf.removeAll(keepingCapacity: false)
+                        lock.unlock()
+                        FlowTracker.shared.updateMeta(id: flowID, host: decision.host, action: "mitm")
+                        logger?("mitm intercept \(decision.host) (known-host fallback)")
+                        startMitMTLS(sni: decision.host, initialClientHello: snap)
                         return accepted
                     }
                 } else if ((engine?.rewriter.isEmpty == false) || enforceCustomRules) && HTTPRewriteEngine.looksLikeHTTP(snap) {
