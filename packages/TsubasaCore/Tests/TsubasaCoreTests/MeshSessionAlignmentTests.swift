@@ -151,4 +151,12 @@ final class MeshSessionAlignmentTests: XCTestCase {
         XCTAssertFalse(MeshSessionPolicy.directUpgradeDue(hasFreshAny: true, lastDirectDialAge: 10))
         XCTAssertTrue(MeshSessionPolicy.directUpgradeDue(hasFreshAny: true, lastDirectDialAge: 60))
     }
+
+    func testRelayOnlyRedialAndOtherGuards() {
+        XCTAssertTrue(MeshSessionPolicy.shouldDial(makes: false, forced: false, secondsWithoutSession: 0, relayOnlyWithCandidates: true))
+        XCTAssertFalse(MeshSessionPolicy.shouldDial(makes: false, forced: false, secondsWithoutSession: 0))
+        // other(): spoken younger than 2 s never retires (was: 20 ms floor).
+        XCTAssertFalse(MeshSessionPolicy.otherShouldRetire(saidHave: true, spokenAge: 0.5, spokenAnswerTime: 0.02, otherAnswerTime: 0.02))
+        XCTAssertTrue(MeshSessionPolicy.otherShouldRetire(saidHave: true, spokenAge: 3, spokenAnswerTime: 0.02, otherAnswerTime: 0.02))
+    }
 }

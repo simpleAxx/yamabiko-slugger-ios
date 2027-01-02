@@ -950,7 +950,7 @@ enum MeshSessionPolicy {
         // ping-ponged direct<->relay on every digest/half change. A peer
         // that truly began anew and only has the relay left is still
         // caught by the silent criterion retiring the dead spoken session.
-        saidHave && !haveOnForcedRelay && spokenAge >= max(spokenAnswerTime, otherAnswerTime)
+        saidHave && !haveOnForcedRelay && spokenAge >= max(spokenAnswerTime, otherAnswerTime, 2.0)
     }
 
     /// P0 (Build 104): whether an `.authFailed` decode failure may count
@@ -1070,8 +1070,13 @@ enum MeshSessionPolicy {
     /// makes for a while, and the official redial covers exactly that.
     /// Dialing from both ends unconditionally only manufactured
     /// duplicate sessions for canonical rejection to clean up.
-    static func shouldDial(makes: Bool, forced: Bool, secondsWithoutSession: TimeInterval) -> Bool {
+    static func shouldDial(makes: Bool, forced: Bool, secondsWithoutSession: TimeInterval, relayOnlyWithCandidates: Bool = false) -> Bool {
         if makes || forced { return true }
+        // Build 115 (official redial): spoken goes by way of others
+        // alone and the peer has reached addresses — look for a way
+        // with none between even as non-maker. Cadence is gated by
+        // directUpgradeDue (1/min while relay is fresh).
+        if relayOnlyWithCandidates { return true }
         return secondsWithoutSession >= 10.0
     }
 
@@ -1082,7 +1087,7 @@ enum MeshSessionPolicy {
     /// `lastAskAge` throttles the rx-quiet branch.
     static func keepaliveDue(txAge: TimeInterval, rxAge: TimeInterval, lastAskAge: TimeInterval) -> Bool {
         if txAge >= 10.0 { return true }
-        if rxAge >= 12.0 && txAge >= 2.0 { return true }
+        if rxAge >= 25.0 && txAge >= 2.0 { return true }
         if rxAge >= 25.0 && lastAskAge >= 5.0 { return true }
         return false
     }
@@ -2737,7 +2742,7 @@ public final class MeshRuntime: @unchecked Sendable {
             sessions.append(s)
             candidates.append((
                 score: Self.sessionPreferenceScore(
-                    isDirect: s.link.hasDirectPath(),
+                    isDirect: s.isDirect,
                     matchesInitiator: s.mine == makes
                 ),
                 createdAt: s.createdAt,
@@ -3291,11 +3296,15 @@ public final class MeshRuntime: @unchecked Sendable {
                 if !best.isDirect && now.timeIntervalSince(best.lastKnockAt) >= 10.0
                     && (talkBusy || now.timeIntervalSince(best.lastRX) < 30.0) {
                     best.lastKnockAt = now
+                    // Build 115: knock seen/moves reflexive addresses
+                    // too (official opens/meet), not only dial candidates.
+                    var knockTargets = meetAddrsLocked(&st, peerID: pid)
                     if let node = m.node(pid) {
-                        w.knocks.append(contentsOf: directCandidatesLocked(&st, for: node))
-                    } else {
-                        w.knocks.append(contentsOf: meetAddrsLocked(&st, peerID: pid))
+                        for ap in directCandidatesLocked(&st, for: node) where !knockTargets.contains(ap) {
+                            knockTargets.append(ap)
+                        }
                     }
+                    w.knocks.append(contentsOf: knockTargets)
                 }
             }
 
@@ -3385,7 +3394,8 @@ public final class MeshRuntime: @unchecked Sendable {
                 let mayDial = MeshSessionPolicy.shouldDial(
                     makes: makes,
                     forced: st.isExitPeer(n.id),
-                    secondsWithoutSession: withoutFor)
+                    secondsWithoutSession: withoutFor,
+                    relayOnlyWithCandidates: hasFreshAny && !hasFreshDirect && !directTargets.isEmpty)
                 // Build 114: with a fresh relay session, direct attempts
                 // are a background upgrade probe at most once a minute,
                 // not every tick on every candidate (official redial:
@@ -3995,7 +4005,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var retiring: [(PeerSession, Data)] = []
         // Per-peer cap: evict oldest non-forced, non-spoken sessions
         // whose keepOver is decodable; if none can go, reject new.
-        while list.count >= 4 {
+        while list.count >= 8 {
             let spokenSID = st.spokenSID[ps.peerID]
             guard let victim = list
                 .filter({
@@ -4009,9 +4019,10 @@ public final class MeshRuntime: @unchecked Sendable {
             }
             list.removeAll { $0 === victim }
             st.sessionsBySID.removeValue(forKey: victim.link.id)
-            for wire in keepOverWiresLocked(&st, victim, anew: false) {
-                retiring.append((victim, wire))
-            }
+            // Build 115: local Over only, NO keepOver wire. Official
+            // stands() never farewells duplicates; a keepOver makes the
+            // official client redial immediately with no backoff, which
+            // fed the session-storm loop. Zombie dies by silent rule.
         }
         list.append(ps)
         st.peerSessions[ps.peerID] = list
@@ -4146,6 +4157,10 @@ public final class MeshRuntime: @unchecked Sendable {
             let decoded = try ps.link.decodeWithPath(inner)
             path = decoded.path
             events = decoded.events
+            // Build 115 (official relay.go ByWay per packet): a relay
+            // session's path>0 must not look direct just because it was
+            // auto-opened on first packet with byWay=false.
+            ps.link.setPathByWay(path, isRelay: from == nil)
         } catch {
             // Only authFailed counts toward retirement: replay/firstKeys are
             // thrown after a successful AEAD open (keys still match),
@@ -4351,7 +4366,7 @@ public final class MeshRuntime: @unchecked Sendable {
                     if let cur = spoken, cur !== ps {
                         let spokenAge = st.spokenSince[ps.peerID].map { now.timeIntervalSince($0) } ?? 0
                         if MeshSessionPolicy.otherShouldRetire(
-                            saidHave: true,
+                            saidHave: !wasSaidHave && now.timeIntervalSince(cur.lastRX) > max(cur.link.answerTimeSeconds(), 1.0),
                             spokenAge: spokenAge,
                             spokenAnswerTime: cur.link.answerTimeSeconds(),
                             otherAnswerTime: ps.link.answerTimeSeconds(),

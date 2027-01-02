@@ -73,7 +73,8 @@ final class MeshP1P2Tests: XCTestCase {
 
     func testKeepaliveDue() {
         XCTAssertTrue(P.keepaliveDue(txAge: 10, rxAge: 0, lastAskAge: 0))
-        XCTAssertTrue(P.keepaliveDue(txAge: 2, rxAge: 12, lastAskAge: 0))
+        XCTAssertFalse(P.keepaliveDue(txAge: 2, rxAge: 12, lastAskAge: 0)) // Build 115: official 25 s quiet
+        XCTAssertTrue(P.keepaliveDue(txAge: 2, rxAge: 25, lastAskAge: 0))
         // Continuous tx must not mask a dead rx path forever.
         XCTAssertTrue(P.keepaliveDue(txAge: 0.5, rxAge: 25, lastAskAge: 5))
         XCTAssertFalse(P.keepaliveDue(txAge: 0.5, rxAge: 25, lastAskAge: 1))
