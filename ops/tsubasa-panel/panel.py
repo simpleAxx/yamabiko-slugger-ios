@@ -2127,6 +2127,162 @@ def mesh_generate_share(thing):
     return (True, out) if out.startswith("tsubasa-join:") else (False, redact_secrets(out) or "未生成分享码")
 
 
+# --- Mesh auto-join for server nodes ---------------------------------------
+# A panel server is only a proxy node until it redeems a mesh invite; the
+# original five were joined by hand, so new nodes silently stayed outside
+# the mesh. The background loop below closes that gap: any enabled, online
+# server whose agent understands mesh_join (>= 2.14) and whose name is not
+# an active mesh member gets a placeholder mesh_join task. The invite
+# itself is minted at task-delivery time (heartbeat) with server rights
+# only and is never stored in the DB, audit log, or subscription.
+MESH_AUTOJOIN_MIN_AGENT = (2, 14)
+MESH_SERVER_RIGHTS = "relay,exit,leave"
+_MESH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def mesh_active_member_names(conn=None):
+    """Active (non-revoked) mesh member names, or None if status unknown.
+
+    None means "do not act": minting invites against an unreadable mesh
+    state could duplicate members.
+    """
+    st = mesh_get_status(conn, include_hidden=True)
+    if not st.get("initialized") or st.get("error"):
+        return None
+    return {n["name"] for n in st.get("nodes", []) if n.get("rights") != "out"}
+
+
+def _mesh_autojoin_due(conn, srv, members):
+    name = (srv["name"] or "").strip()
+    if name in members or not _MESH_NAME_RE.match(name):
+        return False
+    if not int(srv["enabled"] or 0) or int(srv["quota_locked"] or 0):
+        return False
+    agent_ver = ""
+    if "agent_version" in srv.keys():
+        agent_ver = srv["agent_version"] or ""
+    vt = version_tuple(agent_ver)
+    if vt is None or vt < MESH_AUTOJOIN_MIN_AGENT:
+        return False
+    # Online = heartbeat within the last 3 minutes.
+    last_seen = parse_iso_dt(srv["last_seen"] or "")
+    if last_seen is None or (db.now_dt() - last_seen).total_seconds() > 180:
+        return False
+    rows = conn.execute(
+        "SELECT status, created_at, finished_at FROM server_tasks "
+        "WHERE server_id=? AND task_type='mesh_join' ORDER BY id DESC LIMIT 10",
+        (srv["id"],),
+    ).fetchall()
+    now = db.now_dt()
+    recent = 0
+    for r in rows:
+        if r["status"] in ("pending", "running"):
+            return False
+        ts = parse_iso_dt(r["finished_at"] or r["created_at"] or "")
+        if ts is None:
+            continue
+        age = (now - ts).total_seconds()
+        if age < 86400:
+            recent += 1
+        # Backoff: failed joins retry after 30 min; a reported success
+        # that still is not visible in mesh show retries after 10 min
+        # (gossip delay), never in a tight loop.
+        if r is rows[0]:
+            if r["status"] == "failed" and age < 1800:
+                return False
+            if r["status"] == "done" and age < 600:
+                return False
+    if recent >= 5:
+        return False
+    return True
+
+
+def mesh_ensure_public_at(conn, srv, node):
+    """NAT'd servers (e.g. GCP) join with only private/IPv6 places in the
+    mesh map, so peers cannot dial their public IPv4. Assert the panel's
+    known public endpoint into the member cert via owner change; the node
+    keeps owner-asserted At across its own keeps."""
+    ipv4 = valid_ipv4(srv["ipv4"])
+    if not ipv4:
+        return
+    port = int(srv["port"] or 16100)
+    want = f"{ipv4}:{port}"
+    addrs = (node.get("addrs") or "").split()
+    if want in addrs:
+        return
+    at = [want]
+    ipv6 = valid_ipv6(srv["ipv6"] if "ipv6" in srv.keys() else "")
+    if ipv6:
+        at.append(f"[{ipv6}]:{port}")
+    for a in addrs:
+        # Keep already-advertised public IPv6 places.
+        if a.startswith("[") and a not in at:
+            try:
+                ip = ipaddress.IPv6Address(a[1:a.index("]")])
+                if ip.is_global:
+                    at.append(a)
+            except Exception:
+                pass
+    key = _read_mesh_owner_key()
+    if not key:
+        return
+    ok, out = _mesh_ask(
+        {"Do": "change", "Who": srv["name"], "At": at, "Key": key},
+        ["change", MESH_DIR, srv["name"], "-at", ",".join(at), "-key", key],
+    )
+    db.log_audit(conn, "system", "mesh_autojoin_public_at", srv["name"],
+                 f"at={','.join(at)} ok={bool(ok)}" + ("" if ok else f" err={redact_secrets(str(out))[:200]}"), "")
+
+
+def sanitize_task_row(row):
+    d = dict(row)
+    if d.get("task_type") == "mesh_join":
+        # Placeholder payload carries no invite, but never echo one if a
+        # legacy/manual row somehow contains it.
+        d["payload_json"] = redact_secrets(d.get("payload_json") or "")
+    if d.get("output"):
+        d["output"] = redact_secrets(d["output"])
+    return d
+
+
+def run_mesh_autojoin_tick():
+    with db._db_lock:
+        conn = db.get_conn()
+        try:
+            st = mesh_get_status(conn, include_hidden=True)
+            if not st.get("initialized") or st.get("error"):
+                return
+            nodes = {n["name"]: n for n in st.get("nodes", []) if n.get("rights") != "out"}
+            members = set(nodes)
+            for srv in conn.execute("SELECT * FROM servers ORDER BY id ASC").fetchall():
+                if srv["name"] in nodes:
+                    mesh_ensure_public_at(conn, srv, nodes[srv["name"]])
+                    continue
+                if not _mesh_autojoin_due(conn, srv, members):
+                    continue
+                # Placeholder only: no invite at rest. The heartbeat
+                # handler mints a fresh server-rights invite at delivery.
+                payload = {"name": srv["name"], "auto": True}
+                cur = conn.execute(
+                    "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
+                    (srv["id"], "mesh_join", json.dumps(payload, ensure_ascii=False), db.now_iso()),
+                )
+                db.log_audit(conn, "system", "mesh_autojoin_enqueue", srv["name"],
+                             f"task={cur.lastrowid} rights={MESH_SERVER_RIGHTS}", "")
+        finally:
+            conn.close()
+
+
+def mesh_autojoin_loop():
+    time.sleep(20)
+    while True:
+        try:
+            run_mesh_autojoin_tick()
+        except Exception as e:
+            sys.stderr.write(f"[{db.now_iso()}] [mesh-autojoin] error: {redact_secrets(str(e))}\n")
+        time.sleep(60)
+
+
 # --- Geosite category file proxy -------------------------------------------
 # iOS resolves geosite categories through the v2fly include graph (cn alone
 # pulls 363 files). Fetching those straight from raw.githubusercontent.com
@@ -3467,7 +3623,7 @@ def validate_user_fields(b, cur=None):
     return out, ""
 
 
-def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name=""):
+def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name="", node_name=""):
     parts = [
         f"curl -fsSL {shlex.quote(pub + '/agent/install.sh')} | env",
         f"PANEL_URL={shlex.quote(pub)}",
@@ -3479,6 +3635,12 @@ def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name=""):
     if look_mode == "quic":
         parts.append("LOOK_MODE=quic")
         parts.append(f"LOOK_NAME={shlex.quote(str(look_name or ''))}")
+    # Mesh auto-join: the install script waits for the panel/agent
+    # mesh_join flow to finish. The invite itself is never in the command;
+    # it is minted at task delivery over the authenticated agent channel.
+    if _MESH_NAME_RE.match(str(node_name or "").strip()):
+        parts.append(f"NODE_NAME={shlex.quote(str(node_name).strip())}")
+        parts.append("MESH_AUTOJOIN=1")
     parts.append("bash")
     return " ".join(parts)
 
@@ -4518,6 +4680,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                     _hb_wire = _counter_val(body.get("wire_protocol")) or 0
                     if _hb_wire > 9999:
                         _hb_wire = 0
+                    _hb_agent_ver = str(body.get("agent_version") or "").strip()
+                    if not _VERSION_RE.match(_hb_agent_ver):
+                        _hb_agent_ver = ""
                     _hb_svc = str(body.get("service_status") or "unknown").strip().lower()
                     if _hb_svc not in ("active", "inactive", "failed", "activating", "deactivating", "unknown", "none"):
                         _hb_svc = "unknown"
@@ -4538,7 +4703,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                              quota_locked=?,
                              active_sessions=?,
                              active_flows=?,
-                             upgrade_json=?
+                             upgrade_json=?,
+                             agent_version=CASE WHEN ?!='' THEN ? ELSE agent_version END
                            WHERE id=?""",
                         (
                             valid_ipv4(body.get("ipv4")), valid_ipv4(body.get("ipv4")),
@@ -4556,6 +4722,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             main_sessions_total + stage_sessions_total,
                             min(1000000, _counter_val(body.get("active_flows")) or 0),
                             json.dumps(upg, ensure_ascii=False),
+                            _hb_agent_ver, _hb_agent_ver,
                             srv["id"],
                         ),
                     )
@@ -4629,11 +4796,31 @@ class PanelHandler(BaseHTTPRequestHandler):
                     ).fetchall()
                     task_list = []
                     for t in tasks:
+                        tdict = dict(t)
+                        if t["task_type"] == "mesh_join":
+                            # Mint the invite only now, at delivery over the
+                            # authenticated agent channel; the DB row keeps
+                            # the invite-free placeholder, so a lost response
+                            # redelivers with a fresh invite and no plaintext
+                            # invite ever rests in the DB/audit/subscription.
+                            members = mesh_active_member_names(conn)
+                            if members is not None and srv["name"] in members:
+                                conn.execute(
+                                    "UPDATE server_tasks SET status='done', output='已是 Mesh 成员，无需入网', finished_at=?, payload_json=? WHERE id=?",
+                                    (db.now_iso(), json.dumps({"name": srv["name"], "auto": True}, ensure_ascii=False), t["id"]),
+                                )
+                                continue
+                            ok_inv, invite = mesh_generate_invite(MESH_SERVER_RIGHTS)
+                            if not ok_inv:
+                                # Stay pending; next heartbeat retries minting.
+                                continue
+                            tdict["payload_json"] = json.dumps(
+                                {"name": srv["name"], "invite": invite}, ensure_ascii=False)
                         conn.execute(
                             "UPDATE server_tasks SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE id=?",
                             (db.now_iso(), t["id"]),
                         )
-                        task_list.append(dict(t))
+                        task_list.append(tdict)
 
                     conn.execute("COMMIT")
                     return self.send_json(200, {
@@ -4683,10 +4870,21 @@ class PanelHandler(BaseHTTPRequestHandler):
                         return self.send_json(200, {"ok": True, "duplicate": True})
                     if t:
                         authorized = authorized_usernames_for_server(conn, srv)
-                        conn.execute(
-                            "UPDATE server_tasks SET status=?, output=?, finished_at=? WHERE id=?",
-                            (status, output, db.now_iso(), tid),
-                        )
+                        if t["task_type"] == "mesh_join":
+                            # Invite was delivery-only; scrub the payload row
+                            # regardless (defense in depth) and audit by name.
+                            conn.execute(
+                                "UPDATE server_tasks SET status=?, output=?, finished_at=?, payload_json=? WHERE id=?",
+                                (status, output, db.now_iso(),
+                                 json.dumps({"name": srv["name"], "auto": True}, ensure_ascii=False), tid),
+                            )
+                            db.log_audit(conn, "system", "mesh_autojoin_result", srv["name"],
+                                         f"task={tid} status={status}", self.client_ip())
+                        else:
+                            conn.execute(
+                                "UPDATE server_tasks SET status=?, output=?, finished_at=? WHERE id=?",
+                                (status, output, db.now_iso(), tid),
+                            )
                         # Flush final user metrics reported on stop/promotion/abort
                         for fu in sanitize_agent_users(meta.get("final_main_users")):
                             apply_user_traffic_delta(conn, srv["id"], fu["name"], fu["bytes_from_client"], fu["bytes_to_client"], 0, 0, is_final=True, instance="main", authorized=authorized)
@@ -4945,7 +5143,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         key = f"gen {u['last_client_gen']}" if u["last_client_gen"] else "未上报"
                         gen_dist[key] = gen_dist.get(key, 0) + 1
                     gh = get_github_cache(force=(qs.get("refresh", ["0"])[0] == "1"))
-                    tasks = [dict(t) for t in conn.execute("SELECT t.*, s.name AS server_name FROM server_tasks t LEFT JOIN servers s ON s.id=t.server_id ORDER BY t.id DESC LIMIT 15").fetchall()]
+                    tasks = [sanitize_task_row(t) for t in conn.execute("SELECT t.*, s.name AS server_name FROM server_tasks t LEFT JOIN servers s ON s.id=t.server_id ORDER BY t.id DESC LIMIT 15").fetchall()]
                     return self.send_json(200, {
                         "servers_total": len(servers),
                         "servers_online": sum(1 for s in servers if s["online"]),
@@ -5000,7 +5198,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     )
                     sid = cur.lastrowid
                     pub = db.get_setting("public_url").rstrip("/")
-                    cmd = build_install_cmd(pub, tok, sv["port"], sv["hop_range"], sv["obfs_prefix"], sv["look_mode"], sv["look_name"])
+                    cmd = build_install_cmd(pub, tok, sv["port"], sv["hop_range"], sv["obfs_prefix"], sv["look_mode"], sv["look_name"], node_name=name)
                     db.log_audit(conn, actor, "create_server", name, f"id={sid}", ip)
                     srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
                     return self.send_json(200, {"server": serialize_server(conn, srv), "install_cmd": cmd})
@@ -5086,7 +5284,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     pub = db.get_setting("public_url").rstrip("/")
                     _slm = (srv["look_mode"] if "look_mode" in srv.keys() else "") or ""
                     _sln = (srv["look_name"] if "look_name" in srv.keys() else "") or ""
-                    cmd = build_install_cmd(pub, db.decrypt_field("servers.agent_token", srv["agent_token"]), srv["port"], srv["hop_range"] or "none", srv["obfs_prefix"], _slm, _sln)
+                    cmd = build_install_cmd(pub, db.decrypt_field("servers.agent_token", srv["agent_token"]), srv["port"], srv["hop_range"] or "none", srv["obfs_prefix"], _slm, _sln, node_name=srv["name"])
                     return self.send_json(200, {"install_cmd": cmd})
 
                 if route == "/servers/batch_upgrade" and self.command == "POST":
@@ -5146,6 +5344,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "reload_peers", "fetch_logs", "quota_reset", "quota_unlock",
                         "upgrade_same_gen", "stage_major_upgrade", "close_old_port",
                         "finalize_major_upgrade", "abort_major_upgrade", "self_update_agent",
+                        "mesh_join",
                     }
                     if ttype not in allowed_types:
                         return self.send_json(400, {"error": f"不支持的任务类型: {ttype}"})
@@ -5182,6 +5381,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                             "hmac": hmac.new(_tok.encode(), f"self_update_agent:{_agent_sha}".encode(), hashlib.sha256).hexdigest(),
                             "issued_at": db.now_iso(),
                         }
+                    if ttype == "mesh_join":
+                        # Manual trigger uses the same placeholder as the
+                        # auto-join loop; any client-supplied invite is
+                        # discarded, the panel mints one at delivery.
+                        if not _MESH_NAME_RE.match((srv["name"] or "").strip()):
+                            return self.send_json(400, {"error": "节点名不符合 Mesh 命名规则，无法自动入网"})
+                        payload = {"name": srv["name"], "auto": False}
                     if ttype == "close_old_port":
                         upg = server_upgrade_info(srv)
                         payload.setdefault("stage_port", int(upg.get("stage_port") or 0))
@@ -5221,7 +5427,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 if m and self.command == "GET":
                     sid = int(m.group(1))
                     rows = conn.execute("SELECT * FROM server_tasks WHERE server_id=? ORDER BY id DESC LIMIT 30", (sid,)).fetchall()
-                    return self.send_json(200, {"tasks": [dict(r) for r in rows]})
+                    return self.send_json(200, {"tasks": [sanitize_task_row(r) for r in rows]})
 
                 # ---- Emergency Node Switch ----
                 if route == "/emergency_switches" and self.command == "GET":
@@ -6489,6 +6695,7 @@ def main():
     db.init_db()
     threading.Thread(target=password_rotation_loop, daemon=True).start()
     threading.Thread(target=ws_broadcaster_loop, daemon=True).start()
+    threading.Thread(target=mesh_autojoin_loop, daemon=True).start()
     server = BoundedThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), PanelHandler)
     print(f"tsubasa-panel listening on http://{LISTEN_HOST}:{LISTEN_PORT}{PANEL_PREFIX}", flush=True)
     server.serve_forever()

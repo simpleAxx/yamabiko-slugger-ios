@@ -599,6 +599,9 @@ def _init_db_locked():
             _ensure_col("user_server_traffic", "last_stage_prev_raw_up", "INTEGER DEFAULT 0")
             _ensure_col("user_server_traffic", "last_stage_prev_raw_down", "INTEGER DEFAULT 0")
             _ensure_col("server_tasks", "attempts", "INTEGER DEFAULT 0")
+            # Agent script version reported on heartbeat (mesh auto-join
+            # only targets agents that understand the mesh_join task).
+            _ensure_col("servers", "agent_version", "TEXT DEFAULT ''")
             # Idempotency ledger for agent final-traffic batches: a resent
             # final report (lost response / replay) must not double-bill.
             conn.execute("""CREATE TABLE IF NOT EXISTS processed_reports (

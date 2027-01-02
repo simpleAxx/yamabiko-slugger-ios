@@ -43,8 +43,9 @@ NON_IDEMPOTENT_TASKS = {
     "quota_reset", "quota_unlock", "update_config",
     "upgrade_same_gen", "stage_major_upgrade", "close_old_port",
     "finalize_major_upgrade", "abort_major_upgrade", "self_update_agent",
-    "restart", "stop", "disable",
+    "restart", "stop", "disable", "mesh_join",
 }
+MESH_DIR = "/etc/tsubasa/mesh"
 CTL_SOCK = "/run/tsubasa/control.sock"
 CTL_NEXT_SOCK = "/run/tsubasa-next/control.sock"
 MAIN_BIN = "/usr/local/bin/tsubasa-tun"
@@ -52,7 +53,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.13"
+AGENT_VERSION = "2.16"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -2021,6 +2022,129 @@ def seamless_upgrade(target_ver):
         "seamless": True,
     }
 
+def _mesh_identity_present():
+    return (
+        os.path.isfile(os.path.join(MESH_DIR, "key"))
+        and os.path.isfile(os.path.join(MESH_DIR, "network"))
+    )
+
+
+def _mesh_flags_enabled():
+    try:
+        toks = shlex.split(read_env_file(TUN_ENV).get("TSUBASA_FLAGS", ""))
+    except Exception:
+        return False
+    return any(toks[i] == "-mesh" and i + 1 < len(toks) and toks[i + 1] == MESH_DIR
+               for i in range(len(toks)))
+
+
+def _redact_invite(text, invite=""):
+    out = str(text or "")
+    if invite:
+        out = out.replace(invite, "tsubasa-join:<redacted>")
+    return re.sub(r"tsubasa-join:\S+", "tsubasa-join:<redacted>", out)
+
+
+def execute_mesh_join(payload):
+    """Join this server to the panel's Mesh network (auto-join, agent 2.14).
+
+    The invite is a one-time bearer credential minted by the panel at task
+    delivery time and carried only over the authenticated agent channel.
+    It is never logged or persisted here. Idempotent: an existing mesh
+    identity is kept as-is (the fresh invite is simply unused), so a
+    redelivered/retried task can never create a duplicate member.
+    """
+    name = str(payload.get("name") or "").strip()
+    invite = str(payload.get("invite") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+        return False, "mesh_join: 节点名非法，已拒绝"
+    already = _mesh_identity_present()
+    if not already:
+        if not invite.startswith("tsubasa-join:") or len(invite) > 8192 or any(c.isspace() for c in invite):
+            return False, "mesh_join: 邀请码缺失或格式非法，已拒绝"
+        if os.path.isdir(MESH_DIR) and os.listdir(MESH_DIR):
+            # Partial identity (e.g. key without network): joining over it
+            # could fork the identity. Fail closed for manual inspection.
+            return False, "mesh_join: mesh 目录存在残缺身份文件，已拒绝覆盖，请人工检查"
+        os.makedirs(os.path.dirname(MESH_DIR), exist_ok=True)
+        r = subprocess.run(
+            [MAIN_BIN, "mesh", "join", MESH_DIR, invite, "-name", name],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode != 0 or not _mesh_identity_present():
+            detail = _redact_invite((r.stderr or r.stdout or "").strip(), invite)[-300:]
+            return False, f"mesh_join: 入网失败: {detail or 'join 后身份文件缺失'}"
+    # Identity exists: make sure tun starts with -mesh (preserve all other
+    # flags verbatim) and restart so membership takes effect.
+    env = read_env_file(TUN_ENV)
+    old_flags = env.get("TSUBASA_FLAGS", "")
+    if not _mesh_flags_enabled():
+        try:
+            toks = shlex.split(old_flags)
+        except Exception:
+            return False, "mesh_join: 现有 TSUBASA_FLAGS 无法解析，已拒绝改动"
+        # Drop any stale -mesh <other-dir> pair, then append ours.
+        cleaned, i = [], 0
+        while i < len(toks):
+            if toks[i] == "-mesh" and i + 1 < len(toks):
+                i += 2
+                continue
+            cleaned.append(toks[i])
+            i += 1
+        cleaned += ["-mesh", MESH_DIR]
+        env["TSUBASA_FLAGS"] = " ".join(cleaned)
+        write_env_file(TUN_ENV, env)
+    if os.path.exists(QUOTA_LOCK):
+        return True, f"mesh_join: {name} 已入网（超额锁定中，解锁启动后生效）"
+    r = subprocess.run(["systemctl", "restart", "tsubasa-tun.service"],
+                       capture_output=True, text=True, timeout=60)
+    for _ in range(20):
+        if systemctl_state("tsubasa-tun.service") == "active":
+            break
+        time.sleep(0.5)
+    if systemctl_state("tsubasa-tun.service") != "active":
+        # Roll back only the flag change so the proxy keeps serving; the
+        # joined identity stays for a later retry.
+        env2 = read_env_file(TUN_ENV)
+        if env2.get("TSUBASA_FLAGS") != old_flags:
+            env2["TSUBASA_FLAGS"] = old_flags
+            write_env_file(TUN_ENV, env2)
+            subprocess.run(["systemctl", "restart", "tsubasa-tun.service"], check=False)
+        detail = _redact_invite((r.stderr or r.stdout or "").strip(), invite)[-200:]
+        return False, f"mesh_join: 入网后 tun 重启失败，已回滚 -mesh 参数: {detail}"
+    port = detect_main_port()
+    listening = False
+    # systemctl reports active before the UDP sockets are bound; poll a
+    # few seconds instead of reporting a false "not listening".
+    for _ in range(10):
+        try:
+            ss = subprocess.run(["ss", "-lun"], capture_output=True, text=True, timeout=10)
+            listening = bool(re.search(rf"[:.]{port}\s", ss.stdout or ""))
+        except Exception:
+            listening = False
+        if listening:
+            break
+        time.sleep(0.5)
+    if not listening:
+        # ss may be absent on minimal images; /proc/net/udp lists local
+        # ports in hex (state 07 = unconnected/listening for UDP).
+        try:
+            hexport = f"{int(port):04X}"
+            for proc in ("/proc/net/udp", "/proc/net/udp6"):
+                try:
+                    with open(proc, "r", encoding="utf-8") as f:
+                        for line in f.readlines()[1:]:
+                            parts = line.split()
+                            if len(parts) > 3 and parts[1].rsplit(":", 1)[-1].upper() == hexport:
+                                listening = True
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    verb = "此前已入网，确认 -mesh 已生效" if already else "已自动加入 Mesh 组网"
+    return True, f"mesh_join: {name} {verb}，tun active，UDP {port} {'监听中' if listening else '监听未确认'}"
+
+
 def execute_task(task):
     ttype = task.get("task_type", "")
     payload = json.loads(task.get("payload_json") or "{}")
@@ -2060,6 +2184,9 @@ def execute_task(task):
             if os.path.exists("/etc/systemd/system/tsubasa-porthop.service"):
                 subprocess.run(["systemctl", "start", "tsubasa-porthop.service"], check=False)
         return True, "已启用开机自启"
+
+    if ttype == "mesh_join":
+        return execute_mesh_join(payload)
 
     if ttype == "reload_peers":
         code, body = unix_req(CTL_SOCK, "POST", "/v1/reload")

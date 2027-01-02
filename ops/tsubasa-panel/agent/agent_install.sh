@@ -25,6 +25,9 @@ TUN_SVC="/etc/systemd/system/tsubasa-tun.service"
 HOP_SVC="/etc/systemd/system/tsubasa-porthop.service"
 CTL_SOCK="/run/tsubasa/control.sock"
 REPO="AFK-in-RL/tsubasa"
+NODE_NAME="${NODE_NAME:-}"
+MESH_AUTOJOIN="${MESH_AUTOJOIN:-0}"
+MESH_DIR="/etc/tsubasa/mesh"
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     echo "[ERR] 请用 root 运行" >&2
@@ -51,6 +54,8 @@ case "$OBFS_PREFIX" in tls|none|off) ;; *) echo "[ERR] OBFS_PREFIX 非法" >&2; 
 [[ "$TUN_ADDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]{1,2}$ ]] || { echo "[ERR] TUN_ADDR 非法" >&2; exit 1; }
 if [[ -n "$IFACE" && ! "$IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then echo "[ERR] IFACE 非法" >&2; exit 1; fi
 if [[ -n "${LOOK_NAME:-}" && ! "$LOOK_NAME" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; then echo "[ERR] LOOK_NAME 非法" >&2; exit 1; fi
+if [[ -n "$NODE_NAME" && ! "$NODE_NAME" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then echo "[ERR] NODE_NAME 非法" >&2; exit 1; fi
+case "$MESH_AUTOJOIN" in 0|1) ;; *) echo "[ERR] MESH_AUTOJOIN 非法" >&2; exit 1 ;; esac
 CURL_HTTPS=(curl -fsSL --proto '=https' --proto-redir '=https')
 case "$PANEL_URL" in http://*) CURL_PANEL=(curl -fsSL) ;; *) CURL_PANEL=("${CURL_HTTPS[@]}") ;; esac
 
@@ -160,9 +165,11 @@ sysctl --system >/dev/null 2>&1 || true
 
 echo "[INFO] 4/5 配置 tsubasa-tun.service（启用 -peers 热重载）..."
 if [[ -f "$TUN_ENV" ]]; then
-    python3 - "$TUN_ENV" "$PEERS_PATH" "$CTL_SOCK" <<'PY'
-import shlex, sys
-p, peers, sock = sys.argv[1], sys.argv[2], sys.argv[3]
+    python3 - "$TUN_ENV" "$PEERS_PATH" "$CTL_SOCK" "$MESH_DIR" <<'PY'
+import os, shlex, sys
+p, peers, sock, mesh_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+mesh_joined = (os.path.isfile(os.path.join(mesh_dir, "key"))
+               and os.path.isfile(os.path.join(mesh_dir, "network")))
 lines = open(p, "r", encoding="utf-8").read().splitlines()
 out = []
 for l in lines:
@@ -170,7 +177,7 @@ for l in lines:
         continue
     if l.startswith("TSUBASA_FLAGS="):
         toks = shlex.split(l.split("=", 1)[1])
-        nt = []; i = 0; hp = hc = hm = False
+        nt = []; i = 0; hp = hc = hm = hmesh = False
         while i < len(toks):
             t = toks[i]
             if t in ("-tcp-listen", "-tcp-cert", "-tcp-key", "-tcp-masquerade"):
@@ -183,10 +190,17 @@ for l in lines:
                 nt.extend(["-control", f"unix:{sock}"]); hc = True; i += 2; continue
             if t == "-multi":
                 hm = True
+            if t == "-mesh" and i + 1 < len(toks):
+                # Keep an existing mesh identity wired up on reinstall;
+                # normalize to the canonical dir.
+                if mesh_joined and not hmesh:
+                    nt.extend(["-mesh", mesh_dir]); hmesh = True
+                i += 2; continue
             nt.append(t); i += 1
         if not hm: nt.append("-multi")
         if not hp: nt.extend(["-peers", peers])
         if not hc: nt.extend(["-control", f"unix:{sock}"])
+        if mesh_joined and not hmesh: nt.extend(["-mesh", mesh_dir])
         out.append("TSUBASA_FLAGS=" + " ".join(nt))
     else:
         out.append(l)
@@ -333,3 +347,30 @@ fi
 systemctl enable --now tsubasa-agent.service
 systemctl restart tsubasa-agent.service
 echo "[OK] 节点已成功接入统一面板: ${PANEL_URL}"
+
+# Mesh auto-join: the panel mints a relay,exit,leave invite at task
+# delivery over the authenticated agent channel (never in this script or
+# the install command) and the agent redeems it idempotently. Wait here
+# so "install command finished" also means "joined the mesh". Already
+# joined nodes (identity files present) skip straight through.
+if [[ "$MESH_AUTOJOIN" == "1" ]]; then
+    mesh_joined() { [[ -f "${MESH_DIR}/key" && -f "${MESH_DIR}/network" ]]; }
+    mesh_flag_on() { grep -q -- "-mesh ${MESH_DIR}" "$TUN_ENV" 2>/dev/null; }
+    if mesh_joined && mesh_flag_on; then
+        echo "[OK] Mesh 组网: ${NODE_NAME:-本节点} 此前已入网，跳过（不重复入网）"
+    else
+        echo "[INFO] Mesh 组网: 等待面板自动下发邀请并入网（${NODE_NAME:-本节点}，最长约 3 分钟）..."
+        joined=0
+        for _ in $(seq 1 36); do
+            if mesh_joined && mesh_flag_on && systemctl is-active --quiet tsubasa-tun.service; then
+                joined=1; break
+            fi
+            sleep 5
+        done
+        if [[ "$joined" == "1" ]]; then
+            echo "[OK] Mesh 组网: ${NODE_NAME:-本节点} 已自动加入组网（relay,exit,leave）"
+        else
+            echo "[WARN] Mesh 组网: 3 分钟内未确认入网；节点代理已可用，面板会自动重试入网，请稍后在面板 Mesh 列表确认" >&2
+        fi
+    fi
+fi
