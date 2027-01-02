@@ -52,7 +52,7 @@ NEXT_BIN = "/usr/local/bin/tsubasa-tun-next"
 NEXT_ENV = "/etc/tsubasa/tun-next.env"
 NEXT_SVC = "/etc/systemd/system/tsubasa-tun-next.service"
 REPO = "AFK-in-RL/tsubasa"
-AGENT_VERSION = "2.9"
+AGENT_VERSION = "2.13"
 PROXY_EXIT_PORT = 10888
 PROXY_EXIT_NFT = "/etc/tsubasa/proxy_exit.nft"
 OUTBOUND_DNS_BIND = "127.0.0.153"
@@ -114,11 +114,11 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def unix_req(sock_path, method, path):
+def unix_req(sock_path, method, path, timeout=5):
     if not os.path.exists(sock_path):
         return None, None
     try:
-        conn = UnixHTTPConnection(sock_path, timeout=5)
+        conn = UnixHTTPConnection(sock_path, timeout=timeout)
         conn.request(method, path)
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
@@ -338,8 +338,8 @@ def detect_mesh_dir(env_path=TUN_ENV):
 
 def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls", look_mode="", look_name="", tun_iface="", mesh_dir="", exit_out=""):
     lm = (look_mode or "").strip().lower()
-    ln = (look_name or "").strip() or "www.cloudflare.com"
-    if not _HOSTNAME_RE.match(ln):
+    ln = (look_name or "").strip()  # empty = follow client's chosen site
+    if ln and not _HOSTNAME_RE.match(ln):
         raise ValueError(f"invalid look_name {ln!r}")
     obfs = obfs if obfs in ("tls", "none", "off") else "tls"
     port = int(port)
@@ -368,8 +368,11 @@ def build_server_flags(bin_path, port, tun_addr, peers_path, ctl_sock, obfs="tls
         parts.append(f"-tun {tun_iface}")
     parts.append(f"-tun-addr {tun_addr} -gateway -multi -peers {peers_path} -streams -fec")
     if lm == "quic" and bin_supports_flag(bin_path, "-look"):
-        site = ln if ":" in ln else f"{ln}:443"
-        parts.append(f"-look quic -look-site {site}")
+        if ln:
+            site = ln if ":" in ln else f"{ln}:443"
+            parts.append(f"-look quic -look-site {site}")
+        else:
+            parts.append("-look quic")  # no -look-site: follow client SNI
     elif obfs != "off":
         parts.append(f"-obfs -obfs-prefix {obfs}")
     _, _, cw = compute_mem_tuning()
@@ -408,9 +411,47 @@ def detect_obfs_prefix():
     return "tls"
 
 
-def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
+def parse_extra_udp_ports(raw, main_port=0, stage_port=0):
+    """Extra UDP ports nft-redirected to the main port (dual-port
+    migration, e.g. 443 -> 16100). Returns a sorted list of ints."""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    else:
+        parts = [x.strip() for x in str(raw or "").replace("，", ",").split(",")]
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        try:
+            n = int(part)
+        except ValueError:
+            continue
+        if 1 <= n <= 65535 and n != int(main_port or 0) and n != int(stage_port or 0) and n not in out:
+            out.append(n)
+    return sorted(out)[:4]
+
+
+def udp_port_vacant(port):
+    """True when no program holds this UDP port. A redirect must never
+    hijack another service's UDP traffic."""
+    import socket as _socket
+    for family, addr in ((_socket.AF_INET, ("0.0.0.0", port)), (_socket.AF_INET6, ("::", port))):
+        s = None
+        try:
+            s = _socket.socket(family, _socket.SOCK_DGRAM)
+            s.bind(addr)
+        except OSError:
+            return False
+        finally:
+            if s is not None:
+                s.close()
+    return True
+
+
+def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_ports=None, extra_ports=None):
     hop_range = valid_hop_range(hop_range)
-    if not hop_range or not _IFACE_RE.match(str(iface or "")):
+    extra = parse_extra_udp_ports(extra_ports, main_port, stage_port)
+    if (not hop_range and not extra) or not _IFACE_RE.match(str(iface or "")):
         raise ValueError("invalid iface/hop_range for nft")
     lines = [
         "table inet tsubasa_hop {",
@@ -423,7 +464,10 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_po
     if excl:
         pset = ", ".join(str(p) for p in excl)
         lines.append(f'        iifname "{iface}" udp dport {{ {pset} }} return')
-    lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
+    for ep in extra:
+        lines.append(f'        iifname "{iface}" udp dport {ep} counter redirect to :{int(main_port)}')
+    if hop_range:
+        lines.append(f'        iifname "{iface}" udp dport {hop_range} counter redirect to :{int(main_port)}')
     lines.extend([
         "    }",
         "}",
@@ -431,27 +475,33 @@ def build_porthop_nft_text(iface, hop_range, main_port, stage_port=0, exclude_po
     return "\n".join(lines) + "\n"
 
 
-def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None):
+def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=None, extra_ports=None):
     hop_range = (hop_range or "").strip()
     iface, _ = resolve_iface(iface)
     if hop_range and hop_range.lower() != "none" and not valid_hop_range(hop_range):
         log(f"[PORTHOP] refusing invalid hop_range {hop_range!r}")
         return False
     hop_range = valid_hop_range(hop_range)
-    if not hop_range:
+    extra = []
+    for ep in parse_extra_udp_ports(extra_ports, main_port, stage_port):
+        if udp_port_vacant(ep):
+            extra.append(ep)
+        else:
+            log(f"[PORTHOP] extra UDP port {ep} is held by another program; not redirecting it")
+    if not hop_range and not extra:
         if os.path.exists(PORTHOP_SVC):
             subprocess.run(["systemctl", "stop", "tsubasa-porthop.service"], check=False)
             subprocess.run(["systemctl", "disable", "tsubasa-porthop.service"], check=False)
         return False
 
-    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0), exclude_ports=exclude_ports)
+    nft_txt = build_porthop_nft_text(iface, hop_range, int(main_port), int(stage_port or 0), exclude_ports=exclude_ports, extra_ports=extra)
     file_changed = (not os.path.exists(PORTHOP_NFT)) or open(PORTHOP_NFT, "r", encoding="utf-8").read() != nft_txt
     if file_changed:
         atomic_save_text(PORTHOP_NFT, nft_txt, mode=0o644)
 
     hop_unit = (
         "[Unit]\n"
-        f"Description=Tsubasa UDP Port Hopping ({hop_range} -> {int(main_port)})\n"
+        f"Description=Tsubasa UDP Port Hopping ({hop_range or '-'} extra={extra} -> {int(main_port)})\n"
         "After=network-online.target tsubasa-tun.service\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
@@ -486,11 +536,13 @@ def sync_porthop_nft(iface, hop_range, main_port, stage_port=0, exclude_ports=No
                 need_live_apply = True
         elif f"redirect to :{int(main_port)}" not in live_out:
             need_live_apply = True
+        elif any(f"udp dport {ep} " not in live_out for ep in extra):
+            need_live_apply = True
 
     if need_live_apply and not os.path.exists(QUOTA_LOCK):
         subprocess.run(["systemctl", "enable", "tsubasa-porthop.service"], check=False)
         subprocess.run(["sh", "-c", f"nft delete table inet tsubasa_hop 2>/dev/null || true; nft -f {PORTHOP_NFT}"], check=False)
-        log(f"[PORTHOP] synced nftables ({iface}, hop={hop_range} -> :{main_port}, bypass_stage={stage_port or 0})")
+        log(f"[PORTHOP] synced nftables ({iface}, hop={hop_range} extra={extra} -> :{main_port}, bypass_stage={stage_port or 0})")
         return True
     return False
 
@@ -853,6 +905,27 @@ def ensure_peers_flag(env_path, peers_file, ctl_sock):
     write_env_file(env_path, env)
 
 
+def parse_sha256sums(text, asset):
+    """Return the expected hash for asset from a SHA256SUMS body, or "".
+
+    Official releases use the GNU binary-mode marker: "<hash> *<filename>".
+    Accept that and the plain "<hash>  <filename>" form (optionally with a
+    directory prefix), but stay strict: the hash must be 64 hex chars and
+    the filename must match the asset exactly, so look-alike entries
+    (e.g. "<asset>.sig") never satisfy the check.
+    """
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0].lower(), parts[-1].lstrip("*")
+        if name.rsplit("/", 1)[-1] != asset:
+            continue
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            return digest
+    return ""
+
+
 def download_tsubasa_release(version_tag, dest_path):
     arch = detect_arch()
     if version_tag and version_tag != "latest":
@@ -874,12 +947,8 @@ def download_tsubasa_release(version_tag, dest_path):
         # SHA256SUMS download silently skipped verification entirely.
         sums_p = os.path.join(tmpdir, "SHA256SUMS")
         subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "--max-filesize", str(1024 * 1024), sums_url, "-o", sums_p], check=True)
-        expected = ""
         with open(sums_p, "r", encoding="utf-8") as sf:
-            for line in sf:
-                if line.strip().endswith(f" {asset}"):
-                    expected = line.strip().split()[0]
-                    break
+            expected = parse_sha256sums(sf.read(), asset)
         if not expected:
             raise RuntimeError(f"SHA256SUMS has no entry for {asset}; refusing unverified binary")
         h = hashlib.sha256()
@@ -1655,7 +1724,7 @@ def sync_user_proxy_exits(server_cfg, user_proxy_exits):
     sc = server_cfg or {}
     obfs = (sc.get("obfs_prefix") or detect_obfs_prefix() or "tls").strip()
     look_mode = (sc.get("look_mode") or "").strip().lower()
-    look_name = (sc.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+    look_name = (sc.get("look_name") or "").strip() if look_mode == "quic" else ""
 
     for item in items:
         pid = int(item.get("proxy_id") or 0)
@@ -1875,6 +1944,83 @@ def _record_done_task(task_id, status):
         log(f"[TASK] failed to persist done-task record: {e}")
 
 
+def _ver_tuple(v):
+    m = re.match(r"^(\d+)\.(\d+)$", str(v or "").strip().lstrip("v"))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _ctl_json(method, path, timeout=5):
+    code, body = unix_req(CTL_SOCK, method, path, timeout=timeout)
+    try:
+        data = json.loads(body) if body else {}
+    except Exception:
+        data = {}
+    return code, data if isinstance(data, dict) else {}
+
+
+def seamless_upgrade(target_ver):
+    """Scheme A: tsubasa's own in-place update via the unix control socket.
+
+    Same PID exec handover keeps client connections/sockets; the new release
+    runs on trial (~60s) and auto-rolls-back unless we POST keep after
+    verifying /v1/about + /v1/users. Never falls back to stop-and-replace:
+    any failure is reported and the running version is left untouched.
+    Only the newest release can be installed this way; a pinned older
+    target must use the legacy path (panel decides via payload mode).
+    """
+    if os.path.exists(QUOTA_LOCK):
+        return False, "节点处于配额锁定停服状态，无法无中断升级（未做任何改动）"
+    if systemctl_state("tsubasa-tun.service") != "active":
+        return False, "tsubasa-tun 未运行，无法无中断升级（未做任何改动）"
+    code, about = _ctl_json("GET", "/v1/about")
+    if code != 200:
+        return False, f"control socket /v1/about 无响应 ({code})，无法无中断升级（未做任何改动）"
+    old_ver = str(about.get("version") or "")
+    if about.get("on_trial"):
+        return False, f"当前版本 {old_ver} 仍在试运行期，等试运行结束后再升级"
+    code, upd = _ctl_json("GET", "/v1/update", timeout=30)
+    if code != 200:
+        return False, f"查询最新版本失败 ({code}: {upd.get('error') or ''})，未做任何改动"
+    release = str(upd.get("release") or "")
+    rel_t, old_t = _ver_tuple(release), _ver_tuple(old_ver)
+    if not upd.get("newer") or not rel_t:
+        return False, f"官方最新版 {release or '?'} 不比当前 {old_ver} 新（已是最新或跨代需双端口升级），未做任何改动"
+    if old_t and rel_t[0] != old_t[0]:
+        return False, f"最新版 {release} 与当前 {old_ver} 跨代，已阻止无中断原地升级，请用双端口升级"
+    tgt_t = _ver_tuple(target_ver) if target_ver and target_ver != "latest" else None
+    if tgt_t and rel_t < tgt_t:
+        return False, f"官方最新版 {release} 低于面板目标 {target_ver}，未做任何改动"
+    # POST downloads + signature-checks + -check + trial handover; may be slow.
+    code, res = _ctl_json("POST", "/v1/update", timeout=240)
+    if code != 200 or not res.get("release"):
+        return False, f"自带升级未启动 ({code}: {res.get('error') or res})，旧版本继续运行"
+    release = str(res["release"])
+    trial_s = max(20.0, (res.get("trial_ms") or 60000) / 1000.0)
+    deadline = time.time() + min(trial_s - 10, 50)
+    verified = False
+    while time.time() < deadline:
+        code, about = _ctl_json("GET", "/v1/about", timeout=3)
+        if code == 200 and str(about.get("version") or "") == release:
+            ucode, _users = _ctl_json("GET", "/v1/users", timeout=3)
+            if ucode == 200 and systemctl_state("tsubasa-tun.service") == "active":
+                verified = True
+                break
+        time.sleep(0.5)
+    if not verified:
+        return False, (f"新版 {release} 试运行期内未通过验证，未确认保留，"
+                       f"将自动回滚到 {old_ver}（连接由官方交接机制保留）")
+    code, res = _ctl_json("POST", "/v1/settings/keep", timeout=10)
+    if code != 200:
+        return False, f"确认保留新版失败 ({code}: {res.get('error') or ''})，试运行到期将自动回滚到 {old_ver}"
+    code, about = _ctl_json("GET", "/v1/about", timeout=5)
+    if code != 200 or str(about.get("version") or "") != release or about.get("on_trial"):
+        return False, f"已确认保留但复查异常 (about={code} {about})，请人工核查节点版本"
+    return True, f"已无中断升级: {old_ver} -> {release}（同进程交接，连接保留）", {
+        "new_version": release,
+        "new_generation": rel_t[0],
+        "seamless": True,
+    }
+
 def execute_task(task):
     ttype = task.get("task_type", "")
     payload = json.loads(task.get("payload_json") or "{}")
@@ -1972,7 +2118,7 @@ def execute_task(task):
         iface = (payload.get("interface") or "eth0").strip()
 
         look_mode = (payload.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = (payload.get("look_name") or "").strip() if look_mode == "quic" else ""
         exit_mode = (payload.get("exit_mode") or "direct").strip().lower()
         exit_mesh_node = (payload.get("exit_mesh_node") or "").strip()
         exit_proxy = payload.get("exit_proxy")
@@ -2020,6 +2166,8 @@ def execute_task(task):
 
     if ttype == "upgrade_same_gen":
         target_ver = payload.get("version") or "latest"
+        if (payload.get("mode") or "seamless") != "legacy":
+            return seamless_upgrade(target_ver)
         bak = MAIN_BIN + ".bak"
         old_ver, old_gen, _ = get_bin_version(MAIN_BIN)
         if os.path.exists(MAIN_BIN):
@@ -2036,7 +2184,11 @@ def execute_task(task):
                 time.sleep(2.5)
                 if systemctl_state("tsubasa-tun.service") != "active":
                     raise RuntimeError("新版本启动失败，执行自动回滚")
-            return True, f"已升级: {old_ver} -> {new_ver}"
+            return True, f"已升级（停服替换）: {old_ver} -> {new_ver}", {
+                "new_version": new_ver,
+                "new_generation": (_ver_tuple(new_ver) or (old_gen, 0))[0],
+                "seamless": False,
+            }
         except Exception as e:
             if os.path.exists(bak):
                 shutil.copy2(bak, MAIN_BIN)
@@ -2065,7 +2217,7 @@ def execute_task(task):
         if obfs not in ("tls", "none", "off"):
             obfs = "tls"
         look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = ((payload["look_name"] if "look_name" in payload else srv_cfg.get("look_name")) or "").strip() if look_mode == "quic" else ""
         flags = build_server_flags(NEXT_BIN, stage_port, stage_tun, PEERS_NEXT_PATH, CTL_NEXT_SOCK, obfs, look_mode, look_name, tun_iface="tsubnext0", mesh_dir="")
         gl, gc, _ = compute_mem_tuning()
         write_env_file(NEXT_ENV, {
@@ -2140,7 +2292,7 @@ def execute_task(task):
         os.chmod(MAIN_BIN, 0o755)
 
         look_mode = (payload.get("look_mode") or srv_cfg.get("look_mode") or "").strip().lower()
-        look_name = (payload.get("look_name") or srv_cfg.get("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+        look_name = ((payload["look_name"] if "look_name" in payload else srv_cfg.get("look_name")) or "").strip() if look_mode == "quic" else ""
         flags = build_server_flags(MAIN_BIN, stage_port, tun_addr, PEERS_PATH, CTL_SOCK, obfs, look_mode, look_name, mesh_dir=detect_mesh_dir(TUN_ENV))
         gl, gc, _ = compute_mem_tuning()
         env = read_env_file(TUN_ENV)
@@ -2437,8 +2589,14 @@ def run_once(conf, pending_final_main=None, pending_final_stage=None, pending_fi
         sc = resp["server_cfg"]
         u_pexits = resp.get("user_proxy_exits") or []
         excl_ports = resp.get("pexit_reserved_ports") or []
-        if (sc.get("hop_range") or "") and (excl_ports or (stage_status == "active" and stage_port > 0)):
-            sync_porthop_nft(resolved_iface, sc.get("hop_range"), int(sc.get("port") or main_port), stage_port=stage_port, exclude_ports=excl_ports)
+        extra_udp = sc.get("extra_udp_ports") or ""
+        # Legacy hop redirect may still carry traffic even when the panel
+        # hop_range is empty (env kept the old range); never let adding an
+        # extra port silently drop it.
+        hop_for_nft = sc.get("hop_range") or read_env_file(TUN_ENV).get("YAMABIKO_HOP") or ""
+        if hop_for_nft or extra_udp or ast.get("extra_udp_ports"):
+            sync_porthop_nft(resolved_iface, hop_for_nft, int(sc.get("port") or main_port), stage_port=stage_port, exclude_ports=excl_ports, extra_ports=extra_udp)
+            ast["extra_udp_ports"] = extra_udp
         sync_outbound_policy(sc.get("outbound_policy") or "auto", allow_restart=True)
         sync_proxy_exit(sc.get("exit_mode") or "direct", sc.get("exit_proxy"), user_proxy_exits=u_pexits)
         sync_user_proxy_exits(sc, u_pexits)

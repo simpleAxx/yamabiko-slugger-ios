@@ -196,7 +196,7 @@ PY
 else
     case "$OBFS_PREFIX" in tls|none|off) ;; *) OBFS_PREFIX="tls" ;; esac
     LOOK_MODE="${LOOK_MODE:-}"
-    LOOK_NAME="${LOOK_NAME:-www.cloudflare.com}"
+    LOOK_NAME="${LOOK_NAME-}"  # empty = follow client's chosen site
     FLAGS="-mode server -listen :${PORT} -tun-addr ${TUN_ADDR} -gateway -multi -peers ${PEERS_PATH} -streams -fec"
     # True TCP fallback: UDP + fake-TCP on the same port (314.03
     # -transport auto replaces the retired pre-312 -tcp-listen).
@@ -204,8 +204,11 @@ else
         FLAGS="${FLAGS} -transport auto"
     fi
     if [[ "$LOOK_MODE" == "quic" ]]; then
-        SITE="$LOOK_NAME"; [[ "$SITE" == *:* ]] || SITE="${SITE}:443"
-        FLAGS="${FLAGS} -look quic -look-site ${SITE}"
+        FLAGS="${FLAGS} -look quic"
+        if [[ -n "$LOOK_NAME" ]]; then
+            SITE="$LOOK_NAME"; [[ "$SITE" == *:* ]] || SITE="${SITE}:443"
+            FLAGS="${FLAGS} -look-site ${SITE}"
+        fi
     elif [[ "$OBFS_PREFIX" != "off" ]]; then
         FLAGS="${FLAGS} -obfs -obfs-prefix ${OBFS_PREFIX}"
     fi

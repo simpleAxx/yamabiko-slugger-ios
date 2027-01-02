@@ -1650,37 +1650,44 @@ def build_peers_toml_for_server(conn, server_row):
     return text, sha256_bytes(text.encode("utf-8"))
 
 
-def normalize_client_cfg(b, cur=None):
+def normalize_client_cfg(b, cur=None, server_port=None):
     """Validate per-server client config pushed in subscription links.
 
     Mirrors App NodeConfig.parseImport keys: paths=1..8, transport=
     auto|udp|tcp, hello=browser|legacy, pq=0|1, ports=a,b (<=8).
     Sentinels (paths 0, transport/hello/ports "", pq -1) mean "do not
     push" so existing subscriptions keep App defaults unchanged.
+    Creating a server (cur is None) defaults to the current optimal
+    client config; explicit sentinel values are still respected, and
+    editing (cur given) keeps the stored values when fields are omitted.
     Returns (dict, error_message).
     """
+    creating = cur is None
     cur = cur or {}
     def pick(key, default):
-        return b.get(key, cur.get(key, default))
+        value = b.get(key, cur.get(key, default))
+        return default if value is None else value
     try:
-        paths = int(pick("client_paths", 0) or 0)
+        paths = int(pick("client_paths", 2 if creating else 0) or 0)
     except (TypeError, ValueError):
         return None, "多路径并发必须是 0（不下发）或 1-8"
     if paths != 0 and not (1 <= paths <= 8):
         return None, "多路径并发必须是 0（不下发）或 1-8"
-    transport = str(pick("client_transport", "") or "").strip().lower()
+    transport = str(pick("client_transport", "auto" if creating else "") or "").strip().lower()
     if transport not in ("", "auto", "udp", "tcp"):
         return None, "传输策略必须是 auto / udp / tcp 或留空不下发"
-    hello = str(pick("client_hello", "") or "").strip().lower()
+    hello = str(pick("client_hello", "browser" if creating else "") or "").strip().lower()
     if hello not in ("", "browser", "legacy"):
         return None, "hello 必须是 browser / legacy 或留空不下发"
     try:
-        pq = int(pick("client_pq", -1))
+        pq = int(pick("client_pq", 1 if creating else -1))
     except (TypeError, ValueError):
         return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
     if pq not in (-1, 0, 1):
         return None, "抗量子 pq 必须是 -1（不下发）/ 0 / 1"
-    ports_raw = str(pick("client_ports", "") or "").strip()
+    main_port = server_port or 16100
+    ports_default = f"443,{main_port}" if creating and main_port != 443 else ""
+    ports_raw = str(pick("client_ports", ports_default) or "").strip()
     ports = ""
     if ports_raw:
         parts = [x.strip() for x in ports_raw.replace("，", ",").split(",") if x.strip()]
@@ -1735,7 +1742,8 @@ def format_tsubasa_link(password, host, port, name, obfs_prefix="tls", tun_ip=""
         q_parts.append("look=quic")
         if cc.get("client_hello"):
             q_parts.append(f"hello={cc['client_hello']}")
-        q_parts.append(f"sni={urllib.parse.quote(ln or 'www.cloudflare.com', safe='')}")
+        if ln:  # empty = client rotates the built-in site pool; omit sni=
+            q_parts.append(f"sni={urllib.parse.quote(ln, safe='')}")
     elif obfs_prefix and obfs_prefix != "off":
         q_parts.append(f"obfs={urllib.parse.quote(obfs_prefix, safe='')}")
     if cc.get("client_transport"):
@@ -2671,6 +2679,28 @@ def fetch_github_latest(repo):
     }
 
 
+def plan_same_gen_upgrade(srv, target_ver):
+    """Decide seamless (tsubasa self-update, newest only) vs legacy pinned.
+
+    Returns (payload, error). Seamless is the default when the target is
+    empty/latest/equal to GitHub latest; a pinned non-latest version keeps
+    the old stop-and-replace path and is flagged mode=legacy so the UI can
+    warn it interrupts. Cross-generation is always rejected here.
+    """
+    gh = get_github_cache()
+    latest = str((gh.get("tsubasa") or {}).get("version") or "")
+    target = str(target_ver or "").strip().lstrip("v")
+    if not target or target == "latest":
+        target = latest
+    if target and not _VERSION_RE.match(target):
+        return None, f"目标版本格式不正确: {target}"
+    tgen = db.parse_generation(target)
+    if srv["generation"] and tgen and tgen != int(srv["generation"]):
+        return None, f"检测到跨代升级 ({srv['generation']} -> {tgen})，已阻止原地覆盖！请使用“跨代双端口升级”向导。"
+    mode = "seamless" if (not latest or target == latest) else "legacy"
+    return {"version": target, "mode": mode}, ""
+
+
 def get_github_cache(force=False):
     raw = db.get_setting("github_cache_json", "{}")
     try:
@@ -3280,7 +3310,14 @@ def claim_final_batch(conn, server_id, instance, final_id, entries):
 
 
 def validate_server_fields(b, cur=None):
-    """Validate/normalize server fields. Returns (dict, error)."""
+    """Validate/normalize server fields. Returns (dict, error).
+
+    Creating a server (cur is None) defaults to the current optimal
+    config (16100, hop off, QUIC look with empty look_name so clients
+    rotate the built-in site pool, subscription enabled). Editing keeps stored
+    values for omitted fields; explicit values always win.
+    """
+    creating = cur is None
     cur = cur or {}
     def pick(k, default=""):
         return b.get(k, cur.get(k, default))
@@ -3293,20 +3330,44 @@ def validate_server_fields(b, cur=None):
     ipv6 = str(pick("ipv6") or "").strip().strip("[]")
     if ipv6 and not valid_ipv6(ipv6):
         return None, "IPv6 地址非法"
+    default_port = 16100 if creating else 15300
     try:
-        port = int(pick("port", 15300) or 15300)
+        port = int(pick("port", default_port) or default_port)
     except (TypeError, ValueError):
         return None, "端口非法"
     if not (1 <= port <= 65535):
         return None, "端口非法"
-    hop = valid_hop_range(pick("hop_range", "15000-15999"))
+    hop = valid_hop_range(pick("hop_range", "" if creating else "15000-15999"))
     if hop is None:
         return None, "hop_range 非法（应为 起-止 端口范围或 none）"
+    # New servers default to dual-port 443,16100: UDP 443 redirected to
+    # the main port server-side, clients dial 443 first with 16100 fallback.
+    # Explicit "" opts out; main port 443 needs no redirect.
+    extra_default = "443" if creating and port != 443 else ""
+    extra_raw = str(pick("extra_udp_ports", extra_default) or "").strip()
+    extra_ports = ""
+    if extra_raw:
+        parts = [x.strip() for x in extra_raw.replace("，", ",").split(",") if x.strip()]
+        try:
+            nums = [int(x) for x in parts]
+        except ValueError:
+            return None, "额外 UDP 端口必须是逗号分隔的端口号"
+        if not nums or len(nums) > 4 or len(set(nums)) != len(nums) or any(n < 1 or n > 65535 for n in nums):
+            return None, "额外 UDP 端口需 1-4 个不重复的 1-65535 端口"
+        if port in nums:
+            return None, "额外 UDP 端口不能与主端口相同"
+        extra_ports = ",".join(str(n) for n in nums)
     obfs = str(pick("obfs_prefix", "tls") or "tls").strip().lower()
     if obfs not in ("tls", "none", "off"):
         return None, "obfs_prefix 必须是 tls/none/off"
-    look_mode = "quic" if str(pick("look_mode") or "").strip().lower() == "quic" else ""
-    look_name = str(pick("look_name") or "").strip() or ("www.cloudflare.com" if look_mode == "quic" else "")
+    raw_look_mode = pick("look_mode", "quic" if creating else "")
+    if raw_look_mode is None:
+        raw_look_mode = "quic" if creating else ""
+    look_mode = "quic" if str(raw_look_mode or "").strip().lower() == "quic" else ""
+    # Empty look_name is meaningful (auto-rotate site pool): never refill
+    # a fixed domain. Omitted on edit keeps the stored value via pick();
+    # an explicit "" clears it.
+    look_name = str(pick("look_name") or "").strip() if look_mode == "quic" else ""
     if look_name and not _HOSTNAME_RE.match(look_name):
         return None, "look_name 必须是合法域名"
     tun_addr = valid_tun_addr(pick("tun_addr", "10.9.0.1/24") or "10.9.0.1/24")
@@ -3338,6 +3399,7 @@ def validate_server_fields(b, cur=None):
         return None, "group_tag/notes 非法"
     return {
         "name": name, "ipv4": ipv4, "ipv6": ipv6, "port": port, "hop_range": hop,
+        "extra_udp_ports": extra_ports,
         "obfs_prefix": obfs, "look_mode": look_mode, "look_name": look_name,
         "tun_addr": tun_addr, "interface": iface, "quota_limit_gb": quota,
         "quota_mode": qmode, "quota_units": qunits, "sort_order": sort_order,
@@ -3416,7 +3478,7 @@ def build_install_cmd(pub, tok, port, hop, obfs, look_mode="", look_name=""):
     ]
     if look_mode == "quic":
         parts.append("LOOK_MODE=quic")
-        parts.append(f"LOOK_NAME={shlex.quote(str(look_name or 'www.cloudflare.com'))}")
+        parts.append(f"LOOK_NAME={shlex.quote(str(look_name or ''))}")
     parts.append("bash")
     return " ".join(parts)
 
@@ -4590,6 +4652,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         "server_cfg": {
                             "port": int(srv["port"] or 15300),
                             "hop_range": srv["hop_range"] or "",
+                            "extra_udp_ports": (srv["extra_udp_ports"] if "extra_udp_ports" in srv.keys() else "") or "",
                             "interface": srv["interface"] or "eth0",
                             "tun_addr": srv["tun_addr"] or "10.9.0.1/24",
                             "obfs_prefix": srv["obfs_prefix"] or "tls",
@@ -4638,7 +4701,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                             upg["stage_bytes_up"] = int(upg.get("stage_bytes_up") or 0) + stage_du
                             upg["stage_bytes_down"] = int(upg.get("stage_bytes_down") or 0) + stage_dd
 
-                        if t["task_type"] == "stage_major_upgrade" and status == "done":
+                        if t["task_type"] == "upgrade_same_gen" and status == "done":
+                            new_ver = str(meta.get("new_version") or "")
+                            if _VERSION_RE.match(new_ver):
+                                conn.execute(
+                                    "UPDATE servers SET version=?, generation=? WHERE id=?",
+                                    (new_ver, db.parse_generation(new_ver) or srv["generation"], srv["id"]),
+                                )
+                        elif t["task_type"] == "stage_major_upgrade" and status == "done":
                             pl = json.loads(t["payload_json"] or "{}")
                             _sp = _counter_val(pl.get("stage_port")) or 0
                             upg = {
@@ -4906,20 +4976,20 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if sv_err:
                         return self.send_json(400, {"error": sv_err})
                     name = sv["name"]
-                    ccfg, ccfg_err = normalize_client_cfg(b)
+                    ccfg, ccfg_err = normalize_client_cfg(b, server_port=sv["port"])
                     if ccfg_err:
                         return self.send_json(400, {"error": ccfg_err})
                     tok = secrets.token_urlsafe(32)
                     cur = conn.execute(
-                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, client_paths, client_transport, client_hello, client_pq, client_ports, tun_addr, interface, outbound_policy,
+                        """INSERT INTO servers(name, agent_token, ipv4, ipv6, enable_ipv4, enable_ipv6, port, hop_range, obfs_prefix, look_mode, look_name, client_paths, client_transport, client_hello, client_pq, client_ports, extra_udp_ports, tun_addr, interface, outbound_policy,
                            enabled, sort_order, quota_limit_gb, quota_mode, quota_reset_day, quota_units, group_tag, notes, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             name, db.encrypt_field("servers.agent_token", tok),
                             sv["ipv4"], sv["ipv6"], sv["enable_ipv4"], sv["enable_ipv6"],
                             sv["port"], sv["hop_range"], sv["obfs_prefix"],
                             sv["look_mode"], sv["look_name"],
-                            ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
+                            ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"], sv["extra_udp_ports"],
                             sv["tun_addr"], sv["interface"],
                             normalize_outbound_policy(b.get("outbound_policy")),
                             sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
@@ -4976,7 +5046,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                         if ccfg_err:
                             return self.send_json(400, {"error": ccfg_err})
                         conn.execute(
-                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, client_paths=?, client_transport=?, client_hello=?, client_pq=?, client_ports=?, tun_addr=?, interface=?, outbound_policy=?,
+                            """UPDATE servers SET name=?, ipv4=?, ipv6=?, enable_ipv4=?, enable_ipv6=?, port=?, hop_range=?, obfs_prefix=?, look_mode=?, look_name=?, client_paths=?, client_transport=?, client_hello=?, client_pq=?, client_ports=?, extra_udp_ports=?, tun_addr=?, interface=?, outbound_policy=?,
                                exit_mode=?, exit_mesh_node=?, exit_proxy_id=?,
                                enabled=?, sort_order=?, quota_limit_gb=?, quota_mode=?, quota_reset_day=?, quota_units=?, group_tag=?, notes=?
                                WHERE id=?""",
@@ -4984,7 +5054,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                                 sv["name"], sv["ipv4"], sv["ipv6"],
                                 sv["enable_ipv4"], sv["enable_ipv6"],
                                 new_port, new_hop, new_obfs, new_lm, new_ln,
-                                ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"],
+                                ccfg["client_paths"], ccfg["client_transport"], ccfg["client_hello"], ccfg["client_pq"], ccfg["client_ports"], sv["extra_udp_ports"],
                                 new_tun, new_iface, new_out,
                                 new_emode, new_emesh, new_epid,
                                 sv["enabled"], sv["sort_order"], sv["quota_limit_gb"],
@@ -5019,6 +5089,49 @@ class PanelHandler(BaseHTTPRequestHandler):
                     cmd = build_install_cmd(pub, db.decrypt_field("servers.agent_token", srv["agent_token"]), srv["port"], srv["hop_range"] or "none", srv["obfs_prefix"], _slm, _sln)
                     return self.send_json(200, {"install_cmd": cmd})
 
+                if route == "/servers/batch_upgrade" and self.command == "POST":
+                    # Manual batch seamless upgrade: admin selects nodes in
+                    # the UI and clicks; one upgrade_same_gen task per node.
+                    # Cross-gen / already-latest / staging nodes are skipped
+                    # with a reason, never silently upgraded another way.
+                    b = self.read_json_body()
+                    ids = b.get("server_ids") or []
+                    if not isinstance(ids, list) or not ids or len(ids) > 50:
+                        return self.send_json(400, {"error": "server_ids 需为 1-50 个节点 id"})
+                    gh = get_github_cache()
+                    latest = str((gh.get("tsubasa") or {}).get("version") or "")
+                    results = []
+                    for raw_id in ids:
+                        try:
+                            sid = int(raw_id)
+                        except (TypeError, ValueError):
+                            results.append({"server_id": raw_id, "ok": False, "error": "id 不正确"})
+                            continue
+                        srv = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+                        if not srv:
+                            results.append({"server_id": sid, "ok": False, "error": "节点不存在"})
+                            continue
+                        if latest and (srv["version"] or "") == latest:
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": "已是最新版"})
+                            continue
+                        if (server_upgrade_info(srv).get("stage_status") or "") == "active":
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": "双端口升级并行中，跳过"})
+                            continue
+                        payload, _err = plan_same_gen_upgrade(srv, b.get("version"))
+                        if _err:
+                            results.append({"server_id": sid, "name": srv["name"], "ok": False, "skipped": True, "error": _err})
+                            continue
+                        cur = conn.execute(
+                            "INSERT INTO server_tasks(server_id, task_type, payload_json, created_at) VALUES(?,?,?,?)",
+                            (sid, "upgrade_same_gen", json.dumps(payload, ensure_ascii=False), db.now_iso()),
+                        )
+                        db.log_audit(conn, actor, "task:upgrade_same_gen", srv["name"],
+                                     json.dumps({**payload, "batch": True}, ensure_ascii=False), ip)
+                        results.append({"server_id": sid, "name": srv["name"], "ok": True,
+                                        "task_id": cur.lastrowid, "mode": payload["mode"],
+                                        "version": payload["version"]})
+                    return self.send_json(200, {"ok": True, "results": results})
+
                 m = re.match(r"^/servers/(\d+)/task$", route)
                 if m and self.command == "POST":
                     sid = int(m.group(1))
@@ -5037,15 +5150,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                     if ttype not in allowed_types:
                         return self.send_json(400, {"error": f"不支持的任务类型: {ttype}"})
                     # Block direct same-gen upgrade across generations!
+                    # Default: seamless self-update to newest; pinned
+                    # non-latest keeps legacy stop-and-replace.
                     if ttype == "upgrade_same_gen":
-                        target_ver = payload.get("version") or ""
-                        if not target_ver or target_ver == "latest":
-                            gh = get_github_cache()
-                            target_ver = (gh.get("tsubasa") or {}).get("version", "")
-                            payload["version"] = target_ver
-                        tgen = db.parse_generation(target_ver)
-                        if srv["generation"] and tgen and tgen != int(srv["generation"]):
-                            return self.send_json(400, {"error": f"检测到跨代升级 ({srv['generation']} -> {tgen})，已阻止原地覆盖！请使用“跨代双端口升级”向导。"})
+                        payload, _err = plan_same_gen_upgrade(srv, payload.get("version"))
+                        if _err:
+                            return self.send_json(400, {"error": _err})
                     if ttype == "stage_major_upgrade":
                         if not payload.get("version"):
                             gh = get_github_cache()
