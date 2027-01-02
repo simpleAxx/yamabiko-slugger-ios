@@ -916,6 +916,16 @@ enum MeshSessionPolicy {
     /// spoken without a re-handshake: official maker keepalive is 10 s and
     /// the other end asks after 25 s quiet; for a session nobody speaks on
     /// 20 s tx / 25 s rx is enough and saves power.
+    /// Build 114: direct-dial cadence. No fresh session: dial now.
+    /// Fresh relay only: background direct upgrade at most 1/min
+    /// (official redial keeps one dialing client per peer; dialling
+    /// every candidate every tick created a session storm).
+    static func directUpgradeDue(hasFreshAny: Bool, lastDirectDialAge: TimeInterval?) -> Bool {
+        if !hasFreshAny { return true }
+        guard let lastDirectDialAge else { return true }
+        return lastDirectDialAge >= 60.0
+    }
+
     static func nonBestAskDue(txAge: TimeInterval, rxAge: TimeInterval) -> Bool {
         txAge >= 20.0 || (rxAge >= 25.0 && txAge >= 5.0)
     }
@@ -1532,6 +1542,12 @@ public final class MeshRuntime: @unchecked Sendable {
         var peerNextDialAt: [MeshID: Date] = [:]
         /// Since when a peer has had no session (non-maker fallback).
         var peerWithoutSessionSince: [MeshID: Date] = [:]
+        /// Build 114: last direct-dial attempt per peer while a relay
+        /// session is fresh (official redial is one client per peer;
+        /// dialling every candidate every tick stormed sessions).
+        var peerLastDirectDialAt: [MeshID: Date] = [:]
+        /// Build 114: mesh log rate-limit windows key -> (start, shown, suppressed).
+        var meshLogWindows: [String: (start: Date, shown: Int, suppressed: Int)] = [:]
         /// Peers present only as `outs` (revoked/ended): they may be
         /// told the map, but may not use talk/via business paths.
         var outPeerIDs: Set<MeshID> = []
@@ -2947,6 +2963,37 @@ public final class MeshRuntime: @unchecked Sendable {
         var schedulePQDrive: Bool = false
     }
 
+
+    /// Build 114: rate-limit repetitive mesh session logs per peer+kind
+    /// (max 3 per 30 s, then a suppressed count on the next shown line)
+    /// so a churn loop cannot overflow the core log buffer.
+    private func meshLogLine(_ line: String) -> String? {
+        guard line.hasPrefix("mesh-link: session established")
+            || line.hasPrefix("mesh-spoken:")
+            || line.hasPrefix("mesh-link: pruned session")
+            || line.hasPrefix("mesh-link: canonical retire") else { return line }
+        let kind = String(line.prefix(24))
+        let peer = line.components(separatedBy: "peer=").dropFirst().first.map { String($0.prefix(8)) } ?? "?"
+        let key = kind + peer
+        let now = MeshClock.now()
+        return stateLock.withLock { st in
+            var w = st.meshLogWindows[key] ?? (start: now, shown: 0, suppressed: 0)
+            if now.timeIntervalSince(w.start) >= 30.0 {
+                let suppressed = w.suppressed
+                st.meshLogWindows[key] = (start: now, shown: 1, suppressed: 0)
+                return suppressed > 0 ? line + " suppressed=\(suppressed)" : line
+            }
+            if w.shown < 3 {
+                w.shown += 1
+                st.meshLogWindows[key] = w
+                return line
+            }
+            w.suppressed += 1
+            st.meshLogWindows[key] = w
+            return nil
+        }
+    }
+
     private func maintenanceTick() {
         let now = MeshClock.now()
         let work: TickWork = stateLock.withLock { st in
@@ -3089,47 +3136,11 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
             }
 
-            // 1a2. Deferred canonical retirement: a new session no
-            // longer retires the old ones on completion (it may
-            // blackhole while PQ/have are still outstanding, leaving
-            // nothing). Once a healthy canonical direct session exists
-            // (PQ done, have said, rx fresh, maker-correct), retire the
-            // other non-forced sessions — but only ones whose keepOver
-            // the peer can decode (PQ done) or that are old enough to
-            // be zombies, so rejection does not strand a peer session
-            // speaking into a SID we dropped.
-            for (pid, list) in st.peerSessions where list.count > 1 {
-                let makes = shouldInitiateLocked(&st, peerID: pid)
-                let healthy = list.first {
-                    $0.isDirect && !$0.link.isSilent && !$0.link.isPQPending
-                        && $0.peerHasSaidHave && now.timeIntervalSince($0.lastRX) <= 12.0
-                        && $0.mine == makes
-                }
-                var kept: [PeerSession] = []
-                for s in list {
-                    let isForced = st.isForcedRelaySession(pid, relayBy: s.relayBy)
-                    let duplicateRelay = !s.isDirect && list.contains {
-                        $0 !== s && $0.relayBy == s.relayBy && !$0.link.isSilent
-                            && !$0.link.isPQPending && $0.peerHasSaidHave
-                            && $0.createdAt > s.createdAt
-                    }
-                    let retire = !isForced && s !== healthy
-                        && (healthy != nil || duplicateRelay)
-                        && (!s.link.isPQPending || now.timeIntervalSince(s.createdAt) >= 16.0)
-                    if retire {
-                        st.sessionsBySID.removeValue(forKey: s.link.id)
-                        for wire in keepOverWiresLocked(&st, s, anew: false) {
-                            w.toSend.append((wire, s))
-                        }
-                        w.logs.append("mesh-link: canonical retire peer=\(pid.hexString.prefix(8)) sid=\(s.link.id) direct=\(s.isDirect)")
-                    } else {
-                        kept.append(s)
-                    }
-                }
-                if kept.count != list.count {
-                    st.peerSessions[pid] = kept.isEmpty ? nil : kept
-                }
-            }
+            // Build 114: no canonical retirement. Official mesh keeps
+            // every answering session and only `other()`/silent prune;
+            // retiring duplicates here killed the peer's spoken session,
+            // it redialled, newest-wins flipped spoken, and the loop
+            // stormed session-established logs (keepTx in the dozens).
 
             // Build 103: pqTick at RTT cadence, not just the 1 Hz tick —
             // schedule the fast drive while an initiator PQ exchange pends.
@@ -3375,7 +3386,16 @@ public final class MeshRuntime: @unchecked Sendable {
                     makes: makes,
                     forced: st.isExitPeer(n.id),
                     secondsWithoutSession: withoutFor)
-                if mayDial && !inBackoff {
+                // Build 114: with a fresh relay session, direct attempts
+                // are a background upgrade probe at most once a minute,
+                // not every tick on every candidate (official redial:
+                // one dialing client per peer). No session at all keeps
+                // the fast path.
+                let directUpgradeDue = MeshSessionPolicy.directUpgradeDue(
+                    hasFreshAny: hasFreshAny,
+                    lastDirectDialAge: st.peerLastDirectDialAt[n.id].map { now.timeIntervalSince($0) })
+                if mayDial && !inBackoff && directUpgradeDue {
+                    if hasFreshAny { st.peerLastDirectDialAt[n.id] = now }
                     for addr in directTargets {
                         let dk = DialKey(peerID: n.id, isRelay: false, target: addr)
                         if dialDue(dk) {
@@ -3459,7 +3479,7 @@ public final class MeshRuntime: @unchecked Sendable {
             logger?(line)
         }
         for line in work.logs {
-            logger?(line)
+            if let line = meshLogLine(line) { logger?(line) }
         }
         for talk in work.talkAstrays {
             talk.conn.astray()
@@ -4063,7 +4083,7 @@ public final class MeshRuntime: @unchecked Sendable {
             logger?("mesh-link: outbound session not accepted peer=\(pending.peerID.hexString.prefix(8)) sid=\(link.id)")
             return
         }
-        logger?("mesh-link: session established peer=\(pending.peerID.hexString.prefix(8)) sid=\(link.id) mine=true pqPending=\(link.isPQPending) relay=\(relayBy != nil)")
+        if let line = meshLogLine("mesh-link: session established peer=\(pending.peerID.hexString.prefix(8)) sid=\(link.id) mine=true pqPending=\(link.isPQPending) relay=\(relayBy != nil)") { logger?(line) }
         if link.isPQPending {
             let needDrive = stateLock.withLock { st -> Bool in
                 if st.pqDriveScheduled { return false }
@@ -4107,7 +4127,7 @@ public final class MeshRuntime: @unchecked Sendable {
             logger?("mesh-link: inbound session not accepted peer=\(peerID.hexString.prefix(8)) sid=\(link.id)")
             return
         }
-        logger?("mesh-link: session established peer=\(peerID.hexString.prefix(8)) sid=\(link.id) mine=false pqPending=\(link.isPQPending) relay=\(relayBy != nil)")
+        if let line = meshLogLine("mesh-link: session established peer=\(peerID.hexString.prefix(8)) sid=\(link.id) mine=false pqPending=\(link.isPQPending) relay=\(relayBy != nil)") { logger?(line) }
         for w in link.tell() { sendSealed(w, on: ps) }
         talkToWake?.conn.astray()
         onMapChanged?()

@@ -141,4 +141,14 @@ final class MeshSessionAlignmentTests: XCTestCase {
         // ask() likewise covers every open path (keepalive alignment).
         XCTAssertEqual(link.ask().count, wires.count)
     }
+
+    func testDirectUpgradeDialCadence() {
+        // No session: dial immediately.
+        XCTAssertTrue(MeshSessionPolicy.directUpgradeDue(hasFreshAny: false, lastDirectDialAge: 0))
+        // Fresh relay, never tried direct: try once.
+        XCTAssertTrue(MeshSessionPolicy.directUpgradeDue(hasFreshAny: true, lastDirectDialAge: nil))
+        // Fresh relay, tried 10 s ago: wait (was: every tick = storm).
+        XCTAssertFalse(MeshSessionPolicy.directUpgradeDue(hasFreshAny: true, lastDirectDialAge: 10))
+        XCTAssertTrue(MeshSessionPolicy.directUpgradeDue(hasFreshAny: true, lastDirectDialAge: 60))
+    }
 }

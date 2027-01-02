@@ -1767,6 +1767,8 @@ public final class StreamConn: @unchecked Sendable {
             self.rebuiltFrames.removeAll(keepingCapacity: false)
             self.earlyDatagrams.removeAll(keepingCapacity: false)
             self.lateResetSentAt.removeAll(keepingCapacity: false)
+            // Official #108: don't let the ready list retain reset/reaped streams.
+            self.readyStreams.removeAll(keepingCapacity: false)
             self.idleRepairBytes = 0
             let cutoff = now - .seconds(60)
             self.forgotten = self.forgotten.filter { $0.value.at >= cutoff }
@@ -1821,6 +1823,8 @@ public final class StreamConn: @unchecked Sendable {
                 self.goneHead = 0
                 self.ctrl = self.ctrl.filter { $0.type == .reset }
             }
+            // Official #108: ready list is rebuilt by fill/sendAll; drop stale refs.
+            self.readyStreams.removeAll(keepingCapacity: false)
             if self.earlyDatagrams.isEmpty && self.earlyDatagrams.capacity > 16 {
                 self.earlyDatagrams.removeAll(keepingCapacity: false)
             }
@@ -2079,6 +2083,7 @@ public final class StreamConn: @unchecked Sendable {
         for s in streams { s.fail(.closed) }
         for s in pendingAccepted { s.fail(.closed) }
         connQueue.async { [weak self] in
+            self?.readyStreams.removeAll(keepingCapacity: false)
             self?.deadlineTimer?.cancel()
             self?.deadlineTimer = nil
             self?.armedTimerDisarmed = true
@@ -5195,6 +5200,8 @@ public final class StreamConn: @unchecked Sendable {
         for item in removed {
             forgetStream(id: item.id, high: item.high, now: now)
         }
+        let removedIDs = Set(removed.map(\.id))
+        readyStreams.removeAll { removedIDs.contains($0.id) }
         connConsumedBase &+= delta
         return true
     }
