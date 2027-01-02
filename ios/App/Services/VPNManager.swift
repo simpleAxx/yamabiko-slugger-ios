@@ -3042,8 +3042,34 @@ final class VPNManager {
             let ephemCfg = URLSessionConfiguration.ephemeral
             ephemCfg.timeoutIntervalForRequest = 15
             ephemCfg.timeoutIntervalForResource = 20
+            // The upload host resolves through the tunnel; during a UDP
+            // blackhole / make-before-break reconnect window DNS fails with
+            // "cannot find host" even though the panel is up (2027-01-02
+            // log: all UDP tracks dead 08:23:53, reconnected 08:23:55,
+            // upload in that window died on hostname lookup). Wait for
+            // connectivity and retry transient transport errors a few
+            // times instead of failing the manual upload outright.
+            ephemCfg.waitsForConnectivity = true
             let uploadSession = URLSession(configuration: ephemCfg)
-            let (_, resp) = try await uploadSession.data(for: req)
+            let transient: Set<URLError.Code> = [
+                .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost,
+                .networkConnectionLost, .notConnectedToInternet, .timedOut,
+            ]
+            var resp: URLResponse?
+            var lastError: Error?
+            for attempt in 0..<4 {
+                do {
+                    let (_, r) = try await uploadSession.data(for: req)
+                    resp = r
+                    lastError = nil
+                    break
+                } catch let e as URLError where transient.contains(e.code) && attempt < 3 {
+                    lastError = e
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 2_000_000_000)
+                }
+            }
+            if let lastError { throw lastError }
+            guard let resp else { throw URLError(.unknown) }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 return (true, code, "诊断日志已上传 (HTTP \(code))")
