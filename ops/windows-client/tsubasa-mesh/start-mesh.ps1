@@ -1,4 +1,5 @@
-﻿param(
+﻿# start-mesh 1.5
+param(
     [string]$Name = "",
     [switch]$Quiet
 )
@@ -27,8 +28,7 @@ function Test-MeshAlreadyRunning {
             $pPath = if ($cim) { [string]$cim.ExecutablePath } else { "" }
             if (-not $pPath) { continue }
             $full = [System.IO.Path]::GetFullPath($pPath)
-            if ($full -ieq [System.IO.Path]::GetFullPath((Join-Path $ParentDir "yamabiko.exe")) -or
-                $full -ieq [System.IO.Path]::GetFullPath((Join-Path $MeshDir "yamabiko.exe"))) {
+            if ($full -ieq [System.IO.Path]::GetFullPath((Join-Path $ParentDir "yamabiko.exe"))) {
                 $ownerOk = $true
                 break
             }
@@ -49,13 +49,11 @@ function Test-MeshAlreadyRunning {
 
 try {
     if (Test-MeshAlreadyRunning) { Say "Mesh 组网已在运行。"; exit 0 }
-    # Only the exe next to the main install (or in the Mesh dir itself):
-    # searching the grandparent directory widens the plant-an-exe surface
-    # for this elevated script.
-    $exe = $null
-    foreach ($c in @((Join-Path $ParentDir "yamabiko.exe"), (Join-Path $MeshDir "yamabiko.exe"))) {
-        if (Test-Path $c -PathType Leaf) { $exe = $c; break }
-    }
+    # Scheme A: Mesh shares the main install's yamabiko.exe (parent
+    # dir). No second copy in the Mesh dir, and searching wider would
+    # widen the plant-an-exe surface for this elevated script.
+    $exe = Join-Path $ParentDir "yamabiko.exe"
+    if (-not (Test-Path $exe -PathType Leaf)) { $exe = $null }
     if (-not $exe) { throw "未找到 yamabiko.exe，无法启动 Mesh 组网" }
     if ($Name) {
         if ($Name -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "Mesh 设备名不合法" }
@@ -97,11 +95,45 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "加入 Mesh 组网失败 (exit $LASTEXITCODE)" }
     }
     $cfgPath = Join-Path $MeshDir "mesh-client.toml"
-    $lines = @()
-    if (Test-Path $mainCfg -PathType Leaf) {
-        # Explicit UTF8: PS5.1 Get-Content defaults to ANSI and would
-        # corrupt non-ASCII node names/passwords in the copy.
-        $lines += [System.IO.File]::ReadAllLines($mainCfg, [System.Text.Encoding]::UTF8)
+    # Build the Mesh config from mesh.toml (the panel-written,
+    # mesh-only config: own tun-addr, no exit, no SOCKS), NOT by
+    # copying the main client config. A main-config copy makes the
+    # Mesh process a second full client fighting the running core
+    # for socks-listen 1081 and the same tun-addr; it exited
+    # immediately on ASU (2027-01-01) with no log to show why.
+    # Only two lines are rewritten: control (top-level key; a
+    # [control] table is rejected as unknown) and [mesh] dir
+    # (identity lives directly in $MeshDir under scheme A, while
+    # mesh.toml still says dir = "mesh" from the sibling layout).
+    $meshToml = Join-Path $MeshDir "mesh.toml"
+    if (Test-Path $meshToml -PathType Leaf) {
+        $srcLines = [System.IO.File]::ReadAllLines($meshToml, [System.Text.Encoding]::UTF8)
+        $lines = @()
+        $inMesh = $false
+        $sawControl = $false
+        $sawDir = $false
+        foreach ($ln in $srcLines) {
+            if ($ln -match '^\s*\[([^\]]+)\]') {
+                $inMesh = ($matches[1].Trim() -ieq "mesh")
+                $lines += $ln
+                continue
+            }
+            if (-not $inMesh -and $ln -match '^\s*control\s*=') {
+                if (-not $sawControl) { $lines += "control = `"127.0.0.1:9302`""; $sawControl = $true }
+                continue
+            }
+            if ($inMesh -and $ln -match '^\s*dir\s*=') {
+                if (-not $sawDir) { $lines += "dir = `"$($MeshDir.Replace('\','/'))`""; $sawDir = $true }
+                continue
+            }
+            $lines += $ln
+        }
+        if (-not $sawControl) { $lines = @("control = `"127.0.0.1:9302`"") + $lines }
+        if (-not $sawDir) { $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"") }
+    } else {
+        # No mesh.toml yet (join above should have created one):
+        # minimal mesh-only config, never a main-config copy.
+        $lines = @("control = `"127.0.0.1:9302`"", "", "[mesh]", "find = true", "dir = `"$($MeshDir.Replace('\','/'))`"")
     }
     # Strip the subscription URL from the Mesh copy: the Mesh core
     # does not need it, and every extra copy is another credential
@@ -115,7 +147,6 @@ try {
         $filtered += $ln
     }
     $lines = $filtered
-    $lines += @("", "[mesh]", "dir = `"$($MeshDir.Replace('\','/'))`"", "", "[control]", "listen = `"127.0.0.1:9302`"")
     [System.IO.File]::WriteAllText($cfgPath, (($lines -join "`r`n") + "`r`n"), $Utf8NoBom)
     # mesh-client.toml carries node passwords + subscription URL:
     # restrict to Administrators + SYSTEM + the current user.
@@ -133,7 +164,9 @@ try {
         if ($_.Exception.Message -like "*签名状态异常*") { throw }
     }
     Say "正在启动 Mesh 组网..."
-    $proc = Start-Process -FilePath $exe -ArgumentList @("-config", "`"$cfgPath`"") -WindowStyle Hidden -WorkingDirectory $MeshDir -PassThru
+    # Redirect stdout/stderr to mesh.out/err.log (1.3 dropped this
+    # and a Mesh that exited instantly left no evidence at all).
+    $proc = Start-Process -FilePath $exe -ArgumentList @("-config", "`"$cfgPath`"") -WindowStyle Hidden -WorkingDirectory $MeshDir -RedirectStandardOutput (Join-Path $MeshDir "mesh.out.log") -RedirectStandardError (Join-Path $MeshDir "mesh.err.log") -PassThru
     $deadline = (Get-Date).AddSeconds(10)
     $up = $false
     while ((Get-Date) -lt $deadline) {
@@ -142,7 +175,14 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if (-not $up) {
-        throw "Mesh 进程启动后控制端口 9302 未就绪（进程已退出=$($proc.HasExited)）"
+        $errTail = ""
+        try {
+            $errFile = Join-Path $MeshDir "mesh.err.log"
+            if (Test-Path $errFile -PathType Leaf) {
+                $errTail = ((Get-Content $errFile -Tail 3 -Encoding UTF8 -ErrorAction Stop) -join " | ")
+            }
+        } catch { }
+        throw "Mesh 进程启动后控制端口 9302 未就绪（进程已退出=$($proc.HasExited)）$errTail"
     }
     Say "Mesh 组网已启动。"
 } catch {

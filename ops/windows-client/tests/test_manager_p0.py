@@ -123,6 +123,95 @@ check("control plane listener owner verified",
 check("user-stopped flag prevents resurrection",
       ".user-stopped" in MGR)
 
+# Scheme A mesh layout + backups folder (2027-01-01, user confirmed)
+check("mesh local layout preferred, sibling migration only",
+      "function Sync-MeshIdentityToLocal" in MGR and "拒绝合并" in MGR
+      and 'if (Test-Path $siblingScript' not in MGR)
+check("mesh identity conflict refuses merge",
+      "Mesh 身份冲突" in MGR)
+check("duplicate mesh exe removed/parked",
+      "function Remove-DuplicateMeshExe" in MGR)
+check("manifest cannot plant duplicate mesh exe",
+      "禁止清单下发重复副本" in MGR)
+check("start-mesh uses shared parent exe only",
+      'Join-Path $MeshDir "yamabiko.exe"' not in MESH
+      and 'Join-Path $ParentDir "yamabiko.exe"' in MESH)
+check("test-mesh-running shared exe only",
+      "$meshExeCandidates" not in MGR)
+check("exe update stops and restarts mesh",
+      "$meshWasRunningApply" in MGR and MGR.count("$meshWasRunning =") >= 1 and "Get-Command Test-MeshRunning" in MGR
+      and "Start-MeshCompanion" in MGR)
+check("backups live in backups folder",
+      "function Get-BackupPath" in MGR and "function Move-LegacyBackups" in MGR
+      and '"backups"' in MGR)
+check("manager version bumped to 2.28 (merged main P1/P2 + mesh-layout)",
+      '$ManagerVersion = "2.28"' in MGR)
+# Dual-port migration: ports= must survive parse -> cache -> toml as
+# server-ports, grouped by profile, with drift forcing a rewrite.
+check("ports parsed and validated",
+      '$q.ContainsKey("ports")' in MGR and "$portNums -contains $pn" in MGR
+      and '$transport -in @("tcp", "faketcp")' in MGR)
+check("ports carried on node and in profile key",
+      "Ports      = $ports" in MGR and "$ports`n$hop" in MGR)
+check("toml writes server-ports array",
+      '"server-ports = [$portList]"' in MGR)
+check("ports never diffuse across exits group",
+      "$nodePorts -eq $selectedPorts" in MGR
+      and "diffuse 443 trial dials" in MGR)
+check("server-ports drift forces rewrite",
+      "function Test-ServerPortsDrift" in MGR
+      and MGR.count("Test-ServerPortsDrift -Cfg $cfg") == 2
+      and "$portsUnknown" in MGR)
+check("empty sni rotates site pool, never refilled",
+      "www.cloudflare.com" not in MGR
+      and "if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni))" in MGR)
+# Mesh keep-alive: periodic rounds must relaunch a dead Mesh on their
+# own (ASU 2027-01-01: config fixed by sync, Mesh stayed down because
+# only the start flow ever invoked Start-MeshCompanion).
+check("mesh keep-alive ensure exists with throttle",
+      "function Ensure-MeshCompanionRunning" in MGR
+      and "lastMeshStartAttempt" in MGR
+      and "巡检发现 Mesh 未运行" in MGR)
+check("allowMesh persisted for 304 rounds",
+      "allowMesh            = $null" in MGR
+      and "meshAllowUnknown" in MGR)
+check("check-update ensures mesh in finally",
+      MGR.count("Ensure-MeshCompanionRunning -Cloud $cloud") == 1)
+check("watchdog ensures mesh periodically",
+      "lastMeshEnsure" in MGR
+      and MGR.count("Ensure-MeshCompanionRunning") >= 3)
+# Stripped (allow_mesh=0) manager must not reference mesh functions:
+# every Ensure call site sits inside MESH_COMPANION markers.
+_stripped = re.sub(r"[ \t]*# <MESH_COMPANION_BEGIN>.*?# <MESH_COMPANION_END>[ \t]*\r?\n?",
+                   "", MGR, flags=re.S)
+# Pre-existing exe-update/rollback sites reference mesh helpers only
+# behind Get-Command guards; the new keep-alive call sites must be
+# fully inside markers so the stripped manager never calls them.
+check("stripped manager has no mesh keep-alive references",
+      "Ensure-MeshCompanionRunning" not in _stripped
+      and "lastMeshEnsure" not in _stripped.split("lastMeshEnsure = [datetime]")[0].split("function Start-WatchLoop")[-1])
+
+check("start-mesh builds config from mesh.toml, not main copy",
+      "mesh-only config" in MESH and "ReadAllLines($meshToml" in MESH
+      and "Where-Object { $_ -notmatch" not in MESH)
+check("start-mesh redirects mesh logs",
+      "RedirectStandardError" in MESH and "mesh.err.log" in MESH)
+check("mesh script update clears keep-alive throttle",
+      MGR.count('lastMeshStartAttempt = ""') >= 2)
+
+check("only root wintun.dll may be planted by manifest",
+      '仅允许根目录 wintun.dll' in MGR and '下载的 wintun.dll 不是 PE 文件' in MGR)
+
+check("merged: cloud allow-mesh consent + persisted allowMesh",
+      "Resolve-CloudBoolDirective" in MGR and "$stConsent.allowMesh = [bool]$applyMesh" in MGR
+      and "cloudAllowMeshConsent -eq $false" in MGR)
+check("merged: two-phase staged apply kept",
+      "Apply phase (skipped entirely if any file failed staging)" in MGR
+      and "$meshWasRunningApply" in MGR)
+check("merged: start-mesh strips subscription, no [control] table",
+      r"\[subscription\]" in MESH and '"[control]", "listen' not in MESH
+      and "# start-mesh 1.5" in MESH)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} FAILURES: {FAILURES}")

@@ -22,13 +22,14 @@ $PidFile = Join-Path $BaseDir "yamabiko.pid"
 $WatchPidFile = Join-Path $BaseDir "yamabiko-watch.pid"
 $StateFile = Join-Path $BaseDir ".state.json"
 $UpdateLogPath = Join-Path $BaseDir "update.log"
+$BackupDir = Join-Path $BaseDir "backups"
 
 $SocksHost = "127.0.0.1"
 $SocksPort = 1081
 $ControlBase = "http://127.0.0.1:9301"
 $ControlSock = Join-Path $BaseDir "yamabiko-v2rayn.sock"
 $PerNodeTimeoutSeconds = 12
-$ManagerVersion = "2.21"
+$ManagerVersion = "2.28"
 $script:CachedRealIpv4 = ""
 # Prefer the System32 curl.exe over PATH lookup (PATH may contain
 # user-writable directories ahead of System32).
@@ -299,8 +300,10 @@ function Get-State {
         cloudAllowMeshConsent = $null
         pendingCloudAutostart = $null
         pendingCloudAllowMesh = $null
+        allowMesh            = $null
+        lastMeshStartAttempt = ""
     }
-    foreach ($candidate in @($StateFile, "$StateFile.bak")) {
+    foreach ($candidate in @($StateFile, (Join-Path $BackupDir ".state.json.bak"), "$StateFile.bak")) {
         if (-not (Test-Path $candidate -PathType Leaf)) { continue }
         try {
             $loaded = Get-Content -Path $candidate -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -348,8 +351,12 @@ function Save-State {
     Protect-PrivatePath -Path $tmp
     try {
         if (Test-Path $StateFile -PathType Leaf) {
-            try { Copy-Item -Path $StateFile -Destination "$StateFile.bak" -Force -ErrorAction Stop } catch { }
-            [System.IO.File]::Replace($tmp, $StateFile, $null)
+            # File.Replace needs a real backup path: PowerShell turns
+            # a $null third argument into "" and .NET throws
+            # "path format illegal" (found on ASU, manager 2.20).
+            # The backup lands in backups\ in the same atomic step.
+            if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+            [System.IO.File]::Replace($tmp, $StateFile, (Join-Path $BackupDir ".state.json.bak"))
         } else {
             [System.IO.File]::Move($tmp, $StateFile)
         }
@@ -468,16 +475,53 @@ function Set-UpdateStatus {
     if ($LogMessage) { Write-UpdateLog -Message $LogMessage }
 }
 
+function Get-BackupPath {
+    # Old-version backups live in backups\ next to the install, not
+    # scattered beside the live files.
+    param([Parameter(Mandatory)][string]$Path, [string]$Suffix = ".bak")
+    return (Join-Path $BackupDir ((Split-Path -Leaf $Path) + $Suffix))
+}
+
+function Move-LegacyBackups {
+    # Sweep pre-2.21 adjacent backup files (*.bak, *.bak2, *.bak-*)
+    # from the install dir (and the Mesh subdir) into backups\.
+    # Never overwrites: a name clash gets a timestamp suffix.
+    try {
+        $moved = 0
+        foreach ($dir in @($BaseDir, (Join-Path $BaseDir "tsubasa-mesh"))) {
+            if (-not (Test-Path $dir)) { continue }
+            foreach ($f in @(Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue)) {
+                if ($f.Name -notmatch '\.bak($|2$|[-_])') { continue }
+                if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+                $dest = Join-Path $BackupDir $f.Name
+                if (Test-Path $dest) {
+                    $dest = Join-Path $BackupDir ($f.Name + "." + (Get-Date).ToString("yyyyMMddHHmmss"))
+                }
+                try { Move-Item -Path $f.FullName -Destination $dest -Force -ErrorAction Stop; $moved++ } catch { }
+            }
+        }
+        if ($moved -gt 0) { Write-UpdateLog -Message "已把 $moved 个旧版备份文件移入 backups\ 文件夹" }
+    } catch { }
+}
+
 function Rotate-FileBackup {
-    # Keep the two most recent backups: <file>.bak and <file>.bak2.
-    # Returns $true only when .bak now holds the current file (or there
-    # was nothing to back up). Callers MUST abort the overwrite on
-    # $false: proceeding would make "rollback" restore a stale version.
+    # Keep the two most recent backups in backups\: <file>.bak and
+    # <file>.bak2. Returns $true only when backups\<file>.bak now
+    # holds the current file (or there was nothing to back up).
+    # Callers MUST abort the overwrite on $false: proceeding would
+    # make "rollback" restore a stale version.
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path $Path -PathType Leaf)) { return $true }
-    $bak = "$Path.bak"
-    $bak2 = "$Path.bak2"
+    $bak = Get-BackupPath -Path $Path -Suffix ".bak"
+    $bak2 = Get-BackupPath -Path $Path -Suffix ".bak2"
     try {
+        if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+        # Adopt legacy adjacent backups first so rotation order is kept.
+        foreach ($pair in @(@("$Path.bak", $bak), @("$Path.bak2", $bak2))) {
+            if ((Test-Path $pair[0] -PathType Leaf) -and -not (Test-Path $pair[1] -PathType Leaf)) {
+                Move-Item -Path $pair[0] -Destination $pair[1] -Force -ErrorAction Stop
+            }
+        }
         if (Test-Path $bak -PathType Leaf) {
             Move-Item -Path $bak -Destination $bak2 -Force -ErrorAction Stop
         }
@@ -1058,9 +1102,8 @@ function Parse-TsubasaNode {
         if ($look -eq "none") { $look = "" }
         $sni = if ($q.ContainsKey("sni") -and $q["sni"]) { $q["sni"].Trim() } elseif ($q.ContainsKey("look_name") -and $q["look_name"]) { $q["look_name"].Trim() } else { "" }
         if ($sni -and -not (Test-HostName -Value $sni)) { return $null }
-        if ($look -eq "quic" -and [string]::IsNullOrWhiteSpace($sni)) {
-            $sni = "www.cloudflare.com"
-        }
+        # Empty sni with look=quic is meaningful: core rotates its
+        # built-in site pool. Never refill a fixed domain.
         $tunIp = if ($q.ContainsKey("ip") -and $q["ip"]) { $q["ip"].Trim() } else { "" }
         if ($tunIp) {
             if (-not (Test-TunAddr -Value $tunIp)) { return $null }
@@ -1103,8 +1146,28 @@ function Parse-TsubasaNode {
             $hop = "$hopLo-$hopHi"
         }
 
+        # ports=443,16100 (dual-port migration): the core dials these
+        # UDP ports of the server instead of only the link port. Parse,
+        # validate and carry through; dropping it silently pinned
+        # Windows to the main port while iOS already used 443.
+        $ports = ""
+        if ($q.ContainsKey("ports") -and $q["ports"]) {
+            if ($transport -in @("tcp", "faketcp")) { return $null }
+            $portNums = @()
+            foreach ($part in ($q["ports"] -split ",")) {
+                $pn = 0
+                if (-not [int]::TryParse($part.Trim(), [ref]$pn) -or $pn -lt 1 -or $pn -gt 65535) { return $null }
+                if ($portNums -contains $pn) { return $null }
+                $portNums += $pn
+            }
+            if ($portNums.Count -lt 1 -or $portNums.Count -gt 8) { return $null }
+            $ports = ($portNums -join ",")
+        }
+
         $hostPart = if ($u.Host.Contains(':') -and -not $u.Host.StartsWith('[')) { "[$($u.Host)]" } else { $u.Host }
         $addr = "${hostPart}:$($u.Port)"
+        # Ports join the profile key: server-ports is a global core
+        # setting, so exits grouped into one config must share it.
         $profileKey = Get-StringHash -Text ("$pw`n$transport`n$obfs`n$look`n$sni`n$tunIp`n$paths`n$hello`n$pq`n$ports`n$hop")
 
         return [PSCustomObject]@{
@@ -1182,6 +1245,26 @@ function Read-TomlInfo {
     return $info
 }
 
+function Test-ServerPortsDrift {
+    param($Cfg, [object[]]$Nodes)
+    # True when the active node's subscription ports= differs from the
+    # server-ports already written in the toml. Without this, a manager
+    # upgrade that newly learns ports= would never rewrite a healthy
+    # config (subscription hash unchanged, connection healthy).
+    if (-not $Cfg -or -not $Nodes -or $Nodes.Count -eq 0) { return $false }
+    $active = $Nodes | Where-Object { $_.Name -eq $Cfg.Active } | Select-Object -First 1
+    if (-not $active) { return $false }
+    $want = ""
+    if ($active.PSObject.Properties["Ports"] -and ([string]$active.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $want = (([string]$active.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+    }
+    $have = ""
+    if ($Cfg.RawText -match '(?m)^server-ports\s*=\s*\[([0-9,\s]*)\]') {
+        $have = (($matches[1] -split ",") | Where-Object { $_.Trim() -ne "" } | ForEach-Object { [int]$_.Trim() }) -join ","
+    }
+    return ($want -ne $have)
+}
+
 function Write-TomlForNode {
     param(
         [Parameter(Mandatory)]$SelectedNode,
@@ -1193,7 +1276,22 @@ function Write-TomlForNode {
     # yamabiko SOCKS mode only supports exits/password (not nodes = [...]).
     # Group compatible nodes sharing the exact same ProfileKey into exits so mid-session failover stays safe;
     # all cloud nodes are cached in .state.json so Switch-Exit handles cross-profile switching seamlessly.
-    $compatible = @($AllNodes | Where-Object { $_.ProfileKey -eq $SelectedNode.ProfileKey })
+    # Ports are ALSO compared directly, not only via ProfileKey: cached
+    # nodes written by an older manager carry a ProfileKey computed
+    # without ports, and server-ports is global to the whole exits
+    # group -- grouping a ports=443,16100 node with a plain node would
+    # diffuse 443 trial dials onto a server that never opened it.
+    $selectedPorts = ""
+    if ($SelectedNode.PSObject.Properties["Ports"] -and ([string]$SelectedNode.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $selectedPorts = (([string]$SelectedNode.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+    }
+    $compatible = @($AllNodes | Where-Object {
+        $nodePorts = ""
+        if ($_.PSObject.Properties["Ports"] -and ([string]$_.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+            $nodePorts = (([string]$_.Ports) -split "," | ForEach-Object { [int]$_ }) -join ","
+        }
+        $_.ProfileKey -eq $SelectedNode.ProfileKey -and $nodePorts -eq $selectedPorts
+    })
     if ($compatible.Count -eq 0) {
         $compatible = @($SelectedNode)
     }
@@ -1225,9 +1323,10 @@ function Write-TomlForNode {
     }
 
     if ($SelectedNode.Look -eq "quic") {
-        $effectiveLookName = if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni)) { $SelectedNode.Sni } else { "www.cloudflare.com" }
         $lines.Add('look = "quic"')
-        $lines.Add("look-name = " + (ConvertTo-TomlString -Value $effectiveLookName))
+        if (-not [string]::IsNullOrWhiteSpace($SelectedNode.Sni)) {
+            $lines.Add("look-name = " + (ConvertTo-TomlString -Value $SelectedNode.Sni))
+        }
     }
 
     if ($SelectedNode.Transport -in @("udp", "auto", "faketcp-auto")) {
@@ -1248,6 +1347,14 @@ function Write-TomlForNode {
     }
     if ($SelectedNode.PSObject.Properties["Hop"] -and ([string]$SelectedNode.Hop) -match '^\d{1,5}-\d{1,5}$') {
         $lines.Add("hop = " + (ConvertTo-TomlString -Value ([string]$SelectedNode.Hop)))
+    }
+
+    # Dual-port: core asks for a session at each listed UDP port and
+    # routes by whichever answers, so 443-first with the main port as
+    # fallback is safe even where 443 is not open yet.
+    if ($SelectedNode.PSObject.Properties["Ports"] -and ([string]$SelectedNode.Ports) -match '^\d{1,5}(,\d{1,5}){0,7}$') {
+        $portList = (([string]$SelectedNode.Ports) -split "," | ForEach-Object { [int]$_ }) -join ", "
+        $lines.Add("server-ports = [$portList]")
     }
 
     $lines.Add("")
@@ -2064,7 +2171,19 @@ function Sync-Manifest {
         "yamabiko.log",
         "yamabiko.log.err",
         "yamabiko.pid",
-        "yamabiko-watch.pid"
+        "yamabiko-watch.pid",
+        "backups\manager.ps1.bak",
+        "backups\manager.ps1.bak2",
+        "backups\yamabiko.exe.bak",
+        "backups\yamabiko.exe.bak2",
+        "backups\.state.json.bak",
+        "tsubasa-mesh\key",
+        "tsubasa-mesh\network",
+        "tsubasa-mesh\map",
+        "tsubasa-mesh\table",
+        "tsubasa-mesh\mesh.toml",
+        "tsubasa-mesh\mesh-client.toml",
+        "tsubasa-mesh\mesh-name.txt"
     )
 
     try {
@@ -2145,9 +2264,21 @@ function Sync-Manifest {
             $writeBlocked = ""
             if (($protectedNames -contains $relLower) -and $relLower -ne "yamabiko.exe") {
                 $writeBlocked = "受保护文件禁止清单覆盖"
+            } elseif ($relLower -eq "tsubasa-mesh\yamabiko.exe") {
+                # Mesh shares the main yamabiko.exe (scheme A layout);
+                # a second copy only drifts out of version.
+                $writeBlocked = "Mesh 共用主 yamabiko.exe，禁止清单下发重复副本"
             } elseif ($relLower -match '\.(bak|bak2|tmp|corrupt-\d+)$' -or $relLower -match '\.tmp\.|\.corrupt-') {
                 $writeBlocked = "备份/临时文件禁止清单覆盖"
-            } elseif ($allowedExts -notcontains $ext) {
+            } elseif ($ext -eq ".dll" -and $relLower -ne "wintun.dll") {
+                # The one DLL the manifest may plant is wintun.dll
+                # beside the shared exe: Mesh TUN loads it from
+                # beside the executable and nowhere else (ASU
+                # 2027-01-01: scheme A shared exe had no wintun.dll
+                # next to it, Mesh exited instantly). Any other DLL
+                # is still sideloading and stays blocked.
+                $writeBlocked = "DLL 禁止清单下发（仅允许根目录 wintun.dll）"
+            } elseif ($allowedExts -notcontains $ext -and $relLower -ne "wintun.dll") {
                 $writeBlocked = "扩展名不在白名单：$ext"
             } elseif ($relLower -eq "yamabiko.exe" -and $State.badExeSha256 -and $item.Sha256 -eq ([string]$State.badExeSha256).ToLowerInvariant()) {
                 $writeBlocked = "该 exe 版本此前连接失败已回滚，熔断拒绝重复下发（需发新版）"
@@ -2261,6 +2392,11 @@ function Sync-Manifest {
                         if ($_.Exception.Message -like "*文件版本*") { throw }
                     }
                 }
+                if ($relLower -eq "wintun.dll") {
+                    if ($fdl.RawBytes.Length -lt 2 -or $fdl.RawBytes[0] -ne 0x4D -or $fdl.RawBytes[1] -ne 0x5A) {
+                        throw "下载的 wintun.dll 不是 PE 文件（无 MZ 头）"
+                    }
+                }
                 $staged += [PSCustomObject]@{ Item = $item; Tmp = $tmpPath; RelLower = $relLower; IsExe = $isExeUpdate }
             } catch {
                 $stageFailed = $true
@@ -2274,6 +2410,16 @@ function Sync-Manifest {
         # Apply phase (skipped entirely if any file failed staging).
         if (-not $stageFailed -and $staged.Count -gt 0) {
             $applied = @()
+            # Mesh runs the same exe (and locks wintun.dll): stop it
+            # before overwriting either, restart after the batch.
+            $meshWasRunningApply = $false
+            try {
+                $needsMeshStop = @($staged | Where-Object { $_.IsExe -or $_.RelLower -eq "wintun.dll" }).Count -gt 0
+                if ($needsMeshStop -and (Get-Command Test-MeshRunning -ErrorAction SilentlyContinue) -and (Test-MeshRunning)) {
+                    $meshWasRunningApply = $true
+                    Stop-MeshCompanion; Start-Sleep -Milliseconds 600
+                }
+            } catch { }
             try {
                 foreach ($stg in $staged) {
                     $item = $stg.Item
@@ -2302,6 +2448,12 @@ function Sync-Manifest {
                     $applied += [PSCustomObject]@{ Item = $item; Rollback = $rollbackCopy; IsExe = $stg.IsExe }
                     if ($stg.RelLower -eq "tsubasa-mesh\start-mesh.ps1") {
                         try { $State.meshScriptSha256 = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($item.Full)) } catch { }
+                        # A new Mesh script must retry immediately, not
+                        # sit out the 15-minute keep-alive throttle.
+                        try { $State.lastMeshStartAttempt = "" } catch { }
+                    }
+                    if ($stg.RelLower -eq "wintun.dll") {
+                        try { $State.lastMeshStartAttempt = "" } catch { }
                     }
                     if ($stg.IsExe) {
                         $result.RestartNeeded = $true
@@ -2309,6 +2461,13 @@ function Sync-Manifest {
                         if ($item.Version -match '^\d+(\.\d+)+$') { $State.lastExeVersion = $item.Version }
                     }
                     $result.UpdatedCount++
+                }
+                if ($meshWasRunningApply) {
+                    # It was running, so Mesh is allowed here; bring
+                    # it back on the new exe/DLL immediately.
+                    try { $State.lastMeshStartAttempt = "" } catch { }
+                    $script:CloudAllowMesh = $true
+                    try { if (Get-Command Start-MeshCompanion -ErrorAction SilentlyContinue) { Start-MeshCompanion } } catch { }
                 }
             } catch {
                 # Roll back already-applied files so the set stays coherent.
@@ -2324,6 +2483,11 @@ function Sync-Manifest {
                 $result.RestartNeeded = $false
                 $result.ExeUpdated = $false
                 $result.UpdatedCount = 0
+                if ($meshWasRunningApply) {
+                    try { $State.lastMeshStartAttempt = "" } catch { }
+                    $script:CloudAllowMesh = $true
+                    try { if (Get-Command Start-MeshCompanion -ErrorAction SilentlyContinue) { Start-MeshCompanion } } catch { }
+                }
                 $errorsList.Add("apply: $($_.Exception.Message)")
                 Set-UpdateStatus -State $State -Status "error:manifest-apply-rolled-back" -IsFailure `
                     -LogMessage "清单应用失败，已回滚本批文件：$($_.Exception.Message)"
@@ -2454,7 +2618,7 @@ function Update-SelfScript {
     }
 
     $tmpPath = Join-Path $BaseDir ("manager.ps1.tmp.$PID." + [guid]::NewGuid().ToString("N"))
-    $bakPath = Join-Path $BaseDir "manager.ps1.bak"
+    $bakPath = Get-BackupPath -Path $ScriptPath -Suffix ".bak"
 
     try {
         $dl = Download-HttpsText -Url $ScriptUrl -TimeoutMs 15000 -MaxBytes 4194304
@@ -2547,7 +2711,7 @@ function Update-SelfScript {
         $State.lastScriptUpdate = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         $State.lastScriptStatus = "updated"
         Set-UpdateStatus -State $State -Status "ok:manager-updated" `
-            -LogMessage "manager 已更新并通过替换后静态校验：$($postCheck.Output)（旧版备份 .bak/.bak2）"
+            -LogMessage "manager 已更新并通过替换后静态校验：$($postCheck.Output)（旧版备份在 backups\）"
         Save-State -State $State
         return $true
     } catch {
@@ -2861,12 +3025,96 @@ function Get-MeshDeviceName {
     # (sanitized by caller before use in any command line)
 }
 
+function Get-MeshIdentityDir {
+    # Identity files (key/network/map/table) sit either directly in
+    # the Mesh dir (repo layout) or in a mesh\ subdir (legacy sibling
+    # layout on ASU). Returns the dir holding "key", or $null.
+    param([Parameter(Mandatory)][string]$MeshDir)
+    if (Test-Path (Join-Path $MeshDir "key") -PathType Leaf) { return $MeshDir }
+    $sub = Join-Path $MeshDir "mesh"
+    if (Test-Path (Join-Path $sub "key") -PathType Leaf) { return $sub }
+    return $null
+}
+
+function Sync-MeshIdentityToLocal {
+    # Scheme A: Mesh lives in <install>\tsubasa-mesh and shares the
+    # main yamabiko.exe. The legacy sibling ..\tsubasa-mesh is only a
+    # migration source: copy its identity in when the local dir has
+    # none; if both sides hold different identities, refuse to merge
+    # (return $false) rather than silently switching device identity.
+    param([Parameter(Mandatory)][string]$LocalMeshDir)
+    $siblingDir = Join-Path (Split-Path -Parent $BaseDir) "tsubasa-mesh"
+    if (-not (Test-Path $siblingDir)) { return $true }
+    $srcId = Get-MeshIdentityDir -MeshDir $siblingDir
+    if (-not $srcId) { return $true }
+    $dstId = Get-MeshIdentityDir -MeshDir $LocalMeshDir
+    if ($dstId) {
+        try {
+            $srcKey = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes((Join-Path $srcId "key")))
+            $dstKey = Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dstId "key")))
+            if ($srcKey -ne $dstKey) {
+                Write-Step "提示：本机 Mesh 身份与同级旧目录不一致，已停止自动迁移以免换设备身份，请人工确认保留哪一份。" "Yellow"
+                Write-UpdateLog -Message "Mesh 身份冲突：本地 $dstId 与同级 $srcId 的 key 不同，拒绝合并"
+                return $false
+            }
+        } catch { }
+        return $true
+    }
+    try {
+        if (-not (Test-Path $LocalMeshDir)) { New-Item -ItemType Directory -Path $LocalMeshDir -Force | Out-Null }
+        foreach ($name in @("key", "network", "map", "table", "mesh-name.txt", "mesh.toml")) {
+            $src = Join-Path $srcId $name
+            if (-not (Test-Path $src -PathType Leaf)) { $src = Join-Path $siblingDir $name }
+            $dst = Join-Path $LocalMeshDir $name
+            if ((Test-Path $src -PathType Leaf) -and -not (Test-Path $dst -PathType Leaf)) {
+                Copy-Item -Path $src -Destination $dst -Force -ErrorAction Stop
+            }
+        }
+        Write-UpdateLog -Message "Mesh 身份已从同级旧目录迁移到 $LocalMeshDir（旧目录保留作备份）"
+        Write-Step "Mesh 身份已迁移到安装目录内（tsubasa-mesh），与主程序共用 yamabiko.exe。" "Cyan"
+        return $true
+    } catch {
+        Write-UpdateLog -Message "Mesh 身份迁移失败：$($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Remove-DuplicateMeshExe {
+    # Drop a leftover tsubasa-mesh\yamabiko.exe once the shared-exe
+    # layout is active. Identical copy: delete. Different version:
+    # park it in backups\ instead of destroying it.
+    param([Parameter(Mandatory)][string]$LocalMeshDir)
+    $dup = Join-Path $LocalMeshDir "yamabiko.exe"
+    if (-not (Test-Path $dup -PathType Leaf)) { return }
+    if (Test-ListenerOwner -Port 9302 -ExpectedPath $dup) { return }
+    try {
+        $same = $false
+        if (Test-Path $ExePath -PathType Leaf) {
+            $same = ((Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($dup))) -eq
+                     (Get-BytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($ExePath))))
+        }
+        if ($same) {
+            Remove-Item -Path $dup -Force -ErrorAction Stop
+            Write-UpdateLog -Message "已删除重复的 tsubasa-mesh\yamabiko.exe（与主程序同一份）"
+        } else {
+            if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+            Move-Item -Path $dup -Destination (Join-Path $BackupDir "tsubasa-mesh-yamabiko.exe.bak") -Force -ErrorAction Stop
+            Write-UpdateLog -Message "重复的 tsubasa-mesh\yamabiko.exe 版本不同，已移入 backups\"
+        }
+    } catch {
+        Write-UpdateLog -Message "清理重复 Mesh exe 失败：$($_.Exception.Message)"
+    }
+}
+
 function Ensure-MeshCompanion {
     param([object]$Cloud = $null)
-    $siblingScript = Join-Path (Split-Path -Parent $BaseDir) "tsubasa-mesh\start-mesh.ps1"
-    if (Test-Path $siblingScript -PathType Leaf) { return $siblingScript }
     $localScript = Join-Path $BaseDir "tsubasa-mesh\start-mesh.ps1"
-    if (Test-Path $localScript -PathType Leaf) { return $localScript }
+    $localMeshDir = Split-Path -Parent $localScript
+    if (-not (Sync-MeshIdentityToLocal -LocalMeshDir $localMeshDir)) { return $null }
+    if (Test-Path $localScript -PathType Leaf) {
+        Remove-DuplicateMeshExe -LocalMeshDir $localMeshDir
+        return $localScript
+    }
     $manifestUrl = ""
     if ($null -ne $Cloud -and $Cloud.ManifestUrl) { $manifestUrl = ([string]$Cloud.ManifestUrl).Trim() }
     if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
@@ -2922,15 +3170,11 @@ function Ensure-MeshCompanion {
 
 function Test-MeshRunning {
     # 403 from /mesh also proves the control plane is up (yamabiko
-    # 313.90), but only when the 9302 listener is really a yamabiko.exe
-    # from this install (BaseDir or its tsubasa-mesh subdir) -- a
-    # squatter on 9302 must not count as "Mesh running".
-    $meshExeCandidates = @($ExePath, (Join-Path $BaseDir "tsubasa-mesh\yamabiko.exe"))
-    $ownerOk = $false
-    foreach ($cand in $meshExeCandidates) {
-        if (Test-ListenerOwner -Port 9302 -ExpectedPath $cand) { $ownerOk = $true; break }
-    }
-    if (-not $ownerOk) { return $false }
+    # 313.90), but only when the 9302 listener is really this
+    # install's shared yamabiko.exe -- a squatter on 9302 (or a
+    # legacy sibling-layout Mesh) must not count as "Mesh running"
+    # under the scheme A layout.
+    if (-not (Test-ListenerOwner -Port 9302 -ExpectedPath $ExePath)) { return $false }
     foreach ($u in @("http://127.0.0.1:9302/status", "http://127.0.0.1:9302/mesh")) {
         try {
             $null = Invoke-RestMethod -Uri $u -TimeoutSec 2
@@ -2947,12 +3191,27 @@ function Start-MeshCompanion {
     param([object]$Cloud = $null)
     if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
         $stConsent = Get-State
-        $meshCurrent = if (Test-MeshRunning) { $true } else { $stConsent.cloudAllowMeshConsent }
+        # Current local state includes the persisted allowMesh from
+        # the pre-consent manager (2.21-2.27): an install already
+        # running Mesh matches a cloud "allow" and needs no prompt.
+        $meshCurrent = if ((Test-MeshRunning) -or $stConsent.allowMesh -eq $true) { $true } else { $stConsent.cloudAllowMeshConsent }
         $applyMesh = Resolve-CloudBoolDirective -State $stConsent -Kind AllowMesh -CloudValue $Cloud.AllowMesh -CurrentValue $meshCurrent
-        Save-State -State $stConsent
         $script:CloudAllowMesh = ($null -ne $applyMesh -and [bool]$applyMesh)
-    } else {
-        try { $script:CloudAllowMesh = [bool](Get-State).cloudAllowMeshConsent } catch { }
+        if ($null -ne $applyMesh) {
+            # Persist so periodic check-update / watchdog rounds
+            # (usually 304, never see allow-mesh) can keep Mesh up.
+            $stConsent.allowMesh = [bool]$applyMesh
+        }
+        Save-State -State $stConsent
+    } elseif (-not $script:CloudAllowMesh) {
+        try {
+            $stAllow2 = Get-State
+            if ($stAllow2.cloudAllowMeshConsent -eq $false) {
+                $script:CloudAllowMesh = $false
+            } elseif ($stAllow2.allowMesh -eq $true -or $stAllow2.cloudAllowMeshConsent -eq $true) {
+                $script:CloudAllowMesh = $true
+            }
+        } catch { }
     }
     if (-not $script:CloudAllowMesh) {
         return
@@ -2962,6 +3221,10 @@ function Start-MeshCompanion {
         return
     }
     if (Test-MeshRunning) { return }
+    # A legacy sibling-layout Mesh may still hold 9302 with its own
+    # exe copy; stop it so the shared-exe Mesh can take over with
+    # the migrated identity.
+    Stop-MeshCompanion
 
     $meshName = Get-MeshDeviceName -MeshDir (Split-Path -Parent $meshScript)
     if ($meshName -notmatch '^[A-Za-z0-9._-]{1,64}$') {
@@ -3024,11 +3287,101 @@ function Start-MeshCompanion {
     }
 }
 
+function Ensure-MeshCompanionRunning {
+    # Periodic rounds must keep Mesh up on their own: previously only
+    # the start/restart flow called Start-MeshCompanion, so a Mesh
+    # that died (bad config, crash) stayed down forever while the
+    # core kept passing every check (found on ASU 2027-01-01: config
+    # fixed by manifest sync at 21:22, Mesh still down at 21:29
+    # check because nothing ever invoked the start again).
+    param([object]$Cloud = $null, [object]$State = $null)
+    try {
+        if (Test-Path $StoppedFlagFile -PathType Leaf) { return }
+        $allow = $null
+        if ($null -ne $Cloud -and $null -ne $Cloud.AllowMesh) {
+            $allow = [bool]$Cloud.AllowMesh
+        } elseif ($null -ne $State -and $null -ne $State.allowMesh) {
+            $allow = [bool]$State.allowMesh
+        } else {
+            try {
+                $stAllow3 = Get-State
+                if ($null -ne $stAllow3.allowMesh) { $allow = [bool]$stAllow3.allowMesh }
+            } catch { }
+        }
+        if ($allow -ne $true) { return }
+        try { if ((Get-State).cloudAllowMeshConsent -eq $false) { return } } catch { }
+        if ($null -ne $State -and ([string]$State.lastSyncStatus -like "denied*")) { return }
+        if (Test-MeshRunning) { return }
+        # Throttle start attempts: a persistently failing Mesh must
+        # not spawn an elevated process (and possibly a UAC prompt)
+        # every check round.
+        $stMesh2 = Get-State
+        if (-not [string]::IsNullOrWhiteSpace([string]$stMesh2.lastMeshStartAttempt)) {
+            try {
+                $lastTry = [datetime]::Parse([string]$stMesh2.lastMeshStartAttempt)
+                if (((Get-Date) - $lastTry).TotalMinutes -lt 15) { return }
+            } catch { }
+        }
+        $stMesh2.lastMeshStartAttempt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        Save-State -State $stMesh2
+        Write-UpdateLog -Message "巡检发现 Mesh 未运行，正在自动拉起"
+        $script:CloudAllowMesh = $true
+        Start-MeshCompanion -Cloud $Cloud
+    } catch {
+        try { Write-UpdateLog -Message "Mesh 自动拉起失败：$($_.Exception.Message)" } catch { }
+    }
+}
+
 function Stop-MeshCompanion {
-    if (-not (Test-MeshRunning)) { return }
+    # Quit whichever Mesh owns 9302, but only if it is a yamabiko.exe
+    # from this install or the legacy sibling layout -- never POST
+    # /quit at an unknown squatter.
+    $owners = @($ExePath,
+        (Join-Path $BaseDir "tsubasa-mesh\yamabiko.exe"),
+        (Join-Path (Split-Path -Parent $BaseDir) "tsubasa-mesh\yamabiko.exe"))
+    $isOurs = $false
+    foreach ($cand in $owners) {
+        if (Test-ListenerOwner -Port 9302 -ExpectedPath $cand) { $isOurs = $true; break }
+    }
+    if (-not $isOurs) { return }
     try {
         Invoke-RestMethod -Uri "http://127.0.0.1:9302/quit" -Method Post -TimeoutSec 2 | Out-Null
     } catch { }
+    # /quit can be refused (403, control auth on some builds; seen on
+    # ASU with the legacy sibling Mesh). Fall back to stopping the
+    # verified listener process itself -- identity re-checked by
+    # full exe path immediately before the kill.
+    $deadline = (Get-Date).AddSeconds(8)
+    $killed = $false
+    while ((Get-Date) -lt $deadline) {
+        $ownerPid = 0; $ownerPath = ""
+        try {
+            $conns = @(Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort 9302 -State Listen -ErrorAction Stop)
+            foreach ($c in $conns) {
+                $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$c.OwningProcess)" -ErrorAction SilentlyContinue
+                $pPath = if ($cim) { [string]$cim.ExecutablePath } else { "" }
+                if (-not $pPath) { continue }
+                foreach ($cand in $owners) {
+                    if ([System.IO.Path]::GetFullPath($pPath) -ieq [System.IO.Path]::GetFullPath($cand)) {
+                        $ownerPid = [int]$c.OwningProcess; $ownerPath = $pPath; break
+                    }
+                }
+                if ($ownerPid) { break }
+            }
+        } catch { }
+        if (-not $ownerPid) { break }
+        if (-not $killed) {
+            Start-Sleep -Milliseconds 800
+            try {
+                Stop-Process -Id $ownerPid -Force -ErrorAction Stop
+                Write-UpdateLog -Message "Mesh /quit 未生效，已停止 Mesh 进程 PID $ownerPid ($ownerPath)"
+            } catch {
+                Write-UpdateLog -Message "停止 Mesh 进程失败 PID $ownerPid：$($_.Exception.Message)（可能需要管理员权限）"
+            }
+            $killed = $true
+        }
+        Start-Sleep -Milliseconds 300
+    }
 }
 # <MESH_COMPANION_END>
 
@@ -3121,8 +3474,11 @@ function Invoke-ExeRollback {
     # bad build's hash so the next sync does not re-download it into a
     # fail/rollback loop, and restart the core on the restored binary.
     param([Parameter(Mandatory)]$State, [string]$Reason = "connect failed", [switch]$NoBlacklist)
-    $exeBak = Join-Path $BaseDir "yamabiko.exe.bak"
-    if (-not (Test-Path $exeBak -PathType Leaf)) { return $false }
+    $exeBak = Get-BackupPath -Path $ExePath -Suffix ".bak"
+    if (-not (Test-Path $exeBak -PathType Leaf)) {
+        $exeBak = Join-Path $BaseDir "yamabiko.exe.bak"
+        if (-not (Test-Path $exeBak -PathType Leaf)) { return $false }
+    }
     if (-not $NoBlacklist) {
         try {
             if (Test-Path $ExePath -PathType Leaf) {
@@ -3130,6 +3486,8 @@ function Invoke-ExeRollback {
             }
         } catch { }
     }
+    $meshWasRunning = [bool](Get-Command Test-MeshRunning -ErrorAction SilentlyContinue) -and (Test-MeshRunning)
+    if ($meshWasRunning) { Stop-MeshCompanion; Start-Sleep -Milliseconds 600 }
     Stop-YamabikoCore -KeepCheckTask
     Start-Sleep -Milliseconds 300
     try {
@@ -3142,6 +3500,10 @@ function Invoke-ExeRollback {
     Set-UpdateStatus -State $State -Status "rollback:exe-connect-failed" -IsFailure `
         -LogMessage "新版 yamabiko.exe $Reason，已自动回滚 .bak 并熔断该版本哈希"
     Save-State -State $State
+    if ($meshWasRunning) {
+        $script:CloudAllowMesh = $true
+        try { if (Get-Command Start-MeshCompanion -ErrorAction SilentlyContinue) { Start-MeshCompanion } } catch { }
+    }
     return $true
 }
 
@@ -3181,7 +3543,7 @@ function Connect-WithFailover {
             break
         }
         $cand = $ordered[$i]
-        $modeTag = if ($cand.Look -eq "quic") { " [QUIC拟态: $(if ($cand.Sni) { $cand.Sni } else { 'www.cloudflare.com' })]" } else { "" }
+        $modeTag = if ($cand.Look -eq "quic") { " [QUIC拟态: $(if ($cand.Sni) { $cand.Sni } else { '自动轮换' })]" } else { "" }
         Write-Step "正在连接节点：$($cand.Name)$modeTag ($($i + 1)/$($ordered.Count))..." "Cyan"
         if ($cand.Look -eq "quic") {
             $vi = Get-YamabikoVersionInfo
@@ -3327,7 +3689,8 @@ function Start-Workflow {
         $desiredTun = if ($cloud.TunAddr) { $cloud.TunAddr } else { "" }
         if ($desiredTun -and $desiredTun.ToLowerInvariant() -ne "none" -and $desiredTun -notmatch '/') { $desiredTun = "$desiredTun/24" }
         $tunChanged = [bool]($desiredTun -and $desiredTun.ToLowerInvariant() -ne "none" -and $cfg.TunAddr -ne $desiredTun)
-        $nodesChanged = ($cloud.NodesHash -ne $state.nodesHash) -or ($cfg.Exits.Count -eq 0) -or [string]::IsNullOrWhiteSpace($cfg.Password) -or $tunChanged
+        $portsDrift = Test-ServerPortsDrift -Cfg $cfg -Nodes $cloud.ParsedNodes
+        $nodesChanged = ($cloud.NodesHash -ne $state.nodesHash) -or ($cfg.Exits.Count -eq 0) -or [string]::IsNullOrWhiteSpace($cfg.Password) -or $tunChanged -or $portsDrift
         $alreadyHealthy = Test-CurrentConnection
 
         if ($alreadyHealthy -and (-not $nodesChanged)) {
@@ -3339,7 +3702,7 @@ function Start-Workflow {
             $conn = [PSCustomObject]@{ Connected = $true; Active = $cfg.Active; Reason = "" }
         } else {
             # Nodes changed or not currently healthy: try nodes in order with automatic failover
-            $preferred = if ($nodesChanged) { "" } else { $cfg.Active }
+            $preferred = if ($nodesChanged -and (-not $portsDrift)) { "" } else { $cfg.Active }
             $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $preferred -DefaultTunAddr $cloud.TunAddr
             # Auto-rollback yamabiko.exe if upgraded binary failed to connect to ALL nodes
             if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "连接全部节点失败")) {
@@ -3434,7 +3797,18 @@ function Invoke-CheckUpdate {
         if ($forceFull) {
             Write-UpdateLog -Message "距上次成功同步已超 24 小时（lastSuccessfulSync=$($state.lastSuccessfulSync)），强制全量同步：忽略 304 与 15 分钟清单限制"
         }
-        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull)) { $state.nodesEtag } else { "" }
+        # allowMesh is only present in a full subscription body; a
+        # 304 round cannot learn it. Until it is persisted once,
+        # fetch in full so periodic Mesh keep-alive can bootstrap.
+        $meshAllowUnknown = $false
+        # <MESH_COMPANION_BEGIN>
+        $meshAllowUnknown = ($null -eq $state.allowMesh)
+        # <MESH_COMPANION_END>
+        # Cached nodes from a manager that dropped ports= have no Ports
+        # property; a 304 round would never learn them. Fetch in full
+        # once so the cache (and then the toml) picks ports up.
+        $portsUnknown = ($state.cachedNodes -and @($state.cachedNodes).Count -gt 0 -and -not @($state.cachedNodes)[0].PSObject.Properties["Ports"])
+        $useEtag = if ($isHealthy -and $state.nodesEtag -and (-not $forceFull) -and (-not $meshAllowUnknown) -and (-not $portsUnknown)) { $state.nodesEtag } else { "" }
         $cloud = Fetch-CloudConfig -Url $cfg.SubscriptionUrl -IfNoneMatch $useEtag
 
         if ($cloud.NotModified) {
@@ -3587,9 +3961,10 @@ function Invoke-CheckUpdate {
             $state.autostart = Get-AutostartEnabled
         }
 
-        if (($cloud.NodesHash -ne $state.nodesHash) -or (-not $isHealthy)) {
-            $isFailoverOnly = ($cloud.NodesHash -eq $state.nodesHash) -and (-not $isHealthy)
-            $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
+        $portsDrift = Test-ServerPortsDrift -Cfg $cfg -Nodes $cloud.ParsedNodes
+        if (($cloud.NodesHash -ne $state.nodesHash) -or (-not $isHealthy) -or $portsDrift) {
+            $isFailoverOnly = ($cloud.NodesHash -eq $state.nodesHash) -and (-not $isHealthy) -and (-not $portsDrift)
+            $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -PreferredActive $cfg.Active -DefaultTunAddr $cloud.TunAddr
             if ((-not $conn.Connected) -and $manifestRes -and $manifestRes.ExeUpdated -and (Invoke-ExeRollback -State $state -Reason "节点变更后连接全部失败")) {
                 $conn = Connect-WithFailover -Candidates $cloud.ParsedNodes -SubscriptionUrl $cfg.SubscriptionUrl -DefaultTunAddr $cloud.TunAddr
             }
@@ -3629,6 +4004,10 @@ function Invoke-CheckUpdate {
     } catch {
         $state.lastSyncStatus = "error: $($_.Exception.Message)"
         Save-State -State $state
+    } finally {
+        # <MESH_COMPANION_BEGIN>
+        try { Ensure-MeshCompanionRunning -Cloud $cloud -State $state } catch { }
+        # <MESH_COMPANION_END>
     }
 }
 
@@ -3645,6 +4024,7 @@ function Start-WatchLoop {
         $coreAbsentSince = $null
         $lastRelaunchAttempt = [datetime]::MinValue
         $nextCheck = (Get-Date).AddMinutes(1)
+        $lastMeshEnsure = [datetime]::MinValue
         while ($true) {
             # Another watch took over (self-update) or stop removed our pid
             # file: exit instead of fighting the new watchdog / resurrecting
@@ -3682,6 +4062,12 @@ function Start-WatchLoop {
             }
 
             $core = Get-YamabikoProcess
+            # <MESH_COMPANION_BEGIN>
+            if ($core -and (((Get-Date) - $lastMeshEnsure).TotalSeconds -ge 60)) {
+                $lastMeshEnsure = Get-Date
+                try { Ensure-MeshCompanionRunning } catch { }
+            }
+            # <MESH_COMPANION_END>
             if ($core) {
                 if ($null -ne $coreAbsentSince) {
                     Write-UpdateLog -Message "核心进程已恢复运行 (PID $($core.Id))"
@@ -3826,7 +4212,7 @@ function Switch-Exit {
         $displayItems = @()
         if ($cached.Count -gt 0) {
             foreach ($n in $cached) {
-                $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { 'www.cloudflare.com' })]" } else { "" }
+                $tag = if ($n.Look -eq "quic") { " [QUIC拟态: $(if ($n.Sni) { $n.Sni } else { '自动轮换' })]" } else { "" }
                 $displayItems += [PSCustomObject]@{ Name = [string]$n.Name; Tag = $tag; Node = $n }
             }
         } elseif ($runtimeExits.Count -gt 0) {
@@ -3976,6 +4362,7 @@ if ($Action -in @("start", "restart", "stop", "cleanup", "switch", "check-update
     }
 }
 try {
+if ($Action -in @("start", "restart", "check-update")) { Move-LegacyBackups }
 switch ($Action) {
     "start" {
         Start-Workflow
